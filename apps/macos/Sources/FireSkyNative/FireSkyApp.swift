@@ -269,21 +269,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         alert.addButton(withTitle: "安装到「应用程序」")
         alert.addButton(withTitle: "保持现状")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        var trashedURL: NSURL?
         if fileManager.fileExists(atPath: destination.path) {
-            // 旧版本先移入废纸篓，避免目标已存在导致拷贝失败。
-            try? fileManager.trashItem(at: destination, resultingItemURL: nil)
+            // 旧版本先移入废纸篓，拷贝失败时可回滚。
+            try? fileManager.trashItem(at: destination, resultingItemURL: &trashedURL)
         }
         do {
             try fileManager.copyItem(at: Bundle.main.bundleURL, to: destination)
-            // LaunchServices 会把 openApplication 指向同 bundle id 的现有实例
-            // （本进程），因此改用独立接力进程：旧实例退出后 1 秒再打开
-            // /Applications 里的新实例，完成「安装并重启」的用户预期。
-            let relay = Process()
-            relay.executableURL = URL(fileURLWithPath: "/bin/sh")
-            relay.arguments = ["-c",
-                               "sleep 1; /usr/bin/open \"\(destination.path)\""]
-            try relay.run()
+            beginUpdaterRelaunch()
+            try Updater.launchRelaunchRelay(appURL: destination)
             NSApp.terminate(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                Darwin.exit(0)
+            }
         } catch {
             let failure = NSAlert()
             failure.messageText = "安装未完成"
@@ -340,6 +338,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
     func beginUpdaterRelaunch() {
         forceTerminate = true
+        store?.showUpdateSheet = false
+        for window in NSApp.windows {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+            }
+        }
         localServer?.stopAndWait()
         store?.shutdown()
     }

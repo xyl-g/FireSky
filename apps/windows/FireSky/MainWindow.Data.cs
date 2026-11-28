@@ -227,10 +227,12 @@ public sealed partial class MainWindow
                     {
                         Text = cycle.Key, FontSize = 12, Opacity = .85,
                     });
-                    cycleRow.Children.Add(new TextBlock
+                    var countText = new TextBlock
                     {
                         Text = $"{Number(cycle.Value, "files"):0} 个文件", FontSize = 12, Opacity = .65,
-                    });
+                    };
+                    Grid.SetColumn(countText, 1);
+                    cycleRow.Children.Add(countText);
                     var cycleDelete = new IconButton("\uE74D", L10n.T("删除该周期"));
                     cycleDelete.IsEnabled = !dataDeleteRunning;
                     var capturedCycle = cycle.Key;
@@ -738,6 +740,7 @@ public sealed partial class MainWindow
             terrainDownloading = false;
             terrainCancelling = false;
             RenderTerrain();
+            _ = LoadTerrain();
         }
     }
 

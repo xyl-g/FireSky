@@ -447,15 +447,28 @@ public sealed class Updater
             var script = Path.Combine(Path.GetTempPath(), $"firesky-update-{target.Version}", "apply.cmd");
             var content = $"""
                 @echo off
-                rem FireSky 自替换：等待旧进程退出 → 旧目录改名备份 → 新版本就位 → 重启 → 清理
+                rem FireSky 自替换：等待旧进程退出 → 旧目录改名备份 → 跨盘安全拷贝新版本 → 校验成功后再清备份并重启
                 :wait
                 tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul
                 if not errorlevel 1 (timeout /t 1 /nobreak >nul & goto wait)
-                if exist "{appDirectory}" move /y "{appDirectory}" "{backup}" >nul
-                move /y "{Path.Combine(stage, "FireSky")}" "{appDirectory}" >nul
+                if exist "{appDirectory}" (
+                    move /y "{appDirectory}" "{backup}" >nul
+                    if errorlevel 1 goto rollback
+                )
+                robocopy "{Path.Combine(stage, "FireSky")}" "{appDirectory}" /E /NFL /NDL /NJH /NJS /NC /NS /NP >nul
+                if errorlevel 8 goto rollback
+                if not exist "{Path.Combine(appDirectory, "FireSky.exe")}" goto rollback
                 if exist "{backup}" rd /s /q "{backup}"
+                if exist "{stage}" rd /s /q "{stage}"
                 start "" "{Path.Combine(appDirectory, "FireSky.exe")}"
                 del "%~f0"
+                exit /b 0
+                :rollback
+                if exist "{appDirectory}" rd /s /q "{appDirectory}"
+                if exist "{backup}" move /y "{backup}" "{appDirectory}" >nul
+                start "" "{Path.Combine(appDirectory, "FireSky.exe")}"
+                del "%~f0"
+                exit /b 1
                 """;
             Directory.CreateDirectory(Path.GetDirectoryName(script)!);
             File.WriteAllText(script, content);

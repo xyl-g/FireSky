@@ -296,11 +296,12 @@ final class Updater: ObservableObject {
                 phase = .installing
                 let installed = try await installArchive(archive, version: info.version)
                 prepareForRelaunch?()
-                let relay = Process()
-                relay.executableURL = URL(fileURLWithPath: "/bin/sh")
-                relay.arguments = ["-c", "sleep 1; /usr/bin/open \"$1\"", "_", installed.path]
-                try relay.run()
+                try Self.launchRelaunchRelay(appURL: installed)
                 NSApp.terminate(nil)
+                // 若 SwiftUI 弹层动画拦截了 terminate，引擎与本地服务已在 prepareForRelaunch 中安全关闭，兜底退出以便接力进程拉起新版本。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    Darwin.exit(0)
+                }
             } catch is CancellationError {
                 bytesPerSecond = 0
                 phase = .available
@@ -311,6 +312,29 @@ final class Updater: ObservableObject {
                 message = friendlyUpdateError(error)
             }
         }
+    }
+
+    /// 启动脱离父进程 stdio/SIGHUP 的接力进程：等待当前 PID 真正退出后，再以 `open -n` 拉起新版本，避免 `sleep 1` 竞态导致重启失败。
+    nonisolated static func launchRelaunchRelay(appURL: URL) throws {
+        let relay = Process()
+        relay.executableURL = URL(fileURLWithPath: "/bin/sh")
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let script = """
+        trap '' HUP
+        pid="$1"
+        app="$2"
+        i=0
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
+          sleep 0.1
+          i=$((i + 1))
+        done
+        /usr/bin/open -n "$app"
+        """
+        relay.arguments = ["-c", script, "_", String(pid), appURL.path]
+        relay.standardInput = FileHandle.nullDevice
+        relay.standardOutput = FileHandle.nullDevice
+        relay.standardError = FileHandle.nullDevice
+        try relay.run()
     }
 
     func cancelDownload() {
@@ -451,12 +475,20 @@ final class Updater: ObservableObject {
             }
             let destination = fileManager.urls(for: .applicationDirectory, in: .localDomainMask)[0]
                 .appendingPathComponent("FireSky.app")
+            var trashedURL: NSURL?
             if fileManager.fileExists(atPath: destination.path) {
-                try? fileManager.trashItem(at: destination, resultingItemURL: nil)
+                do {
+                    try fileManager.trashItem(at: destination, resultingItemURL: &trashedURL)
+                } catch {
+                    throw UpdateError.install("无法移走旧版本：\(error.localizedDescription)")
+                }
             }
             do {
                 try fileManager.copyItem(at: mounted, to: destination)
             } catch {
+                if let backup = trashedURL as URL? {
+                    try? fileManager.moveItem(at: backup, to: destination)
+                }
                 throw UpdateError.install(error.localizedDescription)
             }
             return destination

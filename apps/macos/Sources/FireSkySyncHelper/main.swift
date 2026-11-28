@@ -12,10 +12,23 @@ import Foundation
 
 let helperVersion = "firesky-sync-helper-v1"
 
+func resolveStateDirectory(_ workspace: String) -> URL {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: workspace, isDirectory: true)
+    if fm.fileExists(atPath: root.appendingPathComponent("data-layout-v1.json").path) {
+        return root.appendingPathComponent("state", isDirectory: true)
+    }
+    if fm.fileExists(atPath: root.appendingPathComponent(".cache").path)
+        || fm.fileExists(atPath: root.appendingPathComponent(".firesky").path) {
+        return root.appendingPathComponent(".firesky/state", isDirectory: true)
+    }
+    return root.appendingPathComponent("state", isDirectory: true)
+}
+
 func logLine(_ workspace: String, _ message: String) {
     let stamp = ISO8601DateFormatter().string(from: Date())
     let line = "[\(stamp)] \(message)\n"
-    let dir = URL(fileURLWithPath: workspace).appendingPathComponent(".firesky/state", isDirectory: true)
+    let dir = resolveStateDirectory(workspace)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let path = dir.appendingPathComponent("helper.log")
     if !FileManager.default.fileExists(atPath: path.path) {
@@ -30,7 +43,7 @@ func logLine(_ workspace: String, _ message: String) {
 }
 
 func writeStatus(_ workspace: String, _ status: [String: Any]) {
-    let dir = URL(fileURLWithPath: workspace).appendingPathComponent(".firesky/state", isDirectory: true)
+    let dir = resolveStateDirectory(workspace)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let path = dir.appendingPathComponent("helper-status.json")
     guard let data = try? JSONSerialization.data(withJSONObject: status, options: [.prettyPrinted, .sortedKeys]) else { return }

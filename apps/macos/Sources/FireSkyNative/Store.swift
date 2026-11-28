@@ -1244,8 +1244,10 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             defer { layoutMigrating = false }
             do {
                 let response = try await engine.call("data_layout_migrate")
-                let migrated = (response["result"] as? JSONObject)?["migrated"] as? [Any] ?? []
-                if response["status"] as? String == "already-visible" {
+                let inner = response["result"] as? JSONObject ?? response
+                let migrated = inner["migrated"] as? [Any] ?? []
+                let migrateStatus = inner["status"] as? String ?? response["status"] as? String
+                if migrateStatus == "already-visible" {
                     layoutMessage = "已在使用可见目录布局。"
                     layoutMessageFailed = false
                 } else {
@@ -1311,7 +1313,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 taskHistoryIssues = (response["issues"] as? [Any])?.count ?? 0
                 taskHistoryLoaded = true
                 if let selectedTaskHistoryID,
-                   !parsed.contains(where: { $0.taskID == selectedTaskHistoryID }) {
+                   !taskHistory.contains(where: { $0.taskID == selectedTaskHistoryID }) {
                     clearTaskHistorySelection()
                 }
             } catch {
@@ -1418,9 +1420,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             do {
                 let response = try await engine.call("result_restore", ["task_id": item.taskID])
                 try Task.checkCancellation()
-                guard let results = response["model_results"] as? JSONObject,
-                      !results.isEmpty else {
-                    throw EngineError(message: "预测详情快照不完整。")
+                let isNowcast = item.retryRequest?.kind == .nowcast || response["forecast_mode"] as? String == "nowcast"
+                if !isNowcast {
+                    guard let results = response["model_results"] as? JSONObject,
+                          !results.isEmpty else {
+                        throw EngineError(message: "预测详情快照不完整。")
+                    }
                 }
                 taskResultCache[item.taskID] = response
                 taskResult = response
@@ -1690,7 +1695,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             frozenProfileError = "该结果没有可读取的冻结剖面时次。"
             return
         }
-        runFrozenProfileQuery(model: model, lat: lat, lon: lon,
+        let queryLat = (resultParams?["lat"] as? NSNumber)?.doubleValue ?? lat
+        let queryLon = (resultParams?["lon"] as? NSNumber)?.doubleValue ?? lon
+        runFrozenProfileQuery(model: model, lat: queryLat, lon: queryLon,
                               validTimeLocal: validTime, report: report, point: true)
     }
 
@@ -1701,7 +1708,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             frozenProfileError = "该结果没有可查询的冻结卫星剖面。"
             return
         }
-        runFrozenProfileQuery(model: "satellite", lat: lat, lon: lon,
+        let queryLat = (resultParams?["lat"] as? NSNumber)?.doubleValue ?? lat
+        let queryLon = (resultParams?["lon"] as? NSNumber)?.doubleValue ?? lon
+        runFrozenProfileQuery(model: "satellite", lat: queryLat, lon: queryLon,
                               validTimeLocal: validTimeLocal, report: report)
     }
 
@@ -2144,6 +2153,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 "lat": spotLat,
                 "lon": spotLon,
                 "elevation_m": (spot["elevation_m"] as? NSNumber)?.doubleValue ?? elevation,
+                "timezone_name": spot["timezone_name"] as? String ?? timezone,
             ]
             if let note = spot["note"] as? String, !note.isEmpty {
                 entry["note"] = note
@@ -2308,9 +2318,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         helperLoaded = SyncHelperInstaller.isLoaded()
         helperWorkspaceMismatch = helperInstalled
             && !SyncHelperInstaller.installedWorkspace(expected: workspace)
-        let path = URL(fileURLWithPath: workspace)
+        let primary = SyncHelperInstaller.stateDirectory(for: workspace)
+            .appendingPathComponent("helper-status.json")
+        let fallback = URL(fileURLWithPath: workspace)
             .appendingPathComponent(".firesky/state/helper-status.json")
-        if let data = try? Data(contentsOf: path),
+        let data = (try? Data(contentsOf: primary)) ?? (try? Data(contentsOf: fallback))
+        if let data,
            let json = try? JSONSerialization.jsonObject(with: data) as? JSONObject {
             helperStatus = json
         } else {
