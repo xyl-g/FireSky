@@ -4,7 +4,8 @@ const PREFIX = "/api/v1/firesky/desktop";
 const METHODS = new Set([
   "hello", "search", "metadata", "inventory", "check", "prepare", "forecast",
   "publications", "dismiss", "network_probe", "cams_credentials", "profile_query",
-  "retention_settings", "save_retention_settings", "task_history", "task_events", "task_forget",
+  "retention_settings", "save_retention_settings", "data_sync_settings", "alert_settings",
+  "terrain_inventory", "task_history", "task_events", "task_forget", "result_restore",
 ]);
 type FailureCode = "invalid_request" | "operation_failed" | "cancelled" | "engine_unavailable" | "engine_exited";
 type Row = Record<string, unknown>;

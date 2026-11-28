@@ -18,11 +18,12 @@ struct FireSkyApp: App {
                 .environmentObject(localServer)
                 .environment(\.locale, store.appLocale)
                 .onAppear {
-                    delegate.store = store
-                    delegate.localServer = localServer
-                    delegate.reminders = reminders
-                    updater.prepareForRelaunch = { [weak delegate] in
-                        delegate?.beginUpdaterRelaunch()
+                    let appDelegate = delegate
+                    appDelegate.store = store
+                    appDelegate.localServer = localServer
+                    appDelegate.reminders = reminders
+                    updater.prepareForRelaunch = { [weak appDelegate] in
+                        appDelegate?.beginUpdaterRelaunch()
                     }
                     delegate.openMainWindow = { [openWindow] in
                         openWindow(id: "main")
@@ -283,6 +284,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 Darwin.exit(0)
             }
         } catch {
+            if let backup = trashedURL as URL? {
+                try? fileManager.moveItem(at: backup, to: destination)
+            }
             let failure = NSAlert()
             failure.messageText = "安装未完成"
             failure.informativeText = "无法拷贝到「应用程序」：\(error.localizedDescription)。可将磁盘映像里的 FireSky 拖到「应用程序」文件夹完成手动安装。"

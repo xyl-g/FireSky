@@ -100,11 +100,19 @@ fn scope(params: &Value) -> Result<Scope, String> {
         let item = match scope.get("item") {
             None | Some(Value::Null) => None,
             Some(value) => {
-                let raw = value.as_str().filter(|v| !v.is_empty() && v.len() <= 128);
-                if raw.is_none() {
-                    return Err("scope item must be a nonempty identifier".into());
+                if !matches!(category, "satellite" | "srtm") {
+                    return Err(format!("scope category {category} does not support item filtering"));
                 }
-                Some(raw.unwrap().to_owned())
+                let raw = value.as_str().filter(|v| !v.is_empty() && v.len() <= 128);
+                let Some(raw) = raw else {
+                    return Err("scope item must be a nonempty identifier".into());
+                };
+                if category == "satellite"
+                    && (raw.len() != 8 || !raw.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return Err("satellite scope item must be an 8-digit YYYYMMDD date".into());
+                }
+                Some(raw.to_owned())
             }
         };
         return Ok(Scope::Category {
@@ -362,8 +370,20 @@ fn identity(scope: &Scope, candidates: &[Candidate]) -> String {
             hasher.update(format!(":{}:{}\n", bytes, mtime.unwrap_or(0)).as_bytes());
         }
     }
-    hasher.update(scope.model_source().as_bytes());
-    hasher.update(scope.cycle_key().unwrap_or("").as_bytes());
+    match scope {
+        Scope::Model { source, cycle } => {
+            hasher.update(b"model:");
+            hasher.update(source.as_bytes());
+            hasher.update(b":");
+            hasher.update(cycle.as_deref().unwrap_or("").as_bytes());
+        }
+        Scope::Category { category, item } => {
+            hasher.update(b"category:");
+            hasher.update(category.as_bytes());
+            hasher.update(b":");
+            hasher.update(item.as_deref().unwrap_or("").as_bytes());
+        }
+    }
     let digest = hasher.finalize();
     digest
         .iter()

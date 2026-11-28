@@ -729,15 +729,19 @@ public sealed partial class MainWindow : Window
     private void ScheduleSessionSave()
     {
         if (restoringSession || !initialized) return;
-        // 500ms 防抖，对齐 macOS sessionChanged。
-        sessionSaveTimer ??= DispatcherQueue.CreateTimer();
-        sessionSaveTimer.IsRepeating = false;
-        sessionSaveTimer.Interval = TimeSpan.FromMilliseconds(500);
-        sessionSaveTimer.Tick += (_, _) =>
+        // 500ms 防抖，对齐 macOS sessionChanged；仅首次创建时绑定 Tick 避免重复叠加。
+        if (sessionSaveTimer == null)
         {
-            sessionSaveTimer.Stop();
-            SaveSession();
-        };
+            sessionSaveTimer = DispatcherQueue.CreateTimer();
+            sessionSaveTimer.IsRepeating = false;
+            sessionSaveTimer.Interval = TimeSpan.FromMilliseconds(500);
+            sessionSaveTimer.Tick += (_, _) =>
+            {
+                sessionSaveTimer.Stop();
+                SaveSession();
+            };
+        }
+        sessionSaveTimer.Stop();
         sessionSaveTimer.Start();
     }
 
@@ -1566,6 +1570,7 @@ public sealed partial class MainWindow : Window
     private async Task RunForecast(string token, string kind, JsonObject payload, bool cycleAgeConfirmed)
     {
         SetBusy(true);
+        operation?.Dispose();
         operation = new();
         ClearError(kind);
         Status.Text = L10n.T("正在预测");

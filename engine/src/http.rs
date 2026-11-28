@@ -841,11 +841,14 @@ async fn job_detail(State(app): State<App>, Path(id): Path<String>) -> ApiResult
 async fn job_result(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
     if let Some(result) = {
         let jobs = app.jobs.lock().unwrap();
-        let job = jobs.get(&id).ok_or_else(missing_job)?;
-        if let Some(error) = &job.error {
-            return Err(failure(error.clone()));
+        if let Some(job) = jobs.get(&id) {
+            if let Some(error) = &job.error {
+                return Err(failure(error.clone()));
+            }
+            job.result.clone()
+        } else {
+            None
         }
-        job.result.clone()
     } {
         return Ok(Json(result));
     }

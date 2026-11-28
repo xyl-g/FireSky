@@ -495,8 +495,7 @@ final class LocalServerController: ObservableObject {
     // MARK: - 令牌读写（0600 权限）
 
     private func tokenFileURL(workspace: String) -> URL {
-        URL(fileURLWithPath: workspace)
-            .appendingPathComponent("state", isDirectory: true)
+        SyncHelperInstaller.stateDirectory(for: workspace)
             .appendingPathComponent("http-token", isDirectory: false)
     }
 
