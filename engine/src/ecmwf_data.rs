@@ -694,8 +694,10 @@ fn download(
         "{}.lock",
         target.file_name().unwrap().to_string_lossy()
     ));
-    let _lock = Lock::acquire(&lock, transfer.config.lock_timeout_seconds)
-        .map_err(|e| e.replace("GFS", "EC"))?;
+    let _lock = Lock::acquire_checked(&lock, transfer.config.lock_timeout_seconds, || {
+        transfer.check_cancelled()
+    })
+    .map_err(|e| e.replace("GFS", "EC"))?;
     let (hit, probe) = if regular(&target)? {
         let started = Instant::now();
         let probe = cached(codes, &transfer.config, cycle, hour, &target)?;

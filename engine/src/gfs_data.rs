@@ -667,14 +667,26 @@ fn rebuild_locked(root: &Path, path: &Path) -> Result<Arc<Index>, String> {
     }
     Ok(index)
 }
-fn load_index(root: &Path, seconds: f64, force: bool) -> Result<Arc<Index>, String> {
+fn check_cancelled_flag(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        Err("desktop operation cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+fn load_index(
+    root: &Path,
+    seconds: f64,
+    force: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Arc<Index>, String> {
     let (path, lock) = index_paths(root)?;
     if !force {
         if let Some(index) = read_index(root, &path, true) {
             return Ok(index);
         }
     }
-    let _guard = Lock::acquire(&lock, seconds)?;
+    let _guard = Lock::acquire_checked(&lock, seconds, || check_cancelled_flag(cancel))?;
     if !force {
         if let Some(index) = read_index(root, &path, true) {
             return Ok(index);
@@ -744,6 +756,7 @@ impl GfsClient {
             &self.config.cache_dir,
             self.config.lock_timeout_seconds,
             false,
+            self.cancel.as_deref(),
         )?;
         self.find_with_index(&mut index, cycle, hour, bbox, url)
     }
@@ -758,6 +771,7 @@ impl GfsClient {
             &self.config.cache_dir,
             self.config.lock_timeout_seconds,
             false,
+            self.cancel.as_deref(),
         )?;
         let latest = index
             .entries
@@ -781,6 +795,7 @@ impl GfsClient {
             &self.config.cache_dir,
             self.config.lock_timeout_seconds,
             false,
+            self.cancel.as_deref(),
         )?;
         let mut missing = Vec::new();
         for &hour in hours {
@@ -859,6 +874,7 @@ impl GfsClient {
                     &self.config.cache_dir,
                     self.config.lock_timeout_seconds,
                     true,
+                    self.cancel.as_deref(),
                 )?;
             } else {
                 break;
@@ -957,7 +973,9 @@ impl GfsClient {
             data["global"] = json!(true);
         }
         let (index_path, lock_path) = index_paths(&self.config.cache_dir)?;
-        let _guard = Lock::acquire(&lock_path, self.config.lock_timeout_seconds)?;
+        let _guard = Lock::acquire_checked(&lock_path, self.config.lock_timeout_seconds, || {
+            self.check_cancelled()
+        })?;
         let metadata_path = path.with_extension("grib2.json");
         atomic_json(&metadata_path, &data, MAX_METADATA_BYTES)?;
         if index_path.is_file() {
@@ -1016,9 +1034,10 @@ impl GfsClient {
             self.metadata(&target, url, cycle, hour, bbox)?;
             return Ok(json!({"path":target,"status":"exact_cache","content_verified":false}));
         }
-        let _guard = Lock::acquire(
+        let _guard = Lock::acquire_checked(
             &target.with_extension("grib2.lock"),
             self.config.lock_timeout_seconds,
+            || self.check_cancelled(),
         )?;
         if nonempty(&target) {
             self.metadata(&target, url, cycle, hour, bbox)?;
@@ -1410,5 +1429,42 @@ mod tests {
             client.summary_from_index().unwrap(),
             (2, Some("2026-11-22 12Z".to_string()))
         );
+    }
+
+    #[test]
+    fn cancelled_download_aborts_while_waiting_on_cache_lock() {
+        use super::{Config, GfsClient};
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://nomads.example.invalid/cgi-bin/filter_gfs_0p25.pl?file=test";
+        let cancel = Arc::new(AtomicBool::new(false));
+        let client = GfsClient::with_cancel(
+            Config {
+                cache_dir: dir.path().to_path_buf(),
+                resolution: "0p25".into(),
+                region: None,
+                timeout_seconds: 5.0,
+                lock_timeout_seconds: 30.0,
+                download_attempts: 1,
+            },
+            cancel.clone(),
+        )
+        .unwrap();
+        let target = client.target(url, None);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let lock_path = target.with_extension("grib2.lock");
+        let _held = crate::cache_lock::Lock::acquire(&lock_path, 1.0).unwrap();
+
+        let cancel_trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            cancel_trigger.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let started = std::time::Instant::now();
+        let err = client.download(url, None, None, None).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

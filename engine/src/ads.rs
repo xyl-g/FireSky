@@ -853,12 +853,18 @@ impl<'a> Ads<'a> {
             // v1.9.7 断点续传：重试不再清空临时文件——从上一轮断点
             // (Range: bytes=N-) 续传剩余部分；服务端忽略 Range 返回 200
             // 时退回全量重下。几百 MB 资产失败重试不再从头下载。
-            let resume_from = target
+            let mut resume_from = target
                 .as_file()
                 .metadata()
                 .map(|meta| meta.len())
-                .unwrap_or(0)
-                .min(expected);
+                .unwrap_or(0);
+            if resume_from >= expected {
+                resume_from = 0;
+                target
+                    .as_file_mut()
+                    .set_len(0)
+                    .map_err(|_| "cannot reset ADS temporary file")?;
+            }
             let result = (|| {
                 // v1.9.6：总时限按资产大小自适应（asset_transfer_budget）——旧
                 // 实现固定 min(remaining, 120s) 覆盖整个响应体读取，慢链路下
@@ -883,7 +889,7 @@ impl<'a> Ads<'a> {
                 if resume_from > 0 {
                     if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
                         // Content-Range 起点必须与断点一致，否则视为服务端
-                        // 内容已变化，退回全量（fail-closed）。
+                        // 内容已变化，清空断点退回全量（fail-closed）。
                         let content_range = response
                             .headers()
                             .get(reqwest::header::CONTENT_RANGE)
@@ -891,6 +897,7 @@ impl<'a> Ads<'a> {
                             .unwrap_or("")
                             .to_owned();
                         if !content_range.starts_with(&format!("bytes {resume_from}-")) {
+                            let _ = target.as_file_mut().set_len(0);
                             return Err(format!(
                                 "ADS asset Content-Range mismatch ({content_range})"
                             ));
@@ -902,6 +909,9 @@ impl<'a> Ads<'a> {
                             .as_file_mut()
                             .set_len(0)
                             .map_err(|_| "cannot reset ADS temporary file")?;
+                    } else if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                        let _ = target.as_file_mut().set_len(0);
+                        return Err("ADS asset HTTP status 416".into());
                     } else {
                         return Err(format!(
                             "ADS asset HTTP status {}",

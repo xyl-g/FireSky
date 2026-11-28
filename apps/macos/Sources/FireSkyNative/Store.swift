@@ -585,7 +585,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         searchTask = Task {
             defer { searching = false }
             do {
-                let point = try await engine.call("search", ["query": text])
+                let point = try await engine.call("search", [
+                    "query": text, "elevation_source": elevationSource,
+                ])
                 try Task.checkCancellation()
                 applyLocation(point)
                 query = ""
