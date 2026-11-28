@@ -3,19 +3,28 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Error, ErrorKind, Read, Result};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 struct Shared {
     chunks: Mutex<VecDeque<Vec<u8>>>,
     signal: Condvar,
     closed: AtomicBool,
+    writers: AtomicUsize,
 }
 
-/// Input side of the duplex; clone-safe, `Drop` closes the stream.
-#[derive(Clone)]
+/// Input side of the duplex; clone-safe, closes the stream only when the last writer drops (or on explicit `close()`).
 pub struct PipeWriter {
     shared: Arc<Shared>,
+}
+
+impl Clone for PipeWriter {
+    fn clone(&self) -> Self {
+        self.shared.writers.fetch_add(1, Ordering::Relaxed);
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
 }
 
 /// Output side implementing [`BufRead`] for the service framing loop.
@@ -31,6 +40,7 @@ pub fn channel() -> (PipeWriter, PipeReader) {
         chunks: Mutex::new(VecDeque::new()),
         signal: Condvar::new(),
         closed: AtomicBool::new(false),
+        writers: AtomicUsize::new(1),
     });
     let reader = PipeReader {
         shared: shared.clone(),
@@ -67,7 +77,9 @@ impl PipeWriter {
 
 impl Drop for PipeWriter {
     fn drop(&mut self) {
-        self.close();
+        if self.shared.writers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.close();
+        }
     }
 }
 

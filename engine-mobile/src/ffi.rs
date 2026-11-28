@@ -120,17 +120,26 @@ pub extern "C" fn fsm_start(
         Ok(value) => value,
         Err(message) => return fail(&message),
     };
+    let mut slot = instance_slot().lock().unwrap();
+    if slot.is_some() {
+        drop(slot);
+        return fail("engine-mobile service is already running (call fsm_stop first)");
+    }
     if !definitions.is_empty() {
-        // MM0 坑 10：单数变量名，且必须先于引擎初始化（此处线程尚未启动）。
+        // MM0 坑 10：单数变量名，且必须先于引擎初始化（此处锁内且工作线程尚未启动）。
         std::env::set_var("ECCODES_DEFINITION_PATH", &definitions);
     }
     if !cache.is_empty() {
         // 桌面 Runtime 的库存目录契约（FIRESKY_*_CACHE_DIR）；NULL/空则
-        // 保留引擎默认 <workspace>/.cache/{gfs,ecmwf,cams}。
+        // 清理旧值以恢复引擎默认 <workspace>/{.cache/,}{gfs,ecmwf,cams}。
         let root = PathBuf::from(&cache);
         std::env::set_var("FIRESKY_GFS_CACHE_DIR", root.join("gfs"));
         std::env::set_var("FIRESKY_ECMWF_CACHE_DIR", root.join("ecmwf"));
         std::env::set_var("FIRESKY_CAMS_CACHE_DIR", root.join("cams"));
+    } else {
+        std::env::remove_var("FIRESKY_GFS_CACHE_DIR");
+        std::env::remove_var("FIRESKY_ECMWF_CACHE_DIR");
+        std::env::remove_var("FIRESKY_CAMS_CACHE_DIR");
     }
     let sink: FrameSink = {
         let state = Arc::new(CallbackSink {
@@ -140,16 +149,13 @@ pub extern "C" fn fsm_start(
         });
         Arc::new(move |frame: &str| state.deliver(frame))
     };
-    let mut started = match service::start(Path::new(&workspace), sink) {
+    let started = match service::start(Path::new(&workspace), sink) {
         Ok(started) => started,
-        Err(message) => return fail(&message),
+        Err(message) => {
+            drop(slot);
+            return fail(&message);
+        }
     };
-    let mut slot = instance_slot().lock().unwrap();
-    if slot.is_some() {
-        drop(slot);
-        started.stop();
-        return fail("engine-mobile service is already running (call fsm_stop first)");
-    }
     *slot = Some(started);
     0
 }
