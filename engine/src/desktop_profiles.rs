@@ -11,7 +11,7 @@ use std::{
 
 const CONTRACT: &str = "rust-desktop-profile-source-v1";
 pub(crate) const MAX_OBSERVERS: usize = 100_000;
-const TTL_SECONDS: i64 = 900;
+pub(crate) const TTL_SECONDS: i64 = 900;
 /// Only retain the active pair (e.g. GFS + EC) so superseded intermediate profile tensors
 /// are deleted immediately instead of accumulating across runs.
 const MAX_SNAPSHOTS: usize = 2;
@@ -65,7 +65,12 @@ fn check(cancel: &AtomicBool) -> Result<(), String> {
 }
 
 fn root(workspace: &Path) -> Result<PathBuf, String> {
-    let root = crate::paths::resolve(workspace, "", ".cache/profiles/rust-v1", "profiles/rust-v1");
+    let root = crate::paths::resolve(
+        workspace,
+        "FIRESKY_PROFILES_DIR",
+        ".cache/profiles/rust-v1",
+        "profiles/rust-v1",
+    );
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     if !fs::symlink_metadata(&root)
         .map_err(|e| e.to_string())?

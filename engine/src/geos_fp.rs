@@ -914,18 +914,14 @@ pub fn latest_publication_cycle(
     let client = http_client(timeout)?;
     let cancel = AtomicBool::new(false);
     let candidates = candidate_cycles(now, 6)?;
-    let mut last_network_err = None;
     for cycle in candidates {
         match load_cycle_axes(&client, &base, cycle, 1, &cancel) {
             Ok(Some(_)) => return Ok(cycle),
             Ok(None) => continue,
-            Err(e) => {
-                last_network_err = Some(e);
-                continue;
-            }
+            Err(e) => return Err(e),
         }
     }
-    Err(last_network_err.unwrap_or_else(|| "no published GEOS-FP 00Z/12Z cycle available".into()))
+    Err("no published GEOS-FP 00Z/12Z cycle available".into())
 }
 
 #[derive(Clone)]

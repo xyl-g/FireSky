@@ -293,10 +293,19 @@ pub fn migrate(workspace: &Path) -> Result<Value, String> {
         // 逆序回滚：迁移中途失败的每一项移回原位，旧布局保持完整。
         for (item, to) in completed.iter().rev() {
             let from = workspace.join(item.from);
-            if let Some(parent) = from.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Err(rollback) = fs::rename(to, &from) {
+            let rollback_result = if from.parent() == Some(to.as_path()) {
+                // 特例回滚：reports → reports/web（不能直接 rename 目录到自身子路径）。
+                let staged = to.parent().unwrap().join("reports-rollback-tmp");
+                fs::rename(to, &staged)
+                    .and_then(|()| fs::create_dir_all(to))
+                    .and_then(|()| fs::rename(&staged, &from))
+            } else {
+                if let Some(parent) = from.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::rename(to, &from)
+            };
+            if let Err(rollback) = rollback_result {
                 return Err(format!(
                     "migration failed ({error}) AND rollback failed ({rollback}); \
                      inspect the workspace manually"

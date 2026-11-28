@@ -617,7 +617,7 @@ impl Runtime {
                 "profile_capabilities":{
                     "dynamic_model_cross_section":true,"regional_result_points":true,
                     "satellite_step_solar_path":true,"dynamic_satellite_vertical":false,
-                    "downloads_during_query":false,"source_lifetime_seconds":1800,
+                    "downloads_during_query":false,"source_lifetime_seconds":crate::desktop_profiles::TTL_SECONDS,
                 },
                 "unsupported":[],
                 "regions":regions(),"cams_credentials":desktop_credentials::status(),

@@ -550,11 +550,17 @@ fn geos_fp<F: Fn(Value) -> Result<(), String>>(
     now: DateTime<Utc>,
 ) -> ProbeResult<String> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
+    let timed_out = std::sync::atomic::AtomicBool::new(false);
     let _ = transfer.tick("正在连接 NASA GEOS-FP OPeNDAP")?;
     let bytes = std::sync::atomic::AtomicUsize::new(0);
     let outcome = crate::geos_fp::probe_sample(now, &cancel, &|n| {
+        if Instant::now() >= transfer.deadline {
+            timed_out.store(true, std::sync::atomic::Ordering::Release);
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            return Err("探测超时，尚未证明数据可下载。".into());
+        }
         let total = bytes.fetch_add(n, std::sync::atomic::Ordering::AcqRel) + n;
-        (transfer.progress)(json!({
+        let result = (transfer.progress)(json!({
             "source": transfer.source,
             "stage": "network_probe",
             "probe": {
@@ -567,11 +573,17 @@ fn geos_fp<F: Fn(Value) -> Result<(), String>>(
                 "elapsed_ms": transfer.started.elapsed().as_millis() as u64,
             },
             "percent": 0,
-        }))
+        }));
+        if result.is_err() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
     });
     transfer.bytes = bytes.load(std::sync::atomic::Ordering::Acquire);
     outcome.map_err(|msg| {
-        if msg.contains("cancelled") {
+        if timed_out.load(std::sync::atomic::Ordering::Acquire) || msg.contains("timed out") {
+            fail("timeout", "连接或读取超时，尚未证明数据可下载。")
+        } else if msg.contains("cancelled") {
             fail("cancelled", msg)
         } else {
             fail("connection_error", msg)

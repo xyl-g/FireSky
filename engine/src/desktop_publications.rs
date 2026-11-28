@@ -45,6 +45,8 @@ pub struct Params {
     pub force_refresh: bool,
     #[serde(default)]
     pub aerosol_source: Option<String>,
+    #[serde(default)]
+    pub ecmwf_source: Option<String>,
 }
 
 fn default_timeout() -> f64 {
@@ -105,11 +107,19 @@ fn label(cycle: DateTime<Utc>) -> String {
 }
 
 fn publication(cycle: DateTime<Utc>, verified: bool) -> Value {
-    json!({
+    publication_with_error(cycle, verified, None)
+}
+
+fn publication_with_error(cycle: DateTime<Utc>, verified: bool, error: Option<String>) -> Value {
+    let mut value = json!({
         "cycle": time_contract::iso(cycle),
         "verified": verified,
         "label": label(cycle),
-    })
+    });
+    if let Some(error) = error {
+        value["error"] = json!(error);
+    }
+    value
 }
 
 fn heuristic(source: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
@@ -191,14 +201,28 @@ fn query_gfs(now: DateTime<Utc>, timeout: StdDuration) -> Result<Value, String> 
     Ok(publication(fallback, false))
 }
 
-fn query_ecmwf(now: DateTime<Utc>, timeout: StdDuration) -> Result<Value, String> {
+fn query_ecmwf(
+    now: DateTime<Utc>,
+    timeout: StdDuration,
+    preferred_source: Option<&str>,
+) -> Result<Value, String> {
     let fallback = heuristic("ecmwf", now)?;
     let client = http_client(timeout)?;
+    let ordered_bases: Vec<&str> = if let Some(preferred) = preferred_source {
+        ECMWF_BASES
+            .iter()
+            .filter(|(name, _)| *name == preferred)
+            .chain(ECMWF_BASES.iter().filter(|(name, _)| *name != preferred))
+            .map(|(_, base)| *base)
+            .collect()
+    } else {
+        ECMWF_BASES.iter().map(|(_, base)| *base).collect()
+    };
     let mut candidate = fallback;
     for _ in 0..2 {
-        if ECMWF_BASES
+        if ordered_bases
             .iter()
-            .any(|(_, base)| head_ok(&client, &ecmwf_probe_url(base, candidate)))
+            .any(|base| head_ok(&client, &ecmwf_probe_url(base, candidate)))
         {
             return Ok(publication(candidate, true));
         }
@@ -206,7 +230,11 @@ fn query_ecmwf(now: DateTime<Utc>, timeout: StdDuration) -> Result<Value, String
             .checked_sub_signed(Duration::hours(12))
             .ok_or("ECMWF publication cycle underflow")?;
     }
-    Ok(publication(fallback, false))
+    Ok(publication_with_error(
+        fallback,
+        false,
+        Some("ECMWF Open Data 发布探测未命中可用周期或连接超时".into()),
+    ))
 }
 
 fn query_cams(now: DateTime<Utc>, timeout_seconds: f64) -> Result<Value, String> {
@@ -221,7 +249,7 @@ fn query_cams(now: DateTime<Utc>, timeout_seconds: f64) -> Result<Value, String>
     };
     match cams_data::latest_publication_cycle(now, config) {
         Ok(cycle) => Ok(publication(cycle, true)),
-        Err(_) => Ok(publication(fallback, false)),
+        Err(err) => Ok(publication_with_error(fallback, false, Some(err))),
     }
 }
 
@@ -229,20 +257,21 @@ fn query_geos_fp(now: DateTime<Utc>, timeout_seconds: f64) -> Result<Value, Stri
     let fallback = heuristic("geos-fp", now)?;
     match crate::geos_fp::latest_publication_cycle(now, timeout_seconds) {
         Ok(cycle) => Ok(publication(cycle, true)),
-        Err(_) => Ok(publication(fallback, false)),
+        Err(err) => Ok(publication_with_error(fallback, false, Some(err))),
     }
 }
 
 fn query(
     source: &str,
     aerosol_source: Option<&str>,
+    ecmwf_source: Option<&str>,
     now: DateTime<Utc>,
     timeout: StdDuration,
     timeout_seconds: f64,
 ) -> Result<Value, String> {
     match source {
         "gfs" => query_gfs(now, timeout),
-        "ecmwf" => query_ecmwf(now, timeout),
+        "ecmwf" => query_ecmwf(now, timeout, ecmwf_source),
         "cams" if aerosol_source == Some("geos-fp") => query_geos_fp(now, timeout_seconds),
         "cams" => query_cams(now, timeout_seconds),
         _ => Err("unknown publication source".into()),
@@ -265,10 +294,9 @@ fn store(source: &str, now: DateTime<Utc>, value: Value) -> Value {
         return value;
     }
     let key = format!("{source}:{}", now.format("%Y%m%d%H"));
-    cache()
-        .lock()
-        .unwrap()
-        .insert(key, (Instant::now(), value.clone()));
+    let mut values = cache().lock().unwrap();
+    values.retain(|_, (created, _)| created.elapsed() < CACHE_TTL);
+    values.insert(key, (Instant::now(), value.clone()));
     value
 }
 
@@ -299,6 +327,12 @@ pub fn execute(params: Params) -> Result<Value, String> {
             return Err("aerosol_source must be cams or geos-fp".into());
         }
     }
+    let ecmwf_source = params.ecmwf_source.as_deref();
+    if let Some(src) = ecmwf_source {
+        if !["aws", "google", "ecmwf"].contains(&src) {
+            return Err("ecmwf_source must be ecmwf, aws or google".into());
+        }
+    }
     let values = std::thread::scope(|scope| {
         let handles = sources
             .into_iter()
@@ -306,22 +340,42 @@ pub fn execute(params: Params) -> Result<Value, String> {
                 let key = source.clone();
                 let is_geos_fp = key == "cams" && aerosol_source == Some("geos-fp");
                 scope.spawn(move || {
-                    let cache_key = if is_geos_fp { "geos-fp" } else { key.as_str() };
+                    let cache_key = if is_geos_fp {
+                        "geos-fp".to_string()
+                    } else if key == "ecmwf" {
+                        match ecmwf_source {
+                            Some(src) => format!("ecmwf:{src}"),
+                            None => "ecmwf".to_string(),
+                        }
+                    } else {
+                        key.clone()
+                    };
                     let cached_value = if params.force_refresh {
                         None
                     } else {
-                        cached(cache_key, now)
+                        cached(&cache_key, now)
                     };
                     let value = if let Some(value) = cached_value {
                         value
                     } else {
                         let fallback_key = if is_geos_fp { "geos-fp" } else { key.as_str() };
-                        let value = query(&key, aerosol_source, now, timeout, params.timeout_seconds)
-                            .unwrap_or_else(|_| {
-                                publication(heuristic(fallback_key, now).unwrap_or(now), false)
-                            });
+                        let value = query(
+                            &key,
+                            aerosol_source,
+                            ecmwf_source,
+                            now,
+                            timeout,
+                            params.timeout_seconds,
+                        )
+                        .unwrap_or_else(|err| {
+                            publication_with_error(
+                                heuristic(fallback_key, now).unwrap_or(now),
+                                false,
+                                Some(err),
+                            )
+                        });
                         if value["verified"] == true {
-                            store(cache_key, now, value)
+                            store(&cache_key, now, value)
                         } else {
                             value
                         }
@@ -392,6 +446,7 @@ mod tests {
             timeout_seconds: 0.0001,
             force_refresh: false,
             aerosol_source: None,
+            ecmwf_source: None,
         });
         assert!(invalid.is_err());
         let result = execute(Params {
@@ -400,6 +455,7 @@ mod tests {
             timeout_seconds: 0.2,
             force_refresh: false,
             aerosol_source: None,
+            ecmwf_source: None,
         })
         .unwrap();
         assert_eq!(result["publications"], json!({}));

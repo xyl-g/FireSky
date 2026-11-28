@@ -243,12 +243,11 @@ pub fn image_metrics(
         for x in 0..width {
             if (x as f64 - width as f64 / 2.0).powi(2) + (y as f64 - height as f64 / 2.0).powi(2)
                 <= radius_squared
+                && coverage.get_pixel(x, y)[3] == 0
             {
                 local_denominator += 1;
-                if coverage.get_pixel(x, y)[3] == 0 {
-                    if let Some(value) = values[(y * width + x) as usize] {
-                        local.push(value);
-                    }
+                if let Some(value) = values[(y * width + x) as usize] {
+                    local.push(value);
                 }
             }
         }

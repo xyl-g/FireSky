@@ -133,6 +133,10 @@ pub struct Settings {
 fn settings_path(workspace: &Path) -> PathBuf {
     let configured = std::env::var_os("FIRESKY_DATA_SYNC_SETTINGS_PATH")
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("FIRESKY_SETTINGS_DIR")
+                .map(|dir| PathBuf::from(dir).join("data_sync.json"))
+        })
         .unwrap_or_else(|| {
             crate::paths::resolve(workspace, "", ".firesky/settings/data_sync.json", "settings/data_sync.json")
         });
@@ -385,6 +389,10 @@ impl State {
 }
 
 fn state_path(workspace: &Path) -> PathBuf {
+    if let Some(dir) = std::env::var_os("FIRESKY_STATE_DIR") {
+        let path = PathBuf::from(dir).join("data-sync.json");
+        return if path.is_absolute() { path } else { workspace.join(path) };
+    }
     crate::paths::resolve(workspace, "", ".firesky/state/data-sync.json", "state/data-sync.json")
 }
 
@@ -740,6 +748,7 @@ struct Publication {
     cycle: Option<DateTime<Utc>>,
     verified: bool,
     label: String,
+    error: Option<String>,
 }
 
 fn publication_from(value: &Value) -> Publication {
@@ -749,6 +758,7 @@ fn publication_from(value: &Value) -> Publication {
             .and_then(|value| time_contract::parse_utc(value).ok()),
         verified: value["verified"] == true,
         label: value["label"].as_str().unwrap_or("unverified").to_owned(),
+        error: value["error"].as_str().map(str::to_owned),
     }
 }
 
@@ -834,6 +844,7 @@ fn probe_publications(
     now_utc: Option<&str>,
     force_refresh: bool,
     aerosol_source: Option<&str>,
+    ecmwf_source: Option<&str>,
 ) -> Result<Map<String, Value>, String> {
     let params: desktop_publications::Params = serde_json::from_value(json!({
         "sources": sources.iter().map(|name| publication_name(name)).collect::<Vec<_>>(),
@@ -841,6 +852,7 @@ fn probe_publications(
         "timeout_seconds": PROBE_TIMEOUT_SECONDS,
         "force_refresh": force_refresh,
         "aerosol_source": aerosol_source,
+        "ecmwf_source": ecmwf_source,
     }))
     .map_err(|e| e.to_string())?;
     let value = desktop_publications::execute(params)?;
@@ -886,7 +898,13 @@ pub fn due(workspace: &Path, busy: bool, now_utc: Option<&str>) -> Result<Value,
         settings
             .interval_minutes
             .ok_or("data sync interval is not configured")?;
-        probe_publications(&probe_names, now_utc, false, settings.aerosol_source.as_deref())?
+        probe_publications(
+            &probe_names,
+            now_utc,
+            false,
+            settings.aerosol_source.as_deref(),
+            settings.ecmwf_source.as_deref(),
+        )?
     };
     let now = match now_utc {
         Some(value) => time_contract::parse_utc(value)?,
@@ -1574,7 +1592,13 @@ pub fn run(
     let publications = if probe_targets.is_empty() {
         Map::new()
     } else {
-        match probe_publications(&probe_targets, None, force, Some(aerosol_source.as_str())) {
+        match probe_publications(
+            &probe_targets,
+            None,
+            force,
+            Some(aerosol_source.as_str()),
+            settings.ecmwf_source.as_deref(),
+        ) {
             Ok(value) => value,
             Err(error) => {
                 commit_probe_failure(&state_file, &probe_targets, &error, task_id)?;
@@ -1754,10 +1778,17 @@ pub fn run(
         let coverage_tracked =
             footprint.is_some() && source_state.coverage_fingerprint == footprint;
         let outcome: Result<Value, String> = if !verified {
-            Err(
-                "publication is unavailable or unverified; refusing to download (fail-closed)"
-                    .to_string(),
-            )
+            let detail = publication
+                .as_ref()
+                .and_then(|p| p.error.as_deref())
+                .filter(|s| !s.is_empty());
+            Err(match detail {
+                Some(err) => format!("发布周期探测失败（fail-closed）：{err}"),
+                None => {
+                    "publication is unavailable or unverified; refusing to download (fail-closed)"
+                        .to_string()
+                }
+            })
         } else {
             let cycle = publication
                 .as_ref()
@@ -2020,6 +2051,7 @@ mod tests {
             cycle,
             verified,
             label: "2026-11-13 12Z".into(),
+            error: None,
         }
     }
 
@@ -2702,6 +2734,7 @@ mod tests {
             cycle: None,
             verified: false,
             label: "unverified".into(),
+            error: None,
         };
         let mut state = SourceState::default();
         state.last_attempt_utc = Some(time_contract::iso(now - Duration::minutes(61)));
