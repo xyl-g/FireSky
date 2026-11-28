@@ -93,7 +93,7 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
   $effect(() => {
     const zone = spot.timezone_name, selected = dateTab, clock = calendarClock;
     void [zone, clock];
-    if (selected !== "自定义") untrack(() => chooseDate(selected));
+    if (selected !== "自定义" && !untrack(() => busy)) untrack(() => chooseDate(selected));
   });
   function validTimezone() {
     try { new Intl.DateTimeFormat("en", { timeZone: spot.timezone_name }); return true; } catch { return false; }

@@ -97,6 +97,7 @@ class WorkbenchStore private constructor(
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var downloadProbeJob: Job? = null
+    private var terrainDownloadJob: Job? = null
     private var metadataGeneration = UUID.randomUUID()
     private var generation = UUID.randomUUID()
     private var workbenchModeSelectionRevision = 0L
@@ -609,12 +610,14 @@ class WorkbenchStore private constructor(
             }
             return
         }
+        val queryLat = current.resultParams?.optDouble("lat")?.takeUnless { it.isNaN() } ?: current.location.lat
+        val queryLon = current.resultParams?.optDouble("lon")?.takeUnless { it.isNaN() } ?: current.location.lon
         val params = JSONObject()
             .put("result_id", source.optString("result_id"))
             .put("source_identity", source.optJSONObject("source_identity") ?: JSONObject())
             .put("model_source", "satellite")
-            .put("lat", current.location.lat)
-            .put("lon", current.location.lon)
+            .put("lat", queryLat)
+            .put("lon", queryLon)
             .put("valid_time_utc", validTimeLocal)
         _state.update {
             it.copy(
@@ -2041,6 +2044,7 @@ class WorkbenchStore private constructor(
             } catch (error: Exception) {
                 _state.update {
                     it.copy(
+                        pendingDataDelete = null,
                         dataDeletePreview = null,
                         dataDeleteRunning = false,
                         dataDeleteMessage = error.message ?: "删除失败",
@@ -2136,7 +2140,8 @@ class WorkbenchStore private constructor(
         } else {
             TerrainRegion.fromLabel(current.terrainRegion)?.bounds?.let { params.put("bounds", it) }
         }
-        viewModelScope.launch {
+        terrainDownloadJob?.cancel()
+        terrainDownloadJob = viewModelScope.launch {
             try {
                 val result = activeEngine.call("terrain_download", params) { event ->
                     val terrain = event.optJSONObject("terrain") ?: return@call
@@ -2173,6 +2178,7 @@ class WorkbenchStore private constructor(
                     )
                 }
             } finally {
+                terrainDownloadJob = null
                 _state.update { it.copy(terrainDownloading = false, terrainCancelling = false) }
                 loadTerrain()
             }
@@ -2205,7 +2211,8 @@ class WorkbenchStore private constructor(
             .put("lat", current.location.lat)
             .put("lon", current.location.lon)
             .put("timeout_seconds", 600)
-        viewModelScope.launch {
+        terrainDownloadJob?.cancel()
+        terrainDownloadJob = viewModelScope.launch {
             try {
                 val result = activeEngine.call("terrain_download", params)
                 _state.update { state ->
@@ -2225,6 +2232,7 @@ class WorkbenchStore private constructor(
             } catch (error: Exception) {
                 _state.update { it.copy(terrainMessage = error.message ?: "下载失败", terrainMessageFailed = true) }
             } finally {
+                terrainDownloadJob = null
                 _state.update { it.copy(terrainDownloading = false, terrainCancelling = false) }
                 loadTerrain()
             }
@@ -2234,6 +2242,7 @@ class WorkbenchStore private constructor(
     fun cancelTerrainDownload() {
         if (!_state.value.terrainDownloading) return
         _state.update { it.copy(terrainCancelling = true) }
+        terrainDownloadJob?.cancel()
     }
 
     // ---------------------------------------------------------------- 软件更新
@@ -2419,6 +2428,8 @@ class WorkbenchStore private constructor(
         publicationJob?.cancel()
         updateCheckJob?.cancel()
         updateDownloadJob?.cancel()
+        downloadProbeJob?.cancel()
+        terrainDownloadJob?.cancel()
         engine?.stop()
         super.onCleared()
     }

@@ -136,7 +136,7 @@ extension Store {
                 taskHistoryHasMore = response["has_more"] as? Bool ?? false
                 taskHistoryCursor = response["next_cursor"] as? String
                 taskHistoryLoaded = true
-                if let selectedTaskID, !parsed.contains(where: { $0.taskID == selectedTaskID }) {
+                if let selectedTaskID, !taskHistory.contains(where: { $0.taskID == selectedTaskID }) {
                     clearTaskSelection()
                 }
             } catch is CancellationError {

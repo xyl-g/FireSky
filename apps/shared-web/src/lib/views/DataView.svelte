@@ -27,6 +27,7 @@
   let region = $state("east-asia");
   let targetDate = $state(localDate());
   let phenomenon = $state("dusk");
+  let modelSource = $state<"gfs" | "ec">("gfs");
   let confirmOpen = $state(false);
   let confirmationDialog: HTMLDialogElement;
   let probeRows = $state(initialProbes("cams"));
@@ -94,7 +95,7 @@
     void controller.check({
       regions: [region], target_date: targetDate, phenomenon,
       ecmwf_source: ecSource, aerosol_source: aerosolSource, spacing_deg: 0.25, workers: 1,
-      model_source: "both", forecast_mode: "model", satellite_source: "off",
+      model_source: modelSource, forecast_mode: "model", satellite_source: "off",
     });
   }
 
@@ -324,11 +325,12 @@
   </section>
 
   <section aria-labelledby="prepare-title">
-    <div class="section-head"><h2 id="prepare-title"><Download size={17} />区域数据准备</h2><span class="muted">GFS + EC + {aerosolSource === "geos-fp" ? "GEOS-FP" : "CAMS"}</span></div>
+    <div class="section-head"><h2 id="prepare-title"><Download size={17} />区域数据准备</h2><span class="muted">{modelSource.toUpperCase()} + {aerosolSource === "geos-fp" ? "GEOS-FP" : "CAMS"}</span></div>
     <div class="form-row">
       <label>区域<select bind:value={region} onchange={parametersChanged} disabled={busy || !online || !regionOptions.length}>
         {#each regionOptions as item}<option value={String(item.code)}>{String(item.label)}</option>{/each}
       </select></label>
+      <label>模式<select bind:value={modelSource} onchange={parametersChanged} disabled={busy}><option value="gfs">GFS</option><option value="ec">EC</option></select></label>
       <label>日期<input type="date" bind:value={targetDate} onchange={parametersChanged} disabled={busy} required /></label>
       <label>事件<select bind:value={phenomenon} onchange={parametersChanged} disabled={busy}><option value="dawn">朝霞</option><option value="dusk">晚霞</option></select></label>
       <button disabled={!online || busy || !targetDate || !regionOptions.length} onclick={check}><SearchCheck size={16} />检查数据</button>
