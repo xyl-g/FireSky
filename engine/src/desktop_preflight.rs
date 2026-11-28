@@ -384,18 +384,23 @@ fn report(
     let mut missing = Vec::new();
     let hours: BTreeSet<_> = plan.input.hours.iter().copied().collect();
     if source == "gfs" {
-        let client = GfsClient::new(gfs_data::Config {
-            cache_dir: config.gfs_cache_dir.clone(),
-            resolution: "0p25".into(),
-            region: plan.input.compute_region.clone(),
-            timeout_seconds: 45.0,
-            lock_timeout_seconds: 300.0,
-            download_attempts: 4,
-        })?;
         check(cancel)?;
         let segments = gfs_data::request_bboxes(plan.input.bbox, "0p25")?;
         let hour_list: Vec<u32> = hours.iter().copied().collect();
-        missing = client.find_missing_hours(plan.cycle, &hour_list, &segments, false)?;
+        missing = crate::cancel_scope::with_shared_cancel(cancel, |shared| {
+            let client = GfsClient::with_cancel(
+                gfs_data::Config {
+                    cache_dir: config.gfs_cache_dir.clone(),
+                    resolution: "0p25".into(),
+                    region: plan.input.compute_region.clone(),
+                    timeout_seconds: 45.0,
+                    lock_timeout_seconds: 300.0,
+                    download_attempts: 4,
+                },
+                shared,
+            )?;
+            client.find_missing_hours(plan.cycle, &hour_list, &segments, false)
+        })?;
     } else {
         let matched = local[source]["cycles"].as_object().and_then(|cycles| {
             cycles
@@ -589,15 +594,21 @@ pub(crate) fn execute_cancellable(params: Params, cancel: &AtomicBool) -> Result
         let gfs_handle = need_gfs.then(|| {
             scope.spawn(move || -> Result<Value, String> {
                 check(cancel)?;
-                let client = GfsClient::new(gfs_data::Config {
-                    cache_dir: gfs_dir.clone(),
-                    resolution: "0p25".into(),
-                    region: None,
-                    timeout_seconds: 45.0,
-                    lock_timeout_seconds: 300.0,
-                    download_attempts: 4,
-                })?;
-                let (file_count, latest_cycle) = client.summary_from_index()?;
+                let (file_count, latest_cycle) =
+                    crate::cancel_scope::with_shared_cancel(cancel, |shared| {
+                        let client = GfsClient::with_cancel(
+                            gfs_data::Config {
+                                cache_dir: gfs_dir.clone(),
+                                resolution: "0p25".into(),
+                                region: None,
+                                timeout_seconds: 45.0,
+                                lock_timeout_seconds: 300.0,
+                                download_attempts: 4,
+                            },
+                            shared,
+                        )?;
+                        client.summary_from_index()
+                    })?;
                 Ok(json!({
                     "file_count": file_count,
                     "latest_cycle": latest_cycle.unwrap_or_default(),

@@ -1181,6 +1181,8 @@ fn gfs_cache_complete(
     horizon: u32,
 ) -> Result<bool, String> {
     let bbox = gfs_sync_bbox(anchor)?;
+    let segments = gfs_data::request_bboxes(bbox, "0p25")?;
+    let hours: Vec<u32> = (0..=horizon).collect();
     let client = gfs_data::GfsClient::new(gfs_data::Config {
         cache_dir: context.gfs_cache_dir.clone(),
         resolution: "0p25".into(),
@@ -1189,13 +1191,9 @@ fn gfs_cache_complete(
         lock_timeout_seconds: 300.0,
         download_attempts: 4,
     })?;
-    for hour in 0..=horizon {
-        let url = gfs_data::build_url(cycle, hour, Some(bbox), "0p25", false)?;
-        if client.find(cycle, hour, Some(bbox), Some(&url))?.is_none() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(client
+        .find_missing_hours(cycle, &hours, &segments, false)?
+        .is_empty())
 }
 
 fn sync_cams(
@@ -1339,26 +1337,34 @@ where
             shared,
         )?;
         let rows = download_pool(&hours, cancel, file_progress, |hour| {
-            let row = client
-                .resolve(cycle, *hour, Some(bbox), false, true)?
-                .ok_or_else(|| format!("GFS f{hour:03} did not resolve to a cache file"))?;
+            let resolved = client.resolve_parts(cycle, *hour, Some(bbox), false, true)?;
+            if resolved.is_empty() {
+                return Err(format!("GFS f{hour:03} did not resolve to a cache file"));
+            }
             // v1.9.7：仅统计真实下载字节（缓存命中不计入吞吐）。
-            let bytes = if row["status"].as_str() == Some("downloaded") {
-                std::fs::metadata(row["path"].as_str().unwrap_or(""))
-                    .map(|meta| meta.len())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            Ok((
-                json!({
+            let mut parts = Vec::with_capacity(resolved.len());
+            let mut total_bytes = 0_u64;
+            for row in resolved {
+                let path = row["path"].as_str().unwrap_or("");
+                let part_bytes = if row["status"].as_str() == Some("downloaded") {
+                    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+                } else {
+                    0
+                };
+                total_bytes += part_bytes;
+                parts.push(json!({
                     "forecast_hour": hour,
                     "path": row["path"],
                     "status": row["status"],
-                    "bytes": bytes,
-                }),
-                bytes,
-            ))
+                    "bytes": part_bytes,
+                }));
+            }
+            let mut primary = parts.remove(0);
+            primary["bytes"] = json!(total_bytes);
+            if !parts.is_empty() {
+                primary["parts"] = json!(parts);
+            }
+            Ok((primary, total_bytes))
         })?;
         Ok(rows)
     })?;

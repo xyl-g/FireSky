@@ -163,17 +163,26 @@ fn gfs_files(
             .iter()
             .map(|&hour| {
                 check(cancel)?;
-                let row = client
-                    .resolve(cycle, hour, Some(bbox), false, true)?
-                    .ok_or_else(|| format!("GFS f{hour:03} did not resolve to a cache file"))?;
-                let path = row["path"]
-                    .as_str()
-                    .ok_or("GFS resolve response has no path")?;
-                Ok(json!({
-                    "forecast_hour": hour,
-                    "path": path,
-                    "status": row["status"].as_str().unwrap_or("resolved"),
-                }))
+                let rows = client.resolve_parts(cycle, hour, Some(bbox), false, true)?;
+                if rows.is_empty() {
+                    return Err(format!("GFS f{hour:03} did not resolve to a cache file"));
+                }
+                let mut parts = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let path = row["path"]
+                        .as_str()
+                        .ok_or("GFS resolve response has no path")?;
+                    parts.push(json!({
+                        "forecast_hour": hour,
+                        "path": path,
+                        "status": row["status"].as_str().unwrap_or("resolved"),
+                    }));
+                }
+                let mut primary = parts.remove(0);
+                if !parts.is_empty() {
+                    primary["parts"] = json!(parts);
+                }
+                Ok(primary)
             })
             .collect()
     })

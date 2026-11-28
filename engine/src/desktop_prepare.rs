@@ -195,7 +195,7 @@ fn download_ec(
     let rows = crate::desktop_sync::download_pool(
         &hours,
         cancel,
-        &|done, total, _bytes| {
+        &|done, total, bytes| {
             phase_event(
                 tracker.and_then(|t| t.progress),
                 tracker.map(|t| t.stage_start).unwrap_or(35),
@@ -203,7 +203,7 @@ fn download_ec(
                 done as usize,
                 total as usize,
                 "ec",
-                tracker.map(|t| t.bytes.load(Ordering::Acquire)).unwrap_or(0),
+                bytes,
                 tracker.map(|t| t.started).unwrap_or_else(Instant::now),
             )
         },
@@ -225,10 +225,6 @@ fn download_ec(
                 cancel,
             )?;
             let hour_bytes = value["downloaded_bytes"].as_u64().unwrap_or(0);
-            if let Some(tracker) = tracker {
-                tracker.bytes.fetch_add(hour_bytes, Ordering::AcqRel);
-                tracker.tick()?;
-            }
             let files = value["files"].take();
             Ok((json!({"hour": hour, "hour_bytes": hour_bytes, "files": files}), hour_bytes))
         },
