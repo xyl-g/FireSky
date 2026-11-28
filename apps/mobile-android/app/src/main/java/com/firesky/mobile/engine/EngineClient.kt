@@ -74,7 +74,11 @@ class EngineClient(private val transport: EngineTransport) {
                         error as? EngineError ?: EngineError(error.message ?: "请求写入失败。"),
                     )
                 }
-                continuation.invokeOnCancellation { transport.cancel(id) }
+                continuation.invokeOnCancellation {
+                    pending.remove(id)
+                    progress.remove(id)
+                    transport.cancel(id)
+                }
             }
         } catch (error: CancellationException) {
             throw error

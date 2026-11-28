@@ -400,6 +400,48 @@ fn short_local_time(iso: Option<&str>) -> String {
         .to_owned()
 }
 
+fn longitude_timezone(lon: f64) -> String {
+    let offset = (lon / 15.0).round() as i32;
+    if offset >= 0 {
+        format!("Etc/GMT-{}", offset)
+    } else {
+        format!("Etc/GMT+{}", -offset)
+    }
+}
+
+fn resolve_spot_timezone(timezone_manifest: Option<&Path>, spot: &WatchedSpot) -> String {
+    if let Some(manifest) = timezone_manifest {
+        if let Ok((zones, _)) = crate::timezone_lookup::lookup_batch(manifest, &[[spot.lat, spot.lon]]) {
+            if let Some(zone) = zones.into_iter().next().filter(|z| !z.is_empty()) {
+                return zone;
+            }
+        }
+    }
+    longitude_timezone(spot.lon)
+}
+
+fn build_alert_point_payload(
+    spot: &WatchedSpot,
+    date: &str,
+    phenomenon: &str,
+    timezone_name: &str,
+    aerosol_source: &str,
+) -> Value {
+    json!({
+        "name": spot.name,
+        "lat": spot.lat,
+        "lon": spot.lon,
+        "elevation_m": spot.elevation_m.unwrap_or(0.0),
+        "timezone_name": timezone_name,
+        "target_date": date,
+        "phenomenon": phenomenon,
+        "forecast_mode": "model",
+        "model_source": "both",
+        "aerosol_source": aerosol_source,
+        "radius_km": crate::desktop_context::DEFAULT_RADIUS_KM,
+    })
+}
+
 pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
     let rules = read_rules(workspace);
     if !rules.enabled || rules.spots.is_empty() {
@@ -413,10 +455,19 @@ pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
     });
 
     let runtime = crate::desktop_runtime::Runtime::new(workspace)?;
+    let timezone_manifest = crate::app_resources::resolve(workspace)
+        .ok()
+        .and_then(|res| res.timezone_manifest);
+    let aerosol_source = crate::desktop_sync::status(workspace)
+        .ok()
+        .and_then(|v| v["settings"]["aerosol_source"].as_str().map(str::to_owned))
+        .filter(|s| matches!(s.as_str(), "cams" | "geos-fp"))
+        .unwrap_or_else(|| "cams".to_owned());
 
     let mut evaluated = 0usize;
     let mut triggered = 0usize;
     for spot in &rules.spots {
+        let timezone_name = resolve_spot_timezone(timezone_manifest.as_deref(), spot);
         let local_approx = now_utc + Duration::minutes((spot.lon * 4.0).round() as i64);
         let today = local_approx.date_naive();
         let dates = [
@@ -424,23 +475,19 @@ pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
             (today + Duration::days(1)).format("%Y-%m-%d").to_string(),
         ];
         for date in &dates {
-            for phenomenon in ["sunset", "dawn"] {
+            for phenomenon in ["dusk", "dawn"] {
                 let key = spot_dedup_key(date, phenomenon, spot);
                 if ledger.sent.contains_key(&key) {
                     continue;
                 }
                 evaluated += 1;
-                let payload = json!({
-                    "name": spot.name,
-                    "lat": spot.lat,
-                    "lon": spot.lon,
-                    "elevation_m": spot.elevation_m.unwrap_or(0.0),
-                    "target_date": date,
-                    "phenomenon": phenomenon,
-                    "forecast_mode": "model",
-                    "model_source": "all",
-                    "radius_km": 2000.0,
-                });
+                let payload = build_alert_point_payload(
+                    spot,
+                    date,
+                    phenomenon,
+                    &timezone_name,
+                    &aerosol_source,
+                );
                 let Ok(forecast) = runtime.compute_cached_point_for_alert(payload) else {
                     continue;
                 };
@@ -667,5 +714,31 @@ mod tests {
         let (name, _, peak) = best_model_summary(models).expect("valid model should win");
         assert_eq!(name, "ec");
         assert!((peak - 2.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn alert_point_payload_matches_engine_contract() {
+        let spot = WatchedSpot {
+            name: "杭州西湖".into(),
+            lat: 30.25,
+            lon: 120.15,
+            elevation_m: Some(12.0),
+            note: String::new(),
+        };
+        let tz = resolve_spot_timezone(None, &spot);
+        assert!(tz.parse::<chrono_tz::Tz>().is_ok(), "invalid fallback tz: {tz}");
+        for phenomenon in ["dusk", "dawn"] {
+            let payload = build_alert_point_payload(&spot, "2026-11-28", phenomenon, &tz, "geos-fp");
+            assert_eq!(payload["phenomenon"], phenomenon);
+            assert_eq!(payload["model_source"], "both");
+            assert_eq!(payload["aerosol_source"], "geos-fp");
+            let radius = payload["radius_km"].as_f64().unwrap();
+            assert!((100.0..=1000.0).contains(&radius));
+            assert!(payload["timezone_name"]
+                .as_str()
+                .unwrap()
+                .parse::<chrono_tz::Tz>()
+                .is_ok());
+        }
     }
 }
