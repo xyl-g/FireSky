@@ -92,6 +92,7 @@ fn decoded_prior_grid(
     hour: u32,
     bbox: [f64; 4],
     codes: &crate::grib::EcCodes,
+    cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
     let source = crate::tensor_bundle::source_identity(path)?;
     let decoder = codes.cache_identity()?;
@@ -100,7 +101,11 @@ fn decoded_prior_grid(
     let key = hash(&serde_json::to_vec(&identity).map_err(|e| e.to_string())?);
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let target = root.join(&key);
-    let _guard = crate::cache_lock::Lock::acquire(&root.join(format!("{key}.lock")), 300.0)?;
+    let _guard = crate::cache_lock::Lock::acquire_checked(
+        &root.join(format!("{key}.lock")),
+        300.0,
+        || check_cancel(cancel),
+    )?;
     if target.is_dir() {
         let receipt: Value = serde_json::from_slice(
             &fs::read(target.join("identity.json")).map_err(|e| e.to_string())?,
@@ -603,6 +608,7 @@ fn ordinary_payload(
                     hour,
                     bbox,
                     &codes,
+                    cancel,
                 )
                 .map_err(|e| format!("native nowcast GFS f{hour:03} decoding: {e}"))?;
                 grids.insert(hour, grid);
@@ -1244,7 +1250,8 @@ mod tests {
         let codes = crate::grib::EcCodes::load().unwrap();
         let bbox = [178.0, -178.0, 2.0, -1.0];
         let cycle = utc("2026-11-09T00:00:00Z").unwrap();
-        let grid = decoded_prior_grid(&source, root.path(), cycle, 9, bbox, &codes).unwrap();
+        let cancel = AtomicBool::new(false);
+        let grid = decoded_prior_grid(&source, root.path(), cycle, 9, bbox, &codes, &cancel).unwrap();
         let bytes = fs::read(grid.join("coordinates.npy")).unwrap();
         let array = npyz::NpyFile::new(&bytes[..]).unwrap();
         assert_eq!(array.shape(), &[2, 6]);
@@ -1259,7 +1266,7 @@ mod tests {
             .iter()
             .any(|v| (*v - 181.0).abs() < 1e-5 || (*v + 179.0).abs() < 1e-5));
         assert_eq!(
-            decoded_prior_grid(&source, root.path(), cycle, 9, bbox, &codes).unwrap(),
+            decoded_prior_grid(&source, root.path(), cycle, 9, bbox, &codes, &cancel).unwrap(),
             grid,
         );
     }
@@ -1276,7 +1283,8 @@ mod tests {
         let codes = crate::grib::EcCodes::load().unwrap();
         let cycle = utc("2026-11-13T12:00:00Z").unwrap();
         let bbox = [110.0, 130.0, 40.0, 20.0];
-        let grid = decoded_prior_grid(&source, root.path(), cycle, 8, bbox, &codes).unwrap();
+        let cancel = AtomicBool::new(false);
+        let grid = decoded_prior_grid(&source, root.path(), cycle, 8, bbox, &codes, &cancel).unwrap();
         let bytes = fs::read(grid.join("coordinates.npy")).unwrap();
         let array = npyz::NpyFile::new(&bytes[..]).unwrap();
         let n = array.shape()[1];

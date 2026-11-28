@@ -366,7 +366,11 @@ impl Runtime {
                 "ready": satellite_ready,
                 "verified": satellite_ready,
                 "is_latest": satellite_ready,
-                "missing_count": if satellite_ready { 0 } else { 2 - frames.len() as i64 },
+                "missing_count": if satellite_ready {
+                    0
+                } else {
+                    2usize.saturating_sub(frames.len()).max(1) as i64
+                },
                 "missing_hours": [],
                 "missing_keys": [],
                 "missing_valid_times": [],
@@ -561,6 +565,7 @@ impl Runtime {
 
         let last_event = Arc::new(Mutex::new(Instant::now()));
         let stalled = Arc::new(AtomicBool::new(false));
+        let cancel_for_stall = Arc::clone(&cancel);
         let watchdog_stop = Arc::new((Mutex::new(false), Condvar::new()));
         let mut watchdog = if Self::STALL_METHODS.contains(&method) {
             let last = Arc::clone(&last_event);
@@ -591,8 +596,9 @@ impl Runtime {
                         }
                         let idle = last.lock().map(|t| t.elapsed()).unwrap_or_default();
                         if idle >= std::time::Duration::from_secs(Self::STALL_SECONDS) {
-                            stalled.store(true, Ordering::Release);
-                            cancel.store(true, Ordering::Release);
+                            if !cancel.swap(true, Ordering::AcqRel) {
+                                stalled.store(true, Ordering::Release);
+                            }
                             return;
                         }
                     }
@@ -934,6 +940,7 @@ impl Runtime {
                     "sources":["gfs","ecmwf","cams"],"now_utc":null,"timeout_seconds":6.0,
                     "force_refresh":force_refresh,
                     "aerosol_source":snapshot["payload"].get("aerosol_source").and_then(Value::as_str).unwrap_or("cams"),
+                    "ecmwf_source":snapshot["payload"].get("ecmwf_source").and_then(Value::as_str),
                 }))?)?;
                 check(&cancel)?;
                 let mut report = snapshot["report"].clone();
@@ -1003,6 +1010,7 @@ impl Runtime {
                         "timeout_seconds": 6.0,
                         "force_refresh": false,
                         "aerosol_source": aerosol_src,
+                        "ecmwf_source": payload.get("ecmwf_source").and_then(Value::as_str),
                     }))
                     .ok()
                     .and_then(|params| desktop_publications::execute(params).ok())
@@ -1065,6 +1073,9 @@ impl Runtime {
             guard.finish();
         }
         if stalled.load(Ordering::Acquire) {
+            // Clear the watchdog-induced cancel flag so JSONL/FFI/HTTP callers
+            // report this as a failed stall timeout instead of user cancellation.
+            cancel_for_stall.store(false, Ordering::Release);
             return Err(format!(
                 "任务超过 {} 分钟没有任何进展（网络或数据源无响应），已自动中断；可重试或稍后再试",
                 Self::STALL_SECONDS / 60
@@ -2132,7 +2143,7 @@ fn artifact(root: &Path, entry: &Value, expected: &str) -> Result<Value, String>
 }
 
 /// Populate internal refresh hints before `prepare` runs so clicking "Update"
-/// upgrades older cached CAMS/GEOS-FP and GFS cycles to the latest verified
+/// upgrades older cached CAMS/GEOS-FP, GFS and EC cycles to the latest verified
 /// publication covering the event window, while preserving explicit overrides.
 fn apply_prepare_refresh_targets(payload: &mut Value, report: &Value) {
     let datasets = report["datasets"].as_array();
@@ -2153,43 +2164,58 @@ fn apply_prepare_refresh_targets(payload: &mut Value, report: &Value) {
         payload["_cams_refresh_cycle"] = json!(cycle);
     }
 
-    if !payload.get("gfs_cycle_override").is_none_or(Value::is_null) {
-        return;
-    }
-    let Some(gfs_row) = datasets.and_then(|rows| {
-        rows.iter()
-            .find(|row| row["source"].as_str() == Some("gfs"))
-    }) else {
-        return;
-    };
-    if gfs_row["verified"] != true || gfs_row["is_latest"] != false {
-        return;
-    }
-    let Some(latest_str) = gfs_row["latest_available_cycle_utc"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-    else {
-        return;
-    };
-    let Ok(latest_cycle) = time_contract::parse_utc(latest_str) else {
-        return;
-    };
-    let event_start_str = report["model_windows"]["gfs"]
-        .as_str()
-        .or_else(|| report["event_start"].as_str());
-    let Some(event_start) = event_start_str.and_then(|s| time_contract::parse_utc(s).ok()) else {
-        return;
-    };
-    if latest_cycle > event_start {
-        return;
-    }
-    let current_cycle = payload["_gfs_cycle_override"]
-        .as_str()
-        .or_else(|| report["model_cycles"]["gfs"].as_str())
-        .or_else(|| report["model_cycle"].as_str())
-        .and_then(|s| time_contract::parse_utc(s).ok());
-    if current_cycle.is_none_or(|cur| latest_cycle > cur) {
-        payload["_gfs_cycle_override"] = json!(latest_str);
+    for (dataset_source, model_key, public_override, private_override) in [
+        ("gfs", "gfs", "gfs_cycle_override", "_gfs_cycle_override"),
+        ("ecmwf", "ec", "ec_cycle_override", "_ec_cycle_override"),
+    ] {
+        if !payload.get(public_override).is_none_or(Value::is_null) {
+            continue;
+        }
+        let Some(row) = datasets.and_then(|rows| {
+            rows.iter()
+                .find(|row| row["source"].as_str() == Some(dataset_source))
+        }) else {
+            continue;
+        };
+        if row["verified"] != true || row["is_latest"] != false {
+            continue;
+        }
+        let Some(latest_str) = row["latest_available_cycle_utc"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Ok(latest_cycle) = time_contract::parse_utc(latest_str) else {
+            continue;
+        };
+        let event_start_str = report["model_windows"][model_key]
+            .as_str()
+            .or_else(|| {
+                (report["model_source"].as_str() == Some(model_key))
+                    .then(|| report["event_start"].as_str())
+                    .flatten()
+            })
+            .or_else(|| report["event_start"].as_str());
+        let Some(event_start) = event_start_str.and_then(|s| time_contract::parse_utc(s).ok())
+        else {
+            continue;
+        };
+        if latest_cycle > event_start {
+            continue;
+        }
+        let current_cycle = payload[private_override]
+            .as_str()
+            .or_else(|| report["model_cycles"][model_key].as_str())
+            .or_else(|| {
+                (report["model_source"].as_str() == Some(model_key))
+                    .then(|| report["model_cycle"].as_str())
+                    .flatten()
+            })
+            .and_then(|s| time_contract::parse_utc(s).ok());
+        if current_cycle.is_none_or(|cur| latest_cycle > cur) {
+            payload[private_override] = json!(latest_str);
+        }
     }
 }
 

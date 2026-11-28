@@ -688,4 +688,56 @@ fn apply_prepare_refresh_targets_upgrades_stale_cycles_and_preserves_explicit_ov
         past_event["_gfs_cycle_override"],
         json!("2026-11-25T18:00:00+00:00")
     );
+
+    // EC cycle must also be upgraded when a newer verified EC cycle covers the event window.
+    let dual_report = json!({
+        "model_windows": {
+            "gfs": "2026-11-26T10:00:00+00:00",
+            "ec": "2026-11-26T10:00:00+00:00"
+        },
+        "model_cycles": {
+            "gfs": "2026-11-26T00:00:00+00:00",
+            "ec": "2026-11-25T12:00:00+00:00"
+        },
+        "datasets": [
+            {
+                "source": "gfs",
+                "verified": true,
+                "is_latest": false,
+                "latest_available_cycle_utc": "2026-11-26T06:00:00+00:00"
+            },
+            {
+                "source": "ecmwf",
+                "verified": true,
+                "is_latest": false,
+                "latest_available_cycle_utc": "2026-11-26T00:00:00+00:00"
+            }
+        ]
+    });
+    let mut dual_payload = json!({
+        "model_source": "both",
+        "_gfs_cycle_override": "2026-11-26T00:00:00+00:00",
+        "_ec_cycle_override": "2026-11-25T12:00:00+00:00"
+    });
+    apply_prepare_refresh_targets(&mut dual_payload, &dual_report);
+    assert_eq!(
+        dual_payload["_gfs_cycle_override"],
+        json!("2026-11-26T06:00:00+00:00")
+    );
+    assert_eq!(
+        dual_payload["_ec_cycle_override"],
+        json!("2026-11-26T00:00:00+00:00")
+    );
+
+    // Explicit EC user override must not be overwritten.
+    let mut manual_ec = json!({
+        "model_source": "ec",
+        "ec_cycle_override": "2026-11-25T12:00:00+00:00",
+        "_ec_cycle_override": "2026-11-25T12:00:00+00:00"
+    });
+    apply_prepare_refresh_targets(&mut manual_ec, &dual_report);
+    assert_eq!(
+        manual_ec["_ec_cycle_override"],
+        json!("2026-11-25T12:00:00+00:00")
+    );
 }

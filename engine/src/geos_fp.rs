@@ -1201,7 +1201,13 @@ fn fetch_step_to_fsopt(
         step.axes.cycle.hour(),
         step.lead_hours
     ));
-    let _lock = Lock::acquire(&lock_path, 300.0)?;
+    let _lock = Lock::acquire_checked(&lock_path, 300.0, || {
+        if cancel.load(Ordering::Acquire) {
+            Err("desktop operation cancelled".into())
+        } else {
+            Ok(())
+        }
+    })?;
 
     // Re-check inside lock
     if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
