@@ -416,7 +416,7 @@ fn haversine_km(left: PointValue, right: PointValue) -> f64 {
     let sin_lat = ((lat2 - lat1) / 2.0).sin();
     let sin_lon = ((lon2 - lon1) / 2.0).sin();
     let h = sin_lat.powi(2) + lat1.cos() * lat2.cos() * sin_lon.powi(2);
-    2.0 * EARTH_RADIUS_KM * h.sqrt().asin()
+    2.0 * EARTH_RADIUS_KM * h.clamp(0.0, 1.0).sqrt().asin()
 }
 
 fn sample_hsd_bands(
@@ -479,7 +479,8 @@ fn sample_hsd_bands(
                 lat: f64::from(latitudes[idx]),
                 lon: f64::from(longitudes[idx]),
             };
-            if haversine_km(*target, nearest) > PIXEL_TOLERANCE_KM {
+            let distance_km = haversine_km(*target, nearest);
+            if !distance_km.is_finite() || distance_km > PIXEL_TOLERANCE_KM {
                 return None;
             }
             let vals = [
@@ -2021,6 +2022,13 @@ mod tests {
         let actual = destination(point, 0.0, 0.0);
         assert!((actual.lat - 30.2741).abs() < 1e-12);
         assert!((actual.lon - 120.1551).abs() < 1e-12);
+        // Antipodal points must remain finite (pi * R) rather than producing NaN.
+        let antipode = haversine_km(
+            PointValue { lat: 0.0, lon: 0.0 },
+            PointValue { lat: 0.0, lon: 180.0 },
+        );
+        assert!(antipode.is_finite());
+        assert!((antipode - std::f64::consts::PI * EARTH_RADIUS_KM).abs() < 1e-6);
     }
 
     fn test_frame(valid_time: &str) -> Frame {

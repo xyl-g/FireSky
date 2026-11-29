@@ -446,30 +446,24 @@ fn merge_gfs_grids(base: &mut gfs::GfsGrid, part: gfs::GfsGrid) -> Result<(), St
     Ok(())
 }
 
-pub(crate) fn terrain_at(
-    codes: &EcCodes,
-    path: &Path,
-    cycle: DateTime<Utc>,
-    hour: u32,
-    bbox: [f64; 4],
-    points: &[Observer],
-) -> Result<Vec<f64>, String> {
-    let before = Source::capture(path.to_owned(), "terrain-prepass".into())?;
-    // Subset during decode: wide sync envelopes exceed the full-frame budget
-    // even though only the point domain's cells are ever consumed.
-    let mut grid = codes.decode_gfs_frame_subset(
-        path,
-        4096,
-        derivation::MAX_CELLS,
-        Some((cycle, hour)),
-        bbox,
-    )?;
-    let geometry = Geometry::canonicalize(&mut grid)?;
+fn segment_bboxes(bbox: Option<[f64; 4]>) -> Vec<[f64; 4]> {
+    match bbox {
+        Some(bbox) if bbox[0] > bbox[1] => vec![
+            [bbox[0], 180.0, bbox[2], bbox[3]],
+            [-180.0, bbox[1], bbox[2], bbox[3]],
+        ],
+        Some(bbox) => vec![bbox],
+        None => vec![],
+    }
+}
+
+fn sample_terrain(grid: &mut gfs::GfsGrid, points: &[Observer]) -> Result<Vec<f64>, String> {
+    let geometry = Geometry::canonicalize(grid)?;
     let surface = grid
         .fields
         .get(&("surface".into(), 0, "orog".into()))
         .ok_or("missing model orography")?;
-    let values = points
+    points
         .iter()
         .map(|point| {
             if !geometry.inside(point.lat, point.lon) {
@@ -481,8 +475,53 @@ pub(crate) fn terrain_at(
             }
             Ok(value)
         })
+        .collect()
+}
+
+pub(crate) fn terrain_at(
+    codes: &EcCodes,
+    paths: &[PathBuf],
+    cycle: DateTime<Utc>,
+    hour: u32,
+    bbox: [f64; 4],
+    points: &[Observer],
+) -> Result<Vec<f64>, String> {
+    if paths.is_empty() {
+        return Err("terrain prepass requires at least one GFS file".into());
+    }
+    let before = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| Source::capture(path.clone(), format!("terrain-prepass:{index}")))
         .collect::<Result<Vec<_>, _>>()?;
-    before.revalidate()?;
+    let segments = segment_bboxes(Some(bbox));
+    let base_bbox = segments.first().copied().unwrap_or(bbox);
+    // Subset during decode: wide sync envelopes exceed the full-frame budget
+    // even though only the point domain's cells are ever consumed.
+    let mut grid = codes.decode_gfs_frame_subset(
+        &paths[0],
+        4096,
+        derivation::MAX_CELLS,
+        Some((cycle, hour)),
+        base_bbox,
+    )?;
+    for (index, extra) in paths[1..].iter().enumerate() {
+        let part_bbox = segments.get(index + 1).copied().unwrap_or(bbox);
+        let mut part = codes.decode_gfs_frame_subset(
+            extra,
+            4096,
+            derivation::MAX_CELLS,
+            Some((cycle, hour)),
+            part_bbox,
+        )?;
+        subset_gfs(&mut part, Some(part_bbox))?;
+        merge_gfs_grids(&mut grid, part)?;
+    }
+    subset_gfs(&mut grid, Some(bbox))?;
+    let values = sample_terrain(&mut grid, points)?;
+    for source in &before {
+        source.revalidate()?;
+    }
     Ok(values)
 }
 fn epoch(time: DateTime<Utc>) -> f64 {
@@ -808,14 +847,7 @@ fn prepare_frame(
     // segment: a cache hit may be a broader (even global) grid, and subsetting
     // it with the combined wrapped bbox would duplicate the other segment's
     // cells and fail the overlap check in merge_gfs_grids.
-    let segment_bboxes: Vec<[f64; 4]> = match input.bbox {
-        Some(bbox) if bbox[0] > bbox[1] => vec![
-            [bbox[0], 180.0, bbox[2], bbox[3]],
-            [-180.0, bbox[1], bbox[2], bbox[3]],
-        ],
-        Some(bbox) => vec![bbox],
-        None => vec![],
-    };
+    let segment_bboxes = segment_bboxes(input.bbox);
     let base_bbox = if segment_bboxes.is_empty() {
         input.bbox
     } else {
@@ -1177,7 +1209,15 @@ fn run_input(
                     resolve(base, &frame.path),
                     format!("model:f{:03}", frame.hour),
                 )?;
-                Ok((source, phase.elapsed().as_secs_f64() * 1000.0))
+                let mut extra_sources = Vec::with_capacity(frame.paths.len());
+                for (part_index, extra) in frame.paths.iter().enumerate() {
+                    cancelled(cancel)?;
+                    extra_sources.push(Source::capture(
+                        resolve(base, extra),
+                        format!("model:f{:03}:part{}", frame.hour, part_index + 1),
+                    )?);
+                }
+                Ok((source, extra_sources, phase.elapsed().as_secs_f64() * 1000.0))
             })
             .collect::<Result<Vec<_>, String>>()?;
         cancelled(cancel)?;
@@ -1185,8 +1225,16 @@ fn run_input(
             (0..chunk.len()).map(|_| None).collect();
         let mut missed_offsets = Vec::new();
         if input.derived_cache.is_some() {
-            for (offset, (frame, (source, _))) in chunk.iter().zip(&captured).enumerate() {
+            for (offset, (frame, (source, extra_sources, _))) in
+                chunk.iter().zip(&captured).enumerate()
+            {
                 cancelled(cancel)?;
+                // Multi-segment wrapped frames combine multiple GRIB files;
+                // bypass the single-file derived cache key to prevent stale hits.
+                if !extra_sources.is_empty() {
+                    missed_offsets.push(offset);
+                    continue;
+                }
                 match derived_cache.frame(
                     &source.path,
                     &source.identity,
@@ -1209,11 +1257,13 @@ fn run_input(
             let decoded_misses = if missed_offsets.len() == 1 {
                 let offset = missed_offsets[0];
                 let frame = &chunk[offset];
-                let (source, _) = &captured[offset];
+                let (source, extra_sources, _) = &captured[offset];
+                let extra_paths: Vec<PathBuf> =
+                    extra_sources.iter().map(|s| s.path.clone()).collect();
                 let (data, frame_decode_ms, frame_derive_ms) = prepare_frame(
                     &decoder,
                     &source.path,
-                    &frame.paths,
+                    &extra_paths,
                     &input,
                     frame.hour,
                     cycle,
@@ -1226,11 +1276,13 @@ fn run_input(
                     .map(|&offset| {
                         cancelled(cancel)?;
                         let frame = &chunk[offset];
-                        let (source, _) = &captured[offset];
+                        let (source, extra_sources, _) = &captured[offset];
+                        let extra_paths: Vec<PathBuf> =
+                            extra_sources.iter().map(|s| s.path.clone()).collect();
                         let (data, frame_decode_ms, frame_derive_ms) = prepare_frame(
                             &decoder,
                             &source.path,
-                            &frame.paths,
+                            &extra_paths,
                             &input,
                             frame.hour,
                             cycle,
@@ -1244,7 +1296,7 @@ fn run_input(
                 prepared[offset] = Some((data, frame_decode_ms, frame_derive_ms, false));
             }
         }
-        for (offset, ((frame, (source, capture_ms)), entry)) in chunk
+        for (offset, ((frame, (source, extra_sources, capture_ms)), entry)) in chunk
             .iter()
             .zip(captured.into_iter())
             .zip(prepared.into_iter())
@@ -1256,7 +1308,7 @@ fn run_input(
                 entry.ok_or("missing prepared model frame")?;
             decode_ms += capture_ms + frame_decode_ms;
             derive_ms += frame_derive_ms;
-            let data = if was_hit {
+            let data = if was_hit || !extra_sources.is_empty() {
                 data
             } else {
                 derived_cache.frame(
@@ -1359,6 +1411,9 @@ fn run_input(
                     derived.profiles.iter().flatten().copied(),
                 )?;
                 source.revalidate()?;
+                for extra in &extra_sources {
+                    extra.revalidate()?;
+                }
                 let manifest = profile.commit(&source.path)?;
                 children.owned.push(child);
                 let identity = source_identity(&manifest)?;
@@ -1377,6 +1432,7 @@ fn run_input(
             }
             grid.extend(derived.columns);
             sources.push(source);
+            sources.extend(extra_sources);
             progress(1000 * (index + 1) as u128 / total_frames as u128);
         }
     }
@@ -2067,6 +2123,33 @@ mod tests {
         dup.fields
             .insert(("surface".into(), 0, "orog".into()), vec![30.0, 40.0]);
         assert!(merge_gfs_grids(&mut wide, dup).is_err());
+    }
+
+    #[test]
+    fn wrapped_terrain_sampling_merges_segments_and_covers_seam() {
+        // West segment [179.0] + east segment [-180.0, -179.0] merged across +/-180.
+        let mut west = gfs::GfsGrid::new(vec![0.0, 1.0], vec![179.0, 179.0]);
+        west.fields
+            .insert(("surface".into(), 0, "orog".into()), vec![100.0, 100.0]);
+        let mut east = gfs::GfsGrid::new(vec![0.0, 0.0, 1.0, 1.0], vec![-180.0, -179.0, -180.0, -179.0]);
+        east.fields.insert(
+            ("surface".into(), 0, "orog".into()),
+            vec![200.0, 300.0, 200.0, 300.0],
+        );
+        let obs = |lon: f64| Observer {
+            name: None,
+            lat: 0.5,
+            lon,
+            timezone_name: "UTC".into(),
+            elevation_source: Elevation::ModelGrid,
+            elevation_m: None,
+        };
+        // Single west segment alone cannot cover an east or seam observer.
+        assert!(sample_terrain(&mut west, &[obs(-179.5)]).is_err());
+        merge_gfs_grids(&mut west, east).unwrap();
+        let values = sample_terrain(&mut west, &[obs(179.5), obs(-179.5)]).unwrap();
+        assert!((values[0] - 150.0).abs() < 1e-6, "seam value {}", values[0]);
+        assert!((values[1] - 250.0).abs() < 1e-6, "east value {}", values[1]);
     }
 
     #[test]

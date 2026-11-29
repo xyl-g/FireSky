@@ -612,17 +612,8 @@ fn prepare(path: &Path, point_only: bool) -> Result<Prepared, String> {
                 .map(|&i| input.points[i].clone())
                 .collect();
             let codes = EcCodes::load()?;
-            let mut values =
-                assessment::terrain_at(&codes, &paths[0], cycle, hour, prepared_bbox, &targets)?;
-            for extra in &paths[1..] {
-                let part =
-                    assessment::terrain_at(&codes, extra, cycle, hour, prepared_bbox, &targets)?;
-                for (v, p) in values.iter_mut().zip(part) {
-                    if p.is_finite() {
-                        *v = p;
-                    }
-                }
-            }
+            let values =
+                assessment::terrain_at(&codes, &paths, cycle, hour, prepared_bbox, &targets)?;
             for (&index, value) in model_grid.iter().zip(values) {
                 elevations[index] = value;
             }
