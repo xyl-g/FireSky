@@ -221,6 +221,19 @@ fn metadata(config: &Config, cycle: DateTime<Utc>, hour: i64) -> Value {
         "pressure_levels_hpa":ecmwf::LEVELS,"pressure_params":PRESSURE,
         "cloud_params":["tcc"],"surface_params":SURFACE,"terrain_step_hour":0})
 }
+fn metadata_matches(stored: &Value, config: &Config, cycle: DateTime<Utc>, hour: i64) -> bool {
+    let Some(source) = stored.get("source").and_then(Value::as_str) else {
+        return false;
+    };
+    if !["aws", "google", "ecmwf"].contains(&source) {
+        return false;
+    }
+    let mut normalized = stored.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        obj.insert("source".into(), json!(config.source));
+    }
+    normalized == metadata(config, cycle, hour)
+}
 fn regular(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(m) if !m.is_file() => {
@@ -250,8 +263,13 @@ fn cached(
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > 64 * 1024
-        || serde_json::from_slice::<Value>(&bytes).map_err(|_| "invalid EC cache metadata JSON")?
-            != metadata(config, cycle, hour)
+        || !metadata_matches(
+            &serde_json::from_slice::<Value>(&bytes)
+                .map_err(|_| "invalid EC cache metadata JSON")?,
+            config,
+            cycle,
+            hour,
+        )
     {
         return Err("EC cached basic bundle metadata does not match requested contract".into());
     }
@@ -361,6 +379,22 @@ impl Transfer {
             Ok(())
         }
     }
+    fn sleep_cancellable(&self, seconds: f64) -> Result<(), String> {
+        if seconds <= 0.0 {
+            return self.check_cancelled();
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs_f64(seconds);
+        loop {
+            self.check_cancelled()?;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(());
+            };
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
+        }
+    }
     fn send(
         &self,
         method: reqwest::Method,
@@ -390,10 +424,7 @@ impl Transfer {
                 r.status().is_server_error() || r.status().as_u16() == 429
             });
             if retryable && attempt < attempts {
-                self.check_cancelled()?;
-                std::thread::sleep(std::time::Duration::from_secs_f64(
-                    self.config.retry_seconds,
-                ));
+                self.sleep_cancellable(self.config.retry_seconds)?;
                 continue;
             }
             return result.map_err(|_| "EC HTTP request failed (URL redacted)".into());
@@ -672,10 +703,7 @@ impl Transfer {
             if attempt == self.config.request_attempts {
                 return result;
             }
-            self.check_cancelled()?;
-            std::thread::sleep(std::time::Duration::from_secs_f64(
-                self.config.retry_seconds,
-            ));
+            self.sleep_cancellable(self.config.retry_seconds)?;
         }
         unreachable!()
     }
@@ -694,8 +722,10 @@ fn download(
         "{}.lock",
         target.file_name().unwrap().to_string_lossy()
     ));
-    let _lock = Lock::acquire(&lock, transfer.config.lock_timeout_seconds)
-        .map_err(|e| e.replace("GFS", "EC"))?;
+    let _lock = Lock::acquire_checked(&lock, transfer.config.lock_timeout_seconds, || {
+        transfer.check_cancelled()
+    })
+    .map_err(|e| e.replace("GFS", "EC"))?;
     let (hit, probe) = if regular(&target)? {
         let started = Instant::now();
         let probe = cached(codes, &transfer.config, cycle, hour, &target)?;
@@ -1024,5 +1054,46 @@ mod tests {
         assert_eq!(bytes, 5);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].url, "b");
+    }
+
+    #[test]
+    fn cached_metadata_matches_across_ec_open_data_mirrors() {
+        let cycle = parse_cycle("2026-11-13T00:00:00Z").unwrap();
+        let aws = Config {
+            source: "aws".into(),
+            ..Default::default()
+        };
+        let ecmwf = Config {
+            source: "ecmwf".into(),
+            ..Default::default()
+        };
+        let google = Config {
+            source: "google".into(),
+            ..Default::default()
+        };
+        let stored = metadata(&aws, cycle, 24);
+        assert!(metadata_matches(&stored, &aws, cycle, 24));
+        assert!(metadata_matches(&stored, &ecmwf, cycle, 24));
+        assert!(metadata_matches(&stored, &google, cycle, 24));
+        assert!(!metadata_matches(&stored, &ecmwf, cycle, 27));
+
+        let mut bogus = stored.clone();
+        bogus["source"] = json!("noaa");
+        assert!(!metadata_matches(&bogus, &ecmwf, cycle, 24));
+    }
+
+    #[test]
+    fn retry_sleep_aborts_promptly_when_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let transfer = Transfer::new(Config::default(), Some(cancel.clone())).unwrap();
+        let trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = transfer.sleep_cancellable(10.0).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

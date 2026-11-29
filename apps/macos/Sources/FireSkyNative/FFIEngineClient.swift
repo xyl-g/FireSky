@@ -168,9 +168,12 @@ final class FFIEngine: @unchecked Sendable {
                         cancelTask(box)
                     }
                     let taskAddress = UInt(bitPattern: task)
-                    DispatchQueue.global(qos: .userInitiated).async { [weak self, weak box] in
-                        guard let self, let box else { return }
-                        guard let task = OpaquePointer(bitPattern: taskAddress) else { return }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        guard let task = OpaquePointer(bitPattern: taskAddress) else {
+                            self.unregister(box)
+                            self.releaseRetainedBox(box)
+                            return
+                        }
                         let result = self.joinTask(task)
                         self.finish(box, task: task, result: result)
                     }

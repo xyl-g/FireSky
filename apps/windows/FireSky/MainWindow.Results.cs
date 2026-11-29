@@ -2838,7 +2838,9 @@ public sealed partial class MainWindow
         var validTime = Text(report, "best_time_local") is { Length: > 0 } best ? best
             : StringOrNull((report["cross_section"] as JsonObject)?["valid_time_local"]) is { Length: > 0 } sectionTime
                 ? sectionTime : Text(report, "anchor_local");
-        await RunFrozenProfileQuery(model, Latitude.Value, Longitude.Value, validTime, report, point: true);
+        var queryLat = DoubleValue(resultParams?["lat"]) ?? Latitude.Value;
+        var queryLon = DoubleValue(resultParams?["lon"]) ?? Longitude.Value;
+        await RunFrozenProfileQuery(model, queryLat, queryLon, validTime, report, point: true);
     }
 
     /// <summary>profile_query 构建与校验（对齐 ProfileQueryBuilder）：point 请求优先用冻结源 observer 坐标。</summary>

@@ -488,6 +488,47 @@ public sealed partial class MainWindow
         }
     }
 
+    /// <summary>
+    /// 切换 AOD/EC 下载源时立即同步到引擎已持久化的 data_sync.json，
+    /// 让后台同步实时生效且不覆盖未保存的同步表单草稿。
+    /// </summary>
+    private async Task SyncDownloadSourcesToDataSyncAsync()
+    {
+        if (!online) return;
+        syncSourcesOperation?.Cancel();
+        syncSourcesOperation?.Dispose();
+        syncSourcesOperation = new CancellationTokenSource();
+        var token = syncSourcesOperation.Token;
+        var desiredAerosol = aerosolSource;
+        var desiredEc = ecmwfSource;
+        try
+        {
+            var current = await engine.Call("data_sync_settings", cancellation: token);
+            token.ThrowIfCancellationRequested();
+            if (current["settings"] is not JsonObject persisted) return;
+            var configured = BoolValue(current, "configured") == true;
+            var enabled = BoolValue(persisted, "enabled") == true;
+            if (!configured && !enabled) return;
+            var persistedAerosol = Text(persisted, "aerosol_source") is { Length: > 0 } a ? a : "cams";
+            var persistedEc = Text(persisted, "ecmwf_source") is { Length: > 0 } e ? e : "ecmwf";
+            if (persistedAerosol == desiredAerosol && persistedEc == desiredEc) return;
+            var patched = persisted.DeepClone() as JsonObject ?? new JsonObject();
+            patched["aerosol_source"] = desiredAerosol;
+            patched["ecmwf_source"] = desiredEc;
+            var updated = await engine.Call("save_data_sync_settings",
+                new JsonObject { ["settings"] = patched }, cancellation: token);
+            token.ThrowIfCancellationRequested();
+            dataSyncRetentionConfigured = BoolValue(updated, "retention_configured") == true
+                || dataSyncRetentionConfigured;
+            dataSyncState = (updated["state"] as JsonObject)?["sources"] as JsonObject ?? dataSyncState;
+            RenderSyncStatusRows();
+        }
+        catch (Exception)
+        {
+            // 静默忽略取消或瞬态失败；下一次连接或手动保存会重新对齐。
+        }
+    }
+
     private List<string> DataSyncEnabledSources() =>
         new List<(string, bool)> { ("cams", dataSyncCams), ("gfs", dataSyncGfs), ("ec", dataSyncEc) }
             .Where(item => item.Item2).Select(item => item.Item1).ToList();
@@ -592,7 +633,12 @@ public sealed partial class MainWindow
 
     private string DataSyncRoundSummary(JsonObject response)
     {
-        var labels = new Dictionary<string, string> { ["cams"] = "CAMS", ["gfs"] = "GFS", ["ec"] = "EC" };
+        var labels = new Dictionary<string, string>
+        {
+            ["cams"] = aerosolSource == "geos-fp" ? "GEOS-FP" : "CAMS",
+            ["gfs"] = "GFS",
+            ["ec"] = "EC",
+        };
         var parts = new List<string>();
         foreach (var name in new[] { "cams", "gfs", "ec" })
         {
@@ -629,7 +675,8 @@ public sealed partial class MainWindow
         if (SyncStatusRows == null || !dataSyncLoaded) return;
         SyncStatusRows.Children.Clear();
         var running = dataSyncRunning;
-        foreach (var (source, label) in new[] { ("cams", "CAMS"), ("gfs", "GFS"), ("ec", "EC") })
+        var aerosolLabel = aerosolSource == "geos-fp" ? "GEOS-FP" : "CAMS";
+        foreach (var (source, label) in new[] { ("cams", aerosolLabel), ("gfs", "GFS"), ("ec", "EC") })
         {
             var state = dataSyncState[source] as JsonObject ?? new JsonObject();
             var result = state["last_result"] as JsonObject ?? new JsonObject();

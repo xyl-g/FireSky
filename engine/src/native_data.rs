@@ -560,12 +560,13 @@ pub fn fetch(workspace: &Path, payload: &Value, cancel: &AtomicBool) -> Result<V
                         "allow_download":true}),
                     )
                     .map_err(|e| e.to_string())
-                    .and_then(gfs_data::execute)
+                    .and_then(|params| gfs_data::execute_cancellable(params, cancel))
                 } else {
                     serde_json::from_value(json!({"operation":"resolve",
                         "config":{"cache_dir":cfg.ecmwf_cache_dir,"source":dataset["ecmwf_source"]},
                         "cycle_utc":dataset["cycle_utc"],"forecast_hour":hour,"allow_download":true}))
-                        .map_err(|e|e.to_string()).and_then(ecmwf_data::execute)
+                        .map_err(|e|e.to_string())
+                        .and_then(|params| ecmwf_data::execute_cancellable(params, cancel))
                 };
                 match outcome {
                     Ok(value) if source == "gfs" && value["complete"] != true => {
@@ -601,7 +602,7 @@ pub fn fetch(workspace: &Path, payload: &Value, cancel: &AtomicBool) -> Result<V
                 model_bbox: None,
                 aerosol_source: dataset["aerosol_source"].as_str().map(str::to_owned),
             };
-            match cams_data::execute(params) {
+            match cams_data::execute_cancellable(params, cancel, None) {
                 Ok(value)
                     if value["missing_valid_times"]
                         .as_array()
@@ -728,7 +729,7 @@ pub fn prune(workspace: &Path, payload: &Value) -> Result<Value, String> {
             if !kind.is_file()
                 || !matches!(
                     file.extension().and_then(|v| v.to_str()),
-                    Some("grib" | "grib2" | "idx" | "json" | "gz")
+                    Some("grib" | "grib2" | "fsopt" | "idx" | "json" | "gz")
                 )
             {
                 continue;
@@ -839,13 +840,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(".cache");
         fs::create_dir_all(&root).unwrap();
-        for name in ["old.grib2", "history.sqlite3", "live.lock"] {
+        for name in ["old.grib2", "old.fsopt", "history.sqlite3", "live.lock"] {
             fs::write(root.join(name), b"x").unwrap();
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("old.grib2"), root.join("link.grib2")).unwrap();
         let result = prune(dir.path(), &json!({"max_age_days":0})).unwrap();
-        assert_eq!(result["removed"].as_array().unwrap().len(), 1);
+        assert_eq!(result["removed"].as_array().unwrap().len(), 2);
         assert!(root.join("history.sqlite3").is_file());
         assert!(root.join("live.lock").is_file());
         assert_eq!(result["reclaimed_disk_mb"], 0);
@@ -906,5 +907,20 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+    #[test]
+    fn fetch_respects_cancellation_before_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = fetch(
+            dir.path(),
+            &json!({
+                "region":"tiny","bbox":[120.,120.25,30.25,30.],"timezone":"Asia/Shanghai",
+                "target_dates":["2026-11-12"],"phenomena":["dusk"],"sources":["gfs"],
+                "cycle":"2026-11-11T00:00:00Z",
+            }),
+            &AtomicBool::new(true),
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
     }
 }

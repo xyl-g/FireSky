@@ -97,7 +97,7 @@ final class ReminderCenter: ObservableObject {
         let triggerDate = fireDate.addingTimeInterval(-Double(minutesBefore * 60))
         let interval = triggerDate.timeIntervalSinceNow
         guard interval >= 60 else {
-            completion(false, "该结果的最佳时刻已过或不足一小时，无法设置提醒。")
+            completion(false, "该结果的最佳时刻已过或不足一分钟，无法设置提醒。")
             return
         }
 

@@ -104,6 +104,8 @@ const MIGRATION_MOVES: &[Move] = &[
     Move { from: "reports/web", to: "reports" },
     Move { from: ".firesky/state/tasks", to: "state/tasks" },
     Move { from: ".firesky/state/data-sync.json", to: "state/data-sync.json" },
+    Move { from: ".firesky/state/ads-jobs.json", to: "state/ads-jobs.json" },
+    Move { from: ".firesky/state/alert-sent.json", to: "state/alert-sent.json" },
     Move { from: ".firesky/settings", to: "settings" },
 ];
 
@@ -293,10 +295,19 @@ pub fn migrate(workspace: &Path) -> Result<Value, String> {
         // 逆序回滚：迁移中途失败的每一项移回原位，旧布局保持完整。
         for (item, to) in completed.iter().rev() {
             let from = workspace.join(item.from);
-            if let Some(parent) = from.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Err(rollback) = fs::rename(to, &from) {
+            let rollback_result = if from.parent() == Some(to.as_path()) {
+                // 特例回滚：reports → reports/web（不能直接 rename 目录到自身子路径）。
+                let staged = to.parent().unwrap().join("reports-rollback-tmp");
+                fs::rename(to, &staged)
+                    .and_then(|()| fs::create_dir_all(to))
+                    .and_then(|()| fs::rename(&staged, &from))
+            } else {
+                if let Some(parent) = from.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::rename(to, &from)
+            };
+            if let Err(rollback) = rollback_result {
                 return Err(format!(
                     "migration failed ({error}) AND rollback failed ({rollback}); \
                      inspect the workspace manually"
@@ -381,6 +392,8 @@ mod tests {
         fs::write(workspace.join("reports/web/result.json"), b"{}").unwrap();
         fs::create_dir_all(workspace.join(".firesky/state/tasks")).unwrap();
         fs::write(workspace.join(".firesky/state/data-sync.json"), b"{}").unwrap();
+        fs::write(workspace.join(".firesky/state/ads-jobs.json"), b"{}").unwrap();
+        fs::write(workspace.join(".firesky/state/alert-sent.json"), b"{}").unwrap();
         let result = migrate(workspace).unwrap();
         assert_eq!(result["status"], "migrated");
         assert!(workspace.join("gfs/2026111100.grib2").is_file());
@@ -388,6 +401,8 @@ mod tests {
         assert!(workspace.join("reports/result.json").is_file());
         assert!(workspace.join("state/tasks").is_dir());
         assert!(workspace.join("state/data-sync.json").is_file());
+        assert!(workspace.join("state/ads-jobs.json").is_file());
+        assert!(workspace.join("state/alert-sent.json").is_file());
         assert!(workspace.join(MARKER_FILE).is_file());
         // 残壳保留（确认后的清理交给用户）。
         assert!(workspace.join(".cache").is_dir());
@@ -446,6 +461,28 @@ mod tests {
             .any(|v| v == "FIRESKY_GFS_CACHE_DIR"));
         remove_env("FIRESKY_GFS_CACHE_DIR");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_categories_skips_broken_and_circular_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let reports = dir.path().join("reports");
+        fs::create_dir_all(&reports).unwrap();
+        fs::write(reports.join("ok.html"), b"1234").unwrap();
+        symlink(dir.path().join("nonexistent"), reports.join("broken.html")).unwrap();
+        symlink(&reports, reports.join("loop")).unwrap();
+
+        let value = inventory_categories(dir.path(), &AtomicBool::new(false)).unwrap();
+        let row = value["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["category"] == "reports")
+            .unwrap();
+        assert_eq!(row["file_count"], 1);
+        assert_eq!(row["bytes"], 4);
+    }
 }
 
 /// 数据管理页的类目扫描（v1.9.2，方案 §5.1 完整表格）：模型源之外的四类
@@ -466,6 +503,9 @@ pub fn inventory_categories(workspace: &Path, cancel: &AtomicBool) -> Result<Val
             Ok(metadata) => metadata,
             Err(_) => return Ok((0, 0)),
         };
+        if metadata.file_type().is_symlink() {
+            return Ok((0, 0));
+        }
         if metadata.is_file() {
             return Ok((1, metadata.len()));
         }
@@ -479,10 +519,17 @@ pub fn inventory_categories(workspace: &Path, cancel: &AtomicBool) -> Result<Val
             check(cancel)?;
             for entry in fs::read_dir(&directory).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
-                let metadata = entry.metadata().map_err(|e| e.to_string())?;
-                if metadata.is_dir() {
+                let file_type = entry.file_type().map_err(|e| e.to_string())?;
+                if file_type.is_symlink() {
+                    continue;
+                }
+                if file_type.is_dir() {
                     pending.push(entry.path());
-                } else if metadata.is_file() {
+                } else if file_type.is_file() {
+                    let metadata = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                        continue;
+                    }
                     files += 1;
                     bytes = bytes.saturating_add(metadata.len());
                 }

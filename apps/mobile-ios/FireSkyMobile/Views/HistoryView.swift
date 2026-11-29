@@ -296,11 +296,23 @@ private struct ForecastResultCard: View {
                         .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
-            if let summary = report?["summary"] as? String, !summary.isEmpty {
+            if let report, let summary = nonEmptySummaryText(report) {
                 Text(summary).font(.caption2).foregroundStyle(.secondary)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private func nonEmptySummaryText(_ report: JSONObject) -> String? {
+        if let text = report["summary"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        if let values = report["summary"] as? [Any] {
+            let lines = values.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !lines.isEmpty { return lines.joined(separator: "\n") }
+        }
+        return nil
     }
 
     private func nowcastSummaryRow(_ result: JSONObject) -> some View {

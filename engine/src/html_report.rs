@@ -78,6 +78,11 @@ fn clock(time: DateTime<FixedOffset>, zone: chrono_tz::Tz, short: bool) -> Strin
         .to_string()
 }
 
+#[cfg_attr(unix, allow(dead_code))]
+fn format_utc_generated_label(now: DateTime<chrono::Utc>) -> String {
+    now.format("%Y-%m-%d %H:%M UTC").to_string()
+}
+
 pub(crate) fn host_generated_label() -> Result<String, String> {
     #[cfg(unix)]
     {
@@ -103,7 +108,9 @@ pub(crate) fn host_generated_label() -> Result<String, String> {
         String::from_utf8(bytes[..size].to_vec()).map_err(|_| "invalid host-local timestamp".into())
     }
     #[cfg(not(unix))]
-    Err("host-local HTML timestamp needs an explicit generated_local on this platform".into())
+    Ok(format_utc_generated_label(
+        std::time::SystemTime::now().into(),
+    ))
 }
 
 pub(crate) fn render(report: &Value, generated: &str) -> Result<String, String> {
@@ -249,11 +256,11 @@ pub(crate) fn render(report: &Value, generated: &str) -> Result<String, String> 
     let best = best
         .map(|t| clock(t, zone, false))
         .unwrap_or_else(|| "无".into());
-    let duration = if report["potential_duration_minutes"].is_null() {
-        "None".to_owned()
+    let duration_label = if report["potential_duration_minutes"].is_null() {
+        "无".to_owned()
     } else {
         optional_whole(&report["potential_duration_minutes"], "duration")?
-            .map(|v| v.to_string())
+            .map(|v| format!("{v} 分钟"))
             .unwrap_or_else(|| "未知".to_owned())
     };
     let aod = number(&report["aerosol"], "aod550")?;
@@ -275,7 +282,7 @@ pub(crate) fn render(report: &Value, generated: &str) -> Result<String, String> 
 {styles}  </style>
 </head>
 <body>
-  <header><div class="wrap head"><div><p class="eyebrow">{date} · {zone_name} · {model_name}</p><h1>{observer} {phenomenon}预测</h1><p class="subtitle">{event_label} {anchor} · 最佳时刻 {best} · 弱霞光潜力 {duration} 分钟</p></div><div class="verdict"><strong>{score:.0}</strong><span>{score_label} · 存在分数 / 100</span></div></div></header>
+  <header><div class="wrap head"><div><p class="eyebrow">{date} · {zone_name} · {model_name}</p><h1>{observer} {phenomenon}预测</h1><p class="subtitle">{event_label} {anchor} · 最佳时刻 {best} · 弱霞光潜力 {duration_label}</p></div><div class="verdict"><strong>{score:.0}</strong><span>{score_label} · 存在分数 / 100</span></div></div></header>
   <main>
     <section><div class="wrap"><div class="facts"><span>生成时间 {generated}</span><span>AOD550 {aod:.2}</span><span>气溶胶 {quality}</span></div><div class="metrics">{cards}</div></div></section>
     <section><div class="wrap"><h2>结论摘要</h2><ul class="summary">{summary}</ul></div></section>
@@ -366,5 +373,16 @@ mod tests {
         ] {
             assert!(optional_whole(&value, "count").is_err(), "{value}");
         }
+    }
+    #[test]
+    fn utc_fallback_and_host_generated_label_format_cleanly() {
+        use chrono::TimeZone;
+        let fixed = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 28, 18, 5, 30)
+            .unwrap();
+        assert_eq!(format_utc_generated_label(fixed), "2026-11-28 18:05 UTC");
+        let label = host_generated_label().unwrap();
+        assert!(!label.is_empty() && label.len() <= 256);
+        assert!(!label.chars().any(char::is_control));
     }
 }

@@ -12,10 +12,23 @@ import Foundation
 
 let helperVersion = "firesky-sync-helper-v1"
 
+func resolveStateDirectory(_ workspace: String) -> URL {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: workspace, isDirectory: true)
+    if fm.fileExists(atPath: root.appendingPathComponent("data-layout-v1.json").path) {
+        return root.appendingPathComponent("state", isDirectory: true)
+    }
+    if fm.fileExists(atPath: root.appendingPathComponent(".cache").path)
+        || fm.fileExists(atPath: root.appendingPathComponent(".firesky").path) {
+        return root.appendingPathComponent(".firesky/state", isDirectory: true)
+    }
+    return root.appendingPathComponent("state", isDirectory: true)
+}
+
 func logLine(_ workspace: String, _ message: String) {
     let stamp = ISO8601DateFormatter().string(from: Date())
     let line = "[\(stamp)] \(message)\n"
-    let dir = URL(fileURLWithPath: workspace).appendingPathComponent(".firesky/state", isDirectory: true)
+    let dir = resolveStateDirectory(workspace)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let path = dir.appendingPathComponent("helper.log")
     if !FileManager.default.fileExists(atPath: path.path) {
@@ -30,7 +43,7 @@ func logLine(_ workspace: String, _ message: String) {
 }
 
 func writeStatus(_ workspace: String, _ status: [String: Any]) {
-    let dir = URL(fileURLWithPath: workspace).appendingPathComponent(".firesky/state", isDirectory: true)
+    let dir = resolveStateDirectory(workspace)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let path = dir.appendingPathComponent("helper-status.json")
     guard let data = try? JSONSerialization.data(withJSONObject: status, options: [.prettyPrinted, .sortedKeys]) else { return }
@@ -127,11 +140,16 @@ func summarizeRound(_ round: [String: Any]) -> (summary: String, sources: [Strin
     for source in sourceLabels {
         guard let row = sources[source.key] as? [String: Any] else { continue }
         let status = row["status"] as? String ?? ""
-        let files = (row["files"] as? NSNumber)?.intValue ?? 0
-        var detail = "\(source.label) \(statusText(status))"
+        let files = (row["files"] as? [Any])?.count ?? (row["files"] as? NSNumber)?.intValue ?? 0
+        let displayLabel = (source.key == "cams" && (row["aerosol_source"] as? String) == "geos-fp")
+            ? "GEOS-FP"
+            : source.label
+        var detail = "\(displayLabel) \(statusText(status))"
         if status == "synced", files > 0 { detail += " \(files) 文件" }
-        if status == "failed", let errors = row["errors"] as? [String], let first = errors.first, !first.isEmpty {
-            detail += "（\(first)）"
+        let firstError = (row["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (row["errors"] as? [String])?.first(where: { !$0.isEmpty })
+        if status == "failed", let firstError {
+            detail += "（\(firstError)）"
         }
         parts.append(detail)
         rows[source.key] = ["status": status, "files": files]
@@ -186,8 +204,15 @@ func run() -> Int32 {
         logLine(workspace, "failed to launch engine: \(error.localizedDescription)")
         return 1
     }
+    var errData = Data()
+    let readGroup = DispatchGroup()
+    readGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        errData = stderr.fileHandleForReading.readDataToEndOfFile()
+        readGroup.leave()
+    }
     let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-    let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+    readGroup.wait()
     process.waitUntilExit()
     let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let stamp = ISO8601DateFormatter().string(from: Date())

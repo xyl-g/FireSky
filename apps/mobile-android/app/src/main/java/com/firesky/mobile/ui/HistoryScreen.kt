@@ -453,7 +453,7 @@ private fun ForecastResultModelRow(model: String, report: JSONObject?, error: St
                 )
             }
         }
-        val summary = report?.optString("summary").orEmpty()
+        val summary = summaryText(report)
         if (report != null && summary.isNotEmpty()) {
             Text(
                 summary,
@@ -462,6 +462,20 @@ private fun ForecastResultModelRow(model: String, report: JSONObject?, error: St
             )
         }
     }
+}
+
+internal fun summaryText(report: JSONObject?): String {
+    if (report == null || !report.has("summary") || report.isNull("summary")) return ""
+    val array = report.optJSONArray("summary")
+    if (array != null) {
+        return buildList {
+            for (index in 0 until array.length()) {
+                val line = array.optString(index).trim()
+                if (line.isNotEmpty()) add(line)
+            }
+        }.joinToString("\n")
+    }
+    return (report.opt("summary") as? String)?.trim().orEmpty()
 }
 
 @Composable

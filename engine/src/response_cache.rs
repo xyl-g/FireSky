@@ -166,6 +166,22 @@ fn write_new(path: &Path, value: &impl Serialize, limit: u64) -> Result<SourceId
         .map_err(|e| e.to_string())?;
     regular_identity(path)
 }
+fn publish_json(dir: &Path, target: &Path, value: &impl Serialize, limit: u64) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("response cache JSON exceeds bound".into());
+    }
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".index-pending-")
+        .tempfile_in(dir)
+        .map_err(|e| e.to_string())?;
+    temporary
+        .write_all(&bytes)
+        .and_then(|_| temporary.as_file().sync_all())
+        .map_err(|e| e.to_string())?;
+    temporary.persist(target).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
 fn json_file(path: &Path) -> Result<(Value, SourceIdentity), String> {
     request_file::read(path, MAX_JSON)
 }
@@ -606,8 +622,6 @@ pub(crate) fn execute(params: Params) -> Result<Value, String> {
         generation: version,
         receipt: actual.clone(),
     };
-    let pointer = pending.path().join("index.pending");
-    write_new(&pointer, &next, MAX_RECEIPT)?;
     require(
         regular_identity(&params.path)? == request_source,
         "response request changed before publication",
@@ -619,7 +633,7 @@ pub(crate) fn execute(params: Params) -> Result<Value, String> {
         )
         .map_err(|e| e.to_string())?;
     }
-    fs::rename(&pointer, &index_path).map_err(|e| e.to_string())?;
+    publish_json(&key_root, &index_path, &next, MAX_RECEIPT)?;
     let retained = pending.keep();
     sync_dir(&key_root)?;
     sync_dir(&root)?;
@@ -738,5 +752,36 @@ mod tests {
         assert!(expired("2026-11-09T00:00:11Z", Some(0.), now).unwrap());
         assert!(!expired("2026-11-09T00:00:11Z", None, now).unwrap());
         assert!(expired("2026-11-09T00:10:00Z", None, now).unwrap());
+    }
+    #[test]
+    fn publish_json_replaces_existing_index_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_path = dir.path().join("index.json");
+        let receipt = SourceIdentity {
+            bytes: 42,
+            sha256: "b".repeat(64),
+        };
+        let first = Index {
+            contract: CONTRACT.into(),
+            key: "a".repeat(64),
+            generation: "A1".repeat(16),
+            receipt: receipt.clone(),
+        };
+        let second = Index {
+            contract: CONTRACT.into(),
+            key: "a".repeat(64),
+            generation: "B2".repeat(16),
+            receipt,
+        };
+        publish_json(dir.path(), &index_path, &first, MAX_RECEIPT).unwrap();
+        publish_json(dir.path(), &index_path, &second, MAX_RECEIPT).unwrap();
+        let (loaded, _): (Index, _) = request_file::read(&index_path, MAX_RECEIPT).unwrap();
+        assert_eq!(loaded.generation, second.generation);
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(".index-pending-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

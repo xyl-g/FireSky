@@ -41,7 +41,8 @@
   let retentionSaving = $state(false);
   let retentionMessage = $state("");
   let retentionFailed = $state(false);
-  let revision = 0;
+  let camsRevision = 0;
+  let retentionRevision = 0;
   let alive = true;
   const canSaveRetention = $derived(online && !retentionLoading && !retentionSaving);
 
@@ -59,34 +60,34 @@
 
   async function refreshCams() {
     if (!online) return;
-    const current = ++revision;
+    const current = ++camsRevision;
     camsLoading = true;
     camsMessage = "";
     camsFailed = false;
     try {
       const result = await rpcRequest("cams_credentials");
-      if (alive && current === revision) cams = camsConfiguration(result);
+      if (alive && current === camsRevision) cams = camsConfiguration(result);
     } catch {
-      if (alive && current === revision) {
+      if (alive && current === camsRevision) {
         cams = null;
         camsMessage = "无法读取本地 CAMS 配置，请重新检查。";
         camsFailed = true;
       }
     } finally {
-      if (alive && current === revision) camsLoading = false;
+      if (alive && current === camsRevision) camsLoading = false;
     }
   }
 
   async function refreshRetention() {
     if (!online || retentionSaving) return;
-    const current = ++revision;
+    const current = ++retentionRevision;
     retentionLoading = true;
     retentionMessage = "";
     retentionFailed = false;
     try {
       const result = await rpcRequest<{ settings?: Partial<RetentionSettings> }>("retention_settings");
       const settings = result.settings ?? {};
-      if (alive && current === revision) {
+      if (alive && current === retentionRevision) {
         retention = {
           gfs_cycles: typeof settings.gfs_cycles === "number" ? settings.gfs_cycles : null,
           ecmwf_cycles: typeof settings.ecmwf_cycles === "number" ? settings.ecmwf_cycles : null,
@@ -97,31 +98,31 @@
         };
       }
     } catch {
-      if (alive && current === revision) {
+      if (alive && current === retentionRevision) {
         retentionMessage = "无法读取保留策略，请检查服务工作区的写入权限。";
         retentionFailed = true;
       }
     } finally {
-      if (alive && current === revision) retentionLoading = false;
+      if (alive && current === retentionRevision) retentionLoading = false;
     }
   }
 
   async function saveRetention() {
     if (!canSaveRetention) return;
-    const current = ++revision;
+    const current = ++retentionRevision;
     retentionSaving = true;
     retentionMessage = "";
     retentionFailed = false;
     try {
       await rpcRequest("save_retention_settings", { settings: retention });
-      if (alive && current === revision) retentionMessage = "保留策略已保存；下一次成功准备数据后自动清理。";
+      if (alive && current === retentionRevision) retentionMessage = "保留策略已保存；下一次成功准备数据后自动清理。";
     } catch {
-      if (alive && current === revision) {
+      if (alive && current === retentionRevision) {
         retentionMessage = "保留策略保存失败，请检查数值范围和服务工作区权限。";
         retentionFailed = true;
       }
     } finally {
-      if (alive && current === revision) retentionSaving = false;
+      if (alive && current === retentionRevision) retentionSaving = false;
     }
   }
 
@@ -129,7 +130,8 @@
     const connected = online;
     const connection = generation;
     void connection;
-    ++revision;
+    ++camsRevision;
+    ++retentionRevision;
     cams = null;
     camsMessage = "";
     camsLoading = false;
@@ -139,7 +141,7 @@
     if (connected) untrack(() => { void refreshCams(); });
     if (connected) untrack(() => { void refreshRetention(); });
   });
-  onDestroy(() => { alive = false; ++revision; });
+  onDestroy(() => { alive = false; ++camsRevision; ++retentionRevision; });
 </script>
 
 <div class="settings-view">

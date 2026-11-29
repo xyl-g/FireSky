@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     time::{Instant, SystemTime},
 };
@@ -133,6 +133,10 @@ pub struct Settings {
 fn settings_path(workspace: &Path) -> PathBuf {
     let configured = std::env::var_os("FIRESKY_DATA_SYNC_SETTINGS_PATH")
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("FIRESKY_SETTINGS_DIR")
+                .map(|dir| PathBuf::from(dir).join("data_sync.json"))
+        })
         .unwrap_or_else(|| {
             crate::paths::resolve(workspace, "", ".firesky/settings/data_sync.json", "settings/data_sync.json")
         });
@@ -385,6 +389,10 @@ impl State {
 }
 
 fn state_path(workspace: &Path) -> PathBuf {
+    if let Some(dir) = std::env::var_os("FIRESKY_STATE_DIR") {
+        let path = PathBuf::from(dir).join("data-sync.json");
+        return if path.is_absolute() { path } else { workspace.join(path) };
+    }
     crate::paths::resolve(workspace, "", ".firesky/state/data-sync.json", "state/data-sync.json")
 }
 
@@ -571,13 +579,16 @@ fn take_manual_yield(workspace: &Path) -> bool {
 /// 即消失）。
 pub(crate) struct ManualYieldGuard {
     path: PathBuf,
-    stop: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     watcher: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for ManualYieldGuard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        if let Ok(mut stopped) = self.stop.0.lock() {
+            *stopped = true;
+        }
+        self.stop.1.notify_all();
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.join();
         }
@@ -588,14 +599,26 @@ impl Drop for ManualYieldGuard {
 pub(crate) fn manual_yield_guard(workspace: &Path) -> ManualYieldGuard {
     request_manual_yield(workspace);
     let path = yield_flag_path(workspace);
-    let stop = Arc::new(AtomicBool::new(false));
-    // 重放线程：轮次消费哨兵后 1s 内重新放置，手动操作全程保持让路信号。
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    // 重放线程：轮次消费哨兵后 1s 内重新放置，手动操作全程保持让路信号；
+    // 用 Condvar 等待，Drop 时立即唤醒退出，不阻塞请求返回。
     let watcher_stop = stop.clone();
     let watcher_path = path.clone();
     let watcher = std::thread::spawn(move || {
-        while !watcher_stop.load(Ordering::Acquire) {
-            std::thread::sleep(std::time::Duration::from_millis(1000));
-            if watcher_stop.load(Ordering::Acquire) {
+        let (lock, cvar) = &*watcher_stop;
+        let mut stopped = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while !*stopped {
+            let (next, _) = match cvar
+                .wait_timeout(stopped, std::time::Duration::from_millis(1000))
+            {
+                Ok(result) => result,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            stopped = next;
+            if *stopped {
                 break;
             }
             let _ = std::fs::write(&watcher_path, std::process::id().to_string());
@@ -740,6 +763,7 @@ struct Publication {
     cycle: Option<DateTime<Utc>>,
     verified: bool,
     label: String,
+    error: Option<String>,
 }
 
 fn publication_from(value: &Value) -> Publication {
@@ -749,6 +773,7 @@ fn publication_from(value: &Value) -> Publication {
             .and_then(|value| time_contract::parse_utc(value).ok()),
         verified: value["verified"] == true,
         label: value["label"].as_str().unwrap_or("unverified").to_owned(),
+        error: value["error"].as_str().map(str::to_owned),
     }
 }
 
@@ -834,6 +859,7 @@ fn probe_publications(
     now_utc: Option<&str>,
     force_refresh: bool,
     aerosol_source: Option<&str>,
+    ecmwf_source: Option<&str>,
 ) -> Result<Map<String, Value>, String> {
     let params: desktop_publications::Params = serde_json::from_value(json!({
         "sources": sources.iter().map(|name| publication_name(name)).collect::<Vec<_>>(),
@@ -841,6 +867,7 @@ fn probe_publications(
         "timeout_seconds": PROBE_TIMEOUT_SECONDS,
         "force_refresh": force_refresh,
         "aerosol_source": aerosol_source,
+        "ecmwf_source": ecmwf_source,
     }))
     .map_err(|e| e.to_string())?;
     let value = desktop_publications::execute(params)?;
@@ -886,7 +913,13 @@ pub fn due(workspace: &Path, busy: bool, now_utc: Option<&str>) -> Result<Value,
         settings
             .interval_minutes
             .ok_or("data sync interval is not configured")?;
-        probe_publications(&probe_names, now_utc, false, settings.aerosol_source.as_deref())?
+        probe_publications(
+            &probe_names,
+            now_utc,
+            false,
+            settings.aerosol_source.as_deref(),
+            settings.ecmwf_source.as_deref(),
+        )?
     };
     let now = match now_utc {
         Some(value) => time_contract::parse_utc(value)?,
@@ -1144,11 +1177,11 @@ fn expected_fingerprint(name: &str, settings: &Settings) -> Result<String, Strin
             let horizon = settings
                 .lead_horizon_hours
                 .ok_or("lead_horizon_hours is not configured")?;
-            let source = settings
+            let _ = settings
                 .ecmwf_source
                 .as_deref()
                 .ok_or("ecmwf_source is not configured")?;
-            Ok(format!("v{COVERAGE_VERSION}:ec:{source}:0-{horizon}"))
+            Ok(format!("v{COVERAGE_VERSION}:ec:0-{horizon}"))
         }
     }
 }
@@ -1163,6 +1196,8 @@ fn gfs_cache_complete(
     horizon: u32,
 ) -> Result<bool, String> {
     let bbox = gfs_sync_bbox(anchor)?;
+    let segments = gfs_data::request_bboxes(bbox, "0p25")?;
+    let hours: Vec<u32> = (0..=horizon).collect();
     let client = gfs_data::GfsClient::new(gfs_data::Config {
         cache_dir: context.gfs_cache_dir.clone(),
         resolution: "0p25".into(),
@@ -1171,13 +1206,9 @@ fn gfs_cache_complete(
         lock_timeout_seconds: 300.0,
         download_attempts: 4,
     })?;
-    for hour in 0..=horizon {
-        let url = gfs_data::build_url(cycle, hour, Some(bbox), "0p25", false)?;
-        if client.find(cycle, hour, Some(bbox), Some(&url))?.is_none() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(client
+        .find_missing_hours(cycle, &hours, &segments, false)?
+        .is_empty())
 }
 
 fn sync_cams(
@@ -1321,26 +1352,34 @@ where
             shared,
         )?;
         let rows = download_pool(&hours, cancel, file_progress, |hour| {
-            let row = client
-                .resolve(cycle, *hour, Some(bbox), false, true)?
-                .ok_or_else(|| format!("GFS f{hour:03} did not resolve to a cache file"))?;
+            let resolved = client.resolve_parts(cycle, *hour, Some(bbox), false, true)?;
+            if resolved.is_empty() {
+                return Err(format!("GFS f{hour:03} did not resolve to a cache file"));
+            }
             // v1.9.7：仅统计真实下载字节（缓存命中不计入吞吐）。
-            let bytes = if row["status"].as_str() == Some("downloaded") {
-                std::fs::metadata(row["path"].as_str().unwrap_or(""))
-                    .map(|meta| meta.len())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            Ok((
-                json!({
+            let mut parts = Vec::with_capacity(resolved.len());
+            let mut total_bytes = 0_u64;
+            for row in resolved {
+                let path = row["path"].as_str().unwrap_or("");
+                let part_bytes = if row["status"].as_str() == Some("downloaded") {
+                    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+                } else {
+                    0
+                };
+                total_bytes += part_bytes;
+                parts.push(json!({
                     "forecast_hour": hour,
                     "path": row["path"],
                     "status": row["status"],
-                    "bytes": bytes,
-                }),
-                bytes,
-            ))
+                    "bytes": part_bytes,
+                }));
+            }
+            let mut primary = parts.remove(0);
+            primary["bytes"] = json!(total_bytes);
+            if !parts.is_empty() {
+                primary["parts"] = json!(parts);
+            }
+            Ok((primary, total_bytes))
         })?;
         Ok(rows)
     })?;
@@ -1560,6 +1599,14 @@ pub fn run(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let label_for = |n: &str| {
+        if n == "cams" {
+            aerosol_label(&settings)
+        } else {
+            source_label(n)
+        }
+    };
+
     // Filter out sources already actively locked by another process so an
     // hour-long CAMS ADS queue never blocks GFS/EC or wastes a probe call.
     let probe_targets: Vec<&'static str> = requested
@@ -1574,39 +1621,43 @@ pub fn run(
     let publications = if probe_targets.is_empty() {
         Map::new()
     } else {
-        match probe_publications(&probe_targets, None, force, Some(aerosol_source.as_str())) {
+        match probe_publications(
+            &probe_targets,
+            None,
+            force,
+            Some(aerosol_source.as_str()),
+            settings.ecmwf_source.as_deref(),
+        ) {
             Ok(value) => value,
             Err(error) => {
                 commit_probe_failure(&state_file, &probe_targets, &error, task_id)?;
                 let mut results = Map::new();
                 for name in &requested {
-                    if probe_targets.contains(name) {
-                        results.insert(
-                            (*name).to_owned(),
-                            json!({
-                                "status": "failed",
-                                "cycle": Value::Null,
-                                "cycle_label": Value::Null,
-                                "publication_verified": false,
-                                "error": clip(&error, 800),
-                                "retention": Value::Null,
-                                "task_id": task_json,
-                            }),
-                        );
+                    let mut row = if probe_targets.contains(name) {
+                        json!({
+                            "status": "failed",
+                            "cycle": Value::Null,
+                            "cycle_label": Value::Null,
+                            "publication_verified": false,
+                            "error": clip(&error, 800),
+                            "retention": Value::Null,
+                            "task_id": task_json,
+                        })
                     } else {
-                        results.insert(
-                            (*name).to_owned(),
-                            json!({
-                                "status": "in_progress",
-                                "cycle": Value::Null,
-                                "cycle_label": Value::Null,
-                                "publication_verified": false,
-                                "message": format!("{} 后台同步仍在进行中，本轮跳过", source_label(name)),
-                                "retention": Value::Null,
-                                "task_id": task_json,
-                            }),
-                        );
+                        json!({
+                            "status": "in_progress",
+                            "cycle": Value::Null,
+                            "cycle_label": Value::Null,
+                            "publication_verified": false,
+                            "message": format!("{} 后台同步仍在进行中，本轮跳过", label_for(name)),
+                            "retention": Value::Null,
+                            "task_id": task_json,
+                        })
+                    };
+                    if *name == "cams" {
+                        row["aerosol_source"] = json!(aerosol_source);
                     }
+                    results.insert((*name).to_owned(), row);
                 }
                 return Ok(json!({
                     "contract": "rust-data-sync-v1",
@@ -1645,7 +1696,7 @@ pub fn run(
             .is_some_and(|p| p.verified && p.cycle.is_some());
 
         let cancelled_row = |error: Value| {
-            json!({
+            let mut row = json!({
                 "status": "cancelled",
                 "cycle": cycle_json.clone(),
                 "cycle_label": label_json.clone(),
@@ -1653,7 +1704,11 @@ pub fn run(
                 "error": error,
                 "retention": Value::Null,
                 "task_id": task_json,
-            })
+            });
+            if *name == "cams" {
+                row["aerosol_source"] = json!(aerosol_source);
+            }
+            row
         };
         if stop {
             let source = cancelled_row(Value::Null);
@@ -1688,11 +1743,11 @@ pub fn run(
                 let message = match holder {
                     Some(pid) => format!(
                         "{} 后台同步仍在进行中（pid {pid}），本轮跳过",
-                        source_label(name)
+                        label_for(name)
                     ),
-                    None => format!("{} 后台同步仍在进行中，本轮跳过", source_label(name)),
+                    None => format!("{} 后台同步仍在进行中，本轮跳过", label_for(name)),
                 };
-                let source = json!({
+                let mut source = json!({
                     "status": "in_progress",
                     "cycle": cycle_json.clone(),
                     "cycle_label": label_json.clone(),
@@ -1701,6 +1756,9 @@ pub fn run(
                     "retention": Value::Null,
                     "task_id": task_json.clone(),
                 });
+                if *name == "cams" {
+                    source["aerosol_source"] = json!(aerosol_source);
+                }
                 let _ = progress(json!({
                     "stage": "sync",
                     "percent": (index + 1) * 100 / total,
@@ -1709,13 +1767,6 @@ pub fn run(
                 }));
                 results.insert((*name).to_owned(), source);
                 continue;
-            }
-        };
-        let label_for = |n: &str| {
-            if n == "cams" {
-                aerosol_label(&settings)
-            } else {
-                source_label(n)
             }
         };
         let message = format!("正在同步 {} 最新周期", label_for(name));
@@ -1754,10 +1805,17 @@ pub fn run(
         let coverage_tracked =
             footprint.is_some() && source_state.coverage_fingerprint == footprint;
         let outcome: Result<Value, String> = if !verified {
-            Err(
-                "publication is unavailable or unverified; refusing to download (fail-closed)"
-                    .to_string(),
-            )
+            let detail = publication
+                .as_ref()
+                .and_then(|p| p.error.as_deref())
+                .filter(|s| !s.is_empty());
+            Err(match detail {
+                Some(err) => format!("发布周期探测失败（fail-closed）：{err}"),
+                None => {
+                    "publication is unavailable or unverified; refusing to download (fail-closed)"
+                        .to_string()
+                }
+            })
         } else {
             let cycle = publication
                 .as_ref()
@@ -1897,6 +1955,9 @@ pub fn run(
             }),
         };
         source["status"] = json!(status);
+        if *name == "cams" {
+            source["aerosol_source"] = json!(aerosol_source);
+        }
         outcomes.push(RoundOutcome {
             name: (*name).to_owned(),
             status,
@@ -2020,6 +2081,7 @@ mod tests {
             cycle,
             verified,
             label: "2026-11-13 12Z".into(),
+            error: None,
         }
     }
 
@@ -2702,6 +2764,7 @@ mod tests {
             cycle: None,
             verified: false,
             label: "unverified".into(),
+            error: None,
         };
         let mut state = SourceState::default();
         state.last_attempt_utc = Some(time_contract::iso(now - Duration::minutes(61)));
@@ -2857,5 +2920,68 @@ mod tests {
                 round(east + 0.6),
             ]
         );
+    }
+
+    #[test]
+    fn ec_fingerprint_is_stable_across_open_data_mirrors() {
+        let make = |mirror: &str| Settings {
+            enabled: true,
+            sources: SourceToggles { cams: false, gfs: false, ec: true },
+            interval_minutes: Some(60),
+            anchor_region: Some("china".into()),
+            lead_horizon_hours: Some(120),
+            ecmwf_source: Some(mirror.into()),
+            aerosol_source: None,
+        };
+        let fp_ecmwf = expected_fingerprint("ec", &make("ecmwf")).unwrap();
+        let fp_aws = expected_fingerprint("ec", &make("aws")).unwrap();
+        let fp_google = expected_fingerprint("ec", &make("google")).unwrap();
+        assert_eq!(fp_ecmwf, fp_aws);
+        assert_eq!(fp_aws, fp_google);
+    }
+
+    #[test]
+    fn run_stamps_geos_fp_label_and_aerosol_source_when_locked() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut cfg = settings_enabled();
+        cfg["aerosol_source"] = json!("geos-fp");
+        save(workspace.path(), json!({"settings": cfg})).unwrap();
+        let lock_path = source_lock_path(&state_path(workspace.path()), "cams");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let _held = crate::cache_lock::Lock::acquire(&lock_path, 0.0).unwrap();
+        fs::write(&lock_path, "4242").unwrap();
+        let context = RunContext {
+            workspace: workspace.path(),
+            cams_cache_dir: workspace.path().join("cams"),
+            gfs_cache_dir: workspace.path().join("gfs"),
+            ecmwf_cache_dir: workspace.path().join("ec"),
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let round = run(
+            &context,
+            json!({"sources": ["cams"]}),
+            None,
+            &cancel,
+            &|_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(round["sources"]["cams"]["status"], "in_progress");
+        assert_eq!(round["sources"]["cams"]["aerosol_source"], "geos-fp");
+        let message = round["sources"]["cams"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("GEOS-FP"), "{message}");
+        assert!(message.contains("pid 4242"), "{message}");
+    }
+
+    #[test]
+    fn manual_yield_guard_drops_without_waiting_for_full_replay_interval() {
+        let workspace = tempfile::tempdir().unwrap();
+        let sentinel = yield_flag_path(workspace.path());
+        let started = Instant::now();
+        {
+            let _guard = manual_yield_guard(workspace.path());
+            assert!(sentinel.is_file());
+        }
+        assert!(!sentinel.exists());
+        assert!(started.elapsed() < std::time::Duration::from_millis(300));
     }
 }

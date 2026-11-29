@@ -100,11 +100,19 @@ fn scope(params: &Value) -> Result<Scope, String> {
         let item = match scope.get("item") {
             None | Some(Value::Null) => None,
             Some(value) => {
-                let raw = value.as_str().filter(|v| !v.is_empty() && v.len() <= 128);
-                if raw.is_none() {
-                    return Err("scope item must be a nonempty identifier".into());
+                if !matches!(category, "satellite" | "srtm") {
+                    return Err(format!("scope category {category} does not support item filtering"));
                 }
-                Some(raw.unwrap().to_owned())
+                let raw = value.as_str().filter(|v| !v.is_empty() && v.len() <= 128);
+                let Some(raw) = raw else {
+                    return Err("scope item must be a nonempty identifier".into());
+                };
+                if category == "satellite"
+                    && (raw.len() != 8 || !raw.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return Err("satellite scope item must be an 8-digit YYYYMMDD date".into());
+                }
+                Some(raw.to_owned())
             }
         };
         return Ok(Scope::Category {
@@ -120,25 +128,31 @@ fn root_for_scope(workspace: &Path, scope: &Scope) -> Result<PathBuf, String> {
     match scope {
         Scope::Model { source, .. } => root_for_model(workspace, source),
         Scope::Category { category, .. } => {
-            let legacy = match category.as_str() {
-                "satellite" => ".cache/himawari-hsd",
-                "srtm" => ".cache/srtm",
-                "reports" => "reports/web",
-                "map-frames" => ".cache/map-frames",
-                "point-forecasts" => ".cache/point-forecasts",
-                "regional-forecasts" => ".cache/regional-forecasts",
+            let (env_key, legacy, visible) = match category.as_str() {
+                "satellite" => {
+                    let key = if std::env::var_os("FIRESKY_HSD_CACHE_DIR").is_some() {
+                        "FIRESKY_HSD_CACHE_DIR"
+                    } else {
+                        "FIRESKY_SATELLITE_CACHE_DIR"
+                    };
+                    (key, ".cache/himawari-hsd", "himawari-hsd")
+                }
+                "srtm" => ("FIRESKY_SRTM_CACHE_DIR", ".cache/srtm", "srtm"),
+                "reports" => ("FIRESKY_REPORT_DIR", "reports/web", "reports"),
+                "map-frames" => ("FIRESKY_MAP_CACHE_DIR", ".cache/map-frames", "map-frames"),
+                "point-forecasts" => (
+                    "FIRESKY_POINT_CACHE_DIR",
+                    ".cache/point-forecasts",
+                    "point-forecasts",
+                ),
+                "regional-forecasts" => (
+                    "FIRESKY_REGIONAL_CACHE_DIR",
+                    ".cache/regional-forecasts",
+                    "regional-forecasts",
+                ),
                 _ => return Err("unknown delete category".into()),
             };
-            let visible = match category.as_str() {
-                "satellite" => "himawari-hsd",
-                "srtm" => "srtm",
-                "reports" => "reports",
-                "map-frames" => "map-frames",
-                "point-forecasts" => "point-forecasts",
-                "regional-forecasts" => "regional-forecasts",
-                _ => return Err("unknown delete category".into()),
-            };
-            Ok(crate::paths::resolve(workspace, "", legacy, visible))
+            Ok(crate::paths::resolve(workspace, env_key, legacy, visible))
         }
     }
 }
@@ -245,6 +259,10 @@ fn candidates(
             .file_name()
             .and_then(|v| v.to_str())
             .ok_or("category file path is not UTF-8")?;
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".lock") || lower.ends_with(".part") || lower.ends_with(".lease") {
+            continue;
+        }
         let matched = match (category.as_str(), item) {
             ("satellite", Some(day)) => name.contains(day.as_str()),
             ("srtm", Some(tile)) => name == format!("{tile}.hgt"),
@@ -362,8 +380,20 @@ fn identity(scope: &Scope, candidates: &[Candidate]) -> String {
             hasher.update(format!(":{}:{}\n", bytes, mtime.unwrap_or(0)).as_bytes());
         }
     }
-    hasher.update(scope.model_source().as_bytes());
-    hasher.update(scope.cycle_key().unwrap_or("").as_bytes());
+    match scope {
+        Scope::Model { source, cycle } => {
+            hasher.update(b"model:");
+            hasher.update(source.as_bytes());
+            hasher.update(b":");
+            hasher.update(cycle.as_deref().unwrap_or("").as_bytes());
+        }
+        Scope::Category { category, item } => {
+            hasher.update(b"category:");
+            hasher.update(category.as_bytes());
+            hasher.update(b":");
+            hasher.update(item.as_deref().unwrap_or("").as_bytes());
+        }
+    }
     let digest = hasher.finalize();
     digest
         .iter()
@@ -859,5 +889,36 @@ mod tests {
         .unwrap();
         assert_eq!(result["deleted"], 1);
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn category_delete_never_removes_lock_or_part_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        let sat = workspace.path().join("himawari-hsd/compact");
+        fs::create_dir_all(&sat).unwrap();
+        let frame = sat.join("frame-20261111T054000000Z-+30.0+120.0-1.0.npz");
+        let lock = sat.join("frame-20261111T054000000Z-+30.0+120.0-1.0.npz.lock");
+        let part = sat.join("frame-20261111T055000000Z-+30.0+120.0-1.0.npz.part");
+        fs::write(&frame, b"npz").unwrap();
+        fs::write(&lock, b"").unwrap();
+        fs::write(&part, b"partial").unwrap();
+
+        let preview_value = preview(
+            workspace.path(),
+            &json!({"scope": {"category": "satellite"}}),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(preview_value["data_file_count"], 1);
+        let result = execute(
+            workspace.path(),
+            &json!({"scope": {"category": "satellite"}, "preview_id": preview_value["preview_id"], "confirm": true}),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result["deleted"], 1);
+        assert!(!frame.exists());
+        assert!(lock.exists());
+        assert!(part.exists());
     }
 }

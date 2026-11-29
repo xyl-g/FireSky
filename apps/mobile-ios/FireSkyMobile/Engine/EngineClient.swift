@@ -66,7 +66,12 @@ final class EngineClient: ObservableObject {
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.transport?.cancel(requestID: id)
+                guard let self else { return }
+                self.progress.removeValue(forKey: id)
+                if let continuation = self.pending.removeValue(forKey: id) {
+                    continuation.resume(throwing: CancellationError())
+                }
+                self.transport?.cancel(requestID: id)
             }
         }
     }

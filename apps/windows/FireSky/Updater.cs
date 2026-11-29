@@ -359,37 +359,47 @@ public sealed class Updater
             AssetName(target.Version, MachineArchitecture()));
         Directory.CreateDirectory(Path.GetDirectoryName(archive)!);
         if (File.Exists(archive)) File.Delete(archive);
-        await using var stream = await response.Content.ReadAsStreamAsync(token);
-        await using var output = new FileStream(archive, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-            bufferSize: 1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        var buffer = new byte[1 << 20];
-        var sw = Stopwatch.StartNew();
-        long lastNotifyMs = 0;
-        long lastNotifyBytes = 0;
-        while (true)
+        try
         {
-            token.ThrowIfCancellationRequested();
-            var read = await stream.ReadAsync(buffer, token);
-            if (read == 0) break;
-            await output.WriteAsync(buffer.AsMemory(0, read), token);
-            receivedBytes += read;
-            var elapsedMs = sw.ElapsedMilliseconds - lastNotifyMs;
-            if (elapsedMs >= 200)
+            await using (var stream = await response.Content.ReadAsStreamAsync(token))
+            await using (var output = new FileStream(archive, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                bufferSize: 1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
-                var instant = (receivedBytes - lastNotifyBytes) / (elapsedMs / 1000.0);
-                bytesPerSecond = bytesPerSecond > 0 ? (0.3 * instant + 0.7 * bytesPerSecond) : instant;
-                lastNotifyMs = sw.ElapsedMilliseconds;
-                lastNotifyBytes = receivedBytes;
-                Notify();
+                var buffer = new byte[1 << 20];
+                var sw = Stopwatch.StartNew();
+                long lastNotifyMs = 0;
+                long lastNotifyBytes = 0;
+                while (true)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var read = await stream.ReadAsync(buffer, token);
+                    if (read == 0) break;
+                    await output.WriteAsync(buffer.AsMemory(0, read), token);
+                    receivedBytes += read;
+                    var elapsedMs = sw.ElapsedMilliseconds - lastNotifyMs;
+                    if (elapsedMs >= 200)
+                    {
+                        var instant = (receivedBytes - lastNotifyBytes) / (elapsedMs / 1000.0);
+                        bytesPerSecond = bytesPerSecond > 0 ? (0.3 * instant + 0.7 * bytesPerSecond) : instant;
+                        lastNotifyMs = sw.ElapsedMilliseconds;
+                        lastNotifyBytes = receivedBytes;
+                        Notify();
+                    }
+                }
             }
+            Notify();
+            if (totalBytes > 0 && receivedBytes != totalBytes)
+            {
+                throw new UpdateException($"下载不完整（{receivedBytes}/{totalBytes} 字节）");
+            }
+            return archive;
         }
-        Notify();
-        if (totalBytes > 0 && receivedBytes != totalBytes)
+        catch
         {
-            File.Delete(archive);
-            throw new UpdateException($"下载不完整（{receivedBytes}/{totalBytes} 字节）");
+            try { if (File.Exists(archive)) File.Delete(archive); }
+            catch { }
+            throw;
         }
-        return archive;
     }
 
     /// <summary>SHA256SUMS.txt 校验（存在才校验；缺失视为通过并在安装摘要中说明）。</summary>
@@ -447,20 +457,39 @@ public sealed class Updater
             var script = Path.Combine(Path.GetTempPath(), $"firesky-update-{target.Version}", "apply.cmd");
             var content = $"""
                 @echo off
-                rem FireSky 自替换：等待旧进程退出 → 旧目录改名备份 → 新版本就位 → 重启 → 清理
+                chcp 65001 >nul
+                rem FireSky 自替换：等待旧进程退出 → 旧目录改名备份 → 跨盘安全拷贝新版本 → 校验成功后再清备份并重启
                 :wait
                 tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul
                 if not errorlevel 1 (timeout /t 1 /nobreak >nul & goto wait)
-                if exist "{appDirectory}" move /y "{appDirectory}" "{backup}" >nul
-                move /y "{Path.Combine(stage, "FireSky")}" "{appDirectory}" >nul
+                if exist "{appDirectory}" (
+                    move /y "{appDirectory}" "{backup}" >nul
+                    if errorlevel 1 goto abort
+                )
+                robocopy "{Path.Combine(stage, "FireSky")}" "{appDirectory}" /E /NFL /NDL /NJH /NJS /NC /NS /NP >nul
+                if errorlevel 8 goto rollback
+                if not exist "{Path.Combine(appDirectory, "FireSky.exe")}" goto rollback
                 if exist "{backup}" rd /s /q "{backup}"
+                if exist "{stage}" rd /s /q "{stage}"
                 start "" "{Path.Combine(appDirectory, "FireSky.exe")}"
                 del "%~f0"
+                exit /b 0
+                :rollback
+                if exist "{backup}" (
+                    if exist "{appDirectory}" rd /s /q "{appDirectory}"
+                    move /y "{backup}" "{appDirectory}" >nul
+                )
+                :abort
+                if exist "{stage}" rd /s /q "{stage}"
+                start "" "{Path.Combine(appDirectory, "FireSky.exe")}"
+                del "%~f0"
+                exit /b 1
                 """;
             Directory.CreateDirectory(Path.GetDirectoryName(script)!);
-            File.WriteAllText(script, content);
+            File.WriteAllText(script, content, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"\"{script}\"\"")
             {
+                WorkingDirectory = Path.GetTempPath(),
                 UseShellExecute = true,
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden,

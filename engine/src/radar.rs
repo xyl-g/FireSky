@@ -149,7 +149,9 @@ fn destination(lat: f64, lon: f64, bearing: f64, distance: f64) -> (f64, f64) {
     let bearing = bearing.to_radians();
     let lat1 = lat.to_radians();
     let lon1 = lon.to_radians();
-    let lat2 = (lat1.sin() * angular.cos() + lat1.cos() * angular.sin() * bearing.cos()).asin();
+    let lat2 = (lat1.sin() * angular.cos() + lat1.cos() * angular.sin() * bearing.cos())
+        .clamp(-1.0, 1.0)
+        .asin();
     let lon2 = lon1
         + (bearing.sin() * angular.sin() * lat1.cos())
             .atan2(angular.cos() - lat1.sin() * lat2.sin());
@@ -243,12 +245,11 @@ pub fn image_metrics(
         for x in 0..width {
             if (x as f64 - width as f64 / 2.0).powi(2) + (y as f64 - height as f64 / 2.0).powi(2)
                 <= radius_squared
+                && coverage.get_pixel(x, y)[3] == 0
             {
                 local_denominator += 1;
-                if coverage.get_pixel(x, y)[3] == 0 {
-                    if let Some(value) = values[(y * width + x) as usize] {
-                        local.push(value);
-                    }
+                if let Some(value) = values[(y * width + x) as usize] {
+                    local.push(value);
                 }
             }
         }
@@ -271,7 +272,7 @@ pub fn image_metrics(
     }
     let weighted = |threshold: f32, local_values: bool| {
         let mut total = if local_values {
-            local.len() as f64
+            local_denominator as f64
         } else {
             0.0
         };
@@ -281,11 +282,9 @@ pub fn image_metrics(
             0.0
         };
         for (value, weight) in path.iter().zip(&weights) {
-            if let Some(value) = value {
-                total += weight;
-                if *value >= threshold {
-                    hits += weight;
-                }
+            total += weight;
+            if value.is_some_and(|v| v >= threshold) {
+                hits += weight;
             }
         }
         if total > 0.0 {
@@ -516,5 +515,23 @@ mod tests {
         }
         let metrics = image_metrics(&radar, &coverage, &palette, 45.0, 120.0, 270.0, 6).unwrap();
         assert!((metrics["path_precip_ratio"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn clear_air_pixels_absent_from_palette_count_in_denominators() {
+        let echo = image::Rgba([10, 20, 30, 255]);
+        let clear = image::Rgba([0, 0, 0, 0]);
+        // Real RainViewer palette omits transparent clear-air pixels.
+        let palette = BTreeMap::from([([10, 20, 30, 255], 40.0)]);
+        let mut radar = RgbaImage::from_pixel(256, 256, clear);
+        let coverage = RgbaImage::from_pixel(256, 256, clear);
+        let pts = path_points(30.0, 120.0, 270.0, 256, 256, 6);
+        let ((x0, y0), _) = pts[0];
+        radar.put_pixel(x0 as u32, y0 as u32, echo);
+        let metrics = image_metrics(&radar, &coverage, &palette, 30.0, 120.0, 270.0, 6).unwrap();
+        let path_ratio = metrics["path_precip_ratio"].as_f64().unwrap();
+        let conv_ratio = metrics["convective_ratio"].as_f64().unwrap();
+        assert!(path_ratio > 0.0 && path_ratio < 0.05, "path_ratio={path_ratio}");
+        assert!(conv_ratio > 0.0 && conv_ratio < 0.01, "conv_ratio={conv_ratio}");
     }
 }

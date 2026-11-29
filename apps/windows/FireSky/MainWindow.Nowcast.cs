@@ -1118,7 +1118,9 @@ public sealed partial class MainWindow
             RenderFrozenProfile();
             return;
         }
-        await RunFrozenProfileQuery("satellite", Latitude.Value, Longitude.Value,
+        var queryLat = DoubleValue(resultParams?["lat"]) ?? Latitude.Value;
+        var queryLon = DoubleValue(resultParams?["lon"]) ?? Longitude.Value;
+        await RunFrozenProfileQuery("satellite", queryLat, queryLon,
             validTimeLocal, report);
     }
 }

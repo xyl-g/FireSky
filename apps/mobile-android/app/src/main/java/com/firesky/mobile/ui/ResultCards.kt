@@ -1620,7 +1620,10 @@ private fun DiagnosticContent(result: JSONObject, model: String, showHeader: Boo
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
             )
         } else {
-            Text(report.optString("summary", ""), fontSize = 12.sp)
+            val summary = summaryText(report)
+            if (summary.isNotEmpty()) {
+                Text(summary, fontSize = 12.sp)
+            }
             Text(
                 stringResource(R.string.cycle_line, report.optString("cycle_time_utc", "--")),
                 fontSize = 11.sp,

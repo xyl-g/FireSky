@@ -351,7 +351,9 @@ public sealed class EngineClient : IDisposable
                 }
                 request.StartJoin();
                 started = true;
-                return await request.Completion.Task.WaitAsync(cancellation).ConfigureAwait(false);
+                // Wait for JoinRequest to finish firesky_task_join so the Rust worker
+                // releases its operation lock before returning to the caller.
+                return await request.Completion.Task.ConfigureAwait(false);
             }
             catch
             {

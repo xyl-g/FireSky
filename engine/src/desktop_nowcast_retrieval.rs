@@ -214,6 +214,7 @@ fn destination_point(origin: Point, bearing_deg: f64, distance_km: f64) -> Resul
     let lon1 = origin.lon.to_radians();
     let lat2 = (lat1.sin() * angular_distance.cos()
         + lat1.cos() * angular_distance.sin() * bearing.cos())
+    .clamp(-1.0, 1.0)
     .asin();
     let lon2 = lon1
         + (bearing.sin() * angular_distance.sin() * lat1.cos())
@@ -232,7 +233,7 @@ fn haversine_km(left: Point, right: Point) -> f64 {
     let sin_lat = ((lat2 - lat1) / 2.0).sin();
     let sin_lon = ((lon2 - lon1) / 2.0).sin();
     let h = sin_lat.powi(2) + lat1.cos() * lat2.cos() * sin_lon.powi(2);
-    2.0 * EARTH_RADIUS_KM * h.sqrt().asin()
+    2.0 * EARTH_RADIUS_KM * h.clamp(0.0, 1.0).sqrt().asin()
 }
 
 fn sample_points(azimuth_deg: f64, radius_km: f64) -> Result<Vec<(f64, f64)>, String> {

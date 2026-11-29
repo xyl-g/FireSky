@@ -522,7 +522,9 @@ extension Store {
             frozenProfileError = L10n.text("该结果没有可读取的冻结剖面时次。", "No frozen profile step available for this result.")
             return
         }
-        runFrozenProfileQuery(model: model, lat: lat, lon: lon,
+        let queryLat = (resultParams?["lat"] as? NSNumber)?.doubleValue ?? lat
+        let queryLon = (resultParams?["lon"] as? NSNumber)?.doubleValue ?? lon
+        runFrozenProfileQuery(model: model, lat: queryLat, lon: queryLon,
                               validTimeLocal: validTime, report: report, point: true)
     }
 
@@ -533,7 +535,9 @@ extension Store {
             frozenProfileError = L10n.text("该结果没有可查询的冻结卫星剖面。", "No frozen satellite profile available for this result.")
             return
         }
-        runFrozenProfileQuery(model: "satellite", lat: lat, lon: lon,
+        let queryLat = (resultParams?["lat"] as? NSNumber)?.doubleValue ?? lat
+        let queryLon = (resultParams?["lon"] as? NSNumber)?.doubleValue ?? lon
+        runFrozenProfileQuery(model: "satellite", lat: queryLat, lon: queryLon,
                               validTimeLocal: validTimeLocal, report: report)
     }
 

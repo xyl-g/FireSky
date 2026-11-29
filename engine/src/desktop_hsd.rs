@@ -630,9 +630,10 @@ pub fn execute(params: Params) -> Result<Value, String> {
     let paths = candidate_paths(&root, point, params.radius_km)?;
     let mut frames = Vec::new();
     for path in paths {
-        if let Some(frame) = read_frame(&path, point, params.radius_km, reference, max_age)? {
-            frames.push(frame);
-        }
+        let Ok(Some(frame)) = read_frame(&path, point, params.radius_km, reference, max_age) else {
+            continue;
+        };
+        frames.push(frame);
         if frames.len() >= params.count {
             break;
         }
@@ -657,7 +658,8 @@ pub fn export(params: Params) -> Result<Value, String> {
     let paths = candidate_paths(&root, point, params.radius_km)?;
     let mut frames = Vec::new();
     for path in paths {
-        let Some(payload) = read_frame_payload(&path, point, params.radius_km, reference, max_age)?
+        let Ok(Some(payload)) =
+            read_frame_payload(&path, point, params.radius_km, reference, max_age)
         else {
             continue;
         };

@@ -160,6 +160,41 @@ impl ResolvedPlan {
     }
 }
 
+fn newest_sibling_groups(
+    candidates: &[(cams_cache::Selection, bool)],
+    sibling_keys: &[&str],
+    ext: &str,
+) -> BTreeMap<DateTime<Utc>, Vec<PathBuf>> {
+    let mut newest: BTreeMap<(DateTime<Utc>, String), (DateTime<Utc>, PathBuf)> = BTreeMap::new();
+    for (candidate, exact) in candidates {
+        if *exact {
+            continue;
+        }
+        let name = candidate
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(sibling_key) = sibling_keys
+            .iter()
+            .find(|key| name.ends_with(&format!("-{key}.{ext}")))
+        else {
+            continue;
+        };
+        let entry = newest
+            .entry((candidate.valid_time, (*sibling_key).to_owned()))
+            .or_insert((candidate.run_time_utc, candidate.path.clone()));
+        if candidate.run_time_utc > entry.0 {
+            *entry = (candidate.run_time_utc, candidate.path.clone());
+        }
+    }
+    let mut groups: BTreeMap<DateTime<Utc>, Vec<PathBuf>> = BTreeMap::new();
+    for ((time, _), (_, path)) in newest {
+        groups.entry(time).or_default().push(path);
+    }
+    groups
+}
+
 struct CamsCatalog {
     candidates: Vec<cams_cache::Selection>,
     areas: AreaReader,
@@ -228,35 +263,13 @@ impl CamsCatalog {
         let sibling_groups: BTreeMap<DateTime<Utc>, Vec<std::path::PathBuf>> = if plan.areas.len()
             > 1
         {
-            let mut newest: BTreeMap<(DateTime<Utc>, String), (DateTime<Utc>, std::path::PathBuf)> =
-                BTreeMap::new();
-            for (candidate, exact) in &candidates {
-                if *exact {
-                    continue;
-                }
-                let name = candidate
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let sibling = plan.areas.iter().any(|other| {
-                    other.key != area.key && name.ends_with(&format!("-{}.{ext}", other.key))
-                });
-                if !sibling {
-                    continue;
-                }
-                let entry = newest
-                    .entry((candidate.valid_time, name))
-                    .or_insert((candidate.run_time_utc, candidate.path.clone()));
-                if candidate.run_time_utc > entry.0 {
-                    *entry = (candidate.run_time_utc, candidate.path.clone());
-                }
-            }
-            let mut groups: BTreeMap<DateTime<Utc>, Vec<std::path::PathBuf>> = BTreeMap::new();
-            for ((time, _), (_, path)) in newest {
-                groups.entry(time).or_default().push(path);
-            }
-            groups
+            let sibling_keys: Vec<&str> = plan
+                .areas
+                .iter()
+                .filter(|other| other.key != area.key)
+                .map(|other| other.key.as_str())
+                .collect();
+            newest_sibling_groups(&candidates, &sibling_keys, ext)
         } else {
             BTreeMap::new()
         };
@@ -384,18 +397,23 @@ fn report(
     let mut missing = Vec::new();
     let hours: BTreeSet<_> = plan.input.hours.iter().copied().collect();
     if source == "gfs" {
-        let client = GfsClient::new(gfs_data::Config {
-            cache_dir: config.gfs_cache_dir.clone(),
-            resolution: "0p25".into(),
-            region: plan.input.compute_region.clone(),
-            timeout_seconds: 45.0,
-            lock_timeout_seconds: 300.0,
-            download_attempts: 4,
-        })?;
         check(cancel)?;
         let segments = gfs_data::request_bboxes(plan.input.bbox, "0p25")?;
         let hour_list: Vec<u32> = hours.iter().copied().collect();
-        missing = client.find_missing_hours(plan.cycle, &hour_list, &segments, false)?;
+        missing = crate::cancel_scope::with_shared_cancel(cancel, |shared| {
+            let client = GfsClient::with_cancel(
+                gfs_data::Config {
+                    cache_dir: config.gfs_cache_dir.clone(),
+                    resolution: "0p25".into(),
+                    region: plan.input.compute_region.clone(),
+                    timeout_seconds: 45.0,
+                    lock_timeout_seconds: 300.0,
+                    download_attempts: 4,
+                },
+                shared,
+            )?;
+            client.find_missing_hours(plan.cycle, &hour_list, &segments, false)
+        })?;
     } else {
         let matched = local[source]["cycles"].as_object().and_then(|cycles| {
             cycles
@@ -589,15 +607,21 @@ pub(crate) fn execute_cancellable(params: Params, cancel: &AtomicBool) -> Result
         let gfs_handle = need_gfs.then(|| {
             scope.spawn(move || -> Result<Value, String> {
                 check(cancel)?;
-                let client = GfsClient::new(gfs_data::Config {
-                    cache_dir: gfs_dir.clone(),
-                    resolution: "0p25".into(),
-                    region: None,
-                    timeout_seconds: 45.0,
-                    lock_timeout_seconds: 300.0,
-                    download_attempts: 4,
-                })?;
-                let (file_count, latest_cycle) = client.summary_from_index()?;
+                let (file_count, latest_cycle) =
+                    crate::cancel_scope::with_shared_cancel(cancel, |shared| {
+                        let client = GfsClient::with_cancel(
+                            gfs_data::Config {
+                                cache_dir: gfs_dir.clone(),
+                                resolution: "0p25".into(),
+                                region: None,
+                                timeout_seconds: 45.0,
+                                lock_timeout_seconds: 300.0,
+                                download_attempts: 4,
+                            },
+                            shared,
+                        )?;
+                        client.summary_from_index()
+                    })?;
                 Ok(json!({
                     "file_count": file_count,
                     "latest_cycle": latest_cycle.unwrap_or_default(),
@@ -791,5 +815,32 @@ mod tests {
         zero["bbox"] = json!([180.0, 180.0, 1.0, -1.0]);
         let zero: Plan = serde_json::from_value(zero).unwrap();
         assert!(ResolvedPlan::new(zero).is_err());
+    }
+
+    #[test]
+    fn sibling_groups_keep_only_newest_cycle_per_sibling_area_key() {
+        let valid = time_contract::parse_utc("2026-11-26T12:00:00Z").unwrap();
+        let older_run = time_contract::parse_utc("2026-11-25T12:00:00Z").unwrap();
+        let newer_run = time_contract::parse_utc("2026-11-26T00:00:00Z").unwrap();
+        let older = cams_cache::Selection {
+            path: PathBuf::from("/tmp/geosfp-optics-v1-2026-11-25-1200-024-sibkey123456.fsopt"),
+            valid_time: valid,
+            run_time_utc: older_run,
+            lead_hours: 24,
+            source: cams_cache::AerosolSource::GeosFp,
+        };
+        let newer = cams_cache::Selection {
+            path: PathBuf::from("/tmp/geosfp-optics-v1-2026-11-26-0000-012-sibkey123456.fsopt"),
+            valid_time: valid,
+            run_time_utc: newer_run,
+            lead_hours: 12,
+            source: cams_cache::AerosolSource::GeosFp,
+        };
+        let groups = newest_sibling_groups(
+            &[(older, false), (newer.clone(), false)],
+            &["sibkey123456"],
+            "fsopt",
+        );
+        assert_eq!(groups.get(&valid), Some(&vec![newer.path]));
     }
 }

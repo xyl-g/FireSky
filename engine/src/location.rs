@@ -173,8 +173,7 @@ fn client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            Client::builder()
-                .no_proxy()
+            crate::http_client::builder()
                 .redirect(Policy::none())
                 .user_agent(USER_AGENT)
                 .build()
@@ -184,15 +183,13 @@ fn client() -> Result<&'static Client, String> {
         .map_err(Clone::clone)
 }
 
-/// Data-plane client for SRTM tile downloads. Unlike the geocoding client it
-/// honors the environment proxy (the established data-plane rule, matching
-/// ADS): tile CDNs are unreachable from networks that require the proxy, and
-/// proxy-less environments behave identically to a direct client.
+/// Data-plane client for SRTM tile downloads. Uses the shared HTTP posture
+/// (ambient proxy by default, direct when FIRESKY_NO_PROXY=1).
 fn srtm_client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            Client::builder()
+            crate::http_client::builder()
                 .user_agent(USER_AGENT)
                 .connect_timeout(Duration::from_secs(15))
                 .build()
@@ -1560,7 +1557,8 @@ pub(crate) fn desktop_dispatch(
     let metadata = call(Operation::Metadata, None, Some(lat), Some(lon), 8.0)?;
     config.check_cancelled()?;
     let mut result = json!({"lat":lat,"lon":lon,
-        "timezone_name":metadata["timezone_name"],"elevation_m":metadata["elevation_m"]});
+        "timezone_name":metadata["timezone_name"],"elevation_m":metadata["elevation_m"],
+        "source":metadata["source"]});
     if let Some(name) = name {
         result["name"] = name;
     }
@@ -1840,6 +1838,7 @@ mod tests {
             desktop_dispatch("metadata", &params, &config, false, cancellation.clone()).unwrap();
         assert_eq!(result["elevation_m"].as_f64().unwrap(), f64::from(TILE_ELEVATION));
         assert_eq!(result["timezone_name"], "Asia/Shanghai");
+        assert_eq!(result["source"], "local-timezone+srtm");
         // 缺省与 null 均按 auto：HTTP 不可用/禁下载时落 local-timezone+srtm。
         for params in [point.clone(), {
             let mut value = point.clone();
@@ -1849,6 +1848,7 @@ mod tests {
             let result =
                 desktop_dispatch("metadata", &params, &config, false, cancellation.clone()).unwrap();
             assert_eq!(result["elevation_m"].as_f64().unwrap(), f64::from(TILE_ELEVATION));
+            assert_eq!(result["source"], "local-timezone+srtm");
         }
         // http 档：禁下载时直接报错，即使瓦片就绪也不落 SRTM。
         let mut params = point;

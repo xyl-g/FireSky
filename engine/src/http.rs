@@ -521,6 +521,8 @@ fn regional_query(params: &BTreeMap<String, String>) -> Result<Value, ApiError> 
         "model_source",
         "forecast_mode",
         "satellite_source",
+        "aerosol_source",
+        "ecmwf_source",
         "compute_backend",
         "gfs_resolution",
         "custom_label",
@@ -841,11 +843,14 @@ async fn job_detail(State(app): State<App>, Path(id): Path<String>) -> ApiResult
 async fn job_result(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
     if let Some(result) = {
         let jobs = app.jobs.lock().unwrap();
-        let job = jobs.get(&id).ok_or_else(missing_job)?;
-        if let Some(error) = &job.error {
-            return Err(failure(error.clone()));
+        if let Some(job) = jobs.get(&id) {
+            if let Some(error) = &job.error {
+                return Err(failure(error.clone()));
+            }
+            job.result.clone()
+        } else {
+            None
         }
-        job.result.clone()
     } {
         return Ok(Json(result));
     }
@@ -1171,6 +1176,18 @@ mod tests {
         let runtime = Arc::new(Runtime::new(dir.path()).unwrap());
         let app = router(dir.path(), runtime);
         (dir, app)
+    }
+    #[test]
+    fn regional_query_preserves_aerosol_and_ecmwf_sources() {
+        let params = BTreeMap::from([
+            ("target_date".into(), "2026-11-26".into()),
+            ("model_source".into(), "ec".into()),
+            ("aerosol_source".into(), "geos-fp".into()),
+            ("ecmwf_source".into(), "aws".into()),
+        ]);
+        let payload = regional_query(&params).unwrap();
+        assert_eq!(payload["aerosol_source"], "geos-fp");
+        assert_eq!(payload["ecmwf_source"], "aws");
     }
     #[test]
     fn static_root_resolves_default_relative_and_absolute_paths() {

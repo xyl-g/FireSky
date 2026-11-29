@@ -27,7 +27,8 @@ const MAX_TARGETS: usize = 256;
 static SLOTS: OnceLock<(Mutex<usize>, Condvar, usize)> = OnceLock::new();
 struct Slot;
 impl Slot {
-    fn acquire(seconds: f64) -> Result<Self, String> {
+    fn acquire(seconds: f64, cancel: &AtomicBool) -> Result<Self, String> {
+        check_cancelled(cancel)?;
         let (active, cond, limit) = SLOTS.get_or_init(|| {
             let limit = std::env::var("FIRESKY_CAMS_DOWNLOAD_WORKERS")
                 .ok()
@@ -39,12 +40,17 @@ impl Slot {
         let deadline = Instant::now() + StdDuration::from_secs_f64(seconds);
         let mut value = active.lock().unwrap();
         while *value >= *limit {
+            check_cancelled(cancel)?;
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err("CAMS download slot timed out".into());
             }
-            value = cond.wait_timeout(value, left).unwrap().0;
+            value = cond
+                .wait_timeout(value, left.min(StdDuration::from_millis(50)))
+                .unwrap()
+                .0;
         }
+        check_cancelled(cancel)?;
         *value += 1;
         Ok(Self)
     }
@@ -653,7 +659,10 @@ fn retrieve_group_inner(
         run.clock.replace(':', ""),
         area.key
     ));
-    let _lock = Lock::acquire(&lock, config.lock_timeout_seconds).map_err(|e| {
+    let _lock = Lock::acquire_checked(&lock, config.lock_timeout_seconds, || {
+        check_cancelled(cancel)
+    })
+    .map_err(|e| {
         if e == "GFS cache lock timed out" {
             "CAMS cache lock timed out".into()
         } else {
@@ -939,7 +948,7 @@ fn run<'a>(
     let mut groups_count = 0;
     let mut fallbacks = 0;
     if params.allow_download && !missing.is_empty() && source == cams_cache::AerosolSource::GeosFp {
-        let _slot = Slot::acquire(params.config.lock_timeout_seconds)?;
+        let _slot = Slot::acquire(params.config.lock_timeout_seconds, cancel)?;
         let stage = if params.operation == "resolve" {
             "prepare"
         } else {
@@ -975,7 +984,7 @@ fn run<'a>(
             "decode_ms": 0.0,
         });
     } else if params.allow_download && !missing.is_empty() {
-        let _slot = Slot::acquire(params.config.lock_timeout_seconds)?;
+        let _slot = Slot::acquire(params.config.lock_timeout_seconds, cancel)?;
         // v1.9.8：ADS 排队/读取事件包装为用户可读的 CAMS 进度——排队占
         // 大头（等待分钟级），读取期携带字节量。Box 必须定义在
         // with_shared_cancel 之外：client 里的 &'a 引用随 session 移出
@@ -1218,13 +1227,25 @@ mod tests {
 
     #[test]
     fn download_slots_bound_concurrency_timeout_and_release() {
-        let prime = Slot::acquire(0.0).unwrap();
+        let none = AtomicBool::new(false);
+        let prime = Slot::acquire(0.0, &none).unwrap();
         let limit = SLOTS.get().unwrap().2;
         let mut held = vec![prime];
         for _ in 1..limit {
-            held.push(Slot::acquire(0.0).unwrap());
+            held.push(Slot::acquire(0.0, &none).unwrap());
         }
-        assert!(Slot::acquire(0.0).is_err());
+        assert!(Slot::acquire(0.0, &none).is_err());
+        // Waiting on a saturated slot must abort promptly when cancelled.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(StdDuration::from_millis(60));
+            cancel_trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = Slot::acquire(30.0, &cancel).err().unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(started.elapsed() < StdDuration::from_secs(2));
         drop(held);
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
@@ -1233,8 +1254,9 @@ mod tests {
             .map(|_| {
                 let (active, peak, barrier) = (active.clone(), peak.clone(), barrier.clone());
                 std::thread::spawn(move || {
+                    let none = AtomicBool::new(false);
                     barrier.wait();
-                    let _slot = Slot::acquire(2.0).unwrap();
+                    let _slot = Slot::acquire(2.0, &none).unwrap();
                     let count = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(count, Ordering::SeqCst);
                     std::thread::sleep(StdDuration::from_millis(10));
@@ -1247,7 +1269,7 @@ mod tests {
         }
         assert!((1..=limit).contains(&peak.load(Ordering::SeqCst)));
         assert_eq!(active.load(Ordering::SeqCst), 0);
-        assert!(Slot::acquire(0.0).is_ok());
+        assert!(Slot::acquire(0.0, &none).is_ok());
     }
 
     #[test]

@@ -37,8 +37,17 @@ pub struct RetentionSettings {
 fn path(workspace: &Path) -> PathBuf {
     let configured = std::env::var_os("FIRESKY_RETENTION_SETTINGS_PATH")
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("FIRESKY_SETTINGS_DIR")
+                .map(|dir| PathBuf::from(dir).join("retention.json"))
+        })
         .unwrap_or_else(|| {
-            crate::paths::resolve(workspace, "", ".firesky/settings/retention.json", "settings/retention.json")
+            crate::paths::resolve(
+                workspace,
+                "",
+                ".firesky/settings/retention.json",
+                "settings/retention.json",
+            )
         });
     if configured.is_absolute() {
         configured

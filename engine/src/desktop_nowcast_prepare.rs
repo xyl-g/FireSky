@@ -91,7 +91,8 @@ pub(crate) fn model_hours(
     Ok(result)
 }
 
-fn hsd_frames(input: &Input, context: &Value) -> Result<Value, String> {
+fn hsd_frames(input: &Input, context: &Value, cancel: &AtomicBool) -> Result<Value, String> {
+    check(cancel)?;
     let lookup = parse_time(context, "lookup")?;
     let mut result = desktop_hsd::execute(desktop_hsd::Params {
         cache_dir: input.config.satellite_cache_dir.clone(),
@@ -99,8 +100,8 @@ fn hsd_frames(input: &Input, context: &Value) -> Result<Value, String> {
         lat: request_number(context, "lat")?,
         lon: request_number(context, "lon")?,
         radius_km: request_number(context, "radius_km")?,
-        count: 4,
-        max_age_minutes: 30.0,
+        count: 6,
+        max_age_minutes: 90.0,
         output_dir: None,
     })?;
     if !input.fast
@@ -108,14 +109,17 @@ fn hsd_frames(input: &Input, context: &Value) -> Result<Value, String> {
             .as_array()
             .is_none_or(|frames| frames.len() < 2)
     {
-        result = crate::hsd_provider::execute(json!({
-            "cache_dir":input.config.satellite_cache_dir,
-            "reference_time_utc":time_contract::iso(lookup),
-            "lat":request_number(context,"lat")?,
-            "lon":request_number(context,"lon")?,
-            "radius_km":request_number(context,"radius_km")?,
-            "count":4,"max_age_minutes":30.0
-        }))?;
+        result = crate::hsd_provider::execute_cancellable(
+            json!({
+                "cache_dir":input.config.satellite_cache_dir,
+                "reference_time_utc":time_contract::iso(lookup),
+                "lat":request_number(context,"lat")?,
+                "lon":request_number(context,"lon")?,
+                "radius_km":request_number(context,"radius_km")?,
+                "count":6,"max_age_minutes":90.0
+            }),
+            cancel,
+        )?;
     }
     if result["frames"]
         .as_array()
@@ -163,17 +167,26 @@ fn gfs_files(
             .iter()
             .map(|&hour| {
                 check(cancel)?;
-                let row = client
-                    .resolve(cycle, hour, Some(bbox), false, true)?
-                    .ok_or_else(|| format!("GFS f{hour:03} did not resolve to a cache file"))?;
-                let path = row["path"]
-                    .as_str()
-                    .ok_or("GFS resolve response has no path")?;
-                Ok(json!({
-                    "forecast_hour": hour,
-                    "path": path,
-                    "status": row["status"].as_str().unwrap_or("resolved"),
-                }))
+                let rows = client.resolve_parts(cycle, hour, Some(bbox), false, true)?;
+                if rows.is_empty() {
+                    return Err(format!("GFS f{hour:03} did not resolve to a cache file"));
+                }
+                let mut parts = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let path = row["path"]
+                        .as_str()
+                        .ok_or("GFS resolve response has no path")?;
+                    parts.push(json!({
+                        "forecast_hour": hour,
+                        "path": path,
+                        "status": row["status"].as_str().unwrap_or("resolved"),
+                    }));
+                }
+                let mut primary = parts.remove(0);
+                if !parts.is_empty() {
+                    primary["parts"] = json!(parts);
+                }
+                Ok(primary)
             })
             .collect()
     })
@@ -314,7 +327,7 @@ pub fn execute_cancellable(
         fast: false,
     })?;
     check(cancel)?;
-    let hsd = hsd_frames(&input, &context)?;
+    let hsd = hsd_frames(&input, &context, cancel)?;
     check(cancel)?;
     let frame_times = hsd["frames"]
         .as_array()

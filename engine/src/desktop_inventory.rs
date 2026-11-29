@@ -117,6 +117,9 @@ fn directory(
             return Err("inventory exceeds one million directory entries".into());
         }
         let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         if kind.is_dir() {
             if matches!(
@@ -133,7 +136,7 @@ fn directory(
             continue;
         }
         let grib2 = suffix == Some("grib2");
-        let metadata = fs::metadata(&path).map_err(|e| e.to_string())?;
+        let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
         if !metadata.is_file() {
             return Err("inventory GRIB entries must resolve to regular files".into());
         }
@@ -779,5 +782,18 @@ mod tests {
 
         let grouped = cycle_files("cams", &root.path().join("cams"), &AtomicBool::new(false)).unwrap();
         assert_eq!(grouped["2026-11-26 0000"], vec![fsopt]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_skips_broken_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let gfs = root.path().join("gfs");
+        fs::create_dir_all(&gfs).unwrap();
+        symlink(root.path().join("missing.grib2"), gfs.join("broken.grib2")).unwrap();
+        let (snapshot, paths) = local_snapshot("gfs", &gfs, &AtomicBool::new(false)).unwrap();
+        assert!(paths.is_empty());
+        assert_eq!(snapshot["file_count"], 0);
     }
 }

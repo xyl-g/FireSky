@@ -101,15 +101,29 @@ impl Started {
     /// Feed one request frame (newline-terminated), mirroring its id for the
     /// synchronous cancel contract before the wire loop admits it.
     pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
-            let method = value["method"].as_str().unwrap_or_default();
-            if let Some(id) = value["id"].as_str() {
-                if !id.is_empty() && !matches!(method, "hello" | "cancel") {
-                    self.active.lock().unwrap().insert(id.to_string());
-                }
-            }
+        const MAX_FRAME_BYTES: usize = 1024 * 1024;
+        let tracked_id = if bytes.len() <= MAX_FRAME_BYTES {
+            serde_json::from_slice::<Value>(bytes)
+                .ok()
+                .and_then(|value| {
+                    let method = value["method"].as_str().unwrap_or_default();
+                    let id = value["id"].as_str()?;
+                    (!id.is_empty() && !matches!(method, "hello" | "cancel"))
+                        .then(|| id.to_string())
+                })
+        } else {
+            None
+        };
+        if let Some(ref id) = tracked_id {
+            self.active.lock().unwrap().insert(id.clone());
         }
-        self.writer.push(bytes)
+        if let Err(error) = self.writer.push(bytes) {
+            if let Some(ref id) = tracked_id {
+                self.active.lock().unwrap().remove(id);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Cooperative cancel by request id: 0 set, 1 unknown, -1 input closed.

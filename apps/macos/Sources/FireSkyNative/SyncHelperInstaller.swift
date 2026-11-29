@@ -12,6 +12,21 @@ import Darwin
 enum SyncHelperInstaller {
     static let label = "com.firesky.datasync"
 
+    /// 与 Rust `paths::generation` 同口径：仅在显式 Legacy 布局时使用 `.firesky/state`，
+    /// 避免在全新 Visible 工作区误建 `.firesky/` 导致引擎回退到 Legacy。
+    static func stateDirectory(for workspace: String) -> URL {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: workspace, isDirectory: true)
+        if fm.fileExists(atPath: root.appendingPathComponent("data-layout-v1.json").path) {
+            return root.appendingPathComponent("state", isDirectory: true)
+        }
+        if fm.fileExists(atPath: root.appendingPathComponent(".cache").path)
+            || fm.fileExists(atPath: root.appendingPathComponent(".firesky").path) {
+            return root.appendingPathComponent(".firesky/state", isDirectory: true)
+        }
+        return root.appendingPathComponent("state", isDirectory: true)
+    }
+
     /// v1.9.8 一致性校验：读取已安装 plist 里烘焙的 workspace 绝对路径，
     /// 与当前数据目录比对——数据目录是系统默认但 FIRESKY_WORKSPACE 覆盖
     /// / 旧版 plist（历史 bug：陈旧路径在测试工作区全源同步）会不一致。
@@ -132,8 +147,7 @@ enum SyncHelperInstaller {
             throw EngineError(message: "请先选择有效的数据目录。")
         }
         let interval = max(60, (intervalMinutes > 0 ? intervalMinutes : 30) * 60)
-        let stateDir = URL(fileURLWithPath: workspace)
-            .appendingPathComponent(".firesky/state", isDirectory: true)
+        let stateDir = stateDirectory(for: workspace)
         try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
         let launchdLog = stateDir.appendingPathComponent("helper-launchd.log").path
         var envVars: [String: String] = ["FIRESKY_WORKSPACE": workspace]

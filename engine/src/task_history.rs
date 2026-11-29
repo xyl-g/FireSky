@@ -184,7 +184,35 @@ impl TaskHistory {
             active: Mutex::new(BTreeMap::new()),
         });
         history.list(1, None)?;
+        history.prune_dead_owners();
         Ok(history)
+    }
+
+    /// 清理已退出进程遗留的 owners/owner-*.lock 文件，避免长期运行后堆积。
+    fn prune_dead_owners(&self) {
+        let Ok(entries) = fs::read_dir(self.root.join("owners")) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == self.owner || !name.starts_with("owner-") || !name.ends_with(".lock") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                continue;
+            }
+            if let Ok(file) = regular(&path, false) {
+                if file.try_lock_exclusive().is_ok() {
+                    let _ = FileExt::unlock(&file);
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
     }
 
     fn lock(&self) -> Result<Lock, String> {
@@ -408,11 +436,10 @@ impl TaskHistory {
         if !(1..=100).contains(&limit) {
             return Err("task history limit must be within 1..100".into());
         }
-        if let Some(cursor) = before {
-            if crate::task_history::TaskHistory::parse_cursor(cursor).is_err() {
-                return Err("task history cursor must be an ISO8601 timestamp".into());
-            }
-        }
+        let parsed_cursor = match before {
+            Some(cursor) => Some(Self::parse_cursor(cursor)?),
+            None => None,
+        };
         let _guard = self.lock()?;
         let mut records = Vec::new();
         let mut issues = Vec::new();
@@ -434,15 +461,21 @@ impl TaskHistory {
                 .then_with(|| right.task_id.cmp(&left.task_id))
         });
         let total = records.len();
-        if let Some(cursor) = before {
-            records.retain(|record| record.created_at_utc.as_str() < cursor);
+        if let Some((cursor_ts, cursor_id)) = parsed_cursor {
+            records.retain(|record| match record.created_at_utc.as_str().cmp(cursor_ts) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => {
+                    cursor_id.is_some_and(|id| record.task_id.as_str() < id)
+                }
+                std::cmp::Ordering::Greater => false,
+            });
         }
         let has_more = records.len() > limit;
         records.truncate(limit);
         let next_cursor = records
             .last()
             .filter(|_| has_more)
-            .map(|record| record.created_at_utc.clone());
+            .map(|record| format!("{}|{}", record.created_at_utc, record.task_id));
         let rows: Vec<_> = records
             .into_iter()
             .map(|record| {
@@ -458,14 +491,23 @@ impl TaskHistory {
         )
     }
 
-    /// 分页游标校验：必须可解析为 ISO8601 时间戳（与记录 created_at_utc 同形）。
-    fn parse_cursor(cursor: &str) -> Result<(), String> {
-        if cursor.len() > 64 || cursor.is_empty() {
-            return Err("invalid cursor length".into());
+    /// 分页游标校验：支持纯 RFC3339 时间戳或 `timestamp|task_id` 复合游标。
+    fn parse_cursor(cursor: &str) -> Result<(&str, Option<&str>), String> {
+        if cursor.is_empty() || cursor.len() > 140 {
+            return Err("task history cursor must be an ISO8601 timestamp".into());
         }
-        chrono::DateTime::parse_from_rfc3339(cursor)
-            .map(|_| ())
-            .map_err(|_| "cursor is not RFC3339".into())
+        let (ts, id) = match cursor.split_once('|') {
+            Some((ts, id)) => {
+                if !identifier(id) {
+                    return Err("task history cursor has invalid task_id".into());
+                }
+                (ts, Some(id))
+            }
+            None => (cursor, None),
+        };
+        chrono::DateTime::parse_from_rfc3339(ts)
+            .map(|_| (ts, id))
+            .map_err(|_| "task history cursor must be an ISO8601 timestamp".into())
     }
 
     pub fn detail(&self, id: &str) -> Result<Value, String> {

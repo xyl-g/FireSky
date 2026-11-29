@@ -5,6 +5,7 @@ import com.firesky.mobile.ui.cloudLayerMetricValue
 import com.firesky.mobile.ui.cycleLabel
 import com.firesky.mobile.ui.friendlyEngineMessage
 import com.firesky.mobile.ui.isBestTimeWithinFourHours
+import com.firesky.mobile.ui.summaryText
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -330,5 +331,17 @@ class WorkbenchParityTest {
         assertEquals(items, filterTaskHistory(items, TaskHistoryFilter.ALL))
         assertEquals(items.take(2), filterTaskHistory(items, TaskHistoryFilter.ACTIVE))
         assertEquals(listOf(items.last()), filterTaskHistory(items, TaskHistoryFilter.SYNC))
+    }
+
+    @Test
+    fun summaryTextFormatsArraysAndStringsWithoutRawJsonBrackets() {
+        val arrayReport = JSONObject().put("summary", JSONArray(listOf("高云量适中", "", "建议提前到场")))
+        assertEquals("高云量适中\n建议提前到场", summaryText(arrayReport))
+
+        val stringReport = JSONObject().put("summary", "单条摘要")
+        assertEquals("单条摘要", summaryText(stringReport))
+
+        assertEquals("", summaryText(JSONObject().put("summary", JSONObject.NULL)))
+        assertEquals("", summaryText(null))
     }
 }

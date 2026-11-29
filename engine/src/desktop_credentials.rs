@@ -119,7 +119,7 @@ pub fn save(params: Value) -> Result<Value, String> {
         if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err("symlink ADS configuration is not writable".into());
         }
-        let mut config = read(&path)?;
+        let mut config = read(&path).unwrap_or_default();
         config.insert("url".into(), ADS_URL.into());
         config.insert("key".into(), key.into());
         config.insert("verify".into(), "1".into());
@@ -131,6 +131,7 @@ pub fn save(params: Value) -> Result<Value, String> {
             return Err("ADS configuration exceeds limit".into());
         }
         let parent = path.parent().ok_or("invalid ADS configuration path")?;
+        fs::create_dir_all(parent).map_err(|_| "cannot create ADS configuration directory")?;
         let mut temporary = tempfile::Builder::new()
             .prefix(".firesky-ads-")
             .tempfile_in(parent)

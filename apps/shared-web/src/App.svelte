@@ -358,7 +358,7 @@
       <time class="date-chip">{dateLabel}</time>
     </header>
     <div class="workspace">
-    <div hidden={current === "data" || current === "settings"}>
+    <div hidden={current === "data" || current === "history" || current === "settings"}>
       <WorkbenchView bind:this={workbench} kind={workKind} online={engineOk === true} generation={engineGeneration} {regions} {ecSource} {aerosolSource} {elevationSource} {mapOptions} bind:spot onOpenMap={() => { showMap = true; }} onBusy={(value) => { forecastBusy = value; }} />
     </div>
     {#if dataVisited}

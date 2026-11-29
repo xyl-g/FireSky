@@ -26,6 +26,7 @@ public sealed partial class MainWindow : Window
     private CancellationTokenSource? frozenProfileOperation;
     private CancellationTokenSource? probeOperation;
     private CancellationTokenSource? syncOperation;
+    private CancellationTokenSource? syncSourcesOperation;
     private bool busy, searching, locating, savingCams, savingRetention, savingSync;
     private bool probingDownloads, cancellingProbe, dataSyncRunning;
     private bool initialized, mapReady, online;
@@ -440,6 +441,7 @@ public sealed partial class MainWindow : Window
                 LoadRetentionSettings(),
                 LoadCamsConfiguration(),
                 LoadDataSyncSettings());
+            await SyncDownloadSourcesToDataSyncAsync();
             SaveSettings();
             await MaybeCamsReminder();
         }
@@ -729,15 +731,19 @@ public sealed partial class MainWindow : Window
     private void ScheduleSessionSave()
     {
         if (restoringSession || !initialized) return;
-        // 500ms 防抖，对齐 macOS sessionChanged。
-        sessionSaveTimer ??= DispatcherQueue.CreateTimer();
-        sessionSaveTimer.IsRepeating = false;
-        sessionSaveTimer.Interval = TimeSpan.FromMilliseconds(500);
-        sessionSaveTimer.Tick += (_, _) =>
+        // 500ms 防抖，对齐 macOS sessionChanged；仅首次创建时绑定 Tick 避免重复叠加。
+        if (sessionSaveTimer == null)
         {
-            sessionSaveTimer.Stop();
-            SaveSession();
-        };
+            sessionSaveTimer = DispatcherQueue.CreateTimer();
+            sessionSaveTimer.IsRepeating = false;
+            sessionSaveTimer.Interval = TimeSpan.FromMilliseconds(500);
+            sessionSaveTimer.Tick += (_, _) =>
+            {
+                sessionSaveTimer.Stop();
+                SaveSession();
+            };
+        }
+        sessionSaveTimer.Stop();
         sessionSaveTimer.Start();
     }
 
@@ -1098,7 +1104,11 @@ public sealed partial class MainWindow : Window
         Status.Text = L10n.T("正在搜索地点");
         try
         {
-            var point = await engine.Call("search", new() { ["query"] = args.QueryText });
+            var point = await engine.Call("search", new()
+            {
+                ["query"] = args.QueryText,
+                ["elevation_source"] = elevationSource,
+            });
             Latitude.Value = Number(point, "lat"); Longitude.Value = Number(point, "lon");
             LocationName.Text = Text(point, "name"); Elevation.Value = Number(point, "elevation_m");
             Timezone.Text = Text(point, "timezone_name");
@@ -1566,6 +1576,7 @@ public sealed partial class MainWindow : Window
     private async Task RunForecast(string token, string kind, JsonObject payload, bool cycleAgeConfirmed)
     {
         SetBusy(true);
+        operation?.Dispose();
         operation = new();
         ClearError(kind);
         Status.Text = L10n.T("正在预测");
@@ -1803,6 +1814,7 @@ public sealed partial class MainWindow : Window
         ResetProbeRows();
         ProbeEcNote.Text = ProbeSourceNote();
         SaveSettings();
+        _ = SyncDownloadSourcesToDataSyncAsync();
     }
 
     private void OnAerosolSourceChanged(object sender, SelectionChangedEventArgs args)
@@ -1817,7 +1829,9 @@ public sealed partial class MainWindow : Window
         ResetProbeRows();
         ProbeEcNote.Text = ProbeSourceNote();
         UpdateRuntimeSummary();
+        RenderSyncStatusRows();
         SaveSettings();
+        _ = SyncDownloadSourcesToDataSyncAsync();
     }
 
     internal string ProbeSourceNote() => aerosolSource == "geos-fp"

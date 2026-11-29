@@ -246,6 +246,7 @@ final class RemoteHttpTransport: EngineTransport {
     // MARK: - RPC 生命周期
 
     private func executeRPC(id: String, method: String, params: JSONObject) async {
+        defer { cancelledIDs.remove(id) }
         do {
             if cancelledIDs.contains(id) {
                 emitCancelled(id: id)

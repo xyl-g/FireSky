@@ -287,6 +287,9 @@ object AppUpdater {
                     }
                 }
                 onProgress(received, maxOf(expectedTotal, received))
+                if (expectedTotal > 0L && received != expectedTotal) {
+                    throw UpdateNetworkException("安装包下载不完整（$received/$expectedTotal 字节）")
+                }
             } finally {
                 conn.disconnect()
             }
