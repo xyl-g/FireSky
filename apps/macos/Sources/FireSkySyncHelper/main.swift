@@ -199,8 +199,15 @@ func run() -> Int32 {
         logLine(workspace, "failed to launch engine: \(error.localizedDescription)")
         return 1
     }
+    var errData = Data()
+    let readGroup = DispatchGroup()
+    readGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        errData = stderr.fileHandleForReading.readDataToEndOfFile()
+        readGroup.leave()
+    }
     let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-    let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+    readGroup.wait()
     process.waitUntilExit()
     let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let stamp = ISO8601DateFormatter().string(from: Date())

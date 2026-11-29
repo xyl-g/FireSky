@@ -359,37 +359,47 @@ public sealed class Updater
             AssetName(target.Version, MachineArchitecture()));
         Directory.CreateDirectory(Path.GetDirectoryName(archive)!);
         if (File.Exists(archive)) File.Delete(archive);
-        await using var stream = await response.Content.ReadAsStreamAsync(token);
-        await using var output = new FileStream(archive, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-            bufferSize: 1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        var buffer = new byte[1 << 20];
-        var sw = Stopwatch.StartNew();
-        long lastNotifyMs = 0;
-        long lastNotifyBytes = 0;
-        while (true)
+        try
         {
-            token.ThrowIfCancellationRequested();
-            var read = await stream.ReadAsync(buffer, token);
-            if (read == 0) break;
-            await output.WriteAsync(buffer.AsMemory(0, read), token);
-            receivedBytes += read;
-            var elapsedMs = sw.ElapsedMilliseconds - lastNotifyMs;
-            if (elapsedMs >= 200)
+            await using (var stream = await response.Content.ReadAsStreamAsync(token))
+            await using (var output = new FileStream(archive, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                bufferSize: 1 << 20, FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
-                var instant = (receivedBytes - lastNotifyBytes) / (elapsedMs / 1000.0);
-                bytesPerSecond = bytesPerSecond > 0 ? (0.3 * instant + 0.7 * bytesPerSecond) : instant;
-                lastNotifyMs = sw.ElapsedMilliseconds;
-                lastNotifyBytes = receivedBytes;
-                Notify();
+                var buffer = new byte[1 << 20];
+                var sw = Stopwatch.StartNew();
+                long lastNotifyMs = 0;
+                long lastNotifyBytes = 0;
+                while (true)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var read = await stream.ReadAsync(buffer, token);
+                    if (read == 0) break;
+                    await output.WriteAsync(buffer.AsMemory(0, read), token);
+                    receivedBytes += read;
+                    var elapsedMs = sw.ElapsedMilliseconds - lastNotifyMs;
+                    if (elapsedMs >= 200)
+                    {
+                        var instant = (receivedBytes - lastNotifyBytes) / (elapsedMs / 1000.0);
+                        bytesPerSecond = bytesPerSecond > 0 ? (0.3 * instant + 0.7 * bytesPerSecond) : instant;
+                        lastNotifyMs = sw.ElapsedMilliseconds;
+                        lastNotifyBytes = receivedBytes;
+                        Notify();
+                    }
+                }
             }
+            Notify();
+            if (totalBytes > 0 && receivedBytes != totalBytes)
+            {
+                throw new UpdateException($"下载不完整（{receivedBytes}/{totalBytes} 字节）");
+            }
+            return archive;
         }
-        Notify();
-        if (totalBytes > 0 && receivedBytes != totalBytes)
+        catch
         {
-            File.Delete(archive);
-            throw new UpdateException($"下载不完整（{receivedBytes}/{totalBytes} 字节）");
+            try { if (File.Exists(archive)) File.Delete(archive); }
+            catch { }
+            throw;
         }
-        return archive;
     }
 
     /// <summary>SHA256SUMS.txt 校验（存在才校验；缺失视为通过并在安装摘要中说明）。</summary>
