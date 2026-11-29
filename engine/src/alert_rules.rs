@@ -420,6 +420,13 @@ fn resolve_spot_timezone(timezone_manifest: Option<&Path>, spot: &WatchedSpot) -
     longitude_timezone(spot.lon)
 }
 
+fn spot_local_today(now_utc: DateTime<Utc>, timezone_name: &str, lon: f64) -> chrono::NaiveDate {
+    if let Ok(tz) = timezone_name.parse::<chrono_tz::Tz>() {
+        return now_utc.with_timezone(&tz).date_naive();
+    }
+    (now_utc + Duration::minutes((lon * 4.0).round() as i64)).date_naive()
+}
+
 fn build_alert_point_payload(
     spot: &WatchedSpot,
     date: &str,
@@ -468,8 +475,7 @@ pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
     let mut triggered = 0usize;
     for spot in &rules.spots {
         let timezone_name = resolve_spot_timezone(timezone_manifest.as_deref(), spot);
-        let local_approx = now_utc + Duration::minutes((spot.lon * 4.0).round() as i64);
-        let today = local_approx.date_naive();
+        let today = spot_local_today(now_utc, &timezone_name, spot.lon);
         let dates = [
             today.format("%Y-%m-%d").to_string(),
             (today + Duration::days(1)).format("%Y-%m-%d").to_string(),
@@ -740,5 +746,21 @@ mod tests {
                 .parse::<chrono_tz::Tz>()
                 .is_ok());
         }
+    }
+
+    #[test]
+    fn spot_local_today_uses_iana_timezone_for_western_china() {
+        use chrono::{NaiveDate, TimeZone};
+        // 2026-11-27 17:00 UTC = 2026-11-28 01:00 CST (Asia/Shanghai),
+        // whereas Kashgar's solar longitude (75.99E, ~UTC+5:04) is still 2026-11-27 22:04.
+        let now_utc = Utc.with_ymd_and_hms(2026, 11, 27, 17, 0, 0).unwrap();
+        assert_eq!(
+            spot_local_today(now_utc, "Asia/Shanghai", 75.99),
+            NaiveDate::from_ymd_opt(2026, 11, 28).unwrap()
+        );
+        assert_eq!(
+            spot_local_today(now_utc, "Invalid/Zone", 75.99),
+            NaiveDate::from_ymd_opt(2026, 11, 27).unwrap()
+        );
     }
 }

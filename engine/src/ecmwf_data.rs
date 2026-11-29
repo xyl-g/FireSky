@@ -221,6 +221,19 @@ fn metadata(config: &Config, cycle: DateTime<Utc>, hour: i64) -> Value {
         "pressure_levels_hpa":ecmwf::LEVELS,"pressure_params":PRESSURE,
         "cloud_params":["tcc"],"surface_params":SURFACE,"terrain_step_hour":0})
 }
+fn metadata_matches(stored: &Value, config: &Config, cycle: DateTime<Utc>, hour: i64) -> bool {
+    let Some(source) = stored.get("source").and_then(Value::as_str) else {
+        return false;
+    };
+    if !["aws", "google", "ecmwf"].contains(&source) {
+        return false;
+    }
+    let mut normalized = stored.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        obj.insert("source".into(), json!(config.source));
+    }
+    normalized == metadata(config, cycle, hour)
+}
 fn regular(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(m) if !m.is_file() => {
@@ -250,8 +263,13 @@ fn cached(
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > 64 * 1024
-        || serde_json::from_slice::<Value>(&bytes).map_err(|_| "invalid EC cache metadata JSON")?
-            != metadata(config, cycle, hour)
+        || !metadata_matches(
+            &serde_json::from_slice::<Value>(&bytes)
+                .map_err(|_| "invalid EC cache metadata JSON")?,
+            config,
+            cycle,
+            hour,
+        )
     {
         return Err("EC cached basic bundle metadata does not match requested contract".into());
     }
@@ -1026,5 +1044,31 @@ mod tests {
         assert_eq!(bytes, 5);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].url, "b");
+    }
+
+    #[test]
+    fn cached_metadata_matches_across_ec_open_data_mirrors() {
+        let cycle = parse_cycle("2026-11-13T00:00:00Z").unwrap();
+        let aws = Config {
+            source: "aws".into(),
+            ..Default::default()
+        };
+        let ecmwf = Config {
+            source: "ecmwf".into(),
+            ..Default::default()
+        };
+        let google = Config {
+            source: "google".into(),
+            ..Default::default()
+        };
+        let stored = metadata(&aws, cycle, 24);
+        assert!(metadata_matches(&stored, &aws, cycle, 24));
+        assert!(metadata_matches(&stored, &ecmwf, cycle, 24));
+        assert!(metadata_matches(&stored, &google, cycle, 24));
+        assert!(!metadata_matches(&stored, &ecmwf, cycle, 27));
+
+        let mut bogus = stored.clone();
+        bogus["source"] = json!("noaa");
+        assert!(!metadata_matches(&bogus, &ecmwf, cycle, 24));
     }
 }

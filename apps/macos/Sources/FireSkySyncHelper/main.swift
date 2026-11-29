@@ -140,14 +140,16 @@ func summarizeRound(_ round: [String: Any]) -> (summary: String, sources: [Strin
     for source in sourceLabels {
         guard let row = sources[source.key] as? [String: Any] else { continue }
         let status = row["status"] as? String ?? ""
-        let files = (row["files"] as? NSNumber)?.intValue ?? 0
+        let files = (row["files"] as? [Any])?.count ?? (row["files"] as? NSNumber)?.intValue ?? 0
         let displayLabel = (source.key == "cams" && (row["aerosol_source"] as? String) == "geos-fp")
             ? "GEOS-FP"
             : source.label
         var detail = "\(displayLabel) \(statusText(status))"
         if status == "synced", files > 0 { detail += " \(files) 文件" }
-        if status == "failed", let errors = row["errors"] as? [String], let first = errors.first, !first.isEmpty {
-            detail += "（\(first)）"
+        let firstError = (row["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (row["errors"] as? [String])?.first(where: { !$0.isEmpty })
+        if status == "failed", let firstError {
+            detail += "（\(firstError)）"
         }
         parts.append(detail)
         rows[source.key] = ["status": status, "files": files]

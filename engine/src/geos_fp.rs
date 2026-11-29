@@ -933,6 +933,40 @@ struct ChosenStep {
     lead_hours: u32,
 }
 
+fn step_for_target(
+    axes: &CycleAxes,
+    target: DateTime<Utc>,
+    refresh_before: Option<DateTime<Utc>>,
+) -> Option<ChosenStep> {
+    if axes.cycle > target {
+        return None;
+    }
+    if refresh_before.is_some_and(|r| r <= target && axes.cycle < r) {
+        return None;
+    }
+    let (Some(idx_2d), Some(idx_3d)) = (
+        axes.aod_time.index_of(target),
+        axes.ext_time.index_of(target),
+    ) else {
+        return None;
+    };
+    let lead_secs = (target - axes.cycle).num_seconds();
+    if lead_secs < 0 || lead_secs % 3600 != 0 {
+        return None;
+    }
+    let lead_hours = (lead_secs / 3600) as u32;
+    if lead_hours > 999 {
+        return None;
+    }
+    Some(ChosenStep {
+        axes: axes.clone(),
+        target,
+        idx_2d,
+        idx_3d,
+        lead_hours,
+    })
+}
+
 fn choose_runs_for_targets(
     client: &Client,
     base: &str,
@@ -948,6 +982,7 @@ fn choose_runs_for_targets(
     // Search candidate 00Z/12Z cycles going back up to 5 days (10 cycles) from the newest reasonable anchor.
     let candidates = candidate_cycles(anchor, 10)?;
     let mut loaded: Vec<CycleAxes> = Vec::new();
+    let mut last_error: Option<String> = None;
     for cycle in candidates {
         if cancel.load(Ordering::Acquire) {
             return Err("desktop operation cancelled".into());
@@ -959,57 +994,45 @@ fn choose_runs_for_targets(
             continue;
         }
         match load_cycle_axes(client, base, cycle, 2, cancel) {
-            Ok(Some(axes)) => loaded.push(axes),
+            Ok(Some(axes)) => {
+                loaded.push(axes);
+                if targets
+                    .iter()
+                    .all(|&t| loaded.iter().any(|a| step_for_target(a, t, refresh_before).is_some()))
+                {
+                    break;
+                }
+            }
             Ok(None) => continue,
             Err(e) => {
-                if loaded.is_empty() {
-                    continue;
-                } else {
+                if cancel.load(Ordering::Acquire) {
                     return Err(e);
                 }
+                last_error = Some(e);
+                continue;
             }
         }
     }
     if loaded.is_empty() {
-        return Err("no usable GEOS-FP 00Z/12Z forecast cycles found on OPeNDAP".into());
+        return Err(last_error.unwrap_or_else(|| {
+            "no usable GEOS-FP 00Z/12Z forecast cycles found on OPeNDAP".into()
+        }));
     }
     let mut chosen = Vec::with_capacity(targets.len());
     for &target in targets {
-        let mut found = None;
-        for axes in &loaded {
-            if axes.cycle > target {
-                continue;
-            }
-            if refresh_before.is_some_and(|r| r <= target && axes.cycle < r) {
-                continue;
-            }
-            if let (Some(idx_2d), Some(idx_3d)) =
-                (axes.aod_time.index_of(target), axes.ext_time.index_of(target))
-            {
-                let lead_secs = (target - axes.cycle).num_seconds();
-                if lead_secs < 0 || lead_secs % 3600 != 0 {
-                    continue;
+        let step = loaded
+            .iter()
+            .find_map(|axes| step_for_target(axes, target, refresh_before))
+            .ok_or_else(|| {
+                let base_msg = format!(
+                    "GEOS-FP OPeNDAP does not cover requested valid time {}",
+                    time_contract::iso(target)
+                );
+                match &last_error {
+                    Some(err) => format!("{base_msg} ({err})"),
+                    None => base_msg,
                 }
-                let lead_hours = (lead_secs / 3600) as u32;
-                if lead_hours > 999 {
-                    continue;
-                }
-                found = Some(ChosenStep {
-                    axes: axes.clone(),
-                    target,
-                    idx_2d,
-                    idx_3d,
-                    lead_hours,
-                });
-                break;
-            }
-        }
-        let step = found.ok_or_else(|| {
-            format!(
-                "GEOS-FP OPeNDAP does not cover requested valid time {}",
-                time_contract::iso(target)
-            )
-        })?;
+            })?;
         chosen.push(step);
     }
     Ok(chosen)
@@ -1889,6 +1912,72 @@ mod tests {
             Utc.with_ymd_and_hms(2026, 11, 26, 0, 0, 0).unwrap()
         );
         assert_eq!(steps[1].axes.cycle, refresh);
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn choose_runs_stops_once_targets_covered_and_ignores_older_cycle_errors() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/dods");
+
+        let das_c12_2d = "Attributes {\n    time {\n        String grads_size \"243\";\n        String grads_min \"10z26nov2026\";\n        String grads_step \"60mn\";\n    }\n}\n";
+        let das_c12_3d = "Attributes {\n    time {\n        String grads_size \"81\";\n        String grads_min \"12z26nov2026\";\n        String grads_step \"180mn\";\n    }\n}\n";
+
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_clone = stop.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_clone.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(StdDuration::from_millis(10));
+                    continue;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                hits_srv.fetch_add(1, Ordering::AcqRel);
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let (status, body): (&str, Vec<u8>) = if path.ends_with(".20261126_12.das") && path.contains(COL_2D_AOD) {
+                    ("200 OK", das_c12_2d.as_bytes().to_vec())
+                } else if path.ends_with(".20261126_12.das") && path.contains(COL_3D_EXT) {
+                    ("200 OK", das_c12_3d.as_bytes().to_vec())
+                } else {
+                    // Older cycles fail with transient 503; early stop must never even probe them.
+                    ("503 Service Unavailable", b"busy".to_vec())
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let client = http_client(StdDuration::from_secs(5)).unwrap();
+        let target = Utc.with_ymd_and_hms(2026, 11, 26, 15, 0, 0).unwrap();
+        let cancel = AtomicBool::new(false);
+        let steps = choose_runs_for_targets(&client, &base, &[target], None, &cancel).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(
+            steps[0].axes.cycle,
+            Utc.with_ymd_and_hms(2026, 11, 26, 12, 0, 0).unwrap()
+        );
+        assert_eq!(hits.load(Ordering::Acquire), 2, "should stop right after newest covering cycle");
 
         stop.store(true, Ordering::Release);
         let _ = server.join();

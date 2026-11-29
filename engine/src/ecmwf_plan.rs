@@ -197,9 +197,11 @@ pub(crate) fn service_request(path: &Path) -> Result<ServiceRequest, String> {
         return Err("EC point event lies outside published 360-hour horizon".into());
     }
     let p = &input.point;
+    let aerosol_source = cams_cache::AerosolSource::parse(input.aerosol_source.as_deref())?;
     let identity = json!({
         "contract":"rust-ecmwf-response-cache-v1","model_source":"ec",
         "model":"ifs","member":"ecmwf-ifs-basic","forecast_mode":"model","data_contract":"public-open-data/basic",
+        "aerosol_source":aerosol_source.as_str(),
         "target_date":input.date,"phenomenon":input.phenomenon,
         "observer":{"name":p.name,"lat":p.lat,"lon":p.lon,"elevation_m":p.elevation_m,"timezone_name":p.timezone_name},
         "radius_km":input.radius_km,"compute_backend_requested":input.compute_backend,"compute_backend":"cpu",

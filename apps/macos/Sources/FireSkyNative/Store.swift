@@ -2436,7 +2436,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 camsConfiguration = try await engine.call("save_cams_key", ["key": key])
                 if camsKeyDraft == key { camsKeyDraft = "" }
                 if let index = downloadProbeRows.firstIndex(where: { $0.source == "cams" }) {
-                    downloadProbeRows[index] = DownloadProbeRow.initial[index]
+                    downloadProbeRows[index] = initialProbes()[index]
                 }
                 downloadProbeDate = nil
                 camsMessage = "已保存到本机配置文件。"

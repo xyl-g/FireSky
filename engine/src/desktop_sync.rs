@@ -1162,11 +1162,11 @@ fn expected_fingerprint(name: &str, settings: &Settings) -> Result<String, Strin
             let horizon = settings
                 .lead_horizon_hours
                 .ok_or("lead_horizon_hours is not configured")?;
-            let source = settings
+            let _ = settings
                 .ecmwf_source
                 .as_deref()
                 .ok_or("ecmwf_source is not configured")?;
-            Ok(format!("v{COVERAGE_VERSION}:ec:{source}:0-{horizon}"))
+            Ok(format!("v{COVERAGE_VERSION}:ec:0-{horizon}"))
         }
     }
 }
@@ -1584,6 +1584,14 @@ pub fn run(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let label_for = |n: &str| {
+        if n == "cams" {
+            aerosol_label(&settings)
+        } else {
+            source_label(n)
+        }
+    };
+
     // Filter out sources already actively locked by another process so an
     // hour-long CAMS ADS queue never blocks GFS/EC or wastes a probe call.
     let probe_targets: Vec<&'static str> = requested
@@ -1610,33 +1618,31 @@ pub fn run(
                 commit_probe_failure(&state_file, &probe_targets, &error, task_id)?;
                 let mut results = Map::new();
                 for name in &requested {
-                    if probe_targets.contains(name) {
-                        results.insert(
-                            (*name).to_owned(),
-                            json!({
-                                "status": "failed",
-                                "cycle": Value::Null,
-                                "cycle_label": Value::Null,
-                                "publication_verified": false,
-                                "error": clip(&error, 800),
-                                "retention": Value::Null,
-                                "task_id": task_json,
-                            }),
-                        );
+                    let mut row = if probe_targets.contains(name) {
+                        json!({
+                            "status": "failed",
+                            "cycle": Value::Null,
+                            "cycle_label": Value::Null,
+                            "publication_verified": false,
+                            "error": clip(&error, 800),
+                            "retention": Value::Null,
+                            "task_id": task_json,
+                        })
                     } else {
-                        results.insert(
-                            (*name).to_owned(),
-                            json!({
-                                "status": "in_progress",
-                                "cycle": Value::Null,
-                                "cycle_label": Value::Null,
-                                "publication_verified": false,
-                                "message": format!("{} 后台同步仍在进行中，本轮跳过", source_label(name)),
-                                "retention": Value::Null,
-                                "task_id": task_json,
-                            }),
-                        );
+                        json!({
+                            "status": "in_progress",
+                            "cycle": Value::Null,
+                            "cycle_label": Value::Null,
+                            "publication_verified": false,
+                            "message": format!("{} 后台同步仍在进行中，本轮跳过", label_for(name)),
+                            "retention": Value::Null,
+                            "task_id": task_json,
+                        })
+                    };
+                    if *name == "cams" {
+                        row["aerosol_source"] = json!(aerosol_source);
                     }
+                    results.insert((*name).to_owned(), row);
                 }
                 return Ok(json!({
                     "contract": "rust-data-sync-v1",
@@ -1675,7 +1681,7 @@ pub fn run(
             .is_some_and(|p| p.verified && p.cycle.is_some());
 
         let cancelled_row = |error: Value| {
-            json!({
+            let mut row = json!({
                 "status": "cancelled",
                 "cycle": cycle_json.clone(),
                 "cycle_label": label_json.clone(),
@@ -1683,7 +1689,11 @@ pub fn run(
                 "error": error,
                 "retention": Value::Null,
                 "task_id": task_json,
-            })
+            });
+            if *name == "cams" {
+                row["aerosol_source"] = json!(aerosol_source);
+            }
+            row
         };
         if stop {
             let source = cancelled_row(Value::Null);
@@ -1718,11 +1728,11 @@ pub fn run(
                 let message = match holder {
                     Some(pid) => format!(
                         "{} 后台同步仍在进行中（pid {pid}），本轮跳过",
-                        source_label(name)
+                        label_for(name)
                     ),
-                    None => format!("{} 后台同步仍在进行中，本轮跳过", source_label(name)),
+                    None => format!("{} 后台同步仍在进行中，本轮跳过", label_for(name)),
                 };
-                let source = json!({
+                let mut source = json!({
                     "status": "in_progress",
                     "cycle": cycle_json.clone(),
                     "cycle_label": label_json.clone(),
@@ -1731,6 +1741,9 @@ pub fn run(
                     "retention": Value::Null,
                     "task_id": task_json.clone(),
                 });
+                if *name == "cams" {
+                    source["aerosol_source"] = json!(aerosol_source);
+                }
                 let _ = progress(json!({
                     "stage": "sync",
                     "percent": (index + 1) * 100 / total,
@@ -1739,13 +1752,6 @@ pub fn run(
                 }));
                 results.insert((*name).to_owned(), source);
                 continue;
-            }
-        };
-        let label_for = |n: &str| {
-            if n == "cams" {
-                aerosol_label(&settings)
-            } else {
-                source_label(n)
             }
         };
         let message = format!("正在同步 {} 最新周期", label_for(name));
@@ -1934,6 +1940,9 @@ pub fn run(
             }),
         };
         source["status"] = json!(status);
+        if *name == "cams" {
+            source["aerosol_source"] = json!(aerosol_source);
+        }
         outcomes.push(RoundOutcome {
             name: (*name).to_owned(),
             status,
@@ -2896,5 +2905,55 @@ mod tests {
                 round(east + 0.6),
             ]
         );
+    }
+
+    #[test]
+    fn ec_fingerprint_is_stable_across_open_data_mirrors() {
+        let make = |mirror: &str| Settings {
+            enabled: true,
+            sources: SourceToggles { cams: false, gfs: false, ec: true },
+            interval_minutes: Some(60),
+            anchor_region: Some("china".into()),
+            lead_horizon_hours: Some(120),
+            ecmwf_source: Some(mirror.into()),
+            aerosol_source: None,
+        };
+        let fp_ecmwf = expected_fingerprint("ec", &make("ecmwf")).unwrap();
+        let fp_aws = expected_fingerprint("ec", &make("aws")).unwrap();
+        let fp_google = expected_fingerprint("ec", &make("google")).unwrap();
+        assert_eq!(fp_ecmwf, fp_aws);
+        assert_eq!(fp_aws, fp_google);
+    }
+
+    #[test]
+    fn run_stamps_geos_fp_label_and_aerosol_source_when_locked() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut cfg = settings_enabled();
+        cfg["aerosol_source"] = json!("geos-fp");
+        save(workspace.path(), json!({"settings": cfg})).unwrap();
+        let lock_path = source_lock_path(&state_path(workspace.path()), "cams");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let _held = crate::cache_lock::Lock::acquire(&lock_path, 0.0).unwrap();
+        fs::write(&lock_path, "4242").unwrap();
+        let context = RunContext {
+            workspace: workspace.path(),
+            cams_cache_dir: workspace.path().join("cams"),
+            gfs_cache_dir: workspace.path().join("gfs"),
+            ecmwf_cache_dir: workspace.path().join("ec"),
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let round = run(
+            &context,
+            json!({"sources": ["cams"]}),
+            None,
+            &cancel,
+            &|_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(round["sources"]["cams"]["status"], "in_progress");
+        assert_eq!(round["sources"]["cams"]["aerosol_source"], "geos-fp");
+        let message = round["sources"]["cams"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("GEOS-FP"), "{message}");
+        assert!(message.contains("pid 4242"), "{message}");
     }
 }
