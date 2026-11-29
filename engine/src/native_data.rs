@@ -728,7 +728,7 @@ pub fn prune(workspace: &Path, payload: &Value) -> Result<Value, String> {
             if !kind.is_file()
                 || !matches!(
                     file.extension().and_then(|v| v.to_str()),
-                    Some("grib" | "grib2" | "idx" | "json" | "gz")
+                    Some("grib" | "grib2" | "fsopt" | "idx" | "json" | "gz")
                 )
             {
                 continue;
@@ -839,13 +839,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(".cache");
         fs::create_dir_all(&root).unwrap();
-        for name in ["old.grib2", "history.sqlite3", "live.lock"] {
+        for name in ["old.grib2", "old.fsopt", "history.sqlite3", "live.lock"] {
             fs::write(root.join(name), b"x").unwrap();
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("old.grib2"), root.join("link.grib2")).unwrap();
         let result = prune(dir.path(), &json!({"max_age_days":0})).unwrap();
-        assert_eq!(result["removed"].as_array().unwrap().len(), 1);
+        assert_eq!(result["removed"].as_array().unwrap().len(), 2);
         assert!(root.join("history.sqlite3").is_file());
         assert!(root.join("live.lock").is_file());
         assert_eq!(result["reclaimed_disk_mb"], 0);

@@ -10,8 +10,17 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration as Timeout,
 };
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        Err("desktop operation cancelled".into())
+    } else {
+        Ok(())
+    }
+}
 const BUCKET: &str = "https://noaa-himawari9.s3.amazonaws.com";
 const PROJECTION: &str = "ahi-geos9-himawari9-full-disk-5500x5500-v1";
 const MAX_OBJECT: u64 = 16 * 1024 * 1024;
@@ -44,7 +53,8 @@ struct Object {
     scan: DateTime<Utc>,
     size: u64,
 }
-fn request(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>, String> {
+fn request(client: &Client, url: &str, limit: u64, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    check_cancel(cancel)?;
     let mut response = client
         .get(url)
         .send()
@@ -56,12 +66,19 @@ fn request(client: &Client, url: &str, limit: u64) -> Result<Vec<u8>, String> {
         return Err("HSD response exceeds limit".into());
     }
     let mut bytes = Vec::new();
-    (&mut response)
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "HSD response read failed")?;
-    if bytes.len() as u64 > limit {
-        return Err("HSD response exceeds limit".into());
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        check_cancel(cancel)?;
+        let n = response
+            .read(&mut chunk)
+            .map_err(|_| "HSD response read failed")?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len() as u64 + n as u64 > limit {
+            return Err("HSD response exceeds limit".into());
+        }
+        bytes.extend_from_slice(&chunk[..n]);
     }
     Ok(bytes)
 }
@@ -188,11 +205,12 @@ fn object_from_fields(fields: &BTreeMap<String, String>) -> Result<Option<Object
         size,
     }))
 }
-fn list(client: &Client, prefix: &str) -> Result<Vec<Object>, String> {
+fn list(client: &Client, prefix: &str, cancel: &AtomicBool) -> Result<Vec<Object>, String> {
     let mut result = Vec::new();
     let mut token: Option<String> = None;
     let mut seen = BTreeSet::new();
     for _ in 0..32 {
+        check_cancel(cancel)?;
         let mut url = reqwest::Url::parse(BUCKET).unwrap();
         url.query_pairs_mut().extend_pairs([
             ("list-type", "2"),
@@ -204,7 +222,7 @@ fn list(client: &Client, prefix: &str) -> Result<Vec<Object>, String> {
                 .append_pair("continuation-token", token);
         }
         let (items, truncated, next) =
-            parse_listing(&request(client, url.as_str(), 4 * 1024 * 1024)?)?;
+            parse_listing(&request(client, url.as_str(), 4 * 1024 * 1024, cancel)?)?;
         result.extend(items);
         if !truncated {
             return Ok(result);
@@ -221,14 +239,20 @@ fn object_identity(item: &Object) -> Value {
         "size_bytes":item.size,"band":item.band,"segment":item.segment,
         "scan_time_utc":crate::time_contract::iso(item.scan),"projection_identity":PROJECTION})
 }
-fn download(client: &Client, item: &Object, root: &Path) -> Result<PathBuf, String> {
+fn download(
+    client: &Client,
+    item: &Object,
+    root: &Path,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    check_cancel(cancel)?;
     let name = Path::new(&item.key)
         .file_name()
         .ok_or("HSD object has no filename")?;
     let target = root.join(name);
     let metadata_path = target.with_extension("bz2.json");
     let lock_path = target.with_extension("bz2.lock");
-    let _lock = crate::cache_lock::Lock::acquire(&lock_path, 120.0)?;
+    let _lock = crate::cache_lock::Lock::acquire_checked(&lock_path, 120.0, || check_cancel(cancel))?;
     let identity = object_identity(item);
     if let Ok(metadata) = fs::read(&metadata_path)
         .ok()
@@ -248,6 +272,7 @@ fn download(client: &Client, item: &Object, root: &Path) -> Result<PathBuf, Stri
     url.set_path(&item.key);
     let mut last = String::new();
     for _ in 0..4 {
+        check_cancel(cancel)?;
         let operation = || -> Result<(), String> {
             let mut response = client
                 .get(url.clone())
@@ -282,8 +307,24 @@ fn download(client: &Client, item: &Object, root: &Path) -> Result<PathBuf, Stri
                 .prefix(".hsd-download-")
                 .tempfile_in(root)
                 .map_err(|e| e.to_string())?;
-            let count = std::io::copy(&mut (&mut response).take(item.size + 1), &mut temporary)
-                .map_err(|_| "HSD segment response read failed")?;
+            let mut count = 0u64;
+            let mut chunk = [0u8; 32 * 1024];
+            loop {
+                check_cancel(cancel)?;
+                let n = response
+                    .read(&mut chunk)
+                    .map_err(|_| "HSD segment response read failed")?;
+                if n == 0 {
+                    break;
+                }
+                count += n as u64;
+                if count > item.size {
+                    return Err("HSD segment transfer length mismatch".into());
+                }
+                temporary
+                    .write_all(&chunk[..n])
+                    .map_err(|e| e.to_string())?;
+            }
             if count != item.size {
                 return Err("HSD segment transfer length mismatch".into());
             }
@@ -319,6 +360,25 @@ pub fn write_compact(
     lon: f64,
     radius: f64,
 ) -> Result<PathBuf, String> {
+    write_compact_cancellable(
+        manifest,
+        cache_dir,
+        lat,
+        lon,
+        radius,
+        &AtomicBool::new(false),
+    )
+}
+
+pub fn write_compact_cancellable(
+    manifest: &Path,
+    cache_dir: &Path,
+    lat: f64,
+    lon: f64,
+    radius: f64,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    check_cancel(cancel)?;
     if !cache_dir.is_absolute() {
         return Err("HSD compact cache directory must be absolute".into());
     }
@@ -353,7 +413,11 @@ pub fn write_compact(
         "frame-{}-{lat:+.5}-{lon:+.5}-{radius:.3}.npz",
         frame.valid_time.format("%Y%m%dT%H%M%S%6fZ")
     ));
-    let _lock = crate::cache_lock::Lock::acquire(&target.with_extension("npz.lock"), 120.0)?;
+    let _lock = crate::cache_lock::Lock::acquire_checked(
+        &target.with_extension("npz.lock"),
+        120.0,
+        || check_cancel(cancel),
+    )?;
     let mut temporary = tempfile::Builder::new()
         .prefix(".hsd-compact-")
         .tempfile_in(&root)
@@ -416,6 +480,11 @@ pub fn write_compact(
     Ok(target)
 }
 pub fn execute(params: Value) -> Result<Value, String> {
+    execute_cancellable(params, &AtomicBool::new(false))
+}
+
+pub fn execute_cancellable(params: Value, cancel: &AtomicBool) -> Result<Value, String> {
+    check_cancel(cancel)?;
     let input: Input = serde_json::from_value(params).map_err(|e| e.to_string())?;
     let reference = crate::time_contract::parse_utc(&input.reference_time_utc)?;
     if !input.cache_dir.is_absolute()
@@ -465,9 +534,11 @@ pub fn execute(params: Value) -> Result<Value, String> {
     let hours = ((input.max_age_minutes + 10.0) / 60.0).ceil() as i64;
     for offset in -hours..=0 {
         let time = base + Duration::hours(offset);
+        check_cancel(cancel)?;
         for item in list(
             &client,
             &format!("AHI-L1b-FLDK/{}", time.format("%Y/%m/%d/%H")),
+            cancel,
         )? {
             let ready = item.scan + Duration::minutes(10);
             let age = (reference - ready).num_milliseconds() as f64 / 60_000.0;
@@ -507,6 +578,7 @@ pub fn execute(params: Value) -> Result<Value, String> {
         .collect();
     let mut errors = Vec::new();
     for (scan, items) in scans {
+        check_cancel(cancel)?;
         let operation = || -> Result<PathBuf, String> {
             let raw = input
                 .cache_dir
@@ -522,7 +594,7 @@ pub fn execute(params: Value) -> Result<Value, String> {
                         scope.spawn(move || {
                             chunk
                                 .iter()
-                                .map(|item| download(client, item, raw))
+                                .map(|item| download(client, item, raw, cancel))
                                 .collect::<Result<Vec<_>, _>>()
                         })
                     })
@@ -537,6 +609,7 @@ pub fn execute(params: Value) -> Result<Value, String> {
                 }
                 Ok::<_, String>(files)
             })?;
+            check_cancel(cancel)?;
             let work = tempfile::Builder::new()
                 .prefix(".hsd-calibration-")
                 .tempdir_in(&input.cache_dir)
@@ -551,20 +624,25 @@ pub fn execute(params: Value) -> Result<Value, String> {
                 output_dir: work.path().to_owned(),
                 cache_dir: None,
             })?;
+            check_cancel(cancel)?;
             let manifest = PathBuf::from(
                 result["manifest_path"]
                     .as_str()
                     .ok_or("raw HSD decode returned no manifest")?,
             );
-            write_compact(
+            write_compact_cancellable(
                 &manifest,
                 &input.cache_dir,
                 input.lat,
                 input.lon,
                 input.radius_km,
+                cancel,
             )
         };
         if let Err(error) = operation() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(error);
+            }
             errors.push(error);
         }
     }
@@ -595,5 +673,10 @@ mod tests {
             b"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
         )
         .is_err());
+    }
+    #[test]
+    fn cancelled_execute_aborts_before_network() {
+        let error = execute_cancellable(json!({}), &AtomicBool::new(true)).unwrap_err();
+        assert!(error.contains("cancelled"));
     }
 }

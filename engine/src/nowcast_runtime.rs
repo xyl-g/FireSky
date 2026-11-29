@@ -456,8 +456,8 @@ fn ordinary_payload(
     let cached_count = cached["frames"].as_array().map_or(0, Vec::len);
     if cached_count < 4 && allow_download {
         check_cancel(cancel)?;
-        if let Err(error) = crate::hsd_provider::execute(hsd_params.clone()) {
-            if cached_count < 2 {
+        if let Err(error) = crate::hsd_provider::execute_cancellable(hsd_params.clone(), cancel) {
+            if cancel.load(Ordering::Acquire) || cached_count < 2 {
                 return Err(error);
             }
         }

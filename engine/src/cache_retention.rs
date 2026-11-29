@@ -490,6 +490,14 @@ fn satellite(root: &Path, days: f64, now: DateTime<Utc>) -> Result<ResultSummary
             if subdir == "raw" {
                 continue;
             }
+            let lower = path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if lower.ends_with(".lock") || lower.ends_with(".part") || lower.ends_with(".lease") {
+                continue;
+            }
             if satellite_scan(&path).is_some_and(|scan| scan < cutoff) {
                 remove_file(&path, &mut summary);
             }
@@ -518,6 +526,14 @@ fn age_cleanup(
     let cutoff = now - Duration::milliseconds((days * 86_400_000.0).round() as i64);
     let mut summary = ResultSummary::default();
     for path in walk(root)? {
+        let lower = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lower.ends_with(".lock") || lower.ends_with(".part") || lower.ends_with(".lease") {
+            continue;
+        }
         if preserve.contains(&path) || !scan_cutoff(&path, cutoff)? {
             continue;
         }
@@ -1150,5 +1166,20 @@ mod tests {
         assert!(removed.iter().any(|v| v.as_str().unwrap().ends_with("gfs/derived")));
         assert!(removed.iter().any(|v| v.as_str().unwrap().ends_with(".rust-bundles")));
         assert!(removed.iter().any(|v| v.as_str().unwrap().ends_with(".rust-advection")));
+    }
+
+    #[test]
+    fn satellite_retention_preserves_compact_lock_files() {
+        let root = tempfile::tempdir().unwrap();
+        let compact = root.path().join("compact");
+        fs::create_dir_all(&compact).unwrap();
+        let old_npz = compact.join("frame-20261111T054000000Z-+31.0+121.0-1.0.npz");
+        let old_lock = compact.join("frame-20261111T054000000Z-+31.0+121.0-1.0.npz.lock");
+        fs::write(&old_npz, b"npz").unwrap();
+        fs::write(&old_lock, b"").unwrap();
+        let summary = satellite(root.path(), 1.0, future()).unwrap();
+        assert_eq!(summary.removed.len(), 1);
+        assert!(!old_npz.exists());
+        assert!(old_lock.exists());
     }
 }

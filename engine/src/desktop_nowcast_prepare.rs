@@ -91,7 +91,8 @@ pub(crate) fn model_hours(
     Ok(result)
 }
 
-fn hsd_frames(input: &Input, context: &Value) -> Result<Value, String> {
+fn hsd_frames(input: &Input, context: &Value, cancel: &AtomicBool) -> Result<Value, String> {
+    check(cancel)?;
     let lookup = parse_time(context, "lookup")?;
     let mut result = desktop_hsd::execute(desktop_hsd::Params {
         cache_dir: input.config.satellite_cache_dir.clone(),
@@ -99,8 +100,8 @@ fn hsd_frames(input: &Input, context: &Value) -> Result<Value, String> {
         lat: request_number(context, "lat")?,
         lon: request_number(context, "lon")?,
         radius_km: request_number(context, "radius_km")?,
-        count: 4,
-        max_age_minutes: 30.0,
+        count: 6,
+        max_age_minutes: 90.0,
         output_dir: None,
     })?;
     if !input.fast
@@ -108,14 +109,17 @@ fn hsd_frames(input: &Input, context: &Value) -> Result<Value, String> {
             .as_array()
             .is_none_or(|frames| frames.len() < 2)
     {
-        result = crate::hsd_provider::execute(json!({
-            "cache_dir":input.config.satellite_cache_dir,
-            "reference_time_utc":time_contract::iso(lookup),
-            "lat":request_number(context,"lat")?,
-            "lon":request_number(context,"lon")?,
-            "radius_km":request_number(context,"radius_km")?,
-            "count":4,"max_age_minutes":30.0
-        }))?;
+        result = crate::hsd_provider::execute_cancellable(
+            json!({
+                "cache_dir":input.config.satellite_cache_dir,
+                "reference_time_utc":time_contract::iso(lookup),
+                "lat":request_number(context,"lat")?,
+                "lon":request_number(context,"lon")?,
+                "radius_km":request_number(context,"radius_km")?,
+                "count":6,"max_age_minutes":90.0
+            }),
+            cancel,
+        )?;
     }
     if result["frames"]
         .as_array()
@@ -323,7 +327,7 @@ pub fn execute_cancellable(
         fast: false,
     })?;
     check(cancel)?;
-    let hsd = hsd_frames(&input, &context)?;
+    let hsd = hsd_frames(&input, &context, cancel)?;
     check(cancel)?;
     let frame_times = hsd["frames"]
         .as_array()
