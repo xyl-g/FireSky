@@ -1104,7 +1104,11 @@ public sealed partial class MainWindow : Window
         Status.Text = L10n.T("正在搜索地点");
         try
         {
-            var point = await engine.Call("search", new() { ["query"] = args.QueryText });
+            var point = await engine.Call("search", new()
+            {
+                ["query"] = args.QueryText,
+                ["elevation_source"] = elevationSource,
+            });
             Latitude.Value = Number(point, "lat"); Longitude.Value = Number(point, "lon");
             LocationName.Text = Text(point, "name"); Elevation.Value = Number(point, "elevation_m");
             Timezone.Text = Text(point, "timezone_name");

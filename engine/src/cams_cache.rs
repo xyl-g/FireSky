@@ -95,10 +95,23 @@ fn probe(
             .fold(f64::INFINITY, f64::min);
         let mut west = f64::INFINITY;
         let mut east = f64::NEG_INFINITY;
-        for &lon in &optics.longitudes {
-            let lon = (lon + 180.0).rem_euclid(360.0) - 180.0;
+        let mut has_pos_180 = false;
+        for &raw_lon in &optics.longitudes {
+            if (raw_lon - 180.0).abs() < 1e-9 {
+                has_pos_180 = true;
+                east = east.max(180.0);
+                continue;
+            }
+            let lon = (raw_lon + 180.0).rem_euclid(360.0) - 180.0;
             west = west.min(lon);
             east = east.max(lon);
+        }
+        if has_pos_180 {
+            if west <= -179.0 {
+                west = -180.0;
+            } else if !west.is_finite() {
+                west = 180.0;
+            }
         }
         [north, west, south, east]
     });
@@ -143,10 +156,21 @@ pub(crate) fn longitude_runs(path: &Path) -> Option<Vec<(f64, f64)>> {
         });
         longitudes.filter(|_| visit.is_ok())?
     };
+    let mut has_pos_180 = false;
     let mut unique: Vec<f64> = longitudes
         .iter()
-        .map(|&v| (v + 180.0).rem_euclid(360.0) - 180.0)
+        .map(|&v| {
+            if (v - 180.0).abs() < 1e-9 {
+                has_pos_180 = true;
+                180.0
+            } else {
+                (v + 180.0).rem_euclid(360.0) - 180.0
+            }
+        })
         .collect();
+    if has_pos_180 && unique.iter().any(|&v| v <= -179.0) {
+        unique.push(-180.0);
+    }
     unique.sort_by(f64::total_cmp);
     unique.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
     if unique.len() < 2 {
@@ -1322,5 +1346,61 @@ mod tests {
             None,
             &coverage,
         ));
+    }
+
+    #[test]
+    fn geos_fp_seam_tile_reused_for_non_exact_area_at_180() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let wide_area = [60.0, 170.0, 10.0, 180.0];
+        let wide_key = area_key(wide_area).unwrap();
+        let sub_area = [50.0, 172.0, 20.0, 180.0];
+        let sub_key = area_key(sub_area).unwrap();
+        assert_ne!(wide_key, sub_key);
+
+        let target = Utc.with_ymd_and_hms(2026, 11, 26, 3, 0, 0).unwrap();
+        let cycle = Utc.with_ymd_and_hms(2026, 11, 26, 0, 0, 0).unwrap();
+        let lats = [10.0, 35.0, 60.0];
+        // 0.3125 deg GEOS-FP step from 170.0 to 179.6875 plus seam column at 180.0
+        let mut lons: Vec<f64> = (0..32).map(|i| 170.0 + f64::from(i) * 0.3125).collect();
+        lons.push(180.0);
+        let cells = lats.len() * lons.len();
+        let fsopt = root
+            .join("2026-11-26/00Z")
+            .join(format!("geosfp-optics-v1-2026-11-26-0000-003-{wide_key}.fsopt"));
+        crate::geos_fp::write_fsopt(
+            &fsopt,
+            &crate::geos_fp::FsoptHeader {
+                contract: "firesky-optics-v1".into(),
+                source: "geos-fp".into(),
+                valid_time_utc: time_contract::iso(target),
+                run_time_utc: time_contract::iso(cycle),
+                lead_hours: 3,
+                n_lat: lats.len(),
+                n_lon: lons.len(),
+                pressure_levels: crate::native::cams::LEVELS.to_vec(),
+                bounds: [60.0, 170.0, 10.0, 180.0],
+            },
+            &lats,
+            &lons,
+            &vec![0.2; cells],
+            &vec![1e-5; cells * 11],
+        )
+        .unwrap();
+
+        assert!(arc_covers(&fsopt, sub_area));
+        let required: BTreeSet<_> = [target].into_iter().collect();
+        let hits = select_with_key_for_source(
+            root,
+            sub_area,
+            &required,
+            &sub_key,
+            None,
+            &[],
+            AerosolSource::GeosFp,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[&target].path, fsopt);
     }
 }

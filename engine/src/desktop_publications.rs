@@ -201,6 +201,18 @@ fn query_gfs(now: DateTime<Utc>, timeout: StdDuration) -> Result<Value, String> 
     Ok(publication(fallback, false))
 }
 
+fn ecmwf_bases_for(preferred_source: Option<&str>) -> Vec<&'static str> {
+    if let Some(preferred) = preferred_source {
+        ECMWF_BASES
+            .iter()
+            .filter(|(name, _)| *name == preferred)
+            .map(|(_, base)| *base)
+            .collect()
+    } else {
+        ECMWF_BASES.iter().map(|(_, base)| *base).collect()
+    }
+}
+
 fn query_ecmwf(
     now: DateTime<Utc>,
     timeout: StdDuration,
@@ -208,16 +220,7 @@ fn query_ecmwf(
 ) -> Result<Value, String> {
     let fallback = heuristic("ecmwf", now)?;
     let client = http_client(timeout)?;
-    let ordered_bases: Vec<&str> = if let Some(preferred) = preferred_source {
-        ECMWF_BASES
-            .iter()
-            .filter(|(name, _)| *name == preferred)
-            .chain(ECMWF_BASES.iter().filter(|(name, _)| *name != preferred))
-            .map(|(_, base)| *base)
-            .collect()
-    } else {
-        ECMWF_BASES.iter().map(|(_, base)| *base).collect()
-    };
+    let ordered_bases = ecmwf_bases_for(preferred_source);
     let mut candidate = fallback;
     for _ in 0..2 {
         if ordered_bases
@@ -485,5 +488,13 @@ mod tests {
         }))
         .unwrap();
         assert!(forced_params.force_refresh);
+    }
+
+    #[test]
+    fn ecmwf_bases_respect_explicit_mirror_selection() {
+        assert_eq!(ecmwf_bases_for(Some("aws")), vec![ECMWF_BASES[0].1]);
+        assert_eq!(ecmwf_bases_for(Some("google")), vec![ECMWF_BASES[1].1]);
+        assert_eq!(ecmwf_bases_for(Some("ecmwf")), vec![ECMWF_BASES[2].1]);
+        assert_eq!(ecmwf_bases_for(None).len(), 3);
     }
 }
