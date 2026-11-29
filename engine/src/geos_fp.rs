@@ -875,16 +875,26 @@ fn load_cycle_axes(
     attempts: u32,
     cancel: &AtomicBool,
 ) -> Result<Option<CycleAxes>, String> {
+    load_cycle_axes_with_progress(client, base, cycle, attempts, cancel, &|_| Ok(()))
+}
+
+fn load_cycle_axes_with_progress(
+    client: &Client,
+    base: &str,
+    cycle: DateTime<Utc>,
+    attempts: u32,
+    cancel: &AtomicBool,
+    on_bytes: &impl Fn(usize) -> Result<(), String>,
+) -> Result<Option<CycleAxes>, String> {
     let aod_url = das_url(base, COL_2D_AOD, cycle);
     let ext_url = das_url(base, COL_3D_EXT, cycle);
-    let noop = |_: usize| Ok(());
-    let aod_bytes = match fetch_bytes(client, &aod_url, attempts, cancel, &noop) {
+    let aod_bytes = match fetch_bytes(client, &aod_url, attempts, cancel, on_bytes) {
         Ok(b) => b,
         Err(FetchError::DatasetUnavailable(_)) => return Ok(None),
         Err(FetchError::Cancelled) => return Err("desktop operation cancelled".into()),
         Err(FetchError::Retryable(e)) => return Err(e),
     };
-    let ext_bytes = match fetch_bytes(client, &ext_url, attempts, cancel, &noop) {
+    let ext_bytes = match fetch_bytes(client, &ext_url, attempts, cancel, on_bytes) {
         Ok(b) => b,
         Err(FetchError::DatasetUnavailable(_)) => return Ok(None),
         Err(FetchError::Cancelled) => return Err("desktop operation cancelled".into()),
@@ -1494,12 +1504,26 @@ pub fn probe_sample(
     cancel: &AtomicBool,
     on_bytes: &impl Fn(usize) -> Result<(), String>,
 ) -> Result<String, String> {
-    let base = base_url();
+    probe_sample_with_base(&base_url(), now, cancel, on_bytes)
+}
+
+fn probe_sample_with_base(
+    base: &str,
+    now: DateTime<Utc>,
+    cancel: &AtomicBool,
+    on_bytes: &impl Fn(usize) -> Result<(), String>,
+) -> Result<String, String> {
     let client = http_client(StdDuration::from_secs(15))?;
     let candidates = candidate_cycles(now, 6)?;
     let mut chosen = None;
     for cycle in candidates {
-        if let Some(axes) = load_cycle_axes(&client, &base, cycle, 1, cancel)? {
+        on_bytes(0)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("desktop operation cancelled".into());
+        }
+        if let Some(axes) =
+            load_cycle_axes_with_progress(&client, base, cycle, 1, cancel, on_bytes)?
+        {
             chosen = Some(axes);
             break;
         }
@@ -1981,5 +2005,17 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = server.join();
+    }
+
+    #[test]
+    fn probe_sample_honors_cancel_callback_before_das_requests() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 26, 18, 0, 0).unwrap();
+        let cancel = AtomicBool::new(false);
+        let err = probe_sample_with_base(DEFAULT_BASE_URL, now, &cancel, &|_| {
+            cancel.store(true, Ordering::Release);
+            Err("desktop operation cancelled".into())
+        })
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
     }
 }

@@ -272,7 +272,7 @@ pub fn image_metrics(
     }
     let weighted = |threshold: f32, local_values: bool| {
         let mut total = if local_values {
-            local.len() as f64
+            local_denominator as f64
         } else {
             0.0
         };
@@ -282,11 +282,9 @@ pub fn image_metrics(
             0.0
         };
         for (value, weight) in path.iter().zip(&weights) {
-            if let Some(value) = value {
-                total += weight;
-                if *value >= threshold {
-                    hits += weight;
-                }
+            total += weight;
+            if value.is_some_and(|v| v >= threshold) {
+                hits += weight;
             }
         }
         if total > 0.0 {
@@ -517,5 +515,23 @@ mod tests {
         }
         let metrics = image_metrics(&radar, &coverage, &palette, 45.0, 120.0, 270.0, 6).unwrap();
         assert!((metrics["path_precip_ratio"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn clear_air_pixels_absent_from_palette_count_in_denominators() {
+        let echo = image::Rgba([10, 20, 30, 255]);
+        let clear = image::Rgba([0, 0, 0, 0]);
+        // Real RainViewer palette omits transparent clear-air pixels.
+        let palette = BTreeMap::from([([10, 20, 30, 255], 40.0)]);
+        let mut radar = RgbaImage::from_pixel(256, 256, clear);
+        let coverage = RgbaImage::from_pixel(256, 256, clear);
+        let pts = path_points(30.0, 120.0, 270.0, 256, 256, 6);
+        let ((x0, y0), _) = pts[0];
+        radar.put_pixel(x0 as u32, y0 as u32, echo);
+        let metrics = image_metrics(&radar, &coverage, &palette, 30.0, 120.0, 270.0, 6).unwrap();
+        let path_ratio = metrics["path_precip_ratio"].as_f64().unwrap();
+        let conv_ratio = metrics["convective_ratio"].as_f64().unwrap();
+        assert!(path_ratio > 0.0 && path_ratio < 0.05, "path_ratio={path_ratio}");
+        assert!(conv_ratio > 0.0 && conv_ratio < 0.01, "conv_ratio={conv_ratio}");
     }
 }
