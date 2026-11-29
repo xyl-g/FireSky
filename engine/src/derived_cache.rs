@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
@@ -235,6 +236,7 @@ impl Session {
         })
     }
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn frame(
         &mut self,
         source_path: &Path,
@@ -245,6 +247,28 @@ impl Session {
         bbox: Option<[f64; 4]>,
         build: impl FnOnce() -> Result<Data, String>,
     ) -> Result<Data, String> {
+        self.frame_cancellable(source_path, source, model, cycle, hour, bbox, None, build)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn frame_cancellable(
+        &mut self,
+        source_path: &Path,
+        source: &SourceIdentity,
+        model: Model,
+        cycle: &str,
+        hour: u32,
+        bbox: Option<[f64; 4]>,
+        cancel: Option<&AtomicBool>,
+        build: impl FnOnce() -> Result<Data, String>,
+    ) -> Result<Data, String> {
+        let check_cancel = || {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                Err("assessment cancelled".into())
+            } else {
+                Ok(())
+            }
+        };
+        check_cancel()?;
         let Some(config) = &self.config else {
             self.frames.push(json!({"hour":hour,"status":"disabled"}));
             return build();
@@ -273,9 +297,10 @@ impl Session {
             return Err("derived cache root must be a nonsymlink directory".into());
         }
         let root = root.canonicalize().map_err(|e| e.to_string())?;
-        let _lock = Lock::acquire(
+        let _lock = Lock::acquire_checked(
             &root.join(format!("{key}.lock")),
             config.lock_timeout_seconds,
+            check_cancel,
         )
         .map_err(|e| e.replace("GFS cache", "derived cache"))?;
         let target = root.join(&key);
@@ -528,5 +553,63 @@ mod tests {
             .map(|f| f["key"].as_str().unwrap())
             .collect();
         assert_eq!(keys.len(), 5);
+    }
+    #[test]
+    fn frame_cancellable_aborts_promptly_when_lock_is_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("raw");
+        fs::write(&source, b"source").unwrap();
+        let identity = source_identity(&source).unwrap();
+        let root = temp.path().join("cache");
+        fs::create_dir_all(&root).unwrap();
+        let mut cache = Session {
+            config: Some(Config {
+                directory: Some(root.clone()),
+                lock_timeout_seconds: 30.0,
+            }),
+            decoder: Some("test-decoder".into()),
+            fingerprint_ms: 0.,
+            frames: Vec::new(),
+        };
+        let key_input = json!({
+            "contract": KIND,
+            "source": &identity,
+            "model": Model::Gfs,
+            "cycle_utc": "2026-11-09T00:00:00Z",
+            "hour": 9u32,
+            "bbox": Option::<[f64; 4]>::None,
+            "engine_source": env!("FIRESKY_ENGINE_SOURCE_ID"),
+            "decoder": "test-decoder",
+            "architecture": std::env::consts::ARCH,
+            "os": std::env::consts::OS,
+        });
+        let key: String = Sha256::digest(serde_json::to_vec(&key_input).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let _held = Lock::acquire(&root.join(format!("{key}.lock")), 1.0).unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_writer = cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            cancel_writer.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let error = cache
+            .frame_cancellable(
+                &source,
+                &identity,
+                Model::Gfs,
+                "2026-11-09T00:00:00Z",
+                9,
+                None,
+                Some(cancel.as_ref()),
+                || Ok(data()),
+            )
+            .err()
+            .expect("expected cancelled error");
+        trigger.join().unwrap();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

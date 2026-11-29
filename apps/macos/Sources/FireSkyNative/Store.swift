@@ -213,6 +213,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             downloadProbeDate = nil
             downloadProbeRows = initialProbes()
             downloadProbeError = ""
+            scheduleSyncDownloadSources()
         }
     }
     @Published var aerosolSource = "cams" {
@@ -228,6 +229,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             if aerosolSource == "geos-fp" {
                 showCAMSReminder = false
             }
+            scheduleSyncDownloadSources()
         }
     }
     var usesGeosFP: Bool { aerosolSource == "geos-fp" }
@@ -433,6 +435,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     private var taskHistoryEventsTask: Task<Void, Never>?
     /// 60 秒心跳（设计 5.1/11.3）：唯一节拍源，调度决策全部在引擎。
     private var syncTickTask: Task<Void, Never>?
+    private var syncSourcesTask: Task<Void, Never>?
     private var locationTimeout: Task<Void, Never>?
     private var generation = UUID()
     private var metadataGeneration = UUID()
@@ -561,6 +564,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             }
             await loadRetentionSettings()
             await loadDataSyncSettings()
+            await syncDownloadSourcesToDataSync()
             await loadAlertSettings()
             refreshHelperStatus()
             startSyncTick()
@@ -2060,6 +2064,42 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         }
     }
 
+    /// 切换 AOD/EC 下载源时立即同步到引擎已持久化的 data_sync.json，
+    /// 让后台同步助手（launchd / 60s 心跳）实时生效，无需手动重存同步设置。
+    /// 仅修改已持久化配置里的 aerosol_source / ecmwf_source，不覆盖用户未保存的同步表单草稿。
+    private func scheduleSyncDownloadSources() {
+        guard online else { return }
+        syncSourcesTask?.cancel()
+        syncSourcesTask = Task { [weak self] in
+            await self?.syncDownloadSourcesToDataSync()
+        }
+    }
+
+    func syncDownloadSourcesToDataSync() async {
+        guard online else { return }
+        let desiredAerosol = aerosolSource
+        let desiredEC = ecmwfSource
+        do {
+            let current = try await engine.call("data_sync_settings")
+            try Task.checkCancellation()
+            guard var settings = current["settings"] as? JSONObject else { return }
+            let configured = current["configured"] as? Bool ?? false
+            let enabled = settings["enabled"] as? Bool ?? false
+            guard configured || enabled else { return }
+            let persistedAerosol = settings["aerosol_source"] as? String ?? "cams"
+            let persistedEC = settings["ecmwf_source"] as? String ?? "ecmwf"
+            guard persistedAerosol != desiredAerosol || persistedEC != desiredEC else { return }
+            settings["aerosol_source"] = desiredAerosol
+            settings["ecmwf_source"] = desiredEC
+            let updated = try await engine.call("save_data_sync_settings", ["settings": settings])
+            try Task.checkCancellation()
+            dataSyncRetentionConfigured = updated["retention_configured"] as? Bool ?? dataSyncRetentionConfigured
+            dataSyncState = (updated["state"] as? JSONObject)?["sources"] as? JSONObject ?? dataSyncState
+        } catch {
+            // 静默忽略取消或瞬态失败；下一次连接或手动保存会重新对齐。
+        }
+    }
+
     /// 当前镜像中启用的数据源；引擎仍是权威校验方（未启用的源会被拒绝）。
     private var dataSyncEnabledSources: [String] {
         [("cams", dataSyncCAMS), ("gfs", dataSyncGFS), ("ec", dataSyncEC)]
@@ -2677,6 +2717,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         taskHistoryTask?.cancel()
         taskHistoryEventsTask?.cancel()
         syncTickTask?.cancel()
+        syncSourcesTask?.cancel()
         sessionSaveTask?.cancel()
         saveSession()
         engine.stop()

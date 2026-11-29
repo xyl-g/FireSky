@@ -26,6 +26,7 @@ public sealed partial class MainWindow : Window
     private CancellationTokenSource? frozenProfileOperation;
     private CancellationTokenSource? probeOperation;
     private CancellationTokenSource? syncOperation;
+    private CancellationTokenSource? syncSourcesOperation;
     private bool busy, searching, locating, savingCams, savingRetention, savingSync;
     private bool probingDownloads, cancellingProbe, dataSyncRunning;
     private bool initialized, mapReady, online;
@@ -440,6 +441,7 @@ public sealed partial class MainWindow : Window
                 LoadRetentionSettings(),
                 LoadCamsConfiguration(),
                 LoadDataSyncSettings());
+            await SyncDownloadSourcesToDataSyncAsync();
             SaveSettings();
             await MaybeCamsReminder();
         }
@@ -1808,6 +1810,7 @@ public sealed partial class MainWindow : Window
         ResetProbeRows();
         ProbeEcNote.Text = ProbeSourceNote();
         SaveSettings();
+        _ = SyncDownloadSourcesToDataSyncAsync();
     }
 
     private void OnAerosolSourceChanged(object sender, SelectionChangedEventArgs args)
@@ -1822,7 +1825,9 @@ public sealed partial class MainWindow : Window
         ResetProbeRows();
         ProbeEcNote.Text = ProbeSourceNote();
         UpdateRuntimeSummary();
+        RenderSyncStatusRows();
         SaveSettings();
+        _ = SyncDownloadSourcesToDataSyncAsync();
     }
 
     internal string ProbeSourceNote() => aerosolSource == "geos-fp"

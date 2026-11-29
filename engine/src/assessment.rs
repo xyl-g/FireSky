@@ -1235,13 +1235,14 @@ fn run_input(
                     missed_offsets.push(offset);
                     continue;
                 }
-                match derived_cache.frame(
+                match derived_cache.frame_cancellable(
                     &source.path,
                     &source.identity,
                     input.model,
                     &iso_cycle,
                     frame.hour,
                     input.bbox,
+                    Some(cancel),
                     || Err(DERIVED_CACHE_PROBE_MISS.into()),
                 ) {
                     Ok(data) => prepared[offset] = Some((data, 0.0, 0.0, true)),
@@ -1311,13 +1312,14 @@ fn run_input(
             let data = if was_hit || !extra_sources.is_empty() {
                 data
             } else {
-                derived_cache.frame(
+                derived_cache.frame_cancellable(
                     &source.path,
                     &source.identity,
                     input.model,
                     &iso_cycle,
                     frame.hour,
                     input.bbox,
+                    Some(cancel),
                     || Ok(data),
                 )?
             };

@@ -1209,7 +1209,9 @@ fn destination(origin: PointValue, bearing: f64, distance: f64) -> PointValue {
     let bearing = bearing.to_radians();
     let lat1 = origin.lat.to_radians();
     let lon1 = origin.lon.to_radians();
-    let lat2 = (lat1.sin() * angular.cos() + lat1.cos() * angular.sin() * bearing.cos()).asin();
+    let lat2 = (lat1.sin() * angular.cos() + lat1.cos() * angular.sin() * bearing.cos())
+        .clamp(-1.0, 1.0)
+        .asin();
     let lon2 = lon1
         + (bearing.sin() * angular.sin() * lat1.cos())
             .atan2(angular.cos() - lat1.sin() * lat2.sin());

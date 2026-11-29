@@ -183,11 +183,21 @@ fn read_ledger_unlocked(path: &Path) -> JobLedger {
     ledger
 }
 
+fn check_cancel_flag(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        Err("desktop operation cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn update_ledger<T>(
     path: &Path,
     lock_timeout: f64,
+    cancel: Option<&AtomicBool>,
     operation: impl FnOnce(&mut JobLedger) -> T,
 ) -> Result<T, String> {
+    check_cancel_flag(cancel)?;
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("ADS job ledger path cannot be a symlink".into());
     }
@@ -203,7 +213,7 @@ fn update_ledger<T>(
             .filter(|s| !s.is_empty())
             .unwrap_or("ads-jobs")
     ));
-    let _lock = Lock::acquire(&lock_path, lock_timeout)?;
+    let _lock = Lock::acquire_checked(&lock_path, lock_timeout, || check_cancel_flag(cancel))?;
     let mut ledger = read_ledger_unlocked(path);
     let before = ledger.clone();
     let outcome = operation(&mut ledger);
@@ -225,8 +235,13 @@ fn update_ledger<T>(
     Ok(outcome)
 }
 
-fn remove_ledger_entry(path: &Path, lock_timeout: f64, fingerprint: &str) {
-    let _ = update_ledger(path, lock_timeout, |ledger| {
+fn remove_ledger_entry(
+    path: &Path,
+    lock_timeout: f64,
+    cancel: Option<&AtomicBool>,
+    fingerprint: &str,
+) {
+    let _ = update_ledger(path, lock_timeout, cancel, |ledger| {
         ledger.jobs.remove(fingerprint);
     });
 }
@@ -607,30 +622,35 @@ impl<'a> Ads<'a> {
                 * 1000.0) as i64,
         );
         let now = DateTime::<Utc>::from(SystemTime::now());
-        let Ok(stale_urls) = update_ledger(ledger_path, self.config.lock_timeout_seconds, |ledger| {
-            let stale_keys: Vec<String> = ledger
-                .jobs
-                .iter()
-                .filter_map(|(key, entry)| {
-                    let threshold = if key == active_fingerprint {
-                        active_max_age
-                    } else {
-                        orphan_max_age
-                    };
-                    let stale = time_contract::parse_utc(&entry.submitted_at_utc)
-                        .map(|submitted| now.signed_duration_since(submitted) > threshold)
-                        .unwrap_or(true);
-                    stale.then(|| key.clone())
-                })
-                .collect();
-            let mut urls = Vec::with_capacity(stale_keys.len());
-            for key in stale_keys {
-                if let Some(entry) = ledger.jobs.remove(&key) {
-                    urls.push(entry.monitor_url);
+        let Ok(stale_urls) = update_ledger(
+            ledger_path,
+            self.config.lock_timeout_seconds,
+            self.cancel.as_deref(),
+            |ledger| {
+                let stale_keys: Vec<String> = ledger
+                    .jobs
+                    .iter()
+                    .filter_map(|(key, entry)| {
+                        let threshold = if key == active_fingerprint {
+                            active_max_age
+                        } else {
+                            orphan_max_age
+                        };
+                        let stale = time_contract::parse_utc(&entry.submitted_at_utc)
+                            .map(|submitted| now.signed_duration_since(submitted) > threshold)
+                            .unwrap_or(true);
+                        stale.then(|| key.clone())
+                    })
+                    .collect();
+                let mut urls = Vec::with_capacity(stale_keys.len());
+                for key in stale_keys {
+                    if let Some(entry) = ledger.jobs.remove(&key) {
+                        urls.push(entry.monitor_url);
+                    }
                 }
-            }
-            urls
-        }) else {
+                urls
+            },
+        ) else {
             return;
         };
         for raw_url in stale_urls {
@@ -647,25 +667,28 @@ impl<'a> Ads<'a> {
         inputs: &Value,
         target: &mut tempfile::NamedTempFile,
     ) -> Result<(), String> {
+        self.check_cancelled()?;
         let ledger_path = self.config.job_ledger_path.clone();
         let lock_timeout = self.config.lock_timeout_seconds;
+        let cancel = self.cancel.clone();
         let fingerprint = job_fingerprint(DATASET, inputs);
         if let Some(path) = ledger_path.as_deref() {
             self.cleanup_stale_ledger(path, &fingerprint);
         }
+        self.check_cancelled()?;
 
         let mut monitor: Option<Url> = None;
         let mut initial_state: Option<Value> = None;
         let mut reattached = false;
 
         if let Some(path) = ledger_path.as_deref() {
-            let recorded = update_ledger(path, lock_timeout, |ledger| {
+            let recorded = update_ledger(path, lock_timeout, cancel.as_deref(), |ledger| {
                 ledger.jobs.get(&fingerprint).cloned()
             })
             .ok()
             .flatten();
+            self.check_cancelled()?;
             if let Some(entry) = recorded {
-                self.check_cancelled()?;
                 match self.api_link(&self.base, &entry.monitor_url) {
                     Ok(candidate) => match self.poll_job_status(&candidate) {
                         PollOutcome::State(state) => match state["status"].as_str() {
@@ -678,10 +701,15 @@ impl<'a> Ads<'a> {
                                 monitor = Some(candidate);
                                 reattached = true;
                             }
-                            _ => remove_ledger_entry(path, lock_timeout, &fingerprint),
+                            _ => remove_ledger_entry(
+                                path,
+                                lock_timeout,
+                                cancel.as_deref(),
+                                &fingerprint,
+                            ),
                         },
                         PollOutcome::NotFound => {
-                            remove_ledger_entry(path, lock_timeout, &fingerprint);
+                            remove_ledger_entry(path, lock_timeout, cancel.as_deref(), &fingerprint);
                         }
                         PollOutcome::Transient(_) => {
                             // Keep the ledger entry and enter the resilient polling loop instead of
@@ -691,7 +719,9 @@ impl<'a> Ads<'a> {
                         }
                         PollOutcome::Fatal(err) => return Err(err),
                     },
-                    Err(_) => remove_ledger_entry(path, lock_timeout, &fingerprint),
+                    Err(_) => {
+                        remove_ledger_entry(path, lock_timeout, cancel.as_deref(), &fingerprint);
+                    }
                 }
             }
         }
@@ -720,7 +750,7 @@ impl<'a> Ads<'a> {
                             SystemTime::now(),
                         )),
                     };
-                    let _ = update_ledger(path, lock_timeout, |ledger| {
+                    let _ = update_ledger(path, lock_timeout, cancel.as_deref(), |ledger| {
                         ledger.jobs.insert(fingerprint.clone(), entry);
                     });
                 }
@@ -768,7 +798,12 @@ impl<'a> Ads<'a> {
                             }
                             Some("failed" | "rejected" | "dismissed" | "deleted") => {
                                 if let Some(path) = ledger_path.as_deref() {
-                                    remove_ledger_entry(path, lock_timeout, &fingerprint);
+                                    remove_ledger_entry(
+                                        path,
+                                        lock_timeout,
+                                        cancel.as_deref(),
+                                        &fingerprint,
+                                    );
                                 }
                                 return Err(format!(
                                     "ADS job ended with status {}",
@@ -777,7 +812,12 @@ impl<'a> Ads<'a> {
                             }
                             _ => {
                                 if let Some(path) = ledger_path.as_deref() {
-                                    remove_ledger_entry(path, lock_timeout, &fingerprint);
+                                    remove_ledger_entry(
+                                        path,
+                                        lock_timeout,
+                                        cancel.as_deref(),
+                                        &fingerprint,
+                                    );
                                 }
                                 return Err("ADS job has an unknown or missing status".into());
                             }
@@ -805,7 +845,7 @@ impl<'a> Ads<'a> {
                     }
                     PollOutcome::NotFound => {
                         if let Some(path) = ledger_path.as_deref() {
-                            remove_ledger_entry(path, lock_timeout, &fingerprint);
+                            remove_ledger_entry(path, lock_timeout, cancel.as_deref(), &fingerprint);
                         }
                         return Err(
                             "ADS job was removed or expired on server (HTTP 404/410)".into(),
@@ -837,7 +877,7 @@ impl<'a> Ads<'a> {
             .ok_or("invalid ADS asset size (16 bytes..512 MiB)")?;
         self.download(&url, bytes, target)?;
         if let Some(path) = ledger_path.as_deref() {
-            remove_ledger_entry(path, lock_timeout, &fingerprint);
+            remove_ledger_entry(path, lock_timeout, cancel.as_deref(), &fingerprint);
         }
         self.downloads += 1;
         Ok(())
@@ -1042,6 +1082,25 @@ mod tests {
         cancel.store(true, Ordering::Release);
         let started = Instant::now();
         let error = ads.pause(30.0).unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn cancelled_update_ledger_returns_promptly_while_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("ads-jobs.json");
+        let lock_path = dir.path().join("ads-jobs.lock");
+        let _held = Lock::acquire(&lock_path, 1.0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_writer = cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_writer.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let error = update_ledger(&ledger, 30.0, Some(cancel.as_ref()), |_| ()).unwrap_err();
+        trigger.join().unwrap();
         assert!(error.contains("cancelled"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(2));
     }
@@ -1320,7 +1379,7 @@ mod tests {
         let (_rc, cfg) = test_config(&server.base_url, ledger.clone());
         let inputs = json!({"date":["2026-11-24"]});
         let fp = job_fingerprint(DATASET, &inputs);
-        update_ledger(&ledger, 2.0, |l| {
+        update_ledger(&ledger, 2.0, None, |l| {
             l.jobs.insert(
                 fp,
                 JobLedgerEntry {
@@ -1381,7 +1440,7 @@ mod tests {
         let (_rc, cfg) = test_config(&server.base_url, ledger.clone());
         let inputs = json!({"date":["2026-11-24"]});
         let fp = job_fingerprint(DATASET, &inputs);
-        update_ledger(&ledger, 2.0, |l| {
+        update_ledger(&ledger, 2.0, None, |l| {
             l.jobs.insert(
                 fp,
                 JobLedgerEntry {
@@ -1440,7 +1499,7 @@ mod tests {
         });
         let (_rc, cfg) = test_config(&server.base_url, ledger.clone());
         let old_time = DateTime::<Utc>::from(SystemTime::now()) - ChronoDuration::hours(48);
-        update_ledger(&ledger, 2.0, |l| {
+        update_ledger(&ledger, 2.0, None, |l| {
             l.jobs.insert(
                 "stale-fingerprint".into(),
                 JobLedgerEntry {
@@ -1604,7 +1663,7 @@ mod tests {
         let (_rc, cfg) = test_config(&server.base_url, ledger.clone());
         let inputs = json!({"date":["2026-11-25"]});
         let fp = job_fingerprint(DATASET, &inputs);
-        update_ledger(&ledger, 2.0, |l| {
+        update_ledger(&ledger, 2.0, None, |l| {
             l.jobs.insert(
                 fp,
                 JobLedgerEntry {
@@ -1686,7 +1745,7 @@ mod tests {
             ..Config::default()
         };
         let old_time = DateTime::<Utc>::from(SystemTime::now()) - ChronoDuration::hours(5);
-        update_ledger(&ledger, 2.0, |l| {
+        update_ledger(&ledger, 2.0, None, |l| {
             l.jobs.insert(
                 "five-hour-orphan".into(),
                 JobLedgerEntry {
@@ -1752,7 +1811,7 @@ mod tests {
             ..Config::default()
         };
         let old_time = DateTime::<Utc>::from(SystemTime::now()) - ChronoDuration::hours(5);
-        update_ledger(&ledger, 2.0, |l| {
+        update_ledger(&ledger, 2.0, None, |l| {
             l.jobs.insert(
                 fingerprint.clone(),
                 JobLedgerEntry {

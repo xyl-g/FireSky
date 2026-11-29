@@ -483,6 +483,7 @@ mod tests {
                 let latitude = lat.to_radians();
                 let target_lat = (latitude.sin() * distance.cos()
                     + latitude.cos() * distance.sin() * bearing.cos())
+                .clamp(-1.0, 1.0)
                 .asin();
                 let target_lon = lon.to_radians()
                     + (bearing.sin() * distance.sin() * latitude.cos())

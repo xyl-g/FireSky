@@ -149,7 +149,9 @@ fn destination(lat: f64, lon: f64, bearing: f64, distance: f64) -> (f64, f64) {
     let bearing = bearing.to_radians();
     let lat1 = lat.to_radians();
     let lon1 = lon.to_radians();
-    let lat2 = (lat1.sin() * angular.cos() + lat1.cos() * angular.sin() * bearing.cos()).asin();
+    let lat2 = (lat1.sin() * angular.cos() + lat1.cos() * angular.sin() * bearing.cos())
+        .clamp(-1.0, 1.0)
+        .asin();
     let lon2 = lon1
         + (bearing.sin() * angular.sin() * lat1.cos())
             .atan2(angular.cos() - lat1.sin() * lat2.sin());
