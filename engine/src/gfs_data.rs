@@ -1198,6 +1198,11 @@ fn download_once(
 }
 
 pub fn execute(params: Params) -> Result<Value, String> {
+    execute_cancellable(params, &AtomicBool::new(false))
+}
+
+pub fn execute_cancellable(params: Params, cancel: &AtomicBool) -> Result<Value, String> {
+    check_cancelled_flag(Some(cancel))?;
     let started = Instant::now();
     let cycle = params.cycle_utc.as_deref().map(parse_cycle).transpose()?;
     let required_cycle = || cycle.ok_or_else(|| "GFS operation requires cycle_utc".to_string());
@@ -1216,51 +1221,55 @@ pub fn execute(params: Params) -> Result<Value, String> {
             "bbox":bbox}),
         );
     }
-    let client = GfsClient::new(Config {
+    let config = Config {
         cache_dir: params.cache_dir.ok_or("GFS operation requires cache_dir")?,
         resolution: params.resolution,
         region: params.region,
         timeout_seconds: params.timeout_seconds,
         lock_timeout_seconds: params.lock_timeout_seconds,
         download_attempts: params.download_attempts,
-    })?;
-    let result = match params.operation {
-        Operation::Url => unreachable!(),
-        Operation::Find => {
-            json!({"path":client.find(required_cycle()?,hour()?,params.bbox,params.url.as_deref())?})
-        }
-        Operation::Download => client.download(
-            params.url.as_deref().ok_or("download requires url")?,
-            cycle,
-            params.forecast_hour,
-            params.bbox,
-        )?,
-        Operation::Resolve => {
-            let hours = params
-                .forecast_hours
-                .ok_or("resolve requires forecast_hours")?;
-            if hours.is_empty() || hours.len() > 64 || hours.windows(2).any(|v| v[0] >= v[1]) {
-                return Err("GFS hours must be 1..64 unique ascending integers".into());
-            }
-            let mut files = Vec::new();
-            let mut missing = Vec::new();
-            for hour in hours {
-                if let Some(mut file) = client.resolve(
-                    required_cycle()?,
-                    hour,
-                    params.bbox,
-                    params.include_diagnostic_fields,
-                    params.allow_download,
-                )? {
-                    file["hour"] = json!(hour);
-                    files.push(file);
-                } else {
-                    missing.push(hour);
-                }
-            }
-            json!({"files":files,"missing_hours":missing,"complete":missing.is_empty()})
-        }
     };
+    let result = crate::cancel_scope::with_shared_cancel(cancel, |shared| {
+        let client = GfsClient::with_cancel(config, shared)?;
+        match params.operation {
+            Operation::Url => unreachable!(),
+            Operation::Find => Ok(
+                json!({"path":client.find(required_cycle()?,hour()?,params.bbox,params.url.as_deref())?}),
+            ),
+            Operation::Download => client.download(
+                params.url.as_deref().ok_or("download requires url")?,
+                cycle,
+                params.forecast_hour,
+                params.bbox,
+            ),
+            Operation::Resolve => {
+                let hours = params
+                    .forecast_hours
+                    .ok_or("resolve requires forecast_hours")?;
+                if hours.is_empty() || hours.len() > 64 || hours.windows(2).any(|v| v[0] >= v[1]) {
+                    return Err("GFS hours must be 1..64 unique ascending integers".into());
+                }
+                let mut files = Vec::new();
+                let mut missing = Vec::new();
+                for hour in hours {
+                    check_cancelled_flag(Some(cancel))?;
+                    if let Some(mut file) = client.resolve(
+                        required_cycle()?,
+                        hour,
+                        params.bbox,
+                        params.include_diagnostic_fields,
+                        params.allow_download,
+                    )? {
+                        file["hour"] = json!(hour);
+                        files.push(file);
+                    } else {
+                        missing.push(hour);
+                    }
+                }
+                Ok(json!({"files":files,"missing_hours":missing,"complete":missing.is_empty()}))
+            }
+        }
+    })?;
     let mut result = result;
     result["elapsed_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
     result["contract"] = json!("rust-gfs-data-v1");
@@ -1498,5 +1507,22 @@ mod tests {
         let err = sleep_cancellable(Duration::from_secs(10), Some(cancel.as_ref())).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn execute_cancellable_stops_immediately_when_cancelled() {
+        use super::{execute_cancellable, Params};
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir().unwrap();
+        let params: Params = serde_json::from_value(serde_json::json!({
+            "operation": "resolve",
+            "cache_dir": dir.path(),
+            "cycle_utc": "2026-11-11T00:00:00Z",
+            "forecast_hours": [3],
+            "allow_download": true
+        }))
+        .unwrap();
+        let err = execute_cancellable(params, &AtomicBool::new(true)).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
     }
 }

@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     time::{Instant, SystemTime},
 };
@@ -579,13 +579,16 @@ fn take_manual_yield(workspace: &Path) -> bool {
 /// 即消失）。
 pub(crate) struct ManualYieldGuard {
     path: PathBuf,
-    stop: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     watcher: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for ManualYieldGuard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        if let Ok(mut stopped) = self.stop.0.lock() {
+            *stopped = true;
+        }
+        self.stop.1.notify_all();
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.join();
         }
@@ -596,14 +599,26 @@ impl Drop for ManualYieldGuard {
 pub(crate) fn manual_yield_guard(workspace: &Path) -> ManualYieldGuard {
     request_manual_yield(workspace);
     let path = yield_flag_path(workspace);
-    let stop = Arc::new(AtomicBool::new(false));
-    // 重放线程：轮次消费哨兵后 1s 内重新放置，手动操作全程保持让路信号。
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    // 重放线程：轮次消费哨兵后 1s 内重新放置，手动操作全程保持让路信号；
+    // 用 Condvar 等待，Drop 时立即唤醒退出，不阻塞请求返回。
     let watcher_stop = stop.clone();
     let watcher_path = path.clone();
     let watcher = std::thread::spawn(move || {
-        while !watcher_stop.load(Ordering::Acquire) {
-            std::thread::sleep(std::time::Duration::from_millis(1000));
-            if watcher_stop.load(Ordering::Acquire) {
+        let (lock, cvar) = &*watcher_stop;
+        let mut stopped = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while !*stopped {
+            let (next, _) = match cvar
+                .wait_timeout(stopped, std::time::Duration::from_millis(1000))
+            {
+                Ok(result) => result,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            stopped = next;
+            if *stopped {
                 break;
             }
             let _ = std::fs::write(&watcher_path, std::process::id().to_string());
@@ -2955,5 +2970,18 @@ mod tests {
         let message = round["sources"]["cams"]["message"].as_str().unwrap_or("");
         assert!(message.contains("GEOS-FP"), "{message}");
         assert!(message.contains("pid 4242"), "{message}");
+    }
+
+    #[test]
+    fn manual_yield_guard_drops_without_waiting_for_full_replay_interval() {
+        let workspace = tempfile::tempdir().unwrap();
+        let sentinel = yield_flag_path(workspace.path());
+        let started = Instant::now();
+        {
+            let _guard = manual_yield_guard(workspace.path());
+            assert!(sentinel.is_file());
+        }
+        assert!(!sentinel.exists());
+        assert!(started.elapsed() < std::time::Duration::from_millis(300));
     }
 }

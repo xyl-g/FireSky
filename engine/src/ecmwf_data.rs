@@ -379,6 +379,22 @@ impl Transfer {
             Ok(())
         }
     }
+    fn sleep_cancellable(&self, seconds: f64) -> Result<(), String> {
+        if seconds <= 0.0 {
+            return self.check_cancelled();
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs_f64(seconds);
+        loop {
+            self.check_cancelled()?;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(());
+            };
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
+        }
+    }
     fn send(
         &self,
         method: reqwest::Method,
@@ -408,10 +424,7 @@ impl Transfer {
                 r.status().is_server_error() || r.status().as_u16() == 429
             });
             if retryable && attempt < attempts {
-                self.check_cancelled()?;
-                std::thread::sleep(std::time::Duration::from_secs_f64(
-                    self.config.retry_seconds,
-                ));
+                self.sleep_cancellable(self.config.retry_seconds)?;
                 continue;
             }
             return result.map_err(|_| "EC HTTP request failed (URL redacted)".into());
@@ -690,10 +703,7 @@ impl Transfer {
             if attempt == self.config.request_attempts {
                 return result;
             }
-            self.check_cancelled()?;
-            std::thread::sleep(std::time::Duration::from_secs_f64(
-                self.config.retry_seconds,
-            ));
+            self.sleep_cancellable(self.config.retry_seconds)?;
         }
         unreachable!()
     }
@@ -1070,5 +1080,20 @@ mod tests {
         let mut bogus = stored.clone();
         bogus["source"] = json!("noaa");
         assert!(!metadata_matches(&bogus, &ecmwf, cycle, 24));
+    }
+
+    #[test]
+    fn retry_sleep_aborts_promptly_when_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let transfer = Transfer::new(Config::default(), Some(cancel.clone())).unwrap();
+        let trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = transfer.sleep_cancellable(10.0).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }
