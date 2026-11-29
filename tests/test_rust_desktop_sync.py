@@ -28,11 +28,14 @@ DEAD_PROXY = "http://127.0.0.1:9"
 
 
 def offline_env():
-    """Force every publication probe to fail fast instead of reaching upstream."""
+    """Force every publication probe to fail fast without leaking host ADS config."""
     env = dict(os.environ)
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                  "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
         env[name] = DEAD_PROXY if "NO_PROXY" not in name.upper() else ""
+    for name in ("CDSAPI_URL", "CDSAPI_KEY", "FIRESKY_ADS_RC"):
+        env.pop(name, None)
+    env["CDSAPI_RC"] = "/nonexistent-firesky-test-cdsapirc"
     return env
 
 
@@ -338,7 +341,7 @@ def test_failed_round_refuses_fallback_and_preserves_existing_cache(
         for name, row in round_["sources"].items():
             assert row["status"] == "failed", (name, row)
             assert row["publication_verified"] is False
-            assert "refusing to download" in row["error"]
+            assert "fail-closed" in row["error"], (name, row["error"])
             assert row["retention"] is None
             assert row["task_id"]
         # A failed round deletes nothing and never advances last_cycle.

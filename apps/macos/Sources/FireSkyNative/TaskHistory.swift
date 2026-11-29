@@ -534,7 +534,7 @@ struct NativeTaskHistoryView: View {
                         .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
-            if let summary = report?["summary"] as? String, !summary.isEmpty {
+            if let summary = historySummary(report), !summary.isEmpty {
                 Text(summary).font(.caption2).foregroundStyle(.secondary)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
@@ -568,6 +568,21 @@ struct NativeTaskHistoryView: View {
     private func historyWindow(_ report: JSONObject?) -> String {
         guard let window = report?["timing_window"] as? JSONObject else { return "--" }
         return "\(historyTime(window["start_time_local"] as? String)) – \(historyTime(window["end_time_local"] as? String))"
+    }
+
+    private func historySummary(_ report: JSONObject?) -> String? {
+        guard let report else { return nil }
+        if let text = report["summary"] as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        if let values = report["summary"] as? [Any] {
+            let lines = values
+                .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !lines.isEmpty { return lines.joined(separator: "\n") }
+        }
+        return nil
     }
 
     /// 事件时间线：与旧版一致，带截断提示与逐条 UTC help。

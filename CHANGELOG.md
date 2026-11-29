@@ -8,6 +8,18 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.3.0 (2026-11-29)
+
+全栈稳定性与边界缺陷专项修复：覆盖 Rust 引擎取消/锁隔离/跨日期变更线/Windows 原子替换、GEOS-FP 与 EC 镜像缓存复用、后台同步源实时生效，以及 macOS/Windows/Android/iOS/Web 客户端修复。
+Comprehensive stability and edge-case bugfix release across the Rust engine (cancellation, lock safety, antimeridian handling, Windows atomic writes, GEOS-FP/EC mirror caching, live sync-source updates) and macOS/Windows/Android/iOS/Web clients.
+
+- **引擎取消、性能与跨平台加固**：修复 `native_data::fetch`、`gfs_data::download` 与 `ecmwf_data` 重试退避不可取消问题；将 `desktop_sync::ManualYieldGuard` 改为 `Condvar` 唤醒，消除每次手动准备/预报结束最多 1 秒的额外阻塞；修复 Windows 下 `html_report::host_generated_label` 无条件报错及 `response_cache` 覆盖 `index.json` 触发 `AlreadyExists` 的问题；加固删除/保留锁、路径校验与看门狗错误保留。
+  **Engine cancellation, latency & Windows hardening**: wired cancellation through `native_data::fetch`, `gfs_data`, and `ecmwf_data` retry backoffs; replaced the 1-second sleep in `ManualYieldGuard` with a `Condvar` to eliminate tail latency on manual runs; fixed Windows `html_report` UTC timestamp fallback and atomic `response_cache` index replacement via `tempfile::persist`; hardened delete/retention locks and stall-timeout reporting.
+- **GEOS-FP、EC 镜像与物理边界修复**：切换 EC open-data 镜像不再失效已有缓存或同步指纹，`desktop_publications` 仅探测所选镜像；`cams_cache` 保留 `180.0°` 接缝经度复用；`geos_fp` 支持提前收敛、容忍旧周期瞬时 503 并在 DAS 扫描阶段响应取消与超时；`radar` 修正晴空覆盖像素分母，`desktop_preflight` 按 `(valid_time, sibling_key)` 去重，`alert_rules` 优先用 `chrono_tz` 计算本地日期，`ecmwf_plan` 将 `aerosol_source` 纳入响应缓存键。
+  **GEOS-FP, EC mirror & physics boundary fixes**: kept EC cache and sync fingerprints stable across open-data mirrors while isolating publication probes; preserved the `180.0°` seam in `cams_cache`; added early-stop, transient-error tolerance, and cancellable DAS scanning in `geos_fp`; fixed clear-air denominators in `radar`, sibling dedup keys in `desktop_preflight`, IANA timezone handling in `alert_rules`, and `aerosol_source` in `ecmwf_plan` cache keys.
+- **桌面与移动端修复**：修改 CAMS / GEOS-FP 与 EC 下载源时实时同步至后台同步助手；修复 macOS 同步助手汇总计数与单数 `error` 字段解析、`saveCAMSKey` 探测行重置及更新重启；修复 Windows `OnSearch` 透传 `elevation_source`、FFI 取消等待与更新 zip 句柄关闭；修复 Android / iOS / macOS 任务历史详情按数组读取 `summary` 摘要，以及移动端 `EngineClient` 取消与共享 Web 视图问题。
+  **Desktop & mobile fixes**: synced aerosol/EC source changes live to the background sync helper; fixed macOS sync-helper summary counts/errors, `saveCAMSKey` probe reset, and updater relaunch; fixed Windows `OnSearch` `elevation_source` passthrough, FFI cancel join, and zip close before delete; fixed array-typed `summary` rendering in Android/iOS/macOS task history details plus mobile `EngineClient` cancellation and shared-web issues.
+
 ## v2.2.0 (2026-11-28)
 
 以 macOS 与 iOS 分别作为桌面和移动 UI 基准，完成 Windows/Android 原生界面对齐；刷新单点、区域、实况、历史、数据和设置工作流，并补充大气剖面云层路径诊断显示。
