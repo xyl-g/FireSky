@@ -674,6 +674,19 @@ fn check_cancelled_flag(cancel: Option<&AtomicBool>) -> Result<(), String> {
         Ok(())
     }
 }
+fn sleep_cancellable(duration: Duration, cancel: Option<&AtomicBool>) -> Result<(), String> {
+    let deadline = Instant::now() + duration;
+    loop {
+        check_cancelled_flag(cancel)?;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(());
+        };
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
 fn load_index(
     root: &Path,
     seconds: f64,
@@ -1094,8 +1107,8 @@ impl GfsClient {
             }
             drop(temporary);
             if attempt < self.config.download_attempts {
-                self.check_cancelled()?;
-                std::thread::sleep(Duration::from_secs((1_u64 << (attempt - 1).min(4)).min(12)));
+                let backoff = Duration::from_secs((1_u64 << (attempt - 1).min(4)).min(12));
+                sleep_cancellable(backoff, self.cancel.as_deref())?;
             }
         }
         Err(format!(
@@ -1466,5 +1479,24 @@ mod tests {
         let err = client.download(url, None, None, None).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn retry_backoff_sleep_aborts_promptly_when_cancelled() {
+        use super::sleep_cancellable;
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::{Duration, Instant};
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            trigger.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let err = sleep_cancellable(Duration::from_secs(10), Some(cancel.as_ref())).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

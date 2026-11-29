@@ -78,6 +78,11 @@ fn clock(time: DateTime<FixedOffset>, zone: chrono_tz::Tz, short: bool) -> Strin
         .to_string()
 }
 
+#[cfg_attr(unix, allow(dead_code))]
+fn format_utc_generated_label(now: DateTime<chrono::Utc>) -> String {
+    now.format("%Y-%m-%d %H:%M UTC").to_string()
+}
+
 pub(crate) fn host_generated_label() -> Result<String, String> {
     #[cfg(unix)]
     {
@@ -103,7 +108,9 @@ pub(crate) fn host_generated_label() -> Result<String, String> {
         String::from_utf8(bytes[..size].to_vec()).map_err(|_| "invalid host-local timestamp".into())
     }
     #[cfg(not(unix))]
-    Err("host-local HTML timestamp needs an explicit generated_local on this platform".into())
+    Ok(format_utc_generated_label(
+        std::time::SystemTime::now().into(),
+    ))
 }
 
 pub(crate) fn render(report: &Value, generated: &str) -> Result<String, String> {
@@ -366,5 +373,16 @@ mod tests {
         ] {
             assert!(optional_whole(&value, "count").is_err(), "{value}");
         }
+    }
+    #[test]
+    fn utc_fallback_and_host_generated_label_format_cleanly() {
+        use chrono::TimeZone;
+        let fixed = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 28, 18, 5, 30)
+            .unwrap();
+        assert_eq!(format_utc_generated_label(fixed), "2026-11-28 18:05 UTC");
+        let label = host_generated_label().unwrap();
+        assert!(!label.is_empty() && label.len() <= 256);
+        assert!(!label.chars().any(char::is_control));
     }
 }
