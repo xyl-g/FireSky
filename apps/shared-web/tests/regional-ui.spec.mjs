@@ -107,9 +107,7 @@ async function fixture(page) {
   });
   await page.route(/https:\/\/(?:[^/]+\.)?(?:openstreetmap\.org|tianditu\.gov\.cn|arcgisonline\.com)\//, (route) => route.abort());
   await page.goto("/?mapOffline=1");
-  await expect(page.locator(".engine-badge.ok")).toContainText("引擎已连接");
-  await page.getByRole("button", { name: "设置", exact: true }).click();
-  await page.getByLabel("地图服务", { exact: true }).selectOption("tianditu");
+  await expect(page.locator(".service-pill.ok")).toBeVisible();
   await page.getByRole("button", { name: "区域预测", exact: true }).click();
   await expect(page.getByRole("heading", { name: "区域预测", exact: true })).toBeVisible();
 }
@@ -277,7 +275,7 @@ test("regional maps and inspector fit responsive light and dark workspaces", asy
     await page.setViewportSize({ width, height });
     for (const theme of ["light", "dark"]) {
       await page.getByRole("button", { name: "设置", exact: true }).click();
-      await page.getByLabel("主题", { exact: true }).selectOption(theme);
+      await page.getByRole("group", { name: "主题", exact: true }).getByRole("button", { name: theme === "dark" ? "深色" : "浅色", exact: true }).click();
       await page.getByRole("button", { name: "区域预测", exact: true }).click();
       await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
       await expect(page.locator('.model-map[aria-label="GFS 区域地图"] .fs-map-root')).toHaveAttribute("data-grid-count", "3");
@@ -288,6 +286,7 @@ test("regional maps and inspector fit responsive light and dark workspaces", asy
       const sizes = await page.evaluate(() => ({
         documentOverflow: document.documentElement.scrollWidth > innerWidth,
         workspaceOverflow: document.querySelector(".workspace").scrollWidth > document.querySelector(".workspace").clientWidth,
+        overflowing: [...document.querySelectorAll(".workspace *")].filter((el) => el.getBoundingClientRect().right > document.querySelector(".workspace").getBoundingClientRect().right + 1).slice(0, 8).map((el) => el.className),
         resultWidth: document.querySelector(".regional-results").getBoundingClientRect().width,
         toolbarWidth: document.querySelector(".regional-toolbar").getBoundingClientRect().width,
         maps: [...document.querySelectorAll(".regional-results .map-surface")].map((element) => {
@@ -296,7 +295,7 @@ test("regional maps and inspector fit responsive light and dark workspaces", asy
         }),
       }));
       expect(sizes.documentOverflow).toBe(false);
-      expect(sizes.workspaceOverflow).toBe(false);
+      expect(sizes.workspaceOverflow, JSON.stringify({ width, theme, ...sizes })).toBe(false);
       expect(Math.abs(sizes.resultWidth - sizes.toolbarWidth)).toBeLessThanOrEqual(1);
       expect(sizes.maps.every((map) => map.width > 100 && map.height >= 280)).toBe(true);
       await page.screenshot({ path: testInfo.outputPath(`regional-${width}-${theme}.png`), fullPage: true });

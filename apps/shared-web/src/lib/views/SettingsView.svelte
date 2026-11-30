@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import { KeyRound, Map, Check, Palette, Database, RefreshCw, CircleCheck, Cpu, HardDrive, Save, Link2, Plug } from "@lucide/svelte";
+  import { KeyRound, Map, Check, Palette, Database, RefreshCw, CircleCheck, Cpu, HardDrive, Save, Link2, Plug, Wrench, ArrowRightCircle, Server } from "@lucide/svelte";
   import type { BaseId, SourceId } from "../map-grid";
   import {
     clearRemoteServerConfig,
@@ -11,32 +11,40 @@
     setRemoteServerConfig,
     testRemoteServerConnection,
   } from "../ipc";
-  import { camsConfiguration, camsDescription, elevationSourceDescription, type AerosolSource, type CamsConfiguration, type ElevationSource } from "../settings-state";
+  import { camsConfiguration, camsDescription, type AerosolSource, type CamsConfiguration, type ElevationSource } from "../settings-state";
+  import { selectionKeydown } from "../selection-keyboard";
+  import DownloadProbe from "./DownloadProbe.svelte";
+  import ServiceActivity from "./ServiceActivity.svelte";
 
   let {
     provider = $bindable("openfreemap"), tdtKey = $bindable(""), base = $bindable("vector"),
     appearance = $bindable("system"), ecSource = $bindable("ecmwf"), aerosolSource = $bindable("cams"), elevationSource = $bindable("auto"),
     online = false, engineWorkspace = "", engineBinary = "", onReconnect = () => {},
     reconnecting = false, generation = 0,
+    category = $bindable<"general" | "data" | "advanced">("general"), visible = true, onBusy = () => {},
   }: {
     provider?: SourceId; tdtKey?: string; base?: BaseId;
     appearance?: "system" | "light" | "dark"; ecSource?: string; aerosolSource?: AerosolSource; elevationSource?: ElevationSource;
     online?: boolean; engineWorkspace?: string; engineBinary?: string;
     onReconnect?: () => void; reconnecting?: boolean; generation?: number;
+    category?: "general" | "data" | "advanced"; visible?: boolean; onBusy?: (busy: boolean) => void;
   } = $props();
+
+  let probeView: DownloadProbe | undefined;
+  export async function cancelTask() { await probeView?.cancelTask(); }
+
   const initialRemote = getRemoteServerConfig();
+  let activeRemoteUrl = $state(initialRemote.url);
   let remoteUrlDraft = $state(initialRemote.url);
   let remoteTokenDraft = $state(initialRemote.token);
   let pairingDraft = $state("");
   let remoteTesting = $state(false);
   let remoteMessage = $state("");
   let remoteFailed = $state(false);
+  const isRemoteMode = $derived(Boolean(activeRemoteUrl.trim()));
   const mixedContentWarning = $derived(
     typeof window !== "undefined" && isMixedContentBlocked(window.location.protocol, remoteUrlDraft.trim()),
   );
-  let tdtDraft = $state("");
-  let message = $state("");
-  let failed = $state(false);
   let cams = $state<CamsConfiguration | null>(null);
   let camsLoading = $state(false);
   let camsMessage = $state("");
@@ -56,25 +64,13 @@
   });
   let retention = $state<RetentionSettings>(emptyRetention());
   let retentionLoading = $state(false);
-  let retentionSaving = $state(false);
   let retentionMessage = $state("");
   let retentionFailed = $state(false);
   let camsRevision = 0;
   let retentionRevision = 0;
   let alive = true;
-  const canSaveRetention = $derived(online && !retentionLoading && !retentionSaving);
-
-  function applyKeys() {
-    if (/-----BEGIN|PRIVATE KEY/i.test(tdtDraft) || tdtDraft.length > 512) {
-      failed = true;
-      message = "请输入天地图浏览器 Key，不要输入私钥。";
-      return;
-    }
-    if (tdtDraft.trim()) tdtKey = tdtDraft.trim();
-    tdtDraft = "";
-    failed = false;
-    message = "地图凭据已应用，仅本次运行有效。";
-  }
+  const appearanceSubtitle = $derived(appearance === "light" ? "浅色" : appearance === "dark" ? "深色" : "跟随系统");
+  const ecSourceLabel = $derived(ecSource === "aws" ? "AWS 镜像" : ecSource === "google" ? "Google 镜像" : "ECMWF 官方");
 
   async function refreshCams() {
     if (!online) return;
@@ -97,7 +93,7 @@
   }
 
   async function refreshRetention() {
-    if (!online || retentionSaving) return;
+    if (!online) return;
     const current = ++retentionRevision;
     retentionLoading = true;
     retentionMessage = "";
@@ -125,25 +121,6 @@
     }
   }
 
-  async function saveRetention() {
-    if (!canSaveRetention) return;
-    const current = ++retentionRevision;
-    retentionSaving = true;
-    retentionMessage = "";
-    retentionFailed = false;
-    try {
-      await rpcRequest("save_retention_settings", { settings: retention });
-      if (alive && current === retentionRevision) retentionMessage = "保留策略已保存；下一次成功准备数据后自动清理。";
-    } catch {
-      if (alive && current === retentionRevision) {
-        retentionMessage = "保留策略保存失败，请检查数值范围和服务工作区权限。";
-        retentionFailed = true;
-      }
-    } finally {
-      if (alive && current === retentionRevision) retentionSaving = false;
-    }
-  }
-
   $effect(() => {
     const connected = online;
     const connection = generation;
@@ -162,255 +139,444 @@
   onDestroy(() => { alive = false; ++camsRevision; ++retentionRevision; });
 </script>
 
-<div class="settings-view">
-  <section class="card featured" aria-labelledby="engine-settings">
-    <h2 id="engine-settings"><Cpu size={17} />Rust 服务与远端连接</h2>
-    <div class="engine-row"><span>服务工作区</span><code>{engineWorkspace || "未连接"}</code></div>
-    <div class="remote-box">
-      <div class="credential-row">
-        <label for="pairing-uri">一键粘贴配对链接<span>验证通过后自动保存并连接</span></label>
-        <div class="inline-field">
-          <input
-            id="pairing-uri"
-            type="text"
-            bind:value={pairingDraft}
-            placeholder="粘贴桌面端复制的配对链接"
-            autocomplete="off"
-            spellcheck={false}
-          />
-          <button
-            type="button"
-            disabled={!pairingDraft.trim() || remoteTesting}
-            onclick={() => {
-              try {
-                const parsed = parsePairingUri(pairingDraft);
-                remoteUrlDraft = parsed.url;
-                remoteTokenDraft = parsed.token;
+<div class="settings-shell">
+  <!-- 对齐 macOS WorkbenchSettingsViews.swift 顶部居中胶囊分类栏 -->
+  <div class="category-bar" role="tablist" aria-label="设置分类">
+    <div class="category-capsule">
+      <button role="tab" id="settings-tab-general" aria-controls="settings-panel" tabindex={category === "general" ? 0 : -1} aria-selected={category === "general"} class:active={category === "general"} onkeydown={selectionKeydown} onclick={() => { category = "general"; }}>
+        <Palette size={13} /><span>通用</span>
+      </button>
+      <button role="tab" id="settings-tab-data" aria-controls="settings-panel" tabindex={category === "data" ? 0 : -1} aria-selected={category === "data"} class:active={category === "data"} onkeydown={selectionKeydown} onclick={() => { category = "data"; }}>
+        <HardDrive size={13} /><span>数据</span>
+      </button>
+      <button role="tab" id="settings-tab-advanced" aria-controls="settings-panel" tabindex={category === "advanced" ? 0 : -1} aria-selected={category === "advanced"} class:active={category === "advanced"} onkeydown={selectionKeydown} onclick={() => { category = "advanced"; }}>
+        <Wrench size={13} /><span>高级</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="settings-view" id="settings-panel" role="tabpanel" aria-labelledby={`settings-tab-${category}`} tabindex="0">
+    {#if category === "general"}
+      <header class="section-intro">
+        <h1>外观与通用</h1>
+        <p>本机显示偏好、地图底图与远端 Rust 服务连接</p>
+      </header>
+
+      <!-- 对齐 macOS settingsStatusSummary 四格运行状态摘要卡 -->
+      <section class="card summary-card" aria-label="运行状态摘要">
+        <div class="summary-head">
+          <strong>运行状态摘要</strong>
+          <button type="button" class="link-btn" onclick={() => { category = "data"; }}>
+            管理数据源与保留 <ArrowRightCircle size={13} />
+          </button>
+        </div>
+        <div class="status-grid">
+          <div class="status-tile">
+            <span>后端连接</span>
+            <div><i class:healthy={online}></i><strong>{online ? "已连接" : "未连接"}</strong></div>
+          </div>
+          <div class="status-tile">
+            <span>AOD 数据源</span>
+            <div><i class:healthy={aerosolSource === "geos-fp" || !!cams?.configured}></i><strong>{aerosolSource === "geos-fp" ? "GEOS-FP" : "CAMS ADS"}</strong></div>
+          </div>
+          <div class="status-tile">
+            <span>EC 下载源</span>
+            <div><i class="healthy"></i><strong>{ecSourceLabel}</strong></div>
+          </div>
+          <div class="status-tile">
+            <span>地图底图</span>
+            <div><i class="healthy"></i><strong>OpenStreetMap</strong></div>
+          </div>
+        </div>
+      </section>
+
+      <div class="group-label">远端服务与配对（Cloudflare Tunnel / 局域网）</div>
+      <section class="card featured" aria-labelledby="engine-settings">
+        <h2 id="engine-settings"><Server size={16} />Rust 服务与远端连接</h2>
+        <div class="remote-box">
+          <div class="credential-row">
+            <label for="pairing-uri">一键粘贴配对链接<span>验证通过后自动保存并连接</span></label>
+            <div class="inline-field">
+              <input
+                id="pairing-uri"
+                type="text"
+                bind:value={pairingDraft}
+                placeholder="粘贴桌面端复制的配对链接"
+                autocomplete="off"
+                spellcheck={false}
+              />
+              <button
+                type="button"
+                disabled={!pairingDraft.trim() || remoteTesting}
+                onclick={() => {
+                  try {
+                    const parsed = parsePairingUri(pairingDraft);
+                    remoteUrlDraft = parsed.url;
+                    remoteTokenDraft = parsed.token;
+                    pairingDraft = "";
+                    remoteFailed = false;
+                    remoteMessage = "已识别配对信息，正在测试连接…";
+                    remoteTesting = true;
+                    void testRemoteServerConnection(parsed)
+                      .then((res) => {
+                        if (!alive) return;
+                        const saved = setRemoteServerConfig(parsed);
+                        activeRemoteUrl = saved.url;
+                        remoteUrlDraft = saved.url;
+                        remoteTokenDraft = saved.token;
+                        remoteFailed = false;
+                        remoteMessage = res.workspace
+                          ? `已自动保存并连接：${res.workspace}`
+                          : "连接测试通过，已自动保存并连接。";
+                        onReconnect();
+                      })
+                      .catch((err) => {
+                        if (!alive) return;
+                        remoteFailed = true;
+                        remoteMessage = err instanceof Error ? err.message : String(err);
+                      })
+                      .finally(() => {
+                        if (alive) remoteTesting = false;
+                      });
+                  } catch (err) {
+                    remoteFailed = true;
+                    remoteMessage = err instanceof Error ? err.message : String(err);
+                  }
+                }}
+              ><Link2 size={14} />解析并连接</button>
+            </div>
+          </div>
+          <div class="credential-row">
+            <label for="remote-url">远端服务地址<span>留空使用当前同源服务</span></label>
+            <input
+              id="remote-url"
+              type="url"
+              bind:value={remoteUrlDraft}
+              placeholder="填写 Cloudflare Tunnel HTTPS 地址"
+              autocomplete="off"
+              spellcheck={false}
+            />
+          </div>
+          {#if mixedContentWarning}
+            <p class="error" role="alert">当前页面为 HTTPS，浏览器会拦截局域网纯 HTTP 请求；请填写 Cloudflare Tunnel 的 HTTPS 地址。</p>
+          {/if}
+          <div class="credential-row">
+            <label for="remote-token">访问令牌（Bearer）<span>保存在当前浏览器 localStorage</span></label>
+            <input
+              id="remote-token"
+              type="password"
+              bind:value={remoteTokenDraft}
+              placeholder="粘贴 Mac 桌面端生成的访问令牌"
+              autocomplete="off"
+              spellcheck={false}
+            />
+          </div>
+          <p class="muted persistence-hint">远端服务地址与访问令牌保存在当前浏览器的本地存储（localStorage）中，刷新页面不会丢失；清除站点数据或点击「恢复默认连接」后，将使用站点的默认服务配置。</p>
+          <div class="actions">
+            <button
+              type="button"
+              disabled={remoteTesting || reconnecting}
+              onclick={() => {
+                const restored = clearRemoteServerConfig();
+                remoteUrlDraft = restored.url;
+                remoteTokenDraft = restored.token;
                 pairingDraft = "";
+                activeRemoteUrl = restored.url;
                 remoteFailed = false;
-                remoteMessage = "已识别配对信息，正在测试连接…";
-                remoteTesting = true;
-                void testRemoteServerConnection(parsed)
-                  .then((res) => {
-                    if (!alive) return;
-                    const saved = setRemoteServerConfig(parsed);
+                remoteMessage = "已恢复默认服务，正在重新连接…";
+                onReconnect();
+              }}
+            >恢复默认连接</button>
+            <div class="button-group">
+              <button
+                type="button"
+                disabled={remoteTesting}
+                onclick={() => {
+                  remoteTesting = true;
+                  remoteFailed = false;
+                  remoteMessage = "正在测试连接…";
+                  void testRemoteServerConnection({ url: remoteUrlDraft, token: remoteTokenDraft })
+                    .then((res) => {
+                      if (!alive) return;
+                      remoteFailed = false;
+                      remoteMessage = res.workspace ? `连接成功：${res.workspace}` : "连接成功（FireSky 服务在线）。";
+                    })
+                    .catch((err) => {
+                      if (!alive) return;
+                      remoteFailed = true;
+                      remoteMessage = err instanceof Error ? err.message : String(err);
+                    })
+                    .finally(() => {
+                      if (alive) remoteTesting = false;
+                    });
+                }}
+              ><Plug size={14} />{remoteTesting ? "测试中…" : "测试连接"}</button>
+              <button
+                type="button"
+                class="primary"
+                disabled={remoteTesting || reconnecting}
+                onclick={() => {
+                  try {
+                    const saved = setRemoteServerConfig({ url: remoteUrlDraft, token: remoteTokenDraft });
+                    activeRemoteUrl = saved.url;
                     remoteUrlDraft = saved.url;
                     remoteTokenDraft = saved.token;
                     remoteFailed = false;
-                    remoteMessage = res.workspace
-                      ? `已自动保存并连接：${res.workspace}`
-                      : "连接测试通过，已自动保存并连接。";
+                    remoteMessage = saved.url ? `已保存远端地址 ${saved.url}，正在连接…` : "已切换为同源服务，正在连接…";
                     onReconnect();
-                  })
-                  .catch((err) => {
-                    if (!alive) return;
+                  } catch (err) {
                     remoteFailed = true;
                     remoteMessage = err instanceof Error ? err.message : String(err);
-                  })
-                  .finally(() => {
-                    if (alive) remoteTesting = false;
-                  });
-              } catch (err) {
-                remoteFailed = true;
-                remoteMessage = err instanceof Error ? err.message : String(err);
-              }
-            }}
-          ><Link2 size={14} />解析并连接</button>
+                  }
+                }}
+              ><Check size={14} />保存并连接</button>
+            </div>
+          </div>
+          {#if remoteMessage}<p class:error={remoteFailed} role="status">{remoteMessage}</p>{/if}
         </div>
-      </div>
-      <div class="credential-row">
-        <label for="remote-url">远端服务地址<span>留空使用当前同源服务</span></label>
-        <input
-          id="remote-url"
-          type="url"
-          bind:value={remoteUrlDraft}
-          placeholder="填写 Cloudflare Tunnel HTTPS 地址"
-          autocomplete="off"
-          spellcheck={false}
-        />
-      </div>
-      {#if mixedContentWarning}
-        <p class="error" role="alert">当前页面为 HTTPS，浏览器会拦截局域网纯 HTTP 请求；请填写 Cloudflare Tunnel 的 HTTPS 地址。</p>
-      {/if}
-      <div class="credential-row">
-        <label for="remote-token">访问令牌（Bearer）<span>保存在当前浏览器 localStorage</span></label>
-        <input
-          id="remote-token"
-          type="password"
-          bind:value={remoteTokenDraft}
-          placeholder="粘贴 Mac 桌面端生成的访问令牌"
-          autocomplete="off"
-          spellcheck={false}
-        />
-      </div>
-      <p class="muted persistence-hint">远端服务地址与访问令牌会持久化保存在当前浏览器的本地存储（localStorage）中，刷新页面不会丢失；清除站点数据或点击「恢复同源默认」后才会清空。</p>
-      <div class="actions">
-        <button
-          type="button"
-          disabled={remoteTesting || reconnecting}
-          onclick={() => {
-            remoteUrlDraft = "";
-            remoteTokenDraft = "";
-            pairingDraft = "";
-            clearRemoteServerConfig();
-            remoteFailed = false;
-            remoteMessage = "已恢复同源默认服务，正在重新连接…";
-            onReconnect();
-          }}
-        >恢复同源默认</button>
-        <div class="button-group">
-          <button
-            type="button"
-            disabled={remoteTesting}
-            onclick={() => {
-              remoteTesting = true;
-              remoteFailed = false;
-              remoteMessage = "正在测试连接…";
-              void testRemoteServerConnection({ url: remoteUrlDraft, token: remoteTokenDraft })
-                .then((res) => {
-                  if (!alive) return;
-                  remoteFailed = false;
-                  remoteMessage = res.workspace ? `连接成功：${res.workspace}` : "连接成功（FireSky 服务在线）。";
-                })
-                .catch((err) => {
-                  if (!alive) return;
-                  remoteFailed = true;
-                  remoteMessage = err instanceof Error ? err.message : String(err);
-                })
-                .finally(() => {
-                  if (alive) remoteTesting = false;
-                });
-            }}
-          ><Plug size={14} />{remoteTesting ? "测试中…" : "测试连接"}</button>
-          <button
-            type="button"
-            class="primary"
-            disabled={remoteTesting || reconnecting}
-            onclick={() => {
-              try {
-                const saved = setRemoteServerConfig({ url: remoteUrlDraft, token: remoteTokenDraft });
-                remoteUrlDraft = saved.url;
-                remoteTokenDraft = saved.token;
-                remoteFailed = false;
-                remoteMessage = saved.url ? `已保存远端地址 ${saved.url}，正在连接…` : "已切换为同源服务，正在连接…";
-                onReconnect();
-              } catch (err) {
-                remoteFailed = true;
-                remoteMessage = err instanceof Error ? err.message : String(err);
-              }
-            }}
-          ><Check size={14} />保存并连接</button>
+      </section>
+
+      <div class="group-label">界面</div>
+      <section class="card grouped-rows" aria-labelledby="appearance-settings">
+        <div class="icon-row">
+          <div class="icon-badge"><Palette size={15} /></div>
+          <div class="row-copy">
+            <strong id="appearance-settings">外观</strong>
+            <span>{appearanceSubtitle}</span>
+          </div>
+          <div class="segmented" role="group" data-segmented aria-label="主题">
+            <button type="button" class:active={appearance === "light"} aria-pressed={appearance === "light"} onkeydown={selectionKeydown} onclick={() => { appearance = "light"; }}>浅色</button>
+            <button type="button" class:active={appearance === "dark"} aria-pressed={appearance === "dark"} onkeydown={selectionKeydown} onclick={() => { appearance = "dark"; }}>深色</button>
+            <button type="button" class:active={appearance === "system"} aria-pressed={appearance === "system"} onkeydown={selectionKeydown} onclick={() => { appearance = "system"; }}>跟随系统</button>
+          </div>
         </div>
-      </div>
-      {#if remoteMessage}<p class:error={remoteFailed} role="status">{remoteMessage}</p>{/if}
-    </div>
-    <div class="actions engine-actions"><span class="engine-state"><span class:connected={online} class="status-dot"></span>{online ? "引擎已连接" : "引擎未连接"}</span><button type="button" onclick={onReconnect} disabled={reconnecting}><RefreshCw size={15} />{reconnecting ? "重连中…" : "重新连接"}</button></div>
-  </section>
+        <div class="row-divider"></div>
+        <div class="icon-row">
+          <div class="icon-badge"><Map size={15} /></div>
+          <div class="row-copy">
+            <strong>地图底图</strong>
+            <span>OpenStreetMap · OpenFreeMap 全球矢量底图，免 Key 直连，自动跟随浅/深色主题</span>
+          </div>
+          <span class="chip-pill">免 Key</span>
+        </div>
+      </section>
 
-  <section class="card" aria-labelledby="appearance-settings">
-    <h2 id="appearance-settings"><Palette size={17} />外观</h2>
-    <div class="setting-row">
-      <label for="appearance">主题</label>
-      <select id="appearance" bind:value={appearance}>
-        <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
-      </select>
-    </div>
-  </section>
+    {:else if category === "data"}
+      <header class="section-intro">
+        <h1>数据与保留</h1>
+        <p>下载源、Copernicus ADS 凭据状态与缓存保留策略</p>
+      </header>
 
-  <section class="card" aria-labelledby="source-settings">
-    <h2 id="source-settings"><Database size={17} />数据源</h2>
-    <div class="setting-row">
-      <label for="ec-source">EC 下载源</label>
-      <select id="ec-source" bind:value={ecSource}>
-        <option value="ecmwf">ECMWF 官方</option><option value="aws">AWS 欧洲镜像</option><option value="google">Google Cloud 镜像</option>
-      </select>
-    </div>
-    <div class="setting-row">
-      <label for="aerosol-source">AOD 数据来源</label>
-      <select id="aerosol-source" bind:value={aerosolSource}>
-        <option value="cams">CAMS · Copernicus ADS</option><option value="geos-fp">NASA GEOS-FP（免密钥直连）</option>
-      </select>
-    </div>
-    <p class="muted">海拔默认使用本地 SRTM 瓦片，未下载时自动走 open-meteo 在线查询；地形瓦片可在数据页按区域预下载。来源作用于「获取海拔与时区」和地名搜索，观测点会显示实际来源。</p>
-    <p class="muted">GFS · NOAA NOMADS；CAMS 需 ADS 凭据，GEOS-FP · NASA HTTPS 免密钥直连。</p>
-  </section>
+      <section class="card" aria-labelledby="source-settings">
+        <h2 id="source-settings"><Database size={16} />下载源</h2>
+        <div class="setting-row">
+          <label for="ec-source">EC 下载源</label>
+          <select id="ec-source" bind:value={ecSource}>
+            <option value="ecmwf">ECMWF 官方</option><option value="aws">AWS 欧洲镜像</option><option value="google">Google Cloud 镜像</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <label for="aerosol-source">AOD 数据来源</label>
+          <select id="aerosol-source" bind:value={aerosolSource}>
+            <option value="cams">CAMS · Copernicus ADS</option><option value="geos-fp">NASA GEOS-FP（免密钥直连）</option>
+          </select>
+        </div>
+        <p class="muted">海拔默认使用本地 SRTM 瓦片，未下载时自动走 open-meteo 在线查询；地形瓦片下载由桌面端管理。观测点会显示实际来源。</p>
+        <p class="muted">GFS · NOAA NOMADS；CAMS 需 ADS 凭据，GEOS-FP · NASA HTTPS 免密钥直连。</p>
+      </section>
 
-  <section class="card" aria-labelledby="retention-settings">
-    <h2 id="retention-settings"><HardDrive size={17} />缓存与历史保留</h2>
-    <p class="muted">留空表示不自动清理该类数据。周期数按最新周期计，卫星按扫描时间滚动计算。</p>
-    <div class="retention-grid">
-      <label for="gfs-retention">GFS 周期数<input id="gfs-retention" type="number" min="1" max="10000" step="1" placeholder="不设置" bind:value={retention.gfs_cycles} disabled={!online || retentionLoading} /></label>
-      <label for="ec-retention">EC 周期数<input id="ec-retention" type="number" min="1" max="10000" step="1" placeholder="不设置" bind:value={retention.ecmwf_cycles} disabled={!online || retentionLoading} /></label>
-      <label for="cams-retention">CAMS 周期数<input id="cams-retention" type="number" min="1" max="10000" step="1" placeholder="不设置" bind:value={retention.cams_cycles} disabled={!online || retentionLoading} /></label>
-      <label for="satellite-retention">卫星保留天数<input id="satellite-retention" type="number" min="0" max="3650" step="0.5" placeholder="不设置" bind:value={retention.satellite_days} disabled={!online || retentionLoading} /></label>
-      <label for="report-retention">报告保留天数<input id="report-retention" type="number" min="0" max="3650" step="0.5" placeholder="不设置" bind:value={retention.report_days} disabled={!online || retentionLoading} /></label>
-      <label for="map-retention">地图保留天数<input id="map-retention" type="number" min="0" max="3650" step="0.5" placeholder="不设置" bind:value={retention.map_days} disabled={!online || retentionLoading} /></label>
-    </div>
-    <div class="actions">
-      <span class="muted">{retentionLoading ? "正在读取保留策略…" : retentionSaving ? "正在保存…" : "准备成功后执行自动清理"}</span>
-      <button type="button" class="primary" disabled={!canSaveRetention} onclick={() => { void saveRetention(); }}><Save size={15} />保存保留策略</button>
-    </div>
-    {#if retentionMessage}<p class:error={retentionFailed} role="status">{retentionMessage}</p>{/if}
-  </section>
+      <section class="card" aria-labelledby="cams-settings">
+        <h2 id="cams-settings"><KeyRound size={16} />CAMS · Copernicus ADS</h2>
+        <div class="configuration-status">
+          {#if cams?.configured}<CircleCheck size={17} class="success" />{:else}<KeyRound size={17} />{/if}
+          <p role="status">{camsLoading ? "正在检查本地 CAMS 配置…" : camsDescription(cams)}</p>
+          <button class="icon-button" type="button" title="重新检查 CAMS 配置" aria-label="重新检查 CAMS 配置" disabled={!online || camsLoading} onclick={refreshCams}><RefreshCw size={15} class={camsLoading ? "spinning" : ""} /></button>
+        </div>
+        <p class="notice">CAMS 凭据由服务端配置，浏览器不提供凭据写入。修改服务端配置后需重新启动 Rust 服务。</p>
+        {#if camsMessage}<p class:error={camsFailed} role="status">{camsMessage}</p>{/if}
+        <details class="tutorial">
+          <summary>配置教程</summary>
+          <ol>
+            <li><strong>注册并登录 ADS</strong><span>使用 ECMWF 账号登录 Atmosphere Data Store。</span><a href="https://ads.atmosphere.copernicus.eu/" target="_blank" rel="noreferrer">打开 ADS</a></li>
+            <li><strong>复制 Personal Access Token</strong><span>在官方 API 配置页复制 Token，不要粘贴 url 或整段配置。</span><a href="https://ads.atmosphere.copernicus.eu/how-to-api" target="_blank" rel="noreferrer">获取 Token</a></li>
+            <li><strong>接受 CAMS 数据集条款</strong><span>在数据集 Download 页接受 Terms of Use，完成网页端授权。</span><a href="https://ads.atmosphere.copernicus.eu/datasets/cams-global-atmospheric-composition-forecasts?tab=download" target="_blank" rel="noreferrer">打开数据集</a></li>
+            <li><strong>配置 Rust 服务的 CAMS 凭据</strong><span>配置检查不代表 Token 已通过实际下载验证。</span></li>
+          </ol>
+        </details>
+      </section>
 
-  <section class="card" aria-labelledby="map-settings">
-    <h2 id="map-settings"><Map size={17} />地图</h2>
-    <div class="setting-row">
-      <span>地图服务</span>
-      <span class="muted">OpenStreetMap · OpenFreeMap 矢量底图</span>
-    </div>
-    <p class="notice">默认使用基于 OpenStreetMap 数据的 OpenFreeMap 全球矢量底图，免 Key 直连，自动跟随浅色 / 深色主题。</p>
-  </section>
+      <section class="card" aria-labelledby="retention-settings">
+        <h2 id="retention-settings"><HardDrive size={16} />存储与保留</h2>
+        <p class="muted">当前展示服务端保留策略；修改请在桌面端设置中操作。未设置表示不自动清理该类数据。</p>
+        <div class="retention-grid">
+          <label for="gfs-retention">GFS 周期数<input id="gfs-retention" type="number" placeholder="未设置" value={retention.gfs_cycles ?? ""} readonly /></label>
+          <label for="ec-retention">EC 周期数<input id="ec-retention" type="number" placeholder="未设置" value={retention.ecmwf_cycles ?? ""} readonly /></label>
+          <label for="cams-retention">CAMS 周期数<input id="cams-retention" type="number" placeholder="未设置" value={retention.cams_cycles ?? ""} readonly /></label>
+          <label for="satellite-retention">卫星保留天数<input id="satellite-retention" type="number" placeholder="未设置" value={retention.satellite_days ?? ""} readonly /></label>
+          <label for="report-retention">报告保留天数<input id="report-retention" type="number" placeholder="未设置" value={retention.report_days ?? ""} readonly /></label>
+          <label for="map-retention">地图保留天数<input id="map-retention" type="number" placeholder="未设置" value={retention.map_days ?? ""} readonly /></label>
+        </div>
+        {#if retentionLoading}<p role="status" class="muted">正在读取保留策略…</p>{/if}
+        <button disabled={!online || retentionLoading} onclick={() => { void refreshRetention(); }}><RefreshCw size={14} />重新检查保留策略</button>
+        {#if retentionMessage}<p class:error={retentionFailed} role="status">{retentionMessage}</p>{/if}
+      </section>
 
-  <section class="card" aria-labelledby="cams-settings">
-    <h2 id="cams-settings"><KeyRound size={17} />CAMS · Copernicus ADS</h2>
-    <div class="configuration-status">
-      {#if cams?.configured}<CircleCheck size={17} class="success" />{:else}<KeyRound size={17} />{/if}
-      <p role="status">{camsLoading ? "正在检查本地 CAMS 配置…" : camsDescription(cams)}</p>
-      <button class="icon-button" type="button" title="重新检查 CAMS 配置" aria-label="重新检查 CAMS 配置" disabled={!online || camsLoading} onclick={refreshCams}><RefreshCw size={16} class={camsLoading ? "spinning" : ""} /></button>
+    {:else}
+      <header class="section-intro">
+        <h1>高级与诊断</h1>
+        <p>服务工作区与底层连接诊断</p>
+      </header>
+
+      <section class="card grouped-rows" aria-label="高级与诊断">
+        <div class="icon-row">
+          <div class="icon-badge"><HardDrive size={15} /></div>
+          <div class="row-copy">
+            <strong>当前工作区</strong>
+            <code>{engineWorkspace || "未连接"}</code>
+          </div>
+        </div>
+        <div class="row-divider"></div>
+        <div class="icon-row">
+          <div class="icon-badge"><Cpu size={15} /></div>
+          <div class="row-copy">
+            <strong>引擎连接</strong>
+            <span>{online ? (isRemoteMode ? `已连接到远端服务 ${activeRemoteUrl}` : "已连接到同源 Rust 服务") : "当前未连接，可尝试重新建立连接"}</span>
+          </div>
+          <button type="button" onclick={onReconnect} disabled={reconnecting}><RefreshCw size={14} />{reconnecting ? "重连中…" : "重新连接"}</button>
+        </div>
+      </section>
+    {/if}
+    <div class="data-services" hidden={category !== "data"}>
+      <DownloadProbe bind:this={probeView} {online} {generation} {ecSource} {aerosolSource} visible={visible && category === "data"} {onBusy} />
+      <ServiceActivity {online} {generation} />
     </div>
-    <p class="notice">CAMS 凭据由服务端配置，浏览器不提供凭据写入。修改服务端配置后需重新启动 Rust 服务。</p>
-    {#if camsMessage}<p class:error={camsFailed} role="status">{camsMessage}</p>{/if}
-    <details class="tutorial">
-      <summary>配置教程</summary>
-      <ol>
-        <li><strong>注册并登录 ADS</strong><span>使用 ECMWF 账号登录 Atmosphere Data Store。</span><a href="https://ads.atmosphere.copernicus.eu/" target="_blank" rel="noreferrer">打开 ADS</a></li>
-        <li><strong>复制 Personal Access Token</strong><span>在官方 API 配置页复制 Token，不要粘贴 url 或整段配置。</span><a href="https://ads.atmosphere.copernicus.eu/how-to-api" target="_blank" rel="noreferrer">获取 Token</a></li>
-        <li><strong>接受 CAMS 数据集条款</strong><span>在数据集 Download 页接受 Terms of Use，完成网页端授权。</span><a href="https://ads.atmosphere.copernicus.eu/datasets/cams-global-atmospheric-composition-forecasts?tab=download" target="_blank" rel="noreferrer">打开数据集</a></li>
-        <li><strong>配置 Rust 服务的 CAMS 凭据</strong><span>配置检查不代表 Token 已通过实际下载验证。</span></li>
-      </ol>
-    </details>
-  </section>
+  </div>
 </div>
 
 <style>
+  .settings-shell { display: flex; flex-direction: column; min-height: 100%; }
+  .data-services { display: grid; gap: 16px; }
+  .data-services[hidden] { display: none; }
+  .category-bar {
+    display: flex;
+    justify-content: center;
+    padding: 14px 24px 6px;
+  }
+  .category-capsule {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 999px;
+    background: var(--fs-segment);
+    border: 1px solid var(--fs-border);
+  }
+  .category-capsule button {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 32px;
+    padding: 5px 16px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--fs-ink2);
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: none;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .category-capsule button:hover { color: var(--fs-ink); }
+  .category-capsule button.active {
+    background: var(--fs-control);
+    color: var(--fs-ink);
+    font-weight: 600;
+    box-shadow: var(--fs-segment-shadow);
+  }
+  .category-capsule button.active::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    bottom: 2px;
+    transform: translateX(-50%);
+    width: 22px;
+    height: 2.5px;
+    border-radius: 999px;
+    background: var(--fs-accent);
+  }
+
   .settings-view {
     display: flex;
     flex-direction: column;
     gap: 14px;
-    max-width: 920px;
+    width: 100%;
+    max-width: 820px;
     margin: 0 auto;
-    padding: 18px 28px 34px;
+    padding: 12px 24px 36px;
   }
+  .section-intro h1 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: 0; }
+  .section-intro p { margin: 4px 0 0; font-size: 12px; color: var(--fs-ink2); }
+  .group-label { font-size: 11.5px; font-weight: 600; color: var(--fs-ink2); padding: 4px 4px 0; margin-bottom: -6px; }
   .card {
-    padding: 18px 20px;
+    padding: 16px 18px;
     border: 1px solid var(--fs-border);
     border-radius: 14px;
-    background: var(--fs-surface);
-    backdrop-filter: blur(18px) saturate(125%);
+    background: var(--fs-glass);
+    backdrop-filter: var(--fs-glass-filter);
+    -webkit-backdrop-filter: var(--fs-glass-filter);
     box-shadow: var(--fs-panel-shadow);
   }
-  .card.featured {
-    border-color: color-mix(in srgb, var(--fs-accent) 28%, var(--fs-border));
+  .card.featured { border-color: color-mix(in srgb, var(--fs-accent) 28%, var(--fs-border)); }
+  .card.grouped-rows { padding: 4px 16px; }
+
+  .summary-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+  .summary-head strong { font-size: 13px; font-weight: 650; }
+  .link-btn { display: inline-flex; align-items: center; gap: 5px; border: 0; background: transparent; color: var(--fs-accent); padding: 0; min-height: 0; font-size: 11.5px; font-weight: 500; box-shadow: none; }
+  .link-btn:hover { text-decoration: underline; }
+  .status-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .status-tile {
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--fs-border);
+    background: var(--fs-grouped, var(--fs-hover));
   }
-  h2 { display: flex; align-items: center; gap: 9px; margin: 0 0 12px; font-size: 13.5px; font-weight: 650; }
+  .status-tile span { display: block; font-size: 10.5px; color: var(--fs-ink2); margin-bottom: 5px; }
+  .status-tile > div { display: flex; align-items: center; gap: 6px; }
+  .status-tile i { width: 6px; height: 6px; border-radius: 50%; background: var(--fs-accent); flex-shrink: 0; }
+  .status-tile i.healthy { background: var(--fs-teal); }
+  .status-tile strong { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .icon-row { display: flex; align-items: center; gap: 14px; padding: 12px 0; }
+  .icon-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: var(--fs-hover);
+    color: var(--fs-ink);
+    flex-shrink: 0;
+  }
+  .row-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .row-copy strong { font-size: 13px; font-weight: 550; }
+  .row-copy span, .row-copy code { font-size: 11px; color: var(--fs-ink2); overflow-wrap: anywhere; }
+  .row-divider { height: 1px; margin-left: 46px; background: var(--fs-border); opacity: 0.7; }
+  .segmented { display: inline-flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--fs-segment); border: 1px solid var(--fs-border); flex-shrink: 0; }
+  .segmented button { min-height: 26px; padding: 3px 11px; border: 0; border-radius: 6px; background: transparent; color: var(--fs-ink2); font-size: 11px; box-shadow: none; }
+  .segmented button.active { background: var(--fs-control); color: var(--fs-ink); font-weight: 600; box-shadow: var(--fs-segment-shadow); }
+  .chip-pill { padding: 3px 9px; border-radius: 999px; background: var(--fs-chip-done-bg); color: var(--fs-teal); font-size: 10.5px; font-weight: 600; flex-shrink: 0; }
+
+  h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; font-size: 13.5px; font-weight: 650; }
   h2 :global(svg) { color: var(--fs-accent); flex-shrink: 0; }
   .setting-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; min-height: 42px; }
   label { font-size: 12px; }
   select, input { height: 34px; min-width: 0; padding: 6px 10px; color: var(--fs-ink); background: var(--fs-surface-strong); border: 1px solid var(--fs-control-border); border-radius: 8px; font: inherit; }
   select { width: 240px; max-width: 60%; }
   input:disabled { opacity: .6; }
-  .credential-row { display: flex; flex-direction: column; gap: 7px; margin: 12px 0; }
+  .credential-row { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
   .credential-row label { display: flex; justify-content: space-between; gap: 12px; }
   .credential-row span { color: var(--fs-ink2); font-size: 11px; }
   .actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-top: 14px; }
@@ -419,10 +585,9 @@
   button :global(svg) { flex-shrink: 0; }
   .primary { background: var(--fs-accent-gradient, var(--fs-accent)); border-color: transparent; color: var(--fs-on-accent); font-weight: 600; }
   button:disabled { opacity: .5; cursor: default; }
-  p { margin: 9px 0; line-height: 1.7; font-size: 11px; overflow-wrap: anywhere; }
-  .muted { color: var(--fs-ink2); }
-  .persistence-hint { margin: 10px 0 2px; padding: 8px 10px; border-radius: 8px; background: var(--fs-grouped, var(--fs-hover)); }
-  .notice { color: var(--fs-ink2); }
+  p { margin: 8px 0; line-height: 1.7; font-size: 11px; overflow-wrap: anywhere; }
+  .muted, .notice { color: var(--fs-ink2); }
+  .persistence-hint { margin: 10px 0 2px; padding: 8px 10px; border-radius: 8px; background: var(--fs-surface); border: 1px solid var(--fs-border); }
   .error { color: var(--fs-error); }
   .configuration-status { display: flex; align-items: flex-start; gap: 10px; }
   .configuration-status > :global(svg) { margin-top: 9px; flex-shrink: 0; color: var(--fs-ink2); }
@@ -441,25 +606,23 @@
   li span { color: var(--fs-ink2); }
   a { color: var(--fs-accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .engine-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 16px; align-items: baseline; padding: 6px 0 8px; font-size: 12px; }
-  .engine-row code { min-width: 0; overflow-wrap: anywhere; font-size: 11px; color: var(--fs-ink2); }
-  .remote-box { margin-top: 6px; padding: 12px 14px; border: 1px solid var(--fs-border); border-radius: 10px; background: var(--fs-grouped, var(--fs-surface)); }
+  .remote-box { padding: 12px 14px; border: 1px solid var(--fs-border); border-radius: 10px; background: var(--fs-grouped, var(--fs-surface)); }
   .inline-field { display: flex; gap: 8px; align-items: center; }
   .inline-field input { flex: 1; }
   .button-group { display: flex; flex-wrap: wrap; gap: 8px; }
-  .engine-state { display: inline-flex; align-items: center; gap: 7px; color: var(--fs-ink2); font-size: 11px; }
-  .status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fs-ink2); }
-  .status-dot.connected { background: var(--fs-teal); }
-  .settings-view :global(.spinning) { animation: spin 1s linear infinite; }
+  .settings-shell :global(.spinning) { animation: spin 1s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
-  @media (prefers-reduced-motion: reduce) { .settings-view :global(.spinning) { animation: none; } }
+  @media (prefers-reduced-motion: reduce) { .settings-shell :global(.spinning) { animation: none; } }
+  @media (max-width: 720px) {
+    .status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .icon-row { flex-wrap: wrap; }
+  }
   @media (max-width: 600px) {
-    .settings-view { padding: 12px 14px 24px; }
+    .settings-view { padding: 10px 14px 24px; }
     .card { padding: 14px; }
     select { max-width: 65%; }
     .setting-row { gap: 10px; }
-    .engine-row { grid-template-columns: 64px minmax(0, 1fr); gap: 10px; }
-    button, select, input { min-height: 38px; }
+    button, select, input { min-height: 36px; }
     .retention-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 420px) { .retention-grid { grid-template-columns: minmax(0, 1fr); } }

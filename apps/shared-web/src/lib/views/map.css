@@ -191,12 +191,12 @@
 .fs-map-root :global(.leaflet-control-zoom a:hover) {
   background: var(--fs-glass-strong) !important; color: var(--fs-accent) !important;
 }
-.fs-map-root :global(.leaflet-control-attribution) {
+.fs-map-root .leaflet-control-attribution {
   background: var(--fs-glass) !important; color: var(--fs-ink3) !important;
   font-size: 9.5px !important; border-radius: 7px 0 0 0;
   backdrop-filter: blur(10px);
 }
-.fs-map-root :global(.leaflet-control-attribution a) { color: var(--fs-accent) !important; }
+.fs-map-root .leaflet-control-attribution a { color: var(--fs-ink2) !important; }
 .fs-map-root :global(.leaflet-control-scale-line) {
   background: var(--fs-glass) !important; border-color: var(--fs-ink2) !important;
   color: var(--fs-ink2) !important; font-size: 10px !important;
@@ -214,7 +214,7 @@
 .fs-map-root.mini :global(.fs-status),
 .fs-map-root.mini :global(.leaflet-control-zoom),
 .fs-map-root.mini :global(.leaflet-control-scale) { display: none !important; }
-.fs-map-root.mini :global(.leaflet-control-attribution) {
+.fs-map-root.mini .leaflet-control-attribution {
   font-size: 8.5px !important; padding: 1px 5px !important;
   border-radius: 6px 0 0 0; opacity: 0.82;
 }

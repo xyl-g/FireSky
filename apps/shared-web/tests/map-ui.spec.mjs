@@ -1,7 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { IN_PAGE_RPC_MOCK } from "./helpers/in-page-rpc.mjs";
 
-const KEY = "fixture-browser-key-not-real";
 const mapDialog = (page) => page.getByRole("dialog", { name: "地图选点", exact: true });
 
 async function fixture(page, query = "mapOffline=1&mapDebug=1") {
@@ -26,7 +25,11 @@ async function fixture(page, query = "mapOffline=1&mapDebug=1") {
     window.__rpcStatus = () => ({ generation: 1 });
     window.__rpcDirect = (method, params) => {
       if (method === "hello") return { protocol: 1, engine: "firesky-rust", workspace: "/fixture", regions: [] };
-      if (method === "cams_credentials") return { configured: false, can_save: true };
+      if (method === "cams_credentials") return { configured: false, can_save: false };
+      if (method === "retention_settings") return { settings: {} };
+      if (method === "data_sync_settings") return { settings: { enabled: false }, state: { sources: {} } };
+      if (method === "alert_settings") return { enabled: false, spots: [], recent_alerts: [] };
+      if (method === "terrain_inventory") return { tile_count: 0, tiles: [] };
       if (method === "metadata") return { lat: params.lat, lon: params.lon, timezone_name: "Asia/Shanghai", elevation_m: 0 };
       throw new Error("Unexpected fixture RPC");
     };
@@ -44,7 +47,8 @@ async function settings(page) {
   const dialog = mapDialog(page);
   if (await dialog.isVisible()) await dialog.getByRole("button", { name: "完成", exact: true }).click();
   await page.getByRole("button", { name: "设置", exact: true }).click();
-  await expect(page.getByLabel("地图服务")).toBeVisible();
+  await expect(page.getByRole("tablist", { name: "设置分类" })).toBeVisible();
+  await page.getByRole("tab", { name: "通用", exact: true }).click();
 }
 
 async function mapPage(page) {
@@ -57,13 +61,6 @@ async function mapPage(page) {
   await expect(mapDialog(page).locator(".fs-layers")).toHaveCount(0);
   await expect(mapDialog(page).getByRole("group", { name: "地图源", exact: true })).toHaveCount(0);
   await expect(mapDialog(page).getByRole("group", { name: "底图类型", exact: true })).toHaveCount(0);
-}
-
-async function provider(page, value) {
-  await settings(page);
-  await page.getByLabel("地图服务").selectOption(value);
-  await mapPage(page);
-  await expect(mapDialog(page).locator(".fs-map-root")).toHaveAttribute("data-map-state", "ready");
 }
 
 async function openFreeStyle(page) {
@@ -131,252 +128,138 @@ async function expectWebGLPixels(page) {
   }).toBeGreaterThan(20);
 }
 
-test("TianDiTu is default and Settings offers only TianDiTu and real WebGL OpenFreeMap", async ({ page }, testInfo) => {
+
+test("default OpenFreeMap needs no key and renders real WebGL alongside valid zero and missing grid pixels", async ({ page }, testInfo) => {
   const { retiredRequests, openFreeRequests } = await fixture(page);
   await settings(page);
-  await expect(page.getByLabel("地图服务")).toHaveValue("tianditu");
-  await expect(page.getByLabel("地图服务").locator("option")).toHaveText([
-    "天地图", "OpenFreeMap",
-  ]);
-  await expect(page.getByLabel(/Apple Maps Token/)).toHaveCount(0);
-  await expect(page.getByLabel("苹果地图类型")).toHaveCount(0);
-  await expect(page.getByLabel("底图类型").locator("option")).toHaveText(["影像", "街道", "地形"]);
-  await page.getByLabel("底图类型").selectOption("terrain");
-  await mapPage(page);
-  await expect(mapDialog(page).locator(".fs-map-root")).toHaveAttribute("data-map-state", "ready");
-  await expect(mapDialog(page).locator(".leaflet-container")).toBeVisible();
-  await expect(mapDialog(page).locator(".fs-key")).toHaveCount(0);
-  await provider(page, "openfreemap");
-  await expect(mapDialog(page).locator(".maplibregl-canvas")).toHaveCount(0);
-  await expect(mapDialog(page).locator(".fs-key")).toHaveCount(0);
-  await page.reload();
-  await settings(page);
-  await expect(page.getByLabel("地图服务")).toHaveValue("openfreemap");
-  await expect(page.getByLabel("底图类型")).toHaveCount(0);
-  await page.getByLabel("地图服务").selectOption("tianditu");
-  await expect(page.getByLabel("底图类型")).toHaveValue("terrain");
-  await mapPage(page);
-  await expect(mapDialog(page).locator(".leaflet-container")).toBeVisible();
-  expect(retiredRequests).toEqual([]);
-  expect(openFreeRequests).toEqual([]);
+  await expect(page.getByText("OpenStreetMap · OpenFreeMap 全球矢量底图，免 Key 直连，自动跟随浅/深色主题", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("地图服务")).toHaveCount(0);
+  await expect(page.getByLabel(/^天地图浏览器 Key/)).toHaveCount(0);
   await openFreeStyle(page);
   await page.goto("/?mapDebug=1");
-  await provider(page, "openfreemap");
+  await mapPage(page);
   await expectWebGLPixels(page);
   await expect(mapDialog(page).locator(".fs-key")).toHaveCount(0);
   await loadGrid(page);
   await expectGridPixels(page);
   await mapDialog(page).getByRole("button", { name: "聚焦 2 · 0", exact: true }).click();
   await expectPopup(page, "峰值 0.000");
+  await mapDialog(page).getByRole("button", { name: "聚焦 3 · 缺测", exact: true }).click();
+  await expectPopup(page, "缺测 / 计算失败");
   await mapDialog(page).getByRole("button", { name: "清除网格", exact: true }).click();
   await expect(mapDialog(page).locator(".leaflet-popup-content")).toHaveCount(0);
-  const previous = await mapDialog(page).locator(".coordinates").textContent();
-  const surface = mapDialog(page).locator(".leaflet-container");
-  const box = await surface.boundingBox();
-  await surface.click({ position: { x: box.width * .35, y: box.height * .45 } });
-  await expect(mapDialog(page).locator(".coordinates")).not.toHaveText(previous);
   expect(openFreeRequests.length).toBeGreaterThan(0);
   expect(retiredRequests).toEqual([]);
-  await page.screenshot({ path: testInfo.outputPath("openfreemap-real-webgl-empty-style.png"), fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath("openfreemap-real-webgl.png"), fullPage: true });
 });
 
-test("OpenFreeMap WebGL failure is recoverable through Settings without page errors", async ({ page }) => {
+test("OpenFreeMap WebGL failure remains recoverable without losing the selected point", async ({ page }) => {
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await page.addInitScript(() => {
     const original = HTMLCanvasElement.prototype.getContext;
+    window.__restoreWebGL = () => { HTMLCanvasElement.prototype.getContext = original; };
     HTMLCanvasElement.prototype.getContext = function (type, ...args) {
-      if (type === "webgl" || type === "webgl2" || type === "experimental-webgl") return null;
+      if (["webgl", "webgl2", "experimental-webgl"].includes(type)) return null;
       return original.call(this, type, ...args);
     };
   });
   await fixture(page, "mapDebug=1");
-  await provider(page, "openfreemap");
-  await expect(mapDialog(page).locator(".fs-health [role=alert]")).toBeVisible();
-  await expect(mapDialog(page).locator(".fs-health")).toContainText(/OpenFreeMap|WebGL|初始化失败/);
-  await settings(page);
-  await page.getByLabel("地图服务").selectOption("tianditu");
+  await openFreeStyle(page);
   await mapPage(page);
-  await expect(mapDialog(page).locator(".fs-map-root")).toHaveAttribute("data-map-state", "ready");
-  await expect(mapDialog(page).locator(".fs-health [role=alert]")).toHaveCount(0);
-  await page.waitForTimeout(300);
+  const dialog = mapDialog(page);
+  await expect(dialog.locator(".fs-health [role=alert]")).toBeVisible();
+  const coordinates = await dialog.locator(".coordinates").textContent();
+  await page.evaluate(() => window.__restoreWebGL());
+  await dialog.getByRole("button", { name: "重试地图 / 瓦片", exact: true }).click();
+  await expectWebGLPixels(page);
+  await expect(dialog.locator(".fs-health [role=alert]")).toHaveCount(0);
+  await expect(dialog.locator(".coordinates")).toHaveText(coordinates);
   expect(pageErrors).toEqual([]);
 });
 
-test("normal UI hides debug tools and READY while mini maps never expose debug tools", async ({ page }) => {
+test("normal UI hides debug tools and mini-map credits stay compact", async ({ page }) => {
   await fixture(page, "mapOffline=1");
   const mini = page.locator(".mini-map");
   await expect(mini.locator(".fs-map-root")).toHaveAttribute("data-map-state", "ready");
   await expect(mini.locator(".grid-tools, .fs-fixture")).toHaveCount(0);
   await expect(mini.locator(".fs-health")).toBeHidden();
+  await expect(mini.getByRole("link", { name: "© OpenStreetMap", exact: true })).toBeVisible();
+  await mini.getByLabel("地图来源与版权", { exact: true }).click();
+  await expect(mini.locator(".credit-details")).toBeVisible();
   await mapPage(page);
   await expect(mapDialog(page).locator(".grid-tools, .fs-fixture")).toHaveCount(0);
   await expect(mapDialog(page).locator(".fs-health")).toBeHidden();
   await page.goto("/?mapOffline=1&mapDebug=1");
-  await expect(mini.locator(".fs-map-root")).toHaveAttribute("data-map-state", "ready");
-  await expect(mini.locator(".grid-tools, .fs-fixture")).toHaveCount(0);
-  await expect(mini.locator(".fs-health")).toBeHidden();
   await mapPage(page);
   await expect(mapDialog(page).locator(".grid-tools")).toBeVisible();
   await expect(mapDialog(page).locator(".fs-fixture")).toBeVisible();
-  await provider(page, "openfreemap");
-  await expect(page.locator(".mini-map .grid-tools, .mini-map .fs-fixture")).toHaveCount(0);
-  await expect(page.locator(".mini-map .fs-health")).toBeHidden();
-  await expect(mapDialog(page).locator(".grid-tools")).toBeVisible();
-  await expect(mapDialog(page).locator(".fs-health")).toBeVisible();
-  await expect(mapDialog(page).locator(".maplibregl-canvas")).toHaveCount(0);
+  await expect(mini.locator(".grid-tools, .fs-fixture")).toHaveCount(0);
+  await expect(mini.locator(".fs-health")).toBeHidden();
 });
 
-test("missing default TianDiTu key gives Settings guidance without a silent provider fallback", async ({ page }) => {
-  const { retiredRequests, openFreeRequests } = await fixture(page, "");
-  await mapPage(page);
-  const dialog = mapDialog(page);
-  await expect(dialog.getByRole("heading", { name: "需要配置天地图 Key", exact: true })).toBeVisible();
-  await expect(dialog.getByText("请在设置中配置天地图浏览器 Key，或切换到 OpenFreeMap。", { exact: true })).toBeVisible();
-  await expect(dialog.getByRole("button", { name: /^使用 / })).toHaveCount(0);
-  await expect(dialog.locator(".maplibregl-canvas")).toHaveCount(0);
-  await expect(dialog.locator(".grid-tools, .fs-fixture")).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: /开发测试/ })).toHaveCount(0);
-  await settings(page);
-  await expect(page.getByLabel("地图服务")).toHaveValue("tianditu");
-  await mapPage(page);
-  await expect(dialog.getByRole("heading", { name: "需要配置天地图 Key", exact: true })).toBeVisible();
-  expect(openFreeRequests).toEqual([]);
-  expect(retiredRequests).toEqual([]);
-});
-
-test("TianDiTu key is masked and cleared after Apply without DOM, log or storage exposure", async ({ page }) => {
-  const { retiredRequests, logs } = await fixture(page);
-  await settings(page);
-  await page.getByLabel("地图服务").selectOption("tianditu");
-  const input = page.getByLabel(/^天地图浏览器 Key/);
-  await expect(input).toHaveAttribute("type", "password");
-  await input.fill(KEY);
-  await page.getByRole("button", { name: "应用地图凭据", exact: true }).click();
-  await expect(input).toHaveValue("");
-  await expect(page.getByRole("button", { name: "应用地图凭据", exact: true })).toBeDisabled();
-  const exposure = () => page.evaluate((key) => ({
-    attributes: [...document.querySelectorAll("*")].some((element) =>
-      [...element.attributes].some((attribute) => attribute.value.includes(key))),
-    html: document.documentElement.outerHTML.includes(key),
-    local: JSON.stringify(localStorage).includes(key),
-    session: JSON.stringify(sessionStorage).includes(key),
-    inputs: [...document.querySelectorAll("input")].some((element) => element.value.includes(key)),
-  }), KEY);
-  const hidden = { attributes: false, html: false, local: false, session: false, inputs: false };
-  expect(await exposure()).toEqual(hidden);
-  await mapPage(page);
-  await expect(mapDialog(page).locator(".fs-key")).toHaveCount(0);
-  expect(await exposure()).toEqual(hidden);
-  await settings(page);
-  await expect(page.getByLabel(/^天地图浏览器 Key/)).toHaveValue("");
-  await expect(page.getByLabel(/^天地图浏览器 Key/)).toHaveAttribute("placeholder", "输入以替换");
-  await page.goto("/?mapDebug=1");
-  await mapPage(page);
-  await expect(mapDialog(page).getByRole("heading", { name: "需要配置天地图 Key", exact: true })).toBeVisible();
-  await settings(page);
-  await expect(page.getByLabel(/^天地图浏览器 Key/)).toHaveAttribute("placeholder", "浏览器端 Key");
-  expect(await exposure()).toEqual(hidden);
-  expect(logs.some((line) => line.includes(KEY))).toBe(false);
-  expect(retiredRequests).toEqual([]);
-});
-
-test("a map click updates the shared observation point and survives provider round trips", async ({ page }) => {
+test("map clicks keep the shared observation point across navigation and theme changes", async ({ page }) => {
   await fixture(page);
   await mapPage(page);
   const dialog = mapDialog(page);
   const previous = await dialog.locator(".coordinates").textContent();
   const surface = dialog.locator(".leaflet-container");
   const box = await surface.boundingBox();
-  expect(box).not.toBeNull();
   await surface.click({ position: { x: box.width * .35, y: box.height * .45 } });
   await expect(dialog.locator(".coordinates")).not.toHaveText(previous);
-  let coordinates = await dialog.locator(".coordinates").textContent();
-  await provider(page, "openfreemap");
-  await expect(dialog.locator(".coordinates")).toHaveText(coordinates);
-  const vectorSurface = dialog.locator(".leaflet-container");
-  const vectorBox = await vectorSurface.boundingBox();
-  await vectorSurface.click({ position: { x: vectorBox.width * .65, y: vectorBox.height * .4 } });
-  await expect(dialog.locator(".coordinates")).not.toHaveText(coordinates);
-  coordinates = await dialog.locator(".coordinates").textContent();
-  const [lat, lon] = coordinates.match(/-?\d+\.\d+/g).map(Number);
-  for (const value of ["tianditu", "openfreemap", "tianditu"]) {
-    await provider(page, value);
+  const coordinates = await dialog.locator(".coordinates").textContent();
+  for (const theme of ["dark", "light"]) {
+    await settings(page);
+    await page.getByRole("group", { name: "主题", exact: true }).getByRole("button", { name: theme === "dark" ? "深色" : "浅色", exact: true }).click();
+    await mapPage(page);
     await expect(dialog.locator(".coordinates")).toHaveText(coordinates);
-    await expect(dialog.locator(".fs-coord")).toContainText(lat.toFixed(4));
-    await expect(dialog.locator(".fs-coord")).toContainText(lon.toFixed(4));
     await expect(dialog.locator(".leaflet-marker-icon")).toBeVisible();
   }
   await dialog.getByRole("button", { name: "完成", exact: true }).click();
   await expect(page.locator(".location-name strong")).toHaveText("地图选点");
+  const [lat, lon] = coordinates.match(/-?\d+\.\d+/g).map(Number);
   await expect(page.locator(".location-name .coordinates")).toContainText(lat.toFixed(4));
   await expect(page.locator(".location-name .coordinates")).toContainText(lon.toFixed(4));
 });
 
-test("zero and missing grid cells keep their focus across provider changes and clear cleanly", async ({ page }) => {
-  await fixture(page);
-  await mapPage(page);
-  await loadGrid(page);
-  const dialog = mapDialog(page);
-  await expectGridPixels(page);
-  await dialog.getByRole("button", { name: "聚焦 2 · 0", exact: true }).click();
-  await expectPopup(page, "峰值 0.000");
-  await provider(page, "openfreemap");
-  await expect(dialog.locator(".fs-map-root")).toHaveAttribute("data-grid-count", "3");
-  await expectPopup(page, "峰值 0.000");
-  await expectGridPixels(page);
-  await dialog.getByRole("button", { name: "聚焦 3 · 缺测", exact: true }).click();
-  await expectPopup(page, "缺测 / 计算失败");
-  await provider(page, "tianditu");
-  await expect(dialog.locator(".fs-map-root")).toHaveAttribute("data-grid-count", "3");
-  await expectPopup(page, "缺测 / 计算失败");
-  await provider(page, "openfreemap");
-  await expect(dialog.locator(".fs-map-root")).toHaveAttribute("data-grid-count", "3");
-  await expectPopup(page, "缺测 / 计算失败");
-  await expectGridPixels(page);
-  await dialog.getByRole("button", { name: "清除网格", exact: true }).click();
-  await expect(dialog.locator(".fs-map-root")).toHaveAttribute("data-grid-count", "0");
-  await expect(dialog.locator("canvas.firesky-forecast-grid")).toHaveCount(0);
-  await expect(dialog.locator(".leaflet-popup-content")).toHaveCount(0);
-  await expect(dialog.locator(".leaflet-marker-icon")).toHaveCount(1);
-});
-
-test("both map sources fit phone and desktop in both themes with real grid canvas pixels", async ({ page }, testInfo) => {
-  test.setTimeout(90_000);
+test("map grids fit phone and desktop in both themes and preserve values after rebuilding", async ({ page }, testInfo) => {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await fixture(page);
   await mapPage(page);
   await loadGrid(page);
-  for (const source of ["tianditu", "openfreemap"]) {
-    await provider(page, source);
-    for (const [width, height] of [[390, 667], [768, 720], [1024, 720], [1440, 720]]) {
-      await page.setViewportSize({ width, height });
-      for (const theme of ["light", "dark"]) {
-        await settings(page);
-        await page.getByLabel("主题", { exact: true }).selectOption(theme);
-        await mapPage(page);
-        await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-        await expectGridPixels(page);
-        const surface = await mapDialog(page).locator(".leaflet-container").evaluate((host) => {
-          const rect = host.getBoundingClientRect();
-          const workspace = document.querySelector(".workspace");
-          return {
-            documentOverflow: document.documentElement.scrollWidth > innerWidth,
-            workspaceOverflow: workspace.scrollWidth > workspace.clientWidth,
-            width: rect.width, height: rect.height,
-            inside: rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight,
-          };
-        });
-        expect(surface.documentOverflow).toBe(false);
-        expect(surface.workspaceOverflow).toBe(false);
-        expect(surface.width).toBeGreaterThan(200);
-        expect(surface.height).toBeGreaterThanOrEqual(180);
-        expect(surface.inside).toBe(true);
-        await page.screenshot({ path: testInfo.outputPath(`${source}-map-${width}-${theme}.png`), fullPage: true });
-      }
+  for (const [width, height] of [[390, 667], [768, 720], [1024, 720], [1440, 720]]) {
+    await page.setViewportSize({ width, height });
+    for (const theme of ["light", "dark"]) {
+      await settings(page);
+      await page.getByRole("group", { name: "主题", exact: true }).getByRole("button", { name: theme === "dark" ? "深色" : "浅色", exact: true }).click();
+      await mapPage(page);
+      await expectGridPixels(page);
+      const sizes = await mapDialog(page).locator(".leaflet-container").evaluate((host) => {
+        const rect = host.getBoundingClientRect();
+        return {
+          overflow: document.documentElement.scrollWidth > innerWidth,
+          width: rect.width, height: rect.height,
+          inside: rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight,
+        };
+      });
+      expect(sizes.overflow).toBe(false);
+      expect(sizes.inside).toBe(true);
+      expect(sizes.width).toBeGreaterThan(200);
+      expect(sizes.height).toBeGreaterThanOrEqual(180);
+      await page.screenshot({ path: testInfo.outputPath(`openfreemap-${width}-${theme}.png`), fullPage: true });
     }
   }
+  const dialog = mapDialog(page);
+  await dialog.getByRole("button", { name: "聚焦 2 · 0", exact: true }).click();
+  await expectPopup(page, "峰值 0.000");
+  await dialog.locator(".fs-fixture summary").click();
+  await dialog.getByRole("button", { name: "重建对象（保留配置）", exact: true }).click();
+  await expectPopup(page, "峰值 0.000");
+  await expectGridPixels(page);
+  await dialog.getByRole("button", { name: "清除网格", exact: true }).click();
+  await expect(dialog.locator("canvas.firesky-forecast-grid")).toHaveCount(0);
+  await expect(dialog.locator(".leaflet-popup-content")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
@@ -385,7 +268,7 @@ test("selected point and zoom survive repeated light and dark theme changes", as
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await fixture(page, "mapDebug=1");
   await openFreeStyle(page);
-  await provider(page, "openfreemap");
+  await mapPage(page);
   await expectWebGLPixels(page);
   const dialog = mapDialog(page);
   const surface = dialog.locator(".leaflet-container");
@@ -416,7 +299,7 @@ test("selected point and zoom survive repeated light and dark theme changes", as
     // Remove the old GL adapter while its zoom transition callback is pending.
     await dialog.locator(".leaflet-control-zoom-in").click();
     await settings(page);
-    await page.getByLabel("主题", { exact: true }).selectOption(theme);
+    await page.getByRole("group", { name: "主题", exact: true }).getByRole("button", { name: theme === "dark" ? "深色" : "浅色", exact: true }).click();
     await mapPage(page);
     await page.waitForTimeout(500);
     const next = await snapshot();

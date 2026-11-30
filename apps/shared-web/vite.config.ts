@@ -32,6 +32,18 @@ export default defineConfig(({ mode }) => {
       outDir: "dist",
       emptyOutDir: true,
       target: "es2021",
+      chunkSizeWarningLimit: 1100,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes("node_modules/maplibre-gl")) return "vendor-maplibre";
+            if (id.includes("node_modules/leaflet")) return "vendor-leaflet";
+            if (id.includes("node_modules/uplot")) return "vendor-uplot";
+            if (id.includes("node_modules/@lucide")) return "vendor-icons";
+            return undefined;
+          },
+        },
+      },
     },
   };
 });

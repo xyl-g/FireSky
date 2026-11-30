@@ -30,7 +30,7 @@ export const metrics = [
   ["incoming", "入射受光", "太阳入射照亮云体的因子"],
   ["contrast", "返程对比度", "观测者视线大气对比因子"],
   ["duration", "持续时长", "核心观赏窗口 · 分钟"],
-  ["confidence", "置信度", "引擎结果置信评分"],
+  ["confidence", "输入支持度", "数据与输入支持情况，非命中概率"],
   ["disagreement", "模式分歧", "多模式结论分歧度"],
 ];
 export const nowcastMetrics = [

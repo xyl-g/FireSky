@@ -6,10 +6,11 @@
   import SettingsView from "./lib/views/SettingsView.svelte";
   import DataView from "./lib/views/DataView.svelte";
   import TaskHistoryView from "./lib/views/TaskHistoryView.svelte";
-  import { Activity, Database, Map, MapPin, Settings, RefreshCw, History, Server } from "@lucide/svelte";
+  import { Activity, Database, Map, MapPin, Settings, RefreshCw, History, Server, PanelLeft, ChevronRight, Sun, Moon, Contrast, Square, ArrowLeft } from "@lucide/svelte";
   import type { ForecastKind, MapOptions, ObservationSpot } from "./lib/workbench-types";
   import type { BaseId, SourceId } from "./lib/map-grid";
   import type { RetryRequest } from "./lib/task-history";
+  import type { PublishedForecast } from "./lib/forecast-session";
   import { parseRestoredRequest } from "./lib/workbench-restore";
   import { loadElevationSource, saveElevationSource, loadAerosolSource, saveAerosolSource, parseAerosolSource, type AerosolSource, type ElevationSource } from "./lib/settings-state";
   import {
@@ -22,20 +23,29 @@
     catch { return fallback; }
   }
 
-  const nav = [
+  const primaryNav = [
     { id: "point", label: "单点预测", icon: MapPin },
     { id: "regional", label: "区域预测", icon: Map },
     { id: "nowcast", label: "实况观测", icon: Activity },
-    { id: "data", label: "数据与下载", icon: Database },
+    { id: "data", label: "数据管理", icon: Database },
     { id: "history", label: "任务历史", icon: History },
+  ] as const;
+  const nav = [
+    ...primaryNav,
     { id: "settings", label: "设置", icon: Settings },
   ] as const;
   let activePage = $derived(nav.find((item) => item.id === current)!);
 
   let current: ViewId = $state("point");
+  let sidebarVisible = $state(true);
   let workKind = $state<ForecastKind>("point");
   let forecastBusy = $state(false);
+  let forecastStatus = $state("");
+  let forecastProgress = $state(0);
   let dataBusy = $state(false);
+  let settingsBusy = $state(false);
+  let settingsCategory = $state<"general" | "data" | "advanced">("general");
+  let settingsView = $state<SettingsView>();
   let workbench = $state<WorkbenchView>();
   let dataView = $state<DataView>();
   let historyView = $state<TaskHistoryView>();
@@ -53,8 +63,6 @@
   let showMap = $state(false);
   let mapVisited = $state(false);
   let mapDialog: HTMLDialogElement;
-  const dateFormat = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", weekday: "short" });
-  let dateLabel = $state(dateFormat.format(new Date()));
   let engineOk = $state<boolean | null>(null); // null = 检测中
   let engineDetail = $state("正在连接引擎…");
   let reconnecting = $state(false);
@@ -72,6 +80,7 @@
   let engineGeneration = $state(0);
   let dataVisited = $state(false);
   let historyVisited = $state(false);
+  let settingsVisited = $state(false);
   let spot = $state<ObservationSpot>({ lat: 30.2741, lon: 120.1551, name: "杭州", elevation_m: 8, timezone_name: "Asia/Shanghai", metadataReady: true });
   let mapState = $state("地图正在加载");
   let mapError = $state("");
@@ -81,10 +90,20 @@
   const dark = $derived(appearance === "dark" || appearance === "system" && systemDark);
   const mapOptions = $derived<MapOptions>({ provider: mapProvider, tdtKey, base: mapBase, dark });
   const formatCoords = (lat: number, lon: number) => `${Math.abs(lat).toFixed(4)}° ${lat >= 0 ? "N" : "S"}, ${Math.abs(lon).toFixed(4)}° ${lon >= 0 ? "E" : "W"}`;
-  const subtitle = $derived.by(() => current === "data" ? "原始数据 · 周期与时效 · 按需下载" : current === "history" ? "最近任务 · 状态与事件 · 恢复参数" : current === "settings" ? "远端后端、外观与数据源" : current === "regional" ? "区域质量分布 · GFS / EC 双模式" : `${spot.name} · ${formatCoords(spot.lat, spot.lon)}`);
+  const showsLocationSubtitle = $derived(current === "point" || current === "regional" || current === "nowcast");
+  const subtitle = $derived.by(() => current === "regional" ? "区域质量分布 · GFS / EC 双模式" : `${spot.name} · ${formatCoords(spot.lat, spot.lon)}`);
+  const appearanceHelp = $derived(
+    appearance === "light" ? "当前：浅色外观（点击切换深色）"
+    : appearance === "dark" ? "当前：深色外观（点击跟随系统）"
+    : "当前：跟随系统外观（点击切换浅色）",
+  );
   let alive = false;
   let connectionAttempt = 0;
   let generation = -1;
+
+  function cycleAppearance() {
+    appearance = appearance === "system" ? "light" : appearance === "light" ? "dark" : "system";
+  }
 
   function describeError(error: unknown) {
     return error instanceof RpcError ? `${error.code}: ${error.message}` : String(error);
@@ -165,15 +184,16 @@
     }
   }
 
-  async function restoreTask(request: RetryRequest): Promise<boolean> {
-    if (forecastBusy || dataBusy || engineOk !== true) return false;
+  async function restoreTask(request: RetryRequest, publication?: PublishedForecast): Promise<boolean> {
+    if (forecastBusy || dataBusy || settingsBusy || engineOk !== true) return false;
     if (!parseRestoredRequest(request.kind, request.payload)) return false;
     const previousKind = workKind;
     const previousSource = ecSource;
     const previousAerosol = aerosolSource;
+    const connection = engineGeneration;
     workKind = request.kind;
     await tick();
-    if (forecastBusy || dataBusy || engineOk !== true) {
+    if (forecastBusy || dataBusy || settingsBusy || engineOk !== true || connection !== engineGeneration) {
       workKind = previousKind;
       return false;
     }
@@ -183,7 +203,7 @@
     if (["cams", "geos-fp"].includes(String(request.payload.aerosol_source))) {
       aerosolSource = parseAerosolSource(request.payload.aerosol_source);
     }
-    if (workbench?.restoreRequest(request.kind, request.payload)) {
+    if (publication ? workbench?.restorePublication(publication) : workbench?.restoreRequest(request.kind, request.payload)) {
       current = request.kind;
       return true;
     }
@@ -193,17 +213,20 @@
     return false;
   }
 
+  function canNavigate(view: ViewId) {
+    return !forecastBusy || view === workKind || view === "settings" || view === "data" || view === "history";
+  }
+
   function onKeydown(event: KeyboardEvent) {
     if (event.target instanceof HTMLElement && event.target.closest("dialog[open]")) return;
     if (event.key === "F5") { event.preventDefault(); desktopAction("refresh"); return; }
     if (!(event.ctrlKey || event.metaKey)) return;
     if (event.key.toLowerCase() === "k") { event.preventDefault(); desktopAction("search"); return; }
-    if (forecastBusy) return;
     if (event.key === ",") { event.preventDefault(); current = "settings"; return; }
     const index = Number(event.key) - 1;
     if (index >= 0 && index < nav.length) {
       event.preventDefault();
-      current = nav[index].id;
+      if (canNavigate(nav[index].id)) current = nav[index].id;
     }
   }
 
@@ -215,14 +238,14 @@
   }
   function requestExit() {
     if (exiting) return;
-    if (forecastBusy || dataBusy) { exitRequested = true; exitError = ""; }
+    if (forecastBusy || dataBusy || settingsBusy) { exitRequested = true; exitError = ""; }
     else void exitNow();
   }
   async function cancelAndExit() {
     if (exiting) return;
     exiting = true; exitError = "";
     try {
-      await Promise.all([workbench?.cancelTask(), dataView?.cancelTask()]);
+      await Promise.all([workbench?.cancelTask(), dataView?.cancelTask(), settingsView?.cancelTask()]);
       await quitDesktop();
     } catch (error) { exitError = describeError(error); exiting = false; }
   }
@@ -233,6 +256,7 @@
       if (showMap) { showMap = false; return; }
       if (forecastBusy) void workbench?.cancelTask();
       if (dataBusy) void dataView?.cancelTask();
+      if (settingsBusy) void settingsView?.cancelTask();
       return;
     }
     if (action === "refresh") {
@@ -240,15 +264,16 @@
       else if (current === "history") historyView?.refresh();
       return;
     }
-    if (forecastBusy) return;
     if (action === "search") {
+      if (forecastBusy) return;
       current = "point";
       requestAnimationFrame(() => workbench?.focusSearch());
-    } else if (nav.some((item) => item.id === action)) current = action as ViewId;
+    } else if (nav.some((item) => item.id === action) && canNavigate(action as ViewId)) current = action as ViewId;
   }
 
   $effect(() => { if (current === "data") dataVisited = true; });
   $effect(() => { if (current === "history") historyVisited = true; });
+  $effect(() => { if (current === "settings") settingsVisited = true; });
   $effect(() => { if (current === "point" || current === "regional" || current === "nowcast") workKind = current; });
   $effect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -268,7 +293,6 @@
 
   onMount(() => {
     alive = true;
-    const clock = window.setInterval(() => { dateLabel = dateFormat.format(new Date()); }, 30_000);
     const pulse = window.setInterval(() => { void heartbeat(); }, 4000);
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     systemDark = media.matches;
@@ -314,7 +338,6 @@
     })();
     return () => {
       alive = false;
-      window.clearInterval(clock);
       window.clearInterval(pulse);
       media.removeEventListener("change", updateSystemTheme);
       ++connectionAttempt;
@@ -326,78 +349,126 @@
 <svelte:window onkeydown={onKeydown} />
 
 <div class="shell">
-  <aside class="sidebar">
-    <div class="brand">
-      <FireSkyMark size={36} class="brand-mark" />
-      <div class="brand-text">
-        <span class="brand-title">FireSky</span>
-        <span class="brand-sub">朝晚霞观测台</span>
+  {#if sidebarVisible}
+    <aside class="sidebar">
+      <div class="brand">
+        <FireSkyMark size={28} class="brand-mark" />
+        <div class="brand-text">
+          <span class="brand-title">FireSky</span>
+          <span class="brand-sub">朝晚霞观测台</span>
+        </div>
       </div>
-    </div>
-    <div class="nav-caption">观测工作台</div>
-    <nav aria-label="主要导航">
-      {#each nav as item (item.id)}
+      <div class="nav-caption">观测工作台</div>
+      <nav aria-label="主要导航">
+        {#each primaryNav as item (item.id)}
+          <button
+            class="nav-item"
+            class:active={current === item.id}
+            aria-current={current === item.id ? "page" : undefined}
+            aria-label={item.label}
+            title={item.label}
+            disabled={!canNavigate(item.id)}
+            onclick={() => (current = item.id)}
+          >
+            <item.icon size={15} />
+            <span class="nav-label">{item.label}</span>
+            {#if current === item.id}<ChevronRight size={12} class="nav-chevron" />{/if}
+          </button>
+        {/each}
+        <div class="nav-spacer"></div>
+        <div class="nav-divider"></div>
         <button
           class="nav-item"
-          class:active={current === item.id}
-          class:settings={item.id === "settings"}
-          aria-current={current === item.id ? "page" : undefined}
-          aria-label={item.label}
-          title={item.label}
-          disabled={forecastBusy}
-          onclick={() => (current = item.id)}
+          class:active={current === "settings"}
+          aria-current={current === "settings" ? "page" : undefined}
+          aria-label="设置"
+          title="设置"
+          onclick={() => (current = "settings")}
         >
-          <item.icon size={17} />
-          <span>{item.label}</span>
+          <Settings size={15} />
+          <span class="nav-label">设置</span>
+          {#if current === "settings"}<ChevronRight size={12} class="nav-chevron" />{/if}
         </button>
-      {/each}
-    </nav>
-    <div class="engine-badge" class:ok={engineOk === true} class:bad={engineOk === false}>
-      <span class="dot">●</span>
-      <span>
-        {engineOk === null ? "连接中" : engineOk ? "引擎已连接" : "引擎未连接"}
-        {#if engineOk === false}<small title={engineDetail}>{engineDetail}</small><div class="badge-actions"><button class="reconnect" disabled={reconnecting || forecastBusy} onclick={reconnect}><RefreshCw size={11} />{reconnecting ? "重连中…" : "重新连接"}</button><button class="reconnect" disabled={forecastBusy} onclick={() => { current = "settings"; }}><Settings size={11} />配置服务</button></div>{/if}
-        {#if subscriptionError}<small title={subscriptionError}>{subscriptionError}</small>{/if}
-      </span>
-    </div>
-  </aside>
+      </nav>
+      {#if engineOk === false || subscriptionError}
+        <div class="engine-alert">
+          <small title={subscriptionError || engineDetail}>{subscriptionError || engineDetail}</small>
+          <div class="badge-actions">
+            <button class="reconnect" disabled={reconnecting || forecastBusy} onclick={reconnect}><RefreshCw size={11} />{reconnecting ? "重连中…" : "重连"}</button>
+            <button class="reconnect" disabled={forecastBusy} onclick={() => { current = "settings"; }}><Settings size={11} />配置</button>
+          </div>
+        </div>
+      {/if}
+    </aside>
+  {/if}
 
   <main class="content">
     <header class="topbar">
-      <div><h1>{activePage.label}</h1><p>{subtitle}</p></div>
+      <div class="topbar-left">
+        <button
+          type="button"
+          class="toolbar-icon"
+          title={sidebarVisible ? "隐藏侧栏" : "显示侧栏"}
+          aria-label={sidebarVisible ? "隐藏侧栏" : "显示侧栏"}
+          onclick={() => { sidebarVisible = !sidebarVisible; }}
+        >
+          <PanelLeft size={14} />
+        </button>
+        <div class="topbar-title">
+          <h1>{activePage.label}</h1>
+          {#if showsLocationSubtitle}<p>{subtitle}</p>{/if}
+        </div>
+      </div>
       <div class="topbar-meta">
         <button
           type="button"
           class="service-pill"
           class:ok={engineOk === true}
           class:bad={engineOk === false}
-          disabled={forecastBusy}
           title={engineOk === true ? `当前后端：${remoteEndpoint || "同源服务"}（点击修改）` : "点击前往设置配置 Rust 后端地址"}
           onclick={() => { current = "settings"; }}
         >
           <span class="pill-dot"></span>
           <Server size={12} />
-          <span>{engineOk === null ? "连接服务中…" : engineOk ? remoteHostLabel : "配置远端服务"}</span>
+          <span>{engineOk === null ? "连接服务中…" : engineOk ? remoteHostLabel : "引擎未连接"}</span>
         </button>
-        <time class="date-chip">{dateLabel}</time>
+        <button
+          type="button"
+          class="toolbar-icon"
+          title={appearanceHelp}
+          aria-label={appearanceHelp}
+          onclick={cycleAppearance}
+        >
+          {#if appearance === "light"}<Sun size={14} />
+          {:else if appearance === "dark"}<Moon size={14} />
+          {:else}<Contrast size={14} />{/if}
+        </button>
       </div>
     </header>
+    {#if forecastBusy && current !== workKind}
+      <div class="active-task-bar" role="status">
+        <button title="返回当前任务" aria-label="返回当前任务" onclick={() => { current = workKind; }}><ArrowLeft size={13} /><span>{forecastStatus} · {forecastProgress}%</span></button>
+        <button class="cancel-task" title="取消当前预测任务" aria-label="取消当前预测任务" onclick={() => workbench?.cancelTask()}><Square size={12} />取消</button>
+      </div>
+    {/if}
     <div class="workspace">
     <div hidden={current === "data" || current === "history" || current === "settings"}>
-      <WorkbenchView bind:this={workbench} kind={workKind} online={engineOk === true} generation={engineGeneration} {regions} {ecSource} {aerosolSource} {elevationSource} {mapOptions} bind:spot onOpenMap={() => { showMap = true; }} onBusy={(value) => { forecastBusy = value; }} />
+      <WorkbenchView bind:this={workbench} kind={workKind} online={engineOk === true} generation={engineGeneration} {regions} {ecSource} {aerosolSource} {elevationSource} {mapOptions} bind:spot onOpenMap={() => { showMap = true; }} onOpenSettings={() => { current = "settings"; }} onBusy={(value, message, percent) => { forecastBusy = value; forecastStatus = message ?? "正在预测"; forecastProgress = percent ?? 0; }} />
     </div>
     {#if dataVisited}
       <div hidden={current !== "data"}>
-        <DataView bind:this={dataView} online={engineOk === true} generation={engineGeneration} {regions} bind:ecSource bind:aerosolSource visible={current === "data"} onBusy={(value) => { dataBusy = value; }} />
+        <DataView bind:this={dataView} online={engineOk === true} generation={engineGeneration} {regions} bind:ecSource bind:aerosolSource visible={current === "data"} onBusy={(value) => { dataBusy = value; }} onSettings={() => { settingsCategory = "data"; current = "settings"; }} />
       </div>
     {/if}
     {#if historyVisited}
       <div hidden={current !== "history"}>
-        <TaskHistoryView bind:this={historyView} online={engineOk === true} generation={engineGeneration} visible={current === "history"} retryDisabled={forecastBusy || dataBusy} onRestore={restoreTask} />
+        <TaskHistoryView bind:this={historyView} online={engineOk === true} generation={engineGeneration} visible={current === "history"} retryDisabled={forecastBusy || dataBusy || settingsBusy} onRestore={restoreTask} onRestoreResult={(publication) => restoreTask(publication.requestSnapshot, publication)} />
       </div>
     {/if}
-    {#if current === "settings"}
-      <SettingsView bind:provider={mapProvider} bind:tdtKey bind:base={mapBase} bind:appearance bind:ecSource bind:aerosolSource bind:elevationSource online={engineOk === true} generation={engineGeneration} {engineWorkspace} {engineBinary} onReconnect={reconnect} {reconnecting} />
+    {#if settingsVisited}
+      <div hidden={current !== "settings"}>
+        <SettingsView bind:this={settingsView} bind:category={settingsCategory} visible={current === "settings"} onBusy={(value) => { settingsBusy = value; }} bind:provider={mapProvider} bind:tdtKey bind:base={mapBase} bind:appearance bind:ecSource bind:aerosolSource bind:elevationSource online={engineOk === true} generation={engineGeneration} {engineWorkspace} {engineBinary} onReconnect={reconnect} {reconnecting} />
+      </div>
     {/if}
     </div>
   </main>
@@ -428,89 +499,119 @@
   .sidebar {
     display: flex;
     flex-direction: column;
-    flex: 0 0 212px;
+    flex: 0 0 176px;
+    min-width: 0;
+    padding: 18px 10px 12px;
     border-right: 1px solid var(--fs-border);
     background: var(--fs-sidebar);
     backdrop-filter: blur(26px) saturate(135%);
+    -webkit-backdrop-filter: blur(26px) saturate(135%);
     box-shadow: inset -1px 0 0 var(--fs-edge);
   }
   .brand {
     display: flex;
     align-items: center;
-    gap: 11px;
-    padding: 20px 18px 22px;
+    gap: 9px;
+    padding: 4px 4px 16px;
     color: var(--fs-ink);
   }
   .brand :global(.brand-mark) {
-    width: 36px;
-    height: 36px;
-    flex: 0 0 36px;
-    border-radius: 9px;
-    box-shadow: 0 4px 12px rgba(15, 41, 77, 0.24);
+    width: 28px;
+    height: 28px;
+    flex: 0 0 28px;
+    border-radius: 7px;
+    box-shadow: 0 3px 10px rgba(15, 41, 77, 0.22);
   }
   .brand-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-  .brand-title { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.15; }
-  .brand-sub { font-size: 10.5px; font-weight: 500; color: var(--fs-ink2); line-height: 1.25; }
-  .nav-caption { padding: 0 20px 8px; font-size: 10.5px; font-weight: 600; letter-spacing: 0.04em; color: var(--fs-ink2); opacity: 0.85; }
-  nav { display: flex; flex-direction: column; flex: 1; gap: 3px; padding: 0 12px 12px; }
+  .brand-title { font-size: 15px; font-weight: 650; letter-spacing: 0; line-height: 1.15; }
+  .brand-sub { font-size: 10px; font-weight: 500; color: var(--fs-ink2); line-height: 1.25; }
+  .nav-caption { padding: 0 6px 6px; font-size: 10px; font-weight: 600; color: var(--fs-ink2); }
+  nav { display: flex; flex-direction: column; flex: 1; gap: 2px; }
+  .nav-spacer { flex: 1; min-height: 12px; }
+  .nav-divider { height: 1px; margin: 4px 4px 8px; background: var(--fs-border); opacity: 0.7; }
   .nav-item {
+    position: relative;
     display: flex;
     align-items: center;
-    gap: 10px;
-    min-height: 38px;
-    padding: 0 11px;
-    border: 1px solid transparent;
-    border-radius: 10px;
+    gap: 8px;
+    min-height: 34px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 8px;
     cursor: pointer;
     text-align: left;
     font: inherit;
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--fs-ink2);
     background: transparent;
-    transition: background 0.15s, color 0.15s, border-color 0.15s, box-shadow 0.15s;
+    transition: background 0.15s, color 0.15s;
   }
-  .nav-item :global(svg) { width: 17px; height: 17px; flex: 0 0 17px; }
-  .nav-item.settings { margin-top: auto; }
+  .nav-item :global(svg) { flex-shrink: 0; }
+  .nav-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nav-item :global(.nav-chevron) { color: var(--fs-accent); opacity: 0.85; }
   .nav-item:disabled { opacity: .5; cursor: default; }
   .nav-item:hover { background: var(--fs-hover); color: var(--fs-ink); }
   .nav-item.active {
     background: var(--fs-selection);
-    border-color: color-mix(in srgb, var(--fs-accent) 24%, transparent);
     color: var(--fs-ink);
     font-weight: 600;
-    box-shadow: inset 0 1px 0 var(--fs-edge), 0 1px 3px rgba(0, 0, 0, 0.06);
   }
-  .nav-item.active :global(svg) { color: var(--fs-accent); }
-  .engine-badge { display: flex; gap: 8px; margin: 0 14px; padding: 12px 6px 16px; border-top: 1px solid var(--fs-border); font-size: 11px; line-height: 1.6; color: var(--fs-ink2); }
-  .engine-badge .dot { color: var(--fs-ink2); font-size: 9px; }
-  .engine-badge.ok .dot { color: var(--fs-teal); }
-  .engine-badge.bad .dot { color: var(--fs-accent); }
-  .engine-badge small { display: block; max-width: 158px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
-  .badge-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
-  .reconnect { display: flex; align-items: center; gap: 5px; padding: 4px 9px; border: 1px solid var(--fs-border); border-radius: 8px; color: var(--fs-ink2); background: var(--fs-surface); cursor: pointer; font: inherit; font-size: 10px; transition: background 0.15s, color 0.15s; }
-  .reconnect:hover:not(:disabled) { background: var(--fs-surface-strong); color: var(--fs-ink); }
+  .nav-item.active::before {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 3px;
+    height: 16px;
+    border-radius: 999px;
+    background: var(--fs-accent);
+  }
+  .nav-item.active :global(svg:first-child) { color: var(--fs-accent); }
+  .engine-alert { min-width: 0; margin-top: 8px; padding: 8px; border-radius: 9px; border: 1px solid color-mix(in srgb, var(--fs-accent) 30%, var(--fs-border)); background: var(--fs-accent-soft); }
+  .engine-alert small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: var(--fs-ink2); }
+  .badge-actions { display: flex; gap: 6px; margin-top: 6px; }
+  .reconnect { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding: 4px 6px; border: 1px solid var(--fs-border); border-radius: 7px; color: var(--fs-ink); background: var(--fs-control); cursor: pointer; font: inherit; font-size: 10px; }
   .reconnect:disabled { cursor: wait; opacity: 0.6; }
   .content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   .topbar {
     display: flex;
-    flex: 0 0 72px;
+    flex: 0 0 46px;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
-    padding: 10px 24px;
+    gap: 12px;
+    padding: 6px 14px;
     border-bottom: 1px solid var(--fs-border);
     background: var(--fs-toolbar);
     backdrop-filter: blur(22px) saturate(130%);
+    -webkit-backdrop-filter: blur(22px) saturate(130%);
   }
-  .topbar > div:first-child { min-width: 0; }
-  .topbar h1 { margin: 0; font-size: 20px; line-height: 1.25; font-weight: 700; letter-spacing: -0.01em; }
-  .topbar p { margin: 3px 0 0; font-size: 11.5px; color: var(--fs-ink2); overflow-wrap: anywhere; }
+  .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .topbar-title { min-width: 0; }
+  .topbar h1 { margin: 0; font-size: 16px; line-height: 1.2; font-weight: 650; }
+  .topbar p { margin: 1px 0 0; font-size: 10.5px; color: var(--fs-ink2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .topbar-meta { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .toolbar-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    background: var(--fs-hover);
+    color: var(--fs-ink2);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.15s, color 0.15s;
+  }
+  .toolbar-icon:hover { background: var(--fs-selection); color: var(--fs-ink); }
   .service-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 5px 11px;
+    padding: 4px 10px;
     border-radius: 999px;
     border: 1px solid var(--fs-border);
     background: var(--fs-surface);
@@ -519,13 +620,13 @@
     font-size: 11px;
     font-weight: 500;
     cursor: pointer;
-    max-width: 220px;
+    max-width: 210px;
     transition: background 0.15s, border-color 0.15s, color 0.15s;
   }
   .service-pill span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .service-pill:hover:not(:disabled) { background: var(--fs-surface-strong); color: var(--fs-ink); }
   .service-pill.bad {
-    border-color: color-mix(in srgb, var(--fs-accent) 45%, var(--fs-border));
+    border-color: color-mix(in srgb, var(--fs-accent) 42%, var(--fs-border));
     background: var(--fs-accent-soft);
     color: var(--fs-accent);
     font-weight: 600;
@@ -533,9 +634,13 @@
   .pill-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fs-ink2); flex-shrink: 0; }
   .service-pill.ok .pill-dot { background: var(--fs-teal); }
   .service-pill.bad .pill-dot { background: var(--fs-accent); }
-  .date-chip { padding: 5px 10px; border-radius: 999px; border: 1px solid var(--fs-border); background: var(--fs-surface); font-size: 11px; color: var(--fs-ink2); white-space: nowrap; font-variant-numeric: tabular-nums; }
   .coordinates { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-variant-numeric: tabular-nums; }
   .workspace { flex: 1; min-height: 0; overflow: auto; }
+  .active-task-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 14px; border-bottom: 1px solid var(--fs-border); background: var(--fs-accent-soft); }
+  .active-task-bar button { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 4px 0; border: 0; background: transparent; color: var(--fs-ink); font: inherit; font-size: 11px; cursor: pointer; }
+  .active-task-bar button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .active-task-bar button:hover { color: var(--fs-accent); }
+  .active-task-bar .cancel-task { flex-shrink: 0; }
   .workspace > div:not([hidden]) { min-height: 100%; }
   .map-dialog { width: min(900px, calc(100vw - 28px)); height: min(620px, calc(100dvh - 28px)); max-width: none; max-height: none; margin: auto; padding: 0; border: 1px solid var(--fs-border); border-radius: 14px; color: var(--fs-ink); background: var(--fs-bg-strong); box-shadow: 0 24px 80px #0003, 0 0 0 1px #00000008; overflow: hidden; }
   .map-dialog[open] { display: flex; flex-direction: column; }
@@ -555,19 +660,15 @@
   .exit-dialog button:disabled { opacity: .5; cursor: wait; }
   .exit-dialog .destructive, .exit-dialog .error { color: var(--fs-error); }
   @media (max-width: 700px) {
-    .sidebar { flex-basis: 56px; }
-    .brand { padding: 14px 10px; }
-    .brand-text, .nav-caption, .engine-badge { display: none; }
-    nav { padding: 0 6px 12px; }
-    .nav-item { padding: 0 12px; gap: 20px; width: 44px; overflow: hidden; white-space: nowrap; }
-    .nav-item span { display: none; }
-    .topbar { padding: 10px 14px; }
-    .topbar p { line-height: 1.5; }
-    .topbar h1 { font-size: 19px; }
-    .date-chip { display: none; }
-    .service-pill { max-width: 148px; padding: 4px 8px; }
+    .sidebar { flex-basis: 56px; padding: 14px 6px; }
+    .brand { justify-content: center; padding: 2px 0 12px; }
+    .brand-text, .nav-caption, .nav-label, .engine-alert { display: none; }
+    .nav-item { justify-content: center; padding: 0; width: 42px; }
+    .nav-item :global(.nav-chevron) { display: none; }
+    .topbar { padding: 6px 12px; }
+    .service-pill { max-width: 144px; padding: 4px 8px; }
   }
   @media (pointer: coarse) {
-    .nav-item { min-height: 44px; }
+    .nav-item { min-height: 42px; }
   }
 </style>

@@ -42,70 +42,74 @@
           <div><dt>数据周期 UTC</dt><dd>{#if cycles.length}{#each cycles as [id, time]}<span>{label(id)} {displayTime(time, "UTC", true)}</span>{/each}{:else}{displayTime(report.cycle_time_utc, "UTC", true)}{/if}</dd></div>
         </dl>
       </section>
-      {#if spectral}
-        <section class="spectral-section" aria-label="光谱色彩预测">
-          <h2>光谱色彩预测</h2>
-          <div class="spectral-card">
-            <div class="spectral-head">
-              <span class="color-swatch" style:background={spectral.peakHex || "transparent"} aria-hidden="true"></span>
-              <div class="spectral-meta">
-                <strong>{spectral.peakLabelZh || spectral.peakLabelEn || "色彩预测"}{#if spectral.peakHex} <code>{spectral.peakHex}</code>{/if}</strong>
-                {#if spectral.solarAzimuthDeg !== null || spectral.solarElevationDeg !== null}
-                  <small>
-                    {spectral.solarAzimuthDeg !== null ? `太阳方位 ${spectral.solarAzimuthDeg.toFixed(1)}°` : ""}
-                    {spectral.solarAzimuthDeg !== null && spectral.solarElevationDeg !== null ? " · " : ""}
-                    {spectral.solarElevationDeg !== null ? `太阳仰角 ${spectral.solarElevationDeg.toFixed(1)}°` : ""}
-                  </small>
+      {#if spectral || radar}
+        <div class="spectral-radar-grid" class:single={!spectral || !radar}>
+          {#if spectral}
+            <section class="spectral-section" aria-label="光谱色彩预测">
+              <h2>光谱色彩预测</h2>
+              <div class="spectral-card">
+                <div class="spectral-head">
+                  <span class="color-swatch" style:background={spectral.peakHex || "transparent"} aria-hidden="true"></span>
+                  <div class="spectral-meta">
+                    <strong>{spectral.peakLabelZh || spectral.peakLabelEn || "色彩预测"}{#if spectral.peakHex} <code>{spectral.peakHex}</code>{/if}</strong>
+                    {#if spectral.solarAzimuthDeg !== null || spectral.solarElevationDeg !== null}
+                      <small>
+                        {spectral.solarAzimuthDeg !== null ? `太阳方位 ${spectral.solarAzimuthDeg.toFixed(1)}°` : ""}
+                        {spectral.solarAzimuthDeg !== null && spectral.solarElevationDeg !== null ? " · " : ""}
+                        {spectral.solarElevationDeg !== null ? `太阳仰角 ${spectral.solarElevationDeg.toFixed(1)}°` : ""}
+                      </small>
+                    {/if}
+                  </div>
+                </div>
+                {#if spectral.gradientCss}
+                  <div class="sky-gradient-bar" style:background={spectral.gradientCss} role="img" aria-label={`天空光谱渐变 ${spectral.gradientHex.join(" ")}`}></div>
+                  <div class="gradient-caption"><span>天顶</span><span>地平线</span></div>
                 {/if}
               </div>
-            </div>
-            {#if spectral.gradientCss}
-              <div class="sky-gradient-bar" style:background={spectral.gradientCss} role="img" aria-label={`天空光谱渐变 ${spectral.gradientHex.join(" ")}`}></div>
-              <div class="gradient-caption"><span>天顶</span><span>地平线</span></div>
-            {/if}
-          </div>
-        </section>
-      {/if}
-      {#if radar}
-        <section class="radar-section" aria-label="最佳拍摄方位">
-          <h2>最佳拍摄方位</h2>
-          <div class="radar-card">
-            <svg class="radar-svg" viewBox="0 0 160 160" role="img" aria-label={`16方位雷达图：${radar.bestDirectionZh || radar.bestDirectionEn || ""} ${radar.bestAzimuthDeg !== null ? `${radar.bestAzimuthDeg.toFixed(0)}°` : ""}`}>
-              <circle cx="80" cy="80" r="54" class="radar-ring" />
-              <circle cx="80" cy="80" r="27" class="radar-ring radar-ring-inner" />
-              <line x1="80" y1="26" x2="80" y2="134" class="radar-axis" />
-              <line x1="26" y1="80" x2="134" y2="80" class="radar-axis" />
-              <text x="80" y="17" text-anchor="middle" class="radar-cardinal">N</text>
-              <text x="144" y="83" text-anchor="middle" class="radar-cardinal">E</text>
-              <text x="80" y="150" text-anchor="middle" class="radar-cardinal">S</text>
-              <text x="16" y="83" text-anchor="middle" class="radar-cardinal">W</text>
-              {#if radar.polygonPoints}
-                <polygon points={radar.polygonPoints} class="radar-polygon" />
-              {/if}
-              {#if radar.solarPoint}
-                <line x1="80" y1="80" x2={radar.solarPoint.x} y2={radar.solarPoint.y} class="radar-sun-ray" />
-                <circle cx={radar.solarPoint.x} cy={radar.solarPoint.y} r="3" class="radar-sun-dot" />
-              {/if}
-              {#if radar.bestPoint}
-                <line x1="80" y1="80" x2={radar.bestPoint.x} y2={radar.bestPoint.y} class="radar-best-ray" />
-                <circle cx={radar.bestPoint.x} cy={radar.bestPoint.y} r="4" class="radar-best-dot" />
-              {/if}
-            </svg>
-            <div class="radar-info">
-              <strong>{radar.bestDirectionZh || radar.bestDirectionEn || "--"}{#if radar.bestAzimuthDeg !== null} · {radar.bestAzimuthDeg.toFixed(0)}°{/if}</strong>
-              {#if radar.bestScore !== null || radar.solarAzimuthDeg !== null}
-                <small>
-                  {radar.bestScore !== null ? `方位评分 ${(radar.bestScore * 100).toFixed(0)}%` : ""}
-                  {radar.bestScore !== null && radar.solarAzimuthDeg !== null ? " · " : ""}
-                  {radar.solarAzimuthDeg !== null ? `太阳方位 ${radar.solarAzimuthDeg.toFixed(1)}°` : ""}
-                </small>
-              {/if}
-              {#if radar.recommendationZh || radar.recommendationEn}
-                <p class="radar-rec">{radar.recommendationZh || radar.recommendationEn}</p>
-              {/if}
-            </div>
-          </div>
-        </section>
+            </section>
+          {/if}
+          {#if radar}
+            <section class="radar-section" aria-label="最佳拍摄方位">
+              <h2>最佳拍摄方位</h2>
+              <div class="radar-card">
+                <svg class="radar-svg" viewBox="0 0 160 160" role="img" aria-label={`16方位雷达图：${radar.bestDirectionZh || radar.bestDirectionEn || ""} ${radar.bestAzimuthDeg !== null ? `${radar.bestAzimuthDeg.toFixed(0)}°` : ""}`}>
+                  <circle cx="80" cy="80" r="54" class="radar-ring" />
+                  <circle cx="80" cy="80" r="27" class="radar-ring radar-ring-inner" />
+                  <line x1="80" y1="26" x2="80" y2="134" class="radar-axis" />
+                  <line x1="26" y1="80" x2="134" y2="80" class="radar-axis" />
+                  <text x="80" y="17" text-anchor="middle" class="radar-cardinal">N</text>
+                  <text x="144" y="83" text-anchor="middle" class="radar-cardinal">E</text>
+                  <text x="80" y="150" text-anchor="middle" class="radar-cardinal">S</text>
+                  <text x="16" y="83" text-anchor="middle" class="radar-cardinal">W</text>
+                  {#if radar.polygonPoints}
+                    <polygon points={radar.polygonPoints} class="radar-polygon" />
+                  {/if}
+                  {#if radar.solarPoint}
+                    <line x1="80" y1="80" x2={radar.solarPoint.x} y2={radar.solarPoint.y} class="radar-sun-ray" />
+                    <circle cx={radar.solarPoint.x} cy={radar.solarPoint.y} r="3" class="radar-sun-dot" />
+                  {/if}
+                  {#if radar.bestPoint}
+                    <line x1="80" y1="80" x2={radar.bestPoint.x} y2={radar.bestPoint.y} class="radar-best-ray" />
+                    <circle cx={radar.bestPoint.x} cy={radar.bestPoint.y} r="4" class="radar-best-dot" />
+                  {/if}
+                </svg>
+                <div class="radar-info">
+                  <strong>{radar.bestDirectionZh || radar.bestDirectionEn || "--"}{#if radar.bestAzimuthDeg !== null} · {radar.bestAzimuthDeg.toFixed(0)}°{/if}</strong>
+                  {#if radar.bestScore !== null || radar.solarAzimuthDeg !== null}
+                    <small>
+                      {radar.bestScore !== null ? `方位评分 ${(radar.bestScore * 100).toFixed(0)}%` : ""}
+                      {radar.bestScore !== null && radar.solarAzimuthDeg !== null ? " · " : ""}
+                      {radar.solarAzimuthDeg !== null ? `太阳方位 ${radar.solarAzimuthDeg.toFixed(1)}°` : ""}
+                    </small>
+                  {/if}
+                  {#if radar.recommendationZh || radar.recommendationEn}
+                    <p class="radar-rec">{radar.recommendationZh || radar.recommendationEn}</p>
+                  {/if}
+                </div>
+              </div>
+            </section>
+          {/if}
+        </div>
       {/if}
       <section aria-label="云场与色彩诊断">
         <h2>云场与色彩诊断</h2>
@@ -165,9 +169,18 @@
 {/if}
 
 <style>
-  .web-details { min-width: 0; }
-  section { border-top: 1px solid var(--fs-border); padding: 16px 0; }
-  h2 { margin: 0 0 12px; font-size: 13px; font-weight: 600; }
+  .web-details { min-width: 0; display: flex; flex-direction: column; gap: 14px; margin-top: 14px; }
+  .spectral-radar-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; }
+  .spectral-radar-grid.single { grid-template-columns: 1fr; }
+  section {
+    padding: 16px 18px;
+    border: 1px solid var(--fs-border);
+    border-radius: 14px;
+    background: var(--fs-surface);
+    backdrop-filter: blur(18px) saturate(125%);
+    box-shadow: var(--fs-panel-shadow);
+  }
+  h2 { margin: 0 0 12px; font-size: 13px; font-weight: 650; }
   dl { margin: 0; display: grid; gap: 0 18px; }
   .context-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -180,16 +193,16 @@
   ul { margin: 0; padding-left: 18px; color: var(--fs-ink2); font-size: 12px; line-height: 1.8; }
   li + li { margin-top: 6px; }
   .methodology { margin: 0; font-size: 11px; line-height: 1.8; color: var(--fs-ink2); }
-  .spectral-card, .radar-card { padding: 12px 14px; background: var(--fs-surface); border: 1px solid var(--fs-border); border-radius: 7px; }
+  .spectral-card, .radar-card { padding: 0; }
   .spectral-head { display: flex; align-items: center; gap: 12px; }
-  .color-swatch { flex: 0 0 32px; width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--fs-border); }
+  .color-swatch { flex: 0 0 34px; width: 34px; height: 34px; border-radius: 9px; border: 1px solid var(--fs-border); }
   .spectral-meta { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .spectral-meta strong { font-size: 13px; font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .spectral-meta code { font-size: 11px; color: var(--fs-ink2); font-weight: 500; }
-  .sky-gradient-bar { height: 14px; margin-top: 12px; border-radius: 999px; border: 1px solid var(--fs-border); }
+  .sky-gradient-bar { height: 16px; margin-top: 12px; border-radius: 999px; border: 1px solid var(--fs-border); }
   .gradient-caption { display: flex; justify-content: space-between; margin-top: 4px; font-size: 10px; color: var(--fs-ink2); }
-  .radar-card { display: flex; align-items: center; gap: 18px; }
-  .radar-svg { flex: 0 0 156px; width: 156px; height: 156px; }
+  .radar-card { display: flex; align-items: center; gap: 16px; }
+  .radar-svg { flex: 0 0 148px; width: 148px; height: 148px; }
   .radar-ring { fill: none; stroke: var(--fs-border); stroke-width: 1; }
   .radar-ring-inner { stroke-dasharray: 3 3; }
   .radar-axis { stroke: var(--fs-border); stroke-width: 1; }
@@ -202,5 +215,6 @@
   .radar-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 6px; }
   .radar-info strong { font-size: 14px; font-weight: 600; }
   .radar-rec { margin: 2px 0 0; font-size: 12px; line-height: 1.65; color: var(--fs-ink); overflow-wrap: anywhere; }
+  @media (max-width: 860px) { .spectral-radar-grid { grid-template-columns: 1fr; } }
   @media (max-width: 700px) { .context-grid, .detail-grid { grid-template-columns: 1fr; } .radar-card { flex-direction: column; align-items: flex-start; } }
 </style>

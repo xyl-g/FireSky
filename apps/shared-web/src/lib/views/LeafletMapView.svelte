@@ -4,6 +4,7 @@
    * Keys are supplied in memory only; tile events/URLs are never logged.
    */
   import { onDestroy, onMount, untrack } from "svelte";
+  import { Info } from "@lucide/svelte";
   import L from "leaflet";
   import { maplibreGL } from "@maplibre/maplibre-gl-leaflet";
   import { setWorkerUrl } from "maplibre-gl";
@@ -483,12 +484,12 @@
       map = L.map(container, {
         center: [point.lat, point.lon], zoom: 11, minZoom: 1, maxZoom: 19,
         maxBounds: [[-85.05, -Infinity], [85.05, Infinity]], maxBoundsViscosity: 1,
-        zoomControl: true, scrollWheelZoom: !mini, attributionControl: true,
+        zoomControl: true, scrollWheelZoom: !mini, attributionControl: !mini,
         // A persistent map can be hidden mid-transition when Settings opens.
         // Instant zoom keeps its viewport settled before the container disappears.
         zoomAnimation: false,
       });
-      map.attributionControl.setPrefix("");
+      map.attributionControl?.setPrefix("");
       L.control.scale({ imperial: false, maxWidth: 110, position: "bottomright" }).addTo(map);
       map.on("click", (e: L.LeafletMouseEvent) => {
         if (drawingMode || Date.now() < suppressPickUntil) return;
@@ -558,6 +559,17 @@
   </div>
   {/if}
 
+  {#if mini}
+    <div class="mini-credits" aria-label="地图版权">
+      {#if source === "openfreemap"}<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a>
+      {:else}<a href="https://www.tianditu.gov.cn/" target="_blank" rel="noopener noreferrer">© 天地图</a>{/if}
+      <details>
+        <summary aria-label="地图来源与版权" title="地图来源与版权"><Info size={13} /></summary>
+        <div class="credit-details">{@html source === "openfreemap" ? OFM_ATTR : TDT_ATTR}</div>
+      </details>
+    </div>
+  {/if}
+
   <div class="fs-panel fs-status" aria-live="polite">
     {#if gridMode}
       <b>区域网格 · {gridCells.length} 个返回单元</b><br />
@@ -610,6 +622,14 @@
 </div>
 
 <style>
+  .mini-credits { position: absolute; z-index: 800; right: 4px; bottom: 4px; display: flex; align-items: center; gap: 5px; max-width: calc(100% - 8px); height: 22px; padding-left: 6px; border: 1px solid var(--fs-border); border-radius: 5px; background: var(--fs-surface); color: var(--fs-ink2); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); font: 9px/1.2 -apple-system, BlinkMacSystemFont, sans-serif; }
+  .mini-credits > a { color: inherit; text-decoration: none; white-space: nowrap; }
+  .mini-credits > a:hover { text-decoration: underline; }
+  .mini-credits summary { display: grid; place-items: center; width: 22px; height: 20px; padding: 0; cursor: pointer; list-style: none; border-left: 1px solid var(--fs-border); }
+  .mini-credits summary::-webkit-details-marker { display: none; }
+  .mini-credits summary:hover, .mini-credits details[open] summary { color: var(--fs-ink); background: var(--fs-hover); }
+  .credit-details { position: absolute; right: 0; bottom: 27px; width: 218px; max-width: calc(100vw - 100px); padding: 9px 10px; border: 1px solid var(--fs-border); border-radius: 6px; background: var(--fs-surface-strong); box-shadow: var(--fs-panel-shadow); color: var(--fs-ink2); font-size: 10px; line-height: 1.6; }
+  .credit-details :global(a) { color: var(--fs-ink); text-decoration: underline; text-underline-offset: 2px; }
   .draw-error { position: absolute; z-index: 850; top: 12px; left: 54px; right: 12px; margin: 0; padding: 9px 12px; border: 1px solid var(--fs-border); border-radius: 6px; background: var(--fs-surface-strong); color: var(--fs-error); font-size: 11px; }
   /* map.css is a plain CSS import, so its legacy :global(...) selectors are not
      Svelte-compiled. Keep the scoped Leaflet/panel essentials here. */

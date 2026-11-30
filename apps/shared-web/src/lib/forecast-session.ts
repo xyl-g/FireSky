@@ -98,6 +98,15 @@ export class ForecastSessionController {
     await this.run("check", { kind, payload: structuredClone(snapshot.payload) }, revision);
   }
 
+  restorePublication(publication: PublishedForecast): boolean {
+    if (this.disposed || this.active || publication.kind !== publication.requestSnapshot.kind) return false;
+    const snapshot = structuredClone(publication);
+    freezeSnapshot(snapshot);
+    this.invalidate();
+    this.update(initialState({ ...this.state.published, [snapshot.kind]: snapshot }));
+    return true;
+  }
+
   async publications(): Promise<void> {
     if (this.disposed || this.active || !this.state.session) return;
     if (this.publicationCall) return this.publicationCall;

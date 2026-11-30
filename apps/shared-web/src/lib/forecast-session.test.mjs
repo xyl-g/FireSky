@@ -13,6 +13,23 @@ const { ForecastSessionController } = exports;
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const published = (f, kind = "point") => f.controller.state.published[kind] ?? null;
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test("restoring an immutable publication does not check, prepare or forecast and cannot interrupt active work", async () => {
+  const f = fixture();
+  const value = { kind: "point", requestId: "history", publishedAtUtc: "2026-11-11T00:00:00Z", result: { model_results: { gfs: { quality_index: 0 } } }, requestSnapshot: { kind: "point", label: "历史", payload: { name: "历史", target_date: "2026-11-11" } } };
+  assert.equal(f.controller.restorePublication(value), true);
+  value.result.model_results.gfs.quality_index = 2;
+  value.requestSnapshot.payload.name = "edited";
+  assert.equal(published(f).result.model_results.gfs.quality_index, 0);
+  assert.equal(published(f).requestSnapshot.payload.name, "历史");
+  assert.equal(Object.isFrozen(published(f).result.model_results.gfs), true);
+  assert.equal(f.starts.length, 0);
+  assert.equal(f.requests.length, 0);
+  const checking = f.controller.check("point", {});
+  assert.equal(f.controller.restorePublication(value), false);
+  f.starts[0].resolve(response());
+  await checking;
+});
 function deferred() {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });

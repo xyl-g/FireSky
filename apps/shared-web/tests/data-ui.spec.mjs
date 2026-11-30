@@ -9,6 +9,8 @@ async function fixture(page) {
     const requests = [];
     let generation = 1;
     let offline = false;
+    let historyResult = null;
+    let historyError = "";
     const historyTasks = [
       {
         task_id: "a".repeat(64), request_id: "fixture-interrupted", method: "forecast", status: "interrupted",
@@ -42,6 +44,8 @@ async function fixture(page) {
     }));
     window.__rpcFixture = {
       requests,
+      setHistory(items, result, error = "") { historyTasks.splice(0, historyTasks.length, ...items); historyResult = result; historyError = error; },
+      setHistoryError(error) { historyError = error; },
       hasPending(method) { return activeTicket(method) !== undefined; },
       finishPrepare(ready = true) {
         activeTicket("prepare")?.resolve({ session: "fixture-session", report: report(ready) });
@@ -97,6 +101,11 @@ async function fixture(page) {
         const item = historyTasks.find((row) => row.task_id === params.task_id);
         return { task_id: params.task_id, status: item?.status, events: item?.events ?? [], next_seq: item?.event_seq ?? 0, truncated: false };
       }
+      if (method === "result_restore") {
+        requests.push({ method, params });
+        if (historyError) throw new Error(historyError);
+        return structuredClone(historyResult);
+      }
       if (method === "task_forget") return { forgotten: true };
       return undefined;
     };
@@ -113,8 +122,8 @@ async function fixture(page) {
     };
   });
   await page.goto("/?mapOffline=1");
-  await expect(page.locator(".engine-badge.ok")).toContainText("引擎已连接");
-  await page.getByRole("button", { name: "数据与下载", exact: true }).click();
+  await expect(page.locator(".service-pill.ok")).toBeVisible();
+  await page.getByRole("button", { name: "数据管理", exact: true }).click();
   await expect(page.getByText("0.0 MB", { exact: true })).toBeVisible();
 }
 
@@ -125,11 +134,11 @@ test("data preparation uses an explicit dialog, retains task on navigation, and 
   await page.getByRole("button", { name: "准备 / 更新数据" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
   await page.keyboard.press("Control+1");
-  await expect(page.getByRole("heading", { name: "数据与下载", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "数据管理", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "确认准备", exact: true }).click();
   await expect(page.getByText("GFS fixture preparation · 49%")).toBeVisible();
   await page.getByRole("button", { name: "单点预测", exact: true }).click();
-  await page.getByRole("button", { name: "数据与下载", exact: true }).click();
+  await page.getByRole("button", { name: "数据管理", exact: true }).click();
   await expect(page.getByRole("button", { name: "取消", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "取消", exact: true }).click();
   await expect(page.getByRole("button", { name: "取消中…", exact: true })).toBeDisabled();
@@ -152,20 +161,71 @@ test("data preparation uses an explicit dialog, retains task on navigation, and 
   await expect(page.getByRole("button", { name: "准备 / 更新数据" })).toBeDisabled();
 });
 
+test("history restores a published snapshot and original parameters without new computation", async ({ page }) => {
+  await fixture(page);
+  await page.evaluate(() => {
+    window.__openedReports = [];
+    window.open = (path) => { window.__openedReports.push(path); return null; };
+    const payload = { name: "历史观测点", lat: 30, lon: 120, elevation_m: 0, timezone_name: "Asia/Shanghai", target_date: "2026-11-15", phenomenon: "dusk", model_source: "both", forecast_mode: "model", ecmwf_source: "google", aerosol_source: "geos-fp" };
+    window.__rpcFixture.setHistory([{
+      task_id: "c".repeat(64), method: "forecast", status: "done", created_at_utc: "2026-11-11T08:00:00Z", updated_at_utc: "2026-11-11T08:02:00Z", cancel_requested: false, event_seq: 1, progress: {}, retry_request: { kind: "point", payload }, result_ref: { snapshot: { contract: "firesky-result-snapshot-v1" } }, events: [],
+    }], { model_results: { gfs: { quality_index: 0, best_time_local: "2026-11-15T17:00:00+08:00", html_report_url: `/api/v1/firesky/reports/${"a".repeat(64)}` } }, model_errors: { ec: "fixture EC unavailable" } });
+  });
+  await page.getByRole("button", { name: "任务历史", exact: true }).click();
+  await page.getByRole("button", { name: "查看预测计算详情", exact: true }).click();
+  const detail = page.getByRole("region", { name: "历史预测结果" });
+  await expect(detail).toContainText("0.000 / 2.5");
+  await expect(detail).toContainText("fixture EC unavailable");
+  await detail.getByRole("button", { name: "打开GFS 诊断报告", exact: true }).click();
+  expect(await page.evaluate(() => window.__openedReports)).toEqual([`/api/v1/firesky/reports/${"a".repeat(64)}`]);
+  await detail.getByRole("button", { name: "恢复结果", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "单点预测", exact: true })).toBeVisible();
+  await expect(page.locator(".model-summary").first().locator(".score b")).toHaveText("0.00");
+  await expect(page.locator(".forecast-hero .context")).toContainText("历史观测点 · 2026-11-15 晚霞");
+  await expect(page.locator(".stale-result")).toHaveCount(0);
+  await expect(page.getByText("海拔 0 m", { exact: true })).toBeVisible();
+  const methods = await page.evaluate(() => window.__rpcFixture.requests.map((r) => r.method));
+  for (const method of ["check", "prepare", "forecast"]) expect(methods).not.toContain(method);
+});
+
+test("expired history snapshots can retry and filters close an excluded selection", async ({ page }) => {
+  await fixture(page);
+  await page.evaluate(() => window.__rpcFixture.setHistory([{
+    task_id: "c".repeat(64), method: "forecast", status: "done", created_at_utc: "2026-11-11T08:00:00Z", updated_at_utc: "2026-11-11T08:02:00Z", cancel_requested: false, event_seq: 1, progress: {}, retry_request: { kind: "point", payload: { name: "历史结果" } }, result_ref: { snapshot: { contract: "firesky-result-snapshot-v1" } }, events: [],
+  }], { model_results: { gfs: { quality_index: 1 } } }, "结果快照已清理"));
+  await page.getByRole("button", { name: "任务历史", exact: true }).click();
+  await page.getByRole("button", { name: "查看预测计算详情", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("结果快照已清理");
+  await expect(page.getByRole("button", { name: "恢复结果", exact: true })).toHaveCount(0);
+  await page.evaluate(() => window.__rpcFixture.setHistoryError(""));
+  await page.getByRole("button", { name: "重新读取结果", exact: true }).click();
+  await expect(page.getByRole("region", { name: "历史预测结果" })).toContainText("1.000 / 2.5");
+  await page.getByRole("button", { name: "后台同步", exact: true }).click();
+  await expect(page.locator(".events")).toHaveCount(0);
+  await expect(page.getByText("没有符合筛选的任务", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "后台同步", exact: true })).toHaveAttribute("aria-pressed", "true");
+});
+
 test("probe failures stay distinct from decoded success and reconnect invalidates readiness", async ({ page }) => {
   await fixture(page);
+  await page.getByRole("button", { name: "同步设置", exact: true }).click();
   await page.getByRole("button", { name: "探测下载", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.__rpcFixture.hasPending("network_probe"))).toBe(true);
   await page.evaluate(() => window.__rpcFixture.finishProbe());
   await expect(page.getByText("下载解码通过", { exact: true })).toBeVisible();
   await expect(page.getByText("超时", { exact: true })).toBeVisible();
   await expect(page.getByText("未配置凭据", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "数据管理", exact: true }).click();
   await page.getByRole("button", { name: "检查数据", exact: true }).click();
   await expect(page.getByText("本次数据有缺失", { exact: true })).toBeVisible();
   await page.evaluate(() => window.__rpcFixture.disconnect());
   await expect(page.getByRole("button", { name: "准备 / 更新数据" })).toBeDisabled();
   await expect(page.getByText("尚未检查", { exact: true })).toBeVisible();
   await page.evaluate(() => window.__rpcFixture.reconnect());
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("tab", { name: "高级", exact: true }).click();
   await page.getByRole("button", { name: "重新连接", exact: true }).click();
+  await page.getByRole("button", { name: "数据管理", exact: true }).click();
   await expect(page.getByRole("button", { name: "检查数据", exact: true })).toBeEnabled();
 });
 
@@ -203,20 +263,27 @@ test("changing EC source does not mislabel an in-flight probe or retain the old 
   await fixture(page);
   await page.getByRole("button", { name: "检查数据", exact: true }).click();
   await expect(page.getByText("本次数据有缺失", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "同步设置", exact: true }).click();
   await page.getByRole("button", { name: "探测下载", exact: true }).click();
+  await page.getByRole("tab", { name: "通用", exact: true }).click();
+  await page.getByRole("button", { name: "数据管理", exact: true }).click();
   await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("tablist", { name: "设置分类" }).getByRole("tab", { name: "数据", exact: true }).click();
   await page.getByLabel("EC 下载源", { exact: true }).selectOption("aws");
-  await page.getByRole("button", { name: "数据与下载", exact: true }).click();
   await expect(page.getByRole("button", { name: "取消探测", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "数据管理", exact: true }).click();
   await expect(page.getByText("尚未检查", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "准备 / 更新数据" })).toBeDisabled();
   expect(await page.evaluate(() => window.__rpcFixture.requests.filter((request) => request.method === "cancel"))).toHaveLength(0);
   await page.evaluate(() => window.__rpcFixture.finishProbe());
+  await page.getByRole("button", { name: "同步设置", exact: true }).click();
   await expect(page.getByText("下载源已变更，请重新探测当前来源。", { exact: true })).toBeVisible();
   await expect(page.getByText("下载解码通过", { exact: true })).toHaveCount(0);
   await expect(page.getByText("未探测", { exact: true })).toHaveCount(3);
+  await page.getByRole("button", { name: "数据管理", exact: true }).click();
   await page.getByRole("button", { name: "检查数据", exact: true }).click();
   await expect(page.getByText("本次数据有缺失", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "同步设置", exact: true }).click();
   await page.getByRole("button", { name: "探测下载", exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__rpcFixture.requests.filter((request) => request.method === "network_probe").length)).toBe(2);
   expect(await page.evaluate(() => ({
@@ -231,10 +298,10 @@ test("task history exposes interrupted work, replays terminal events, and restor
   await fixture(page);
   await page.getByRole("button", { name: "任务历史", exact: true }).click();
   await expect(page.getByRole("heading", { name: "任务历史", exact: true })).toBeVisible();
-  await expect(page.getByText("未自动重跑", { exact: true })).toBeVisible();
+  await expect(page.getByText("不会自动重跑", { exact: true })).toBeVisible();
   const row = page.locator(".task-row").filter({ hasText: "历史地点" });
-  await row.getByRole("button", { name: "查看预测计算事件", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "预测计算事件", exact: true })).toBeVisible();
+  await row.getByRole("button", { name: "查看预测计算详情", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "单点 · 预测计算详情", exact: true })).toBeVisible();
   await expect(page.getByText("已中断", { exact: true }).first()).toBeVisible();
   await page.evaluate(() => window.__rpcFixture.appendHistoryEvent());
   await page.getByRole("button", { name: "刷新任务历史", exact: true }).click();
@@ -263,6 +330,7 @@ test("task history exposes interrupted work, replays terminal events, and restor
     }
   }
 
+  await row.locator("summary").click();
   await row.getByRole("button", { name: "恢复参数", exact: true }).click();
   await expect(page.getByRole("heading", { name: "单点预测", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "开始预测", exact: true })).toBeEnabled();

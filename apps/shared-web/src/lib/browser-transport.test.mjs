@@ -271,3 +271,63 @@ for (const kind of ["status", "start", "poll", "cancel"]) {
     });
   }
 }
+
+test("SSE stream delivers live progress and terminal result, and falls back to polling on 404", async () => {
+  const sseExports = {};
+  vm.runInNewContext(
+    source,
+    { exports: sseExports, Error, Set, Map, Promise, setTimeout, encodeURIComponent, TextDecoder, AbortController },
+    { filename: "browser-transport.ts" },
+  );
+  const { BrowserTransport: SseTransport } = sseExports;
+  const encoder = new TextEncoder();
+  const makeSseBody = (chunks) => {
+    let idx = 0;
+    return {
+      getReader: () => ({
+        read: async () => idx < chunks.length
+          ? { done: false, value: encoder.encode(chunks[idx++]) }
+          : { done: true, value: undefined },
+        cancel: async () => {},
+      }),
+    };
+  };
+
+  const progress = [];
+  const sseTransport = new SseTransport(async (url, init) => {
+    const path = url.slice(PREFIX.length);
+    if (path === "/status") return response(status());
+    if (path === "/jobs") return response(snapshot(JSON.parse(init.body).request_id, "running"));
+    if (path.endsWith("/release")) return response({ released: true });
+    if (path.includes("/events?")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (name) => name.toLowerCase() === "content-type" ? "text/event-stream; charset=utf-8" : null },
+        body: makeSseBody([
+          `event: progress\ndata: ${JSON.stringify(snapshot("sse-1", "running", { progress_seq: 1, progress: { percent: 45, stage: "fetch" } }))}\n\n`,
+          `event: done\ndata: ${JSON.stringify(snapshot("sse-1", "done", { progress_seq: 1, result: { ok: true } }))}\n\n`,
+        ]),
+      };
+    }
+    throw new Error(`Unexpected poll fallback for live SSE: ${path}`);
+  }, async () => {});
+  sseTransport.onProgress((id, ev) => progress.push([id, ev]));
+  const res = await sseTransport.start("sse-1", "check", {}).result;
+  assert.deepEqual(plain(res), { ok: true });
+  assert.deepEqual(plain(progress), [["sse-1", { percent: 45, stage: "fetch" }]]);
+
+  let polled = false;
+  const fallbackTransport = new SseTransport(async (url, init) => {
+    const path = url.slice(PREFIX.length);
+    if (path === "/status") return response(status());
+    if (path === "/jobs") return response(snapshot(JSON.parse(init.body).request_id, "running"));
+    if (path.endsWith("/release")) return response({ released: true });
+    if (path.includes("/events?")) return { ok: false, status: 404, headers: { get: () => "application/json" } };
+    polled = true;
+    return response(snapshot("sse-2", "done", { result: { fallback: true } }));
+  }, async () => {});
+  const fallbackRes = await fallbackTransport.start("sse-2", "check", {}).result;
+  assert.equal(polled, true);
+  assert.deepEqual(plain(fallbackRes), { fallback: true });
+});

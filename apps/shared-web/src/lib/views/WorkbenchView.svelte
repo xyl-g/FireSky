@@ -3,20 +3,21 @@
   import { Search, LocateFixed, Star, Maximize2, SlidersHorizontal, RotateCcw, Download, Square, MapPin, Map, ChevronDown, CalendarDays, RefreshCw, ExternalLink, X } from "@lucide/svelte";
   import MapView from "./MapView.svelte";
   import ForecastResults from "./ForecastResults.svelte";
+  import ForecastWelcome from "./ForecastWelcome.svelte";
   import RegionalResults from "./RegionalResults.svelte";
-import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastSessionState } from "../forecast-session";
+  import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastSessionState, type PublishedForecast } from "../forecast-session";
   import { onEngineProgress, openReport, rpcRequest, rpcStart } from "../ipc";
   import { localDate, sourceTitle } from "../data-display";
   import { numeric } from "../forecast-display";
   import { displayTime, reportPaths } from "../web-report-display";
   import type { ForecastKind, MapOptions, ObservationSpot } from "../workbench-types";
-  import { restoredRequest } from "../workbench-restore";
+  import { parseRestoredRequest, restoredRequest } from "../workbench-restore";
   import { validCustomRegionBounds } from "../map-region";
   import { metadataSourceTitle, withElevationSource, type ElevationSource } from "../settings-state";
 
-  let { kind, online, generation, regions = [], ecSource, aerosolSource = "cams", elevationSource = "auto", mapOptions, spot = $bindable(), onOpenMap, onBusy = () => {} }: {
+  let { kind, online, generation, regions = [], ecSource, aerosolSource = "cams", elevationSource = "auto", mapOptions, spot = $bindable(), onOpenMap, onOpenSettings = () => {}, onBusy = () => {} }: {
     kind: ForecastKind; online: boolean; generation: number; regions?: Array<Record<string, unknown>>;
-    ecSource: string; aerosolSource?: string; elevationSource?: ElevationSource; mapOptions: MapOptions; spot: ObservationSpot; onOpenMap: () => void; onBusy?: (busy: boolean) => void;
+    ecSource: string; aerosolSource?: string; elevationSource?: ElevationSource; mapOptions: MapOptions; spot: ObservationSpot; onOpenMap: () => void; onOpenSettings?: () => void; onBusy?: (busy: boolean, message?: string, percent?: number) => void;
   } = $props();
   const controller = new ForecastSessionController({ start: rpcStart, request: rpcRequest }, (next) => { session = next; });
   let session = $state<ForecastSessionState>(controller.state);
@@ -38,6 +39,8 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
   let west = $state(119.5), east = $state(120.5), south = $state(29.75), north = $state(30.75);
   let preflightOpen = $state(false);
   let cycleAgeConfirmed = $state(false);
+  let autoStart = $state(false);
+  let autoStartNotice = $state("");
   let preflight: HTMLDialogElement;
   let searchInput = $state<HTMLInputElement>();
   let openingReport = $state(false);
@@ -65,6 +68,11 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
       : "最新发布尚未核验；当前周期可能不是最新，我了解后仍继续。",
   );
   const result = $derived(published?.result ?? null);
+  const resultIsStale = $derived(!!published && (
+    JSON.stringify(parseRestoredRequest(kind, published.requestSnapshot.payload)) !== JSON.stringify(parseRestoredRequest(kind, payload))
+    || (published.requestSnapshot.payload.ecmwf_source ?? "ecmwf") !== ecSource
+    || (published.requestSnapshot.payload.aerosol_source ?? "cams") !== aerosolSource
+  ));
   const resultPayload = $derived(published?.requestSnapshot.payload ?? payload);
   const resultSpot = $derived<ObservationSpot>(published ? {
     name: String(resultPayload.name ?? ""), lat: numeric(resultPayload.lat) ?? 0, lon: numeric(resultPayload.lon) ?? 0,
@@ -166,6 +174,7 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
   function beginCheck() {
     if (!online || busy || locationBusy || locating) return;
     localError = "";
+    autoStartNotice = "";
     if (!targetDate || !validTimezone()) { localError = "请检查目标日期和时区。"; return; }
     if (kind !== "regional" && (!spot.metadataReady || !Number.isFinite(spot.lat) || !Number.isFinite(spot.lon) || Math.abs(spot.lat) > 90 || Math.abs(spot.lon) > 180 || !Number.isFinite(spot.elevation_m) || spot.elevation_m === -1)) {
       editCoordinates = true; localError = "请先获取海拔与时区，或手动确认位置数据。"; return;
@@ -188,6 +197,21 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
       preflightOpen = false;
       void controller.forecast(cycleAgeConfirmed);
     }
+  }
+  async function prepare() {
+    autoStartNotice = "";
+    const preparingRequest = controller.state.requestSnapshot;
+    const current = () => alive && preflightOpen && autoStart
+      && controller.state.requestSnapshot === preparingRequest;
+    await controller.prepare();
+    if (!current() || session.phase !== "checked" || !session.report?.ready) return;
+    await controller.publications();
+    if (!current() || session.phase !== "checked" || !session.session || !session.report?.ready) return;
+    if (session.publicationError || requiresCycleAgeConfirmation(session.report)) {
+      autoStartNotice = "数据已准备，仍需确认周期后继续。";
+      return;
+    }
+    forecast();
   }
   function missingDetails(row: NonNullable<ForecastSessionState["report"]>["datasets"][number]) {
     if (row.missing_hours?.length) {
@@ -225,6 +249,10 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
     }
     return true;
   }
+  export function restorePublication(publication: PublishedForecast): boolean {
+    if (!restoreRequest(publication.kind, publication.requestSnapshot.payload)) return false;
+    return controller.restorePublication(publication);
+  }
   async function showReport(path: string) {
     if (openingReport) return;
     openingReport = true; localError = "";
@@ -232,7 +260,7 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
     catch (error) { if (alive) localError = error instanceof Error ? error.message : String(error); }
     finally { if (alive) openingReport = false; }
   }
-  $effect(() => { onBusy(busy); });
+  $effect(() => { onBusy(busy, status, progress); });
   $effect(() => {
     const snapshot = JSON.stringify([kind, payload, spot.metadataReady, online]);
     const gen = generation;
@@ -311,6 +339,7 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
       }} />
   {:else}
     <aside class="control-rail">
+      <div class="control-scroll">
       <fieldset class="location-panel" disabled={busy}>
         <div class="panel-head"><h2>观测点</h2><div class="segments" role="group" aria-label="地点视图">{#each ["地图", "收藏"] as item}<button class:active={locationTab === item} aria-pressed={locationTab === item} onclick={() => { locationTab = item; }}>{item}</button>{/each}</div></div>
         <form class="search-row" onsubmit={(event) => { event.preventDefault(); void findLocation(); }}>
@@ -341,13 +370,19 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
           <label class="confirmation"><input type="checkbox" bind:checked={spot.metadataReady} />已确认位置数据</label>
         </div>{/if}
       </fieldset>
+      </div>
       <button class="primary start-button" disabled={!online || busy || locationBusy || locating} onclick={beginCheck}>{kind === "nowcast" ? "开始实况分析" : "开始预测"}</button>
       {#if kind === "nowcast"}<button class="plain warmup" disabled={!online || busy} onclick={beginCheck}><Download size={13} />预热卫星与数据</button>{/if}
       {#if !online}<p class="engine-warning">引擎未连接</p>{/if}
     </aside>
     <div class="results-column">
       {@render publicationActions()}
-      <ForecastResults {result} publication={published} {online} {generation} nowcast={kind === "nowcast"} name={resultSpot.name} date={resultDate} phenomenon={resultPhenomenon} timezone={resultSpot.timezone_name} />
+      {#if resultIsStale}<p class="stale-result" role="status">参数已修改，当前结果仍对应上一次预测。<button class="plain" disabled={!online || busy} onclick={beginCheck}>重新检查</button></p>{/if}
+      {#if !result && kind === "point"}
+        <ForecastWelcome metadataReady={spot.metadataReady} {online} onMap={onOpenMap} onCoordinates={() => { editCoordinates = true; }} onSettings={onOpenSettings} onCheck={beginCheck} />
+      {:else}
+        <ForecastResults {result} publication={published} {online} {generation} nowcast={kind === "nowcast"} name={resultSpot.name} date={resultDate} phenomenon={resultPhenomenon} timezone={resultSpot.timezone_name} />
+      {/if}
     </div>
   {/if}
   {#if (busy && !preflightOpen) || localError || session.error}
@@ -378,21 +413,28 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
   {#if busy}<progress max="100" value={session.progress ? progress : undefined} aria-label="数据准备进度"></progress>{/if}
   {#if session.error}<p class="error" role="alert">{session.error}</p>{/if}
   {#if session.publicationError}<p class="error" role="alert">发布核验未完成：{session.publicationError}</p>{/if}
+  <label class="auto-start"><input type="checkbox" bind:checked={autoStart} disabled={busy} />数据准备完成后自动开始{kind === "nowcast" ? "分析" : "预测"}</label>
+  {#if autoStartNotice}<p class="preflight-status" role="status">{autoStartNotice}</p>{/if}
   <div class="preflight-secondary"><button class="plain" disabled={busy || !session.session || session.publicationPending} onclick={() => controller.publications()}><RefreshCw size={13} />{session.publicationPending ? "正在核验…" : "核验最新发布"}</button><button class="plain" disabled={busy} onclick={() => controller.check(kind, payload, kind === "regional" ? regionTitle : spot.name)}>重新检查</button></div>
   <footer><button disabled={session.phase === "cancelling"} onclick={closePreflight}>{busy ? "取消任务" : "返回"}</button><span></span>
-    <button disabled={busy || !session.session} onclick={() => controller.prepare()}><Download size={14} />{session.report?.ready ? "更新数据" : "下载缺失数据"}</button>
+    <button disabled={busy || !session.session} onclick={prepare}><Download size={14} />{session.report?.ready ? "更新数据" : "下载缺失数据"}</button>
     <button class="primary" disabled={busy || session.publicationPending || !session.report?.ready || !session.session || (cycleAgeConfirmationRequired && !cycleAgeConfirmed)} onclick={forecast}>{kind === "nowcast" ? "确认分析" : "确认预测"}</button></footer>
 </dialog>
 
 <style>
-  .workbench { display: grid; grid-template-columns: 292px minmax(0, 1fr); align-items: start; gap: 16px; padding: 14px 20px 18px 18px; min-height: 100%; }
-  .control-rail { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-  .results-column { min-width: 0; }
+  .workbench { display: grid; grid-template-columns: 274px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; align-items: stretch; gap: 12px; padding: 10px 14px 12px; height: 100%; min-height: 0; }
+  .control-rail { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; }
+  .control-scroll { display: flex; flex: 1; min-height: 0; overflow-y: auto; flex-direction: column; gap: 10px; padding: 0 0 4px; scrollbar-width: thin; }
+  .results-column { min-width: 0; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
   .published-context { margin: 0; font-size: 11px; color: var(--fs-ink2); overflow-wrap: anywhere; }
   .report-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 12px; margin-bottom: 8px; }
   .report-actions time { align-self: center; margin-right: auto; color: var(--fs-ink2); font-size: 10px; overflow-wrap: anywhere; }
   fieldset { margin: 0; border: 0; min-width: 0; }
-  .location-panel, .parameter-panel { display: flex; flex-direction: column; gap: 10px; padding: 15px; border: 1px solid var(--fs-border); border-radius: 8px; background: var(--fs-surface); box-shadow: inset 0 1px 0 var(--fs-edge), var(--fs-panel-shadow); }
+  .location-panel, .parameter-panel { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--fs-edge); border-radius: 16px; background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: var(--fs-panel-shadow); }
+  .control-scroll > fieldset { flex-shrink: 0; }
+  .stale-result { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 0; margin: 0 0 12px; color: var(--fs-warning); font-size: 11px; border-bottom: 1px solid var(--fs-border); }
+  .auto-start { display: flex; align-items: center; gap: 8px; margin: 12px 0; color: var(--fs-ink2); font-size: 12px; }
+  .auto-start input { width: 15px; height: 15px; accent-color: var(--fs-accent); }
   .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   h2 { margin: 0; font-size: 13px; font-weight: 600; }
   button, input { font: inherit; color: var(--fs-ink); }
@@ -403,7 +445,7 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
   .search-row { display: flex; gap: 6px; }
   .search-row > input { flex: 1; width: 0; font-size: 11px; }
   .icon-button { width: 32px; height: 32px; flex: 0 0 32px; padding: 0; }
-  .mini-map { display: flex; height: 176px; overflow: hidden; border: 1px solid var(--fs-border); border-radius: 6px; background: var(--fs-bg-strong); }
+  .mini-map { display: flex; height: 136px; flex: 0 0 136px; overflow: hidden; border: 0; border-radius: 6px; background: var(--fs-bg-strong); }
   .favorites { display: flex; flex-direction: column; height: 176px; overflow: auto; padding: 8px; gap: 6px; }
   .favorite-row { display: flex; align-items: center; gap: 4px; }
   .favorite-row > button:first-child { flex: 1; min-width: 0; }
@@ -417,7 +459,7 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
   .location-name strong { font-size: 13px; overflow-wrap: anywhere; }
   .coordinates { font-size: 10px; color: var(--fs-ink2); font-variant-numeric: tabular-nums; }
   .location-meta { display: flex; flex-wrap: wrap; gap: 5px; }
-  .location-meta span { padding: 3px 6px; background: var(--fs-hover); border-radius: 4px; font-size: 10px; color: var(--fs-ink2); overflow-wrap: anywhere; }
+  .location-meta span { font-size: 10px; color: var(--fs-ink2); overflow-wrap: anywhere; }
   .location-actions { display: flex; justify-content: space-between; gap: 8px; }
   .plain { border: 0; background: transparent; color: var(--fs-accent); padding: 2px 0; min-height: 26px; font-size: 11px; box-shadow: none; }
   .plain:hover:enabled { background: transparent; text-decoration: underline; text-underline-offset: 3px; }
@@ -437,7 +479,7 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
   .confirmation input { width: 14px; height: 14px; accent-color: var(--fs-accent); }
   button.primary { background: var(--fs-accent); color: var(--fs-on-accent); border-color: #00000008; font-weight: 600; box-shadow: inset 0 1px 0 #ffffff24, 0 1px 2px #00000012; }
   button.primary:hover:enabled { background: var(--fs-accent); filter: brightness(1.05); }
-  .start-button { min-height: 41px; width: 100%; font-size: 12px; margin-top: -4px; }
+  .start-button { flex: 0 0 34px; min-height: 34px; width: 100%; font-size: 12px; background: var(--fs-accent-gradient); }
   .warmup { align-self: center; margin-top: -8px; }
   .engine-warning, .error { color: var(--fs-error); font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; }
   .engine-warning { text-align: center; margin: 0; }
@@ -482,6 +524,7 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
   .preflight footer { position: sticky; bottom: calc(-1 * var(--preflight-y)); z-index: 1; display: flex; flex-wrap: wrap; gap: 8px; margin: 0 calc(-1 * var(--preflight-x)) calc(-1 * var(--preflight-y)); border-top: 1px solid var(--fs-border); padding: 16px var(--preflight-x) var(--preflight-y); background: var(--fs-bg-strong); }
   .preflight footer > span { flex: 1; }
   .preflight footer button { font-size: 11px; }
-  @media (max-width: 900px) { .workbench { grid-template-columns: minmax(0, 1fr); } .control-rail { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; } .start-button { grid-column: 1 / -1; } .warmup, .engine-warning { grid-column: 1 / -1; } .regional-date { flex-wrap: wrap; } }
-  @media (max-width: 600px) { .workbench { padding: 12px 14px 18px; } .control-rail { display: flex; align-items: stretch; } .regional-toolbar { gap: 8px; } .spacing-label { display: none; } .regional-toolbar .primary { margin-left: auto; } .regional-date { width: 100%; } .preflight { --preflight-x: 16px; --preflight-y: 20px; } .preflight-secondary button, .preflight footer button { min-height: 44px; } .cycle-confirmation { min-height: 44px; } .preflight footer > span { display: none; } .preflight footer button { flex: 1; } }
+  @media (max-width: 900px) { .workbench { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 100%; } .control-scroll { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; overflow: visible; } .results-column { overflow: visible; } .regional-date { flex-wrap: wrap; } }
+  @media (max-width: 600px) { .control-scroll { align-items: stretch; } }
+  @media (max-width: 600px) { .workbench { padding: 12px 14px 18px; } .control-scroll { display: flex; } .control-rail { display: flex; align-items: stretch; } .regional-toolbar { gap: 8px; } .spacing-label { display: none; } .regional-toolbar .primary { margin-left: auto; } .regional-date { width: 100%; } .preflight { --preflight-x: 16px; --preflight-y: 20px; } .preflight-secondary button, .preflight footer button { min-height: 44px; } .cycle-confirmation { min-height: 44px; } .preflight footer > span { display: none; } .preflight footer button { flex: 1; } }
 </style>

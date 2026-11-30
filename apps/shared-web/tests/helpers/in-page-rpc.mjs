@@ -48,6 +48,7 @@ export const IN_PAGE_RPC_MOCK = String.raw`
       return reply({ request_id: job.id, instance_id: body.instance_id, status: "running" });
     }
     const parts = sub.split("/").filter(Boolean);
+    if (parts[2] === "events") return new Response(null, { status: 404 });
     const job = jobs.get(parts[1]);
     if (!job) return reply({ released: true });
     if (parts[2] === "release") { jobs.delete(job.id); return reply({ released: true }); }

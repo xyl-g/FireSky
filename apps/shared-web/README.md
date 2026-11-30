@@ -17,9 +17,20 @@ Vite 6 + Svelte 5 纯浏览器单页应用，是 Docker 与本地 Rust HTTP 服�
 
 ## IPC
 
-`src/lib/ipc.ts` 是唯一 IPC 封装，browser-only：全部经同源 HTTP 任务通道
+`src/lib/ipc.ts` 是唯一 IPC 封装，browser-only：经同源或配置的远端 HTTP 任务通道
 `/api/v1/firesky/desktop/*`（`engine/src/http/desktop.rs`）。协议错误码与取消语义
 见 `src/lib/browser-transport.ts`。
+
+## GitHub Pages 默认连接
+
+`.github/workflows/pages.yml` 为 Pages 构建预置公共 HTTPS server 和公共访问令牌，
+首次访问无需填写连接配置。两者会出现在公开的 JavaScript 产物中，这是有意的公开配置。
+仓库变量 `FIRESKY_API_ORIGIN` / `FIRESKY_API_TOKEN` 可覆盖这组默认值，切换服务时应一起更新。
+当前使用临时隧道地址；隧道更换后需要更新配置并重新部署 Pages。
+
+设置中的连接配置优先于构建默认值；「恢复默认连接」清除浏览器覆盖并恢复站点默认值。
+自定义服务器不会继承公共默认令牌。普通本地 / Docker 构建不预置远端连接；如有需要，
+可在构建时设置 `VITE_API_ORIGIN` 和 `VITE_API_TOKEN`。
 
 ## 开发与验证
 

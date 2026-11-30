@@ -189,3 +189,51 @@ test("background refresh updates the list without flipping loading or the spinne
   assert.equal(f.controller.state.error, "");
   assert.equal(f.requests.length, 2);
 });
+
+test("result snapshots load without computation, clone on adoption, and reject stale selection or generation", async () => {
+  const f = fixture();
+  const completed = { ...record(first, "done"), result_ref: { snapshot: { contract: "firesky-result-snapshot-v1" } } };
+  const result = { model_results: { gfs: { quality_index: 0 } } };
+  await load(f, completed, record(second));
+  const events = f.controller.select(first);
+  const snapshot = f.requests.find((r) => r.method === "result_restore");
+  snapshot.resolve(result);
+  f.requests.find((r) => r.method === "task_events").resolve({ task_id: first, events: [], next_seq: 2, truncated: false });
+  await events;
+  await new Promise((resolve) => setImmediate(resolve));
+  const publication = f.controller.publication();
+  assert.equal(publication.result.model_results.gfs.quality_index, 0);
+  publication.result.model_results.gfs.quality_index = 1;
+  assert.equal(f.controller.publication().result.model_results.gfs.quality_index, 0);
+  assert.equal(publication.requestId, first);
+  assert.equal(publication.publishedAtUtc, completed.updated_at_utc);
+  assert.deepEqual(f.requests.map((r) => r.method), ["task_history", "result_restore", "task_events"]);
+  for (const reset of [false, true]) {
+    f.controller.closeEvents();
+    const selecting = f.controller.select(first);
+    const pending = f.requests.findLast((r) => r.method === "result_restore");
+    if (reset) f.controller.reset();
+    else f.controller.closeEvents();
+    pending.resolve(result);
+    f.requests.findLast((r) => r.method === "task_events").resolve({ task_id: first, events: [], next_seq: 2, truncated: false });
+    await selecting;
+    assert.equal(f.controller.state.result, null);
+    assert.equal(f.controller.publication(), null);
+  }
+});
+
+test("missing or malformed snapshots display an error and can be explicitly retried", async () => {
+  const f = fixture();
+  await load(f, { ...record(first, "done"), result_ref: { snapshot: { contract: "firesky-result-snapshot-v1" } } });
+  const selecting = f.controller.select(first);
+  f.requests.find((r) => r.method === "result_restore").reject(new Error("snapshot expired"));
+  f.requests.find((r) => r.method === "task_events").resolve({ task_id: first, events: [], next_seq: 2, truncated: false });
+  await selecting;
+  assert.equal(f.controller.state.resultError, "snapshot expired");
+  assert.equal(f.controller.publication(), null);
+  const retry = f.controller.loadResult();
+  f.requests.at(-1).resolve({ model_results: {} });
+  await retry;
+  assert.match(f.controller.state.resultError, /不完整/);
+  assert.equal(f.controller.state.resultLoading, false);
+});

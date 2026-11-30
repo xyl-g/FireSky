@@ -27,9 +27,11 @@ import {
 export { isMixedContentBlocked, normalizeServerUrl, parsePairingUri, type RemoteServerConfig };
 
 const defaultApiOrigin = (import.meta.env?.VITE_API_ORIGIN as string | undefined) ?? "";
+const defaultApiToken = (import.meta.env?.VITE_API_TOKEN as string | undefined) ?? "";
 let remoteConfig: RemoteServerConfig = loadRemoteConfig(
   typeof localStorage !== "undefined" ? localStorage : undefined,
   defaultApiOrigin,
+  defaultApiToken,
 );
 let browser: BrowserTransport | undefined;
 const browserClient = () => browser ??= new BrowserTransport(undefined, undefined, () => remoteConfig);
@@ -46,7 +48,7 @@ export function setRemoteServerConfig(next: RemoteServerConfig): RemoteServerCon
 
 export function clearRemoteServerConfig(): RemoteServerConfig {
   clearRemoteConfig(typeof localStorage !== "undefined" ? localStorage : undefined);
-  remoteConfig = loadRemoteConfig(undefined, defaultApiOrigin);
+  remoteConfig = loadRemoteConfig(undefined, defaultApiOrigin, defaultApiToken);
   return { ...remoteConfig };
 }
 

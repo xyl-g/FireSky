@@ -1,14 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Database, Download, HardDrive, RefreshCw, Network, Square, CircleCheck, CircleAlert, SearchCheck } from "@lucide/svelte";
-  import { onEngineProgress, rpcRequest, rpcStart, RpcError, type ProgressEvent, type RpcRequestHandle } from "../ipc";
+  import { Database, Download, HardDrive, RefreshCw, Square, SearchCheck, Settings } from "@lucide/svelte";
+  import { onEngineProgress, rpcRequest, rpcStart } from "../ipc";
   import { DataSessionController } from "../data-session";
   import {
-    cycleCoverage, formatMB, initialProbes, localDate, probeLabel, sourceTitle,
-    type InventoryDataset, type ProbeRow,
+    cycleCoverage, formatMB, localDate, sourceTitle, type InventoryDataset,
   } from "../data-display";
 
-  let { online, generation, regions = [], visible = true, ecSource = $bindable("ecmwf"), aerosolSource = $bindable("cams"), onBusy = () => {} }: {
+  let { online, generation, regions = [], visible = true, ecSource = $bindable("ecmwf"), aerosolSource = $bindable("cams"), onBusy = () => {}, onSettings = () => {} }: {
     online: boolean;
     generation: number;
     regions?: Array<Record<string, unknown>>;
@@ -16,6 +15,7 @@
     ecSource?: string;
     aerosolSource?: string;
     onBusy?: (busy: boolean) => void;
+    onSettings?: () => void;
   } = $props();
   const controller = new DataSessionController({ start: rpcStart, request: rpcRequest }, (next) => { session = next; });
   let session = $state(controller.state);
@@ -30,15 +30,7 @@
   let modelSource = $state<"gfs" | "ec">("gfs");
   let confirmOpen = $state(false);
   let confirmationDialog: HTMLDialogElement;
-  let probeRows = $state(initialProbes("cams"));
-  let probeBusy = $state(false);
-  let probeCancelling = $state(false);
-  let probeError = $state("");
-  let probeTime = $state("");
-  let probeECSource = $state("ecmwf");
-  let probeAerosolSource = $state("cams");
   let eventError = $state("");
-  let probeHandle: RpcRequestHandle<{ datasets: ProbeRow[]; checked_at: string }> | null = null;
   let inventoryRevision = 0;
   let connectionRevision = 0;
   let previousGeneration = -1;
@@ -53,7 +45,6 @@
   const totalMB = $derived(inventory.reduce((sum, item) => sum + item.total_storage_mb, 0));
   const regionOptions = $derived(regions.filter((item) => typeof item.code === "string" && typeof item.label === "string"));
   const regionTitle = $derived(String(regionOptions.find((item) => item.code === region)?.label ?? region));
-  const ecSourceLabel = $derived(ecSource === "aws" ? "AWS 欧洲镜像" : ecSource === "google" ? "Google Cloud 镜像" : "ECMWF 官方");
   const phaseTitle = $derived(
     session.phase === "checking" ? "正在检查本地数据"
     : session.phase === "preparing" ? "正在准备数据"
@@ -106,74 +97,11 @@
     if (alive && online) void refreshInventory();
   }
 
-  function handleProgress(id: string, event: ProgressEvent) {
-    controller.progress(id, event);
-    if (id !== probeHandle?.requestId || probeCancelling || probeECSource !== ecSource || probeAerosolSource !== aerosolSource || !event.probe) return;
-    const row = event.probe as unknown as ProbeRow;
-    if (probeRows.some((item) => item.source === row.source)) {
-      probeRows = probeRows.map((item) => item.source === row.source ? row : item);
-    }
-  }
-
-  async function probe() {
-    if (!online || probeBusy) return;
-    const revision = connectionRevision;
-    const source = ecSource;
-    const aerosol = aerosolSource;
-    probeECSource = source;
-    probeAerosolSource = aerosol;
-    probeBusy = true;
-    probeCancelling = false;
-    probeError = "";
-    probeTime = "";
-    probeRows = initialProbes(aerosol).map((row) => ({ ...row, state: "testing", detail: "正在连接数据源" }));
-    const handle = rpcStart<{ datasets: ProbeRow[]; checked_at: string }>("network_probe", { ecmwf_source: source, aerosol_source: aerosol });
-    probeHandle = handle;
-    try {
-      const result = await handle.result;
-      if (!alive || revision !== connectionRevision || probeCancelling) return;
-      if (source !== ecSource || aerosol !== aerosolSource) return;
-      probeRows = result.datasets;
-      probeTime = new Date(result.checked_at).toLocaleString();
-    } catch (error) {
-      if (!alive || revision !== connectionRevision) return;
-      if (source !== ecSource || aerosol !== aerosolSource) return;
-      const cancelled = probeCancelling || (error instanceof RpcError && error.code === "cancelled");
-      probeError = cancelled ? "探测已取消；未完成的数据源尚未证明可下载。" : errorText(error);
-    } finally {
-      if (alive && revision === connectionRevision) {
-        if (source !== ecSource || aerosol !== aerosolSource) {
-          probeRows = initialProbes(aerosolSource);
-          probeTime = "";
-          probeError = "下载源已变更，请重新探测当前来源。";
-        } else {
-          probeRows = probeRows.map((row) => row.state === "testing"
-            ? { ...row, state: probeCancelling ? "cancelled" : "error", detail: "未完成探测" } : row);
-        }
-        probeBusy = false;
-        probeCancelling = false;
-        probeHandle = null;
-      }
-    }
-  }
-
-  async function cancelProbe() {
-    if (!probeHandle || probeCancelling) return;
-    const handle = probeHandle;
-    const revision = connectionRevision;
-    probeCancelling = true;
-    try { await handle.cancel(); }
-    catch (error) {
-      if (alive && revision === connectionRevision && probeHandle === handle) probeError = errorText(error);
-    }
-  }
   export async function cancelTask() {
-    const probeResult = probeHandle?.result;
-    await Promise.all([controller.cancel(), cancelProbe()]);
-    if (probeResult) await probeResult.catch(() => undefined);
+    await controller.cancel();
   }
   export function refresh() { void refreshInventory(); }
-  $effect(() => { onBusy(busy || probeBusy); });
+  $effect(() => { onBusy(busy); });
 
   $effect(() => {
     if (confirmOpen && visible) confirmationDialog?.showModal();
@@ -189,9 +117,6 @@
     previousAerosolSource = aerosol;
     if (!changed) return;
     parametersChanged();
-    probeRows = initialProbes(aerosol);
-    probeTime = "";
-    probeError = probeBusy ? "下载源已变更，等待原探测结束后可重新探测。" : "";
   });
 
   function keydown(event: KeyboardEvent) {
@@ -200,7 +125,6 @@
     if (event.key === "Escape") {
       if (confirmOpen) confirmOpen = false;
       else if (busy) void controller.cancel();
-      else if (probeBusy) void cancelProbe();
     }
   }
 
@@ -217,12 +141,6 @@
       inventory = [];
       inventoryTime = "";
       inventoryError = "";
-      probeHandle = null;
-      probeBusy = false;
-      probeCancelling = false;
-      probeRows = initialProbes(aerosolSource);
-      probeTime = "";
-      probeError = "";
       parametersChanged();
       if (connected && alive) void refreshInventory();
     }
@@ -231,7 +149,7 @@
   onMount(() => {
     alive = true;
     let unlisten: (() => void) | undefined;
-    void onEngineProgress(handleProgress).then((stop) => {
+    void onEngineProgress((id, event) => controller.progress(id, event)).then((stop) => {
       if (alive) unlisten = stop;
       else stop();
     }).catch((error) => { if (alive) eventError = errorText(error); });
@@ -242,7 +160,6 @@
       ++inventoryRevision;
       unlisten?.();
       controller.dispose();
-      void probeHandle?.cancel().catch(() => undefined);
       onBusy(false);
     };
   });
@@ -253,6 +170,7 @@
 <div class="data-view">
   <div class="data-header">
     <h2>本地数据</h2>
+    <button onclick={onSettings}><Settings size={14} />同步设置</button>
     <button class="icon-button" title="刷新本地清单" aria-label="刷新本地清单" disabled={!online || inventoryLoading} onclick={refreshInventory}><RefreshCw size={16} class={inventoryLoading ? "spinning" : ""} /></button>
   </div>
   <p class="muted summary" aria-live="polite">
@@ -260,32 +178,6 @@
   </p>
   {#if !online}<p class="notice" role="status">引擎未连接，暂时无法读取或准备数据。</p>{/if}
   {#if eventError}<p class="error" role="alert">进度订阅失败：{eventError}</p>{/if}
-  <section class="download-probe" aria-labelledby="probe-title">
-    <div class="section-head"><h2 id="probe-title"><Network size={17} />下载连通性</h2>
-      {#if probeBusy}<button disabled={probeCancelling} onclick={cancelProbe}><Square size={14} />{probeCancelling ? "取消中…" : "取消探测"}</button>
-      {:else}<button disabled={!online || !!eventError} onclick={probe}><Network size={16} />探测下载</button>{/if}
-    </div>
-    <p class="muted probe-source">EC · {ecSourceLabel} · AOD · {aerosolSource === "geos-fp" ? "NASA GEOS-FP（免密钥）" : "CAMS ADS"}</p>
-    <div class="probe-list">
-      {#each probeRows as row (row.source)}
-        <div class="probe-row">
-          <div class="probe-icon" class:ready={row.state === "passed"}>
-            {#if row.state === "testing"}<RefreshCw size={18} class="spinning" />
-            {:else if row.state === "passed"}<CircleCheck size={18} />
-            {:else if !["idle", "testing"].includes(row.state)}<CircleAlert size={18} />
-            {:else}<Network size={18} />{/if}
-          </div>
-          <div class="probe-content">
-            <div class="probe-name"><strong>{sourceTitle(row.source)}</strong><span class="probe-state" class:ready={row.state === "passed"} class:error={!["idle", "testing", "passed"].includes(row.state)}>{probeLabel(row.state)}</span></div>
-            <div class="probe-detail">{#if row.host}<small>{row.host}</small>{/if}<span>{row.detail}</span></div>
-            {#if row.bytes_received != null || row.elapsed_ms != null}<p class="number muted measurement">{row.bytes_received == null ? "" : formatMB(row.bytes_received / 1024 / 1024)}{row.elapsed_ms == null ? "" : ` · ${(row.elapsed_ms / 1000).toFixed(1)} s`}</p>{/if}
-          </div>
-        </div>
-      {/each}
-    </div>
-    <p class="muted probe-footer">{probeBusy ? probeCancelling ? "正在停止探测" : "正在验证真实数据下载" : probeTime ? `核验时间：${probeTime} · ${probeRows.filter((row) => row.state === "passed").length}/${probeRows.length} 项下载验证通过` : "尚无本次网络的下载验证结果"}</p>
-    {#if probeError}<p class="error" role="alert">{probeError}</p>{/if}
-  </section>
 
   <section class="inventory-section" aria-labelledby="inventory-title">
     <div class="section-head"><h2 id="inventory-title"><Database size={17} />本地资料库</h2></div>
@@ -375,72 +267,70 @@
 </dialog>
 
 <style>
-  .data-view { padding: 20px; max-width: 1440px; margin: 0 auto; }
-  .data-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 10px; }
-  .data-header h2 { font-size: 20px; }
-  section { padding: 20px 0; border-bottom: 1px solid var(--fs-border); }
-  section:last-child { border: 0; }
-  .section-head, h2, .action-row, button, .probe-state { display: flex; align-items: center; gap: 8px; }
+  .data-view { display: flex; flex-direction: column; gap: 14px; padding: 18px 24px 32px; max-width: 1280px; margin: 0 auto; }
+  .data-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .data-header h2 { font-size: 18px; font-weight: 700; }
+  .data-header h2 { margin-right: auto; }
+  section.inventory-section { padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; backdrop-filter: none; }
+  section {
+    padding: 18px 20px;
+    border: 1px solid var(--fs-border);
+    border-radius: 16px;
+    background: var(--fs-glass);
+    backdrop-filter: var(--fs-glass-filter);
+    -webkit-backdrop-filter: var(--fs-glass-filter);
+    box-shadow: var(--fs-panel-shadow);
+  }
+  .section-head, h2, .action-row, button { display: flex; align-items: center; gap: 8px; }
   .section-head { justify-content: space-between; min-height: 34px; margin-bottom: 10px; }
-  h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  h2 { margin: 0; font-size: 14px; font-weight: 650; }
+  h2 :global(svg) { color: var(--fs-accent); flex-shrink: 0; }
   p { line-height: 1.7; overflow-wrap: anywhere; }
   .muted { color: var(--fs-ink2); }
-  .summary { margin: 0 0 12px; font-size: 11px; }
-  button { justify-content: center; min-height: 32px; padding: 6px 12px; border: 1px solid var(--fs-control-border); border-radius: 6px; color: var(--fs-ink); background: var(--fs-control); box-shadow: var(--fs-control-shadow); font: inherit; cursor: pointer; white-space: normal; }
+  .summary { margin: -8px 0 2px; font-size: 11.5px; }
+  button { justify-content: center; min-height: 34px; padding: 6px 13px; border: 1px solid var(--fs-control-border); border-radius: 9px; color: var(--fs-ink); background: var(--fs-control); box-shadow: var(--fs-control-shadow); font: inherit; font-weight: 500; cursor: pointer; white-space: normal; transition: background 0.15s, border-color 0.15s; }
   button:hover:enabled { background: var(--fs-hover); }
   button:disabled { opacity: .5; cursor: default; }
-  button.primary { background: var(--fs-accent); color: var(--fs-on-accent); border-color: #00000008; box-shadow: inset 0 1px 0 #ffffff24, 0 1px 2px #00000012; }
-  button.primary:hover:enabled { filter: brightness(1.1); background: var(--fs-accent); }
+  button.primary { background: var(--fs-accent-gradient, var(--fs-accent)); color: var(--fs-on-accent); border-color: transparent; font-weight: 600; box-shadow: inset 0 1px 0 #ffffff24, 0 2px 6px rgba(0, 0, 0, 0.14); }
+  button.primary:hover:enabled { filter: brightness(1.06); background: var(--fs-accent-gradient, var(--fs-accent)); }
   .icon-button { width: 34px; padding: 0; flex: 0 0 34px; }
-  .dataset { padding: 18px 0; border-bottom: 1px solid var(--fs-border); }
-  .dataset:last-child { border-bottom: 0; padding-bottom: 0; }
+  .dataset { padding: 16px 18px; margin-bottom: 12px; border: 1px solid var(--fs-border); border-radius: 12px; background: var(--fs-glass); backdrop-filter: blur(20px) saturate(140%); box-shadow: inset 0 1px 0 var(--fs-edge); }
+  .dataset:last-child { margin-bottom: 0; }
   .dataset-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-  .dataset-header h3 { font-size: 14px; font-weight: 600; margin: 0 auto 0 0; }
-  .dataset-header > span { font-size: 12px; }
+  .dataset-header h3 { font-size: 13.5px; font-weight: 650; margin: 0 auto 0 0; }
+  .dataset-header > span { font-size: 11.5px; }
   .dataset-header > .number { color: var(--fs-ink2); }
-  .dataset-header :global(.drive-icon) { color: var(--fs-ink2); flex-shrink: 0; }
-  details { padding-top: 12px; }
-  summary { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; cursor: pointer; min-height: 24px; }
-  summary::before { content: ""; width: 6px; height: 6px; border-right: 1px solid currentColor; border-bottom: 1px solid currentColor; transform: rotate(-45deg); margin: 0 2px; }
+  .dataset-header :global(.drive-icon) { color: var(--fs-accent); flex-shrink: 0; }
+  details { padding-top: 10px; }
+  summary { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; cursor: pointer; min-height: 24px; font-size: 11.5px; }
+  summary::before { content: ""; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); margin: 0 2px; transition: transform 0.15s; }
   details[open] summary::before { transform: rotate(45deg); }
-  summary .latest-cycle { margin-left: auto; font-size: 10px; }
-  .cache-path { color: var(--fs-ink2); margin: 8px 0; font-size: 10px; overflow-wrap: anywhere; }
-  .table-scroll { max-width: 100%; overflow-x: auto; }
+  summary .latest-cycle { margin-left: auto; font-size: 10.5px; }
+  .cache-path { color: var(--fs-ink2); margin: 8px 0; font-size: 10px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
+  .table-scroll { max-width: 100%; overflow-x: auto; border-radius: 8px; border: 1px solid var(--fs-border); }
   table { width: 100%; border-collapse: collapse; text-align: left; font-size: 11px; table-layout: auto; }
-  th { color: var(--fs-ink2); font-size: 11px; font-weight: 500; background: var(--fs-hover); }
-  td, th { padding: 9px 10px; border-bottom: 1px solid var(--fs-border); vertical-align: top; overflow-wrap: anywhere; }
-  td:first-child, th:first-child { padding-left: 8px; }
+  th { color: var(--fs-ink2); font-size: 10.5px; font-weight: 600; background: var(--fs-hover); }
+  td, th { padding: 8px 10px; border-bottom: 1px solid var(--fs-border); vertical-align: top; overflow-wrap: anywhere; }
+  tbody tr:last-child td { border-bottom: 0; }
   .hours { max-width: 260px; min-width: 110px; }
   .number { font-variant-numeric: tabular-nums; }
-  .empty { padding: 20px 0; color: var(--fs-ink2); }
-  .form-row { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 12px 0 18px; }
-  label { display: flex; flex-direction: column; gap: 7px; color: var(--fs-ink2); font-size: 11px; flex: 1 1 130px; min-width: 0; }
-  input, select { width: 100%; min-width: 0; height: 32px; padding: 6px 9px; color: var(--fs-ink); background: var(--fs-control); border: 1px solid var(--fs-control-border); border-radius: 5px; box-shadow: inset 0 1px 2px #00000004; font: inherit; font-size: 12px; }
+  .empty { padding: 20px 0; color: var(--fs-ink2); text-align: center; }
+  .form-row { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 12px 0 16px; }
+  label { display: flex; flex-direction: column; gap: 6px; color: var(--fs-ink2); font-size: 11px; flex: 1 1 130px; min-width: 0; }
+  input, select { width: 100%; min-width: 0; height: 34px; padding: 6px 10px; color: var(--fs-ink); background: var(--fs-control); border: 1px solid var(--fs-control-border); border-radius: 8px; box-shadow: inset 0 1px 2px #00000004; font: inherit; font-size: 12px; }
   input:focus-visible, select:focus-visible { outline: 2px solid var(--fs-accent); outline-offset: 2px; }
-  .preparation-status > strong { display: block; margin-bottom: 12px; font-size: 12px; }
+  .preparation-status > strong { display: block; margin-bottom: 10px; font-size: 12px; }
   .action-row { flex-wrap: wrap; margin-top: 14px; }
   .action-spacer { flex: 1; }
-  progress { width: 100%; height: 6px; margin-top: 16px; accent-color: var(--fs-teal); }
-  .ready { color: var(--fs-teal); }
+  progress { width: 100%; height: 6px; margin-top: 14px; accent-color: var(--fs-teal); }
+  .ready { color: var(--fs-teal); font-weight: 600; }
   .error { color: var(--fs-error); }
-  .notice { padding: 10px 0; color: var(--fs-accent); }
-  .download-probe { padding: 18px 0 20px; margin-top: 6px; border-bottom: 1px solid var(--fs-border); }
-  .probe-source { margin: 0 0 14px; font-size: 11px; }
-  .probe-row { display: flex; align-items: start; gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--fs-border); }
-  .probe-row:last-child { border-bottom: 0; }
-  .probe-icon { flex: 0 0 20px; color: var(--fs-ink2); }
-  .probe-content { flex: 1; min-width: 0; }
-  .probe-name { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
-  .probe-state { font-size: 10px; }
-  .probe-detail { min-width: 0; overflow-wrap: anywhere; line-height: 1.6; font-size: 11px; color: var(--fs-ink2); }
-  .probe-detail small { display: block; color: var(--fs-ink2); font-size: 10px; }
-  .measurement { font-size: 10px; margin: 3px 0 0; }
-  .probe-footer { font-size: 10px; margin: 10px 0 0; }
-  .confirm-dialog { width: min(480px, calc(100% - 40px)); padding: 24px; color: var(--fs-ink); background: var(--fs-bg-strong); border: 1px solid var(--fs-control-border); border-radius: 8px; box-shadow: inset 0 1px 0 var(--fs-edge), 0 16px 50px #0003; }
-  .confirm-dialog::backdrop { background: #0006; }
+  .notice { padding: 10px 14px; border-radius: 10px; background: var(--fs-accent-soft); color: var(--fs-accent); margin: 0; }
+  .confirm-dialog { width: min(480px, calc(100% - 40px)); padding: 24px; color: var(--fs-ink); background: var(--fs-bg-strong); border: 1px solid var(--fs-control-border); border-radius: 16px; box-shadow: inset 0 1px 0 var(--fs-edge), 0 16px 50px #0004; }
+  .confirm-dialog::backdrop { background: #0006; backdrop-filter: blur(4px); }
   .confirm-dialog h2 { margin-bottom: 12px; font-size: 17px; }
   .confirm-dialog p { font-size: 12px; }
-  @media (max-width: 700px) { .data-view { padding: 20px 14px 24px; } .data-header h2 { font-size: 20px; } .download-probe { padding: 14px 0; } table { min-width: 540px; } }
+  @media (max-width: 700px) { .data-view { padding: 14px 14px 24px; } section { padding: 14px; } .data-header h2 { font-size: 17px; } table { min-width: 540px; } }
   :global(.spinning) { animation: spin 1.5s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { :global(.spinning) { animation: none; } }

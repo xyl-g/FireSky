@@ -71,25 +71,27 @@ export function buildApiUrl(baseUrl: string, path: string): string {
 export function loadRemoteConfig(
   storage?: Pick<Storage, "getItem">,
   defaultUrl = "",
+  defaultToken = "",
 ): RemoteServerConfig {
-  let storedUrl = "";
+  let storedUrl: string | null = null;
   let storedToken = "";
   if (storage) {
     try {
-      storedUrl = storage.getItem(STORAGE_URL_KEY) ?? "";
+      storedUrl = storage.getItem(STORAGE_URL_KEY) ?? null;
       storedToken = storage.getItem(STORAGE_TOKEN_KEY) ?? "";
     } catch {
-      storedUrl = "";
+      storedUrl = null;
       storedToken = "";
     }
   }
   let url = "";
   try {
-    url = normalizeServerUrl(storedUrl || defaultUrl);
+    url = normalizeServerUrl(storedUrl ?? defaultUrl);
   } catch {
     url = "";
   }
-  return { url, token: storedToken.trim() };
+  // A saved server owns its credentials; never send the public default token to another host.
+  return { url, token: url ? (storedUrl !== null ? storedToken : defaultToken).trim() : "" };
 }
 
 export function saveRemoteConfig(
@@ -106,7 +108,7 @@ export function saveRemoteConfig(
         if (normalized.token) storage.setItem(STORAGE_TOKEN_KEY, normalized.token);
         else storage.removeItem(STORAGE_TOKEN_KEY);
       } else {
-        storage.removeItem(STORAGE_URL_KEY);
+        storage.setItem(STORAGE_URL_KEY, "");
         storage.removeItem(STORAGE_TOKEN_KEY);
       }
     } catch {

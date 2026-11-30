@@ -18,7 +18,7 @@ async function fixture(page) {
         missing_valid_times: !ready && source === "cams" ? ["2026-11-11T12:00:00+00:00"] : [],
       })),
     });
-    let checkReport = dataReport(false);
+    let checkReport = dataReport(false), publicationReport = dataReport(false);
     const partialResult = {
       model_results: { gfs: {
         peak_quality_index: 0, quality_level: "fixture zero", best_time_local: "2026-11-11T18:10:00",
@@ -41,6 +41,7 @@ async function fixture(page) {
       requests,
       partialResult,
       setCheckReport(value) { checkReport = value; },
+      setPublicationReport(value) { publicationReport = value; },
       failPublications() { failPublications = true; },
       hasPending(method) { return active(method) !== undefined; },
       finishPrepare() { active("prepare")?.resolve({ session: "work-session", report: dataReport(true) }); },
@@ -75,7 +76,7 @@ async function fixture(page) {
       if (method === "dismiss") return { dismissed: true };
       if (method === "publications") {
         if (failPublications) throw Object.assign(new Error("fixture publication verification failed"), { code: "operation_failed" });
-        return { session: "work-session", report: dataReport(false) };
+        return { session: "work-session", report: publicationReport };
       }
       // search/metadata 也是未完成任务：undefined 交给 __rpcSubmit，由 finishLocation
       // 经 job.resolve 应答（pending 由 __rpcSubmit 侧注册）。
@@ -206,6 +207,45 @@ test("preflight remains usable in a short window with long content and announces
   await page.screenshot({ path: testInfo.outputPath("preflight-1440x720-light.png"), animations: "disabled" });
 });
 
+test("opt-in automatic forecast requires verified latest publications and starts once", async ({ page }) => {
+  await fixture(page);
+  await page.evaluate(() => window.__workFixture.setPublicationReport({ ready: true, datasets: [{ source: "gfs", ready: true, verified: true, is_latest: true, request_cycle: "2026-11-11 00Z", latest_available_cycle: "2026-11-11 00Z" }] }));
+  await page.getByRole("button", { name: "开始预测", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "预测准备", exact: true });
+  await dialog.getByLabel("数据准备完成后自动开始预测", { exact: true }).check();
+  await dialog.getByRole("button", { name: "下载缺失数据", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.__workFixture.hasPending("prepare"))).toBe(true);
+  await page.evaluate(() => window.__workFixture.finishPrepare());
+  await expect.poll(() => page.evaluate(() => window.__workFixture.hasPending("forecast"))).toBe(true);
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await expect(page.getByRole("tablist", { name: "设置分类" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "返回当前任务", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "取消当前预测任务", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "区域预测", exact: true })).toBeDisabled();
+  await page.evaluate(() => window.__workFixture.finishForecast());
+  await page.getByRole("button", { name: "单点预测", exact: true }).click();
+  await expect(page.locator(".model-summary").first().locator(".score b")).toHaveText("0.00");
+  expect(await page.evaluate(() => window.__workFixture.requests.filter((item) => item.method === "forecast").length)).toBe(1);
+});
+
+test("automatic forecast stops for an older cycle and after cancellation", async ({ page }) => {
+  await fixture(page);
+  await page.evaluate(() => window.__workFixture.setPublicationReport({ ready: true, datasets: [{ source: "gfs", ready: true, verified: true, is_latest: false, request_cycle: "2026-11-10 00Z", latest_available_cycle: "2026-11-11 00Z" }] }));
+  await page.getByRole("button", { name: "开始预测", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "预测准备", exact: true });
+  await dialog.getByLabel("数据准备完成后自动开始预测", { exact: true }).check();
+  await dialog.getByRole("button", { name: "下载缺失数据", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.__workFixture.hasPending("prepare"))).toBe(true);
+  await page.evaluate(() => window.__workFixture.finishPrepare());
+  await expect(dialog.getByText("数据已准备，仍需确认周期后继续。", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toBeDisabled();
+  await dialog.getByRole("button", { name: "更新数据", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.__workFixture.hasPending("prepare"))).toBe(true);
+  await dialog.getByRole("button", { name: "取消任务", exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  expect(await page.evaluate(() => window.__workFixture.requests.filter((item) => item.method === "forecast").length)).toBe(0);
+});
+
 test("published identity and report survive edited parameters and failure until a full successful replacement", async ({ page }, testInfo) => {
   await page.addInitScript(() => {
     window.__openedReports = [];
@@ -279,18 +319,21 @@ test("published identity and report survive edited parameters and failure until 
   }
 });
 
-test("Swift workbench is the first screen with four business pages, a 292px rail and real empty result views", async ({ page }) => {
+test("current macOS workbench starts with a 274px rail and first-forecast actions", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await fixture(page);
   const navigation = page.getByRole("navigation", { name: "主要导航" });
-  await expect(navigation.getByRole("button")).toHaveText(["单点预测", "区域预测", "实况观测", "数据与下载", "任务历史", "设置"]);
+  await expect(navigation.getByRole("button")).toHaveText(["单点预测", "区域预测", "实况观测", "数据管理", "任务历史", "设置"]);
   await expect(navigation.getByRole("button", { name: "地图选点", exact: true })).toHaveCount(0);
-  await expect(page.locator(".model-summary")).toHaveCount(2);
-  await expect(page.locator(".metric")).toHaveCount(9);
-  expect(await page.locator(".control-rail").evaluate((element) => element.getBoundingClientRect().width)).toBe(292);
-  await expect(page.getByRole("tab")).toHaveText(["概览", "大气剖面", "诊断与时间窗", "逐时台账"]);
-  await page.getByRole("tab", { name: "逐时台账", exact: true }).click();
-  await expect(page.getByRole("tabpanel", { name: "逐时台账", exact: true }).getByText("等待预测", { exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "首次预测", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "准备就绪，开始首次朝晚霞预测", exact: true })).toBeVisible();
+  await expect(page.locator(".model-summary")).toHaveCount(0);
+  expect(await page.locator(".control-rail").evaluate((element) => element.getBoundingClientRect().width)).toBe(274);
+  const geometry = await page.evaluate(() => ({
+    buttonBottom: document.querySelector(".start-button").getBoundingClientRect().bottom,
+    railBottom: document.querySelector(".control-rail").getBoundingClientRect().bottom,
+  }));
+  expect(geometry.buttonBottom).toBeCloseTo(geometry.railBottom, 0);
   await page.getByRole("button", { name: "明天", exact: true }).click();
   await expect(page.getByRole("button", { name: "明天", exact: true })).toHaveAttribute("aria-pressed", "true");
   await page.getByRole("button", { name: "自定义", exact: true }).click();
@@ -489,18 +532,20 @@ test("empty coordinate edits stay renderable and manually confirmed invalid coor
 test("appearance and EC source use Swift settings and survive reload without persisting map credentials", async ({ page }) => {
   await fixture(page);
   await page.getByRole("button", { name: "设置", exact: true }).click();
-  await page.getByLabel("主题", { exact: true }).selectOption("dark");
+  await page.getByRole("group", { name: "主题", exact: true }).getByRole("button", { name: "深色", exact: true }).click();
+  await page.getByRole("tab", { name: "数据", exact: true }).click();
   await page.getByLabel("EC 下载源", { exact: true }).selectOption("google");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-  await page.getByLabel(/^天地图浏览器 Key/).fill("fixture-public-key-kept-only-in-memory");
-  await page.getByRole("button", { name: "应用地图凭据", exact: true }).click();
+  await page.getByRole("tab", { name: "通用", exact: true }).click();
+  await expect(page.getByText("OpenStreetMap · OpenFreeMap 全球矢量底图，免 Key 直连，自动跟随浅/深色主题", { exact: true })).toBeVisible();
   await page.reload();
   await expect(page.getByRole("heading", { name: "单点预测", exact: true })).toBeVisible();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await page.getByRole("button", { name: "设置", exact: true }).click();
-  await expect(page.getByLabel("主题", { exact: true })).toHaveValue("dark");
+  await expect(page.getByRole("group", { name: "主题", exact: true }).getByRole("button", { name: "深色", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByLabel(/^天地图浏览器 Key/)).toHaveCount(0);
+  await page.getByRole("tab", { name: "数据", exact: true }).click();
   await expect(page.getByLabel("EC 下载源", { exact: true })).toHaveValue("google");
-  await expect(page.getByLabel(/^天地图浏览器 Key/)).toHaveValue("");
   expect(await page.evaluate(() => JSON.stringify(localStorage).includes("fixture-public-key-kept-only-in-memory"))).toBe(false);
 });
 
