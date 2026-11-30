@@ -42,7 +42,6 @@
   let forecastBusy = $state(false);
   let forecastStatus = $state("");
   let forecastProgress = $state(0);
-  let dataBusy = $state(false);
   let settingsBusy = $state(false);
   let settingsCategory = $state<"general" | "data" | "advanced">("general");
   let settingsView = $state<SettingsView>();
@@ -185,7 +184,7 @@
   }
 
   async function restoreTask(request: RetryRequest, publication?: PublishedForecast): Promise<boolean> {
-    if (forecastBusy || dataBusy || settingsBusy || engineOk !== true) return false;
+    if (forecastBusy || settingsBusy || engineOk !== true) return false;
     if (!parseRestoredRequest(request.kind, request.payload)) return false;
     const previousKind = workKind;
     const previousSource = ecSource;
@@ -193,7 +192,7 @@
     const connection = engineGeneration;
     workKind = request.kind;
     await tick();
-    if (forecastBusy || dataBusy || settingsBusy || engineOk !== true || connection !== engineGeneration) {
+    if (forecastBusy || settingsBusy || engineOk !== true || connection !== engineGeneration) {
       workKind = previousKind;
       return false;
     }
@@ -238,14 +237,14 @@
   }
   function requestExit() {
     if (exiting) return;
-    if (forecastBusy || dataBusy || settingsBusy) { exitRequested = true; exitError = ""; }
+    if (forecastBusy || settingsBusy) { exitRequested = true; exitError = ""; }
     else void exitNow();
   }
   async function cancelAndExit() {
     if (exiting) return;
     exiting = true; exitError = "";
     try {
-      await Promise.all([workbench?.cancelTask(), dataView?.cancelTask(), settingsView?.cancelTask()]);
+      await Promise.all([workbench?.cancelTask(), settingsView?.cancelTask()]);
       await quitDesktop();
     } catch (error) { exitError = describeError(error); exiting = false; }
   }
@@ -255,7 +254,6 @@
     if (action === "cancel") {
       if (showMap) { showMap = false; return; }
       if (forecastBusy) void workbench?.cancelTask();
-      if (dataBusy) void dataView?.cancelTask();
       if (settingsBusy) void settingsView?.cancelTask();
       return;
     }
@@ -457,12 +455,12 @@
     </div>
     {#if dataVisited}
       <div hidden={current !== "data"}>
-        <DataView bind:this={dataView} online={engineOk === true} generation={engineGeneration} {regions} bind:ecSource bind:aerosolSource visible={current === "data"} onBusy={(value) => { dataBusy = value; }} onSettings={() => { settingsCategory = "data"; current = "settings"; }} />
+        <DataView bind:this={dataView} online={engineOk === true} generation={engineGeneration} workspace={engineWorkspace} {spot} visible={current === "data"} onSettings={() => { settingsCategory = "data"; current = "settings"; }} />
       </div>
     {/if}
     {#if historyVisited}
       <div hidden={current !== "history"}>
-        <TaskHistoryView bind:this={historyView} online={engineOk === true} generation={engineGeneration} visible={current === "history"} retryDisabled={forecastBusy || dataBusy || settingsBusy} onRestore={restoreTask} onRestoreResult={(publication) => restoreTask(publication.requestSnapshot, publication)} />
+        <TaskHistoryView bind:this={historyView} online={engineOk === true} generation={engineGeneration} visible={current === "history"} retryDisabled={forecastBusy || settingsBusy} onRestore={restoreTask} onRestoreResult={(publication) => restoreTask(publication.requestSnapshot, publication)} />
       </div>
     {/if}
     {#if settingsVisited}

@@ -4,14 +4,15 @@
   import UPlotChart from "./UPlotChart.svelte";
   import { TREND_SERIES, trendSamples, trendSegments, trendSummary, trendTime, trendValue, type TrendKey, type TrendValueKey } from "../forecast-trends";
 
-  let { report, timezone, selectedUtc = null, onSelect = () => {}, aodField = "quality_aod550", aodLabel = "AOD550" }: {
+  let { report, timezone, selectedUtc = null, onSelect = () => {}, aodField = "quality_aod550", aodLabel = "AOD550", nowcast = false }: {
     report: Record<string, unknown> | null; timezone: string; selectedUtc?: string | null; onSelect?: (utc: string) => void;
-    aodField?: string; aodLabel?: string;
+    aodField?: string; aodLabel?: string; nowcast?: boolean;
   } = $props();
   let enabled = $state<TrendKey[]>(TREND_SERIES.map((series) => series.key));
   const samples = $derived(trendSamples(report, aodField));
   const summary = $derived(trendSummary(samples));
-  const series = $derived(TREND_SERIES.filter((item) => enabled.includes(item.key)).map((item) => ({
+  const definitions = $derived(nowcast ? TREND_SERIES.filter((item) => ["coverage", "ratio", "transmission"].includes(item.key)) : TREND_SERIES);
+  const series = $derived(definitions.filter((item) => enabled.includes(item.key)).map((item) => ({
     ...item, segments: trendSegments(samples, item.key),
   })));
   const hasSeries = $derived(series.some((item) => item.segments.length));
@@ -60,7 +61,7 @@
   {#if samples.length}
     <fieldset class="series-controls">
       <legend>云况曲线</legend>
-      {#each TREND_SERIES as item (item.key)}
+      {#each definitions as item (item.key)}
         <label>
           <input type="checkbox" value={item.key} bind:group={enabled} />
           <i style:border-color={item.color} style:border-top-style={item.dash ? "dashed" : "solid"}></i>
@@ -68,6 +69,7 @@
         </label>
       {/each}
     </fieldset>
+    {#if nowcast && !trendSegments(samples, "transmission").length}<p class="transmission-note">回程透过率：后端未计算（桌面实况不发布该序列）</p>{/if}
     <div class="plots">
       <div class="ratio-plot">
         <h3>云况与光路占比</h3>
@@ -114,13 +116,14 @@
       <output aria-live="polite">{trendTime(active?.time ?? null, timezone)} · {active?.valid ? `质量 ${number(active.quality)}` : "缺测"}</output>
     </div>
     <dl class="readings" aria-label="当前时次物理量">
-      {#each TREND_SERIES as item (item.key)}<div><dt>{item.label}</dt><dd>{ratio(active?.values[item.key])}</dd></div>{/each}
+      {#each definitions as item (item.key)}<div><dt>{item.label}</dt><dd>{ratio(active?.values[item.key])}</dd></div>{/each}
       <div><dt>{aodLabel}</dt><dd>{number(active?.aod)}</dd></div>
     </dl>
   {:else}<p class="empty">暂无逐时云况与光学结果</p>{/if}
 </section>
 
 <style>
+  .transmission-note { color: var(--fs-ink2); font-size: 10px; padding: 6px 0; }
   .physical-trends { --trend-cloud: #2563a5; --trend-burnable: #ae6a17; --trend-ratio: #8052a4; --trend-transmission: #367c8c; border-top: 1px solid var(--fs-border); padding-top: 18px; min-width: 0; }
   :global(:root[data-theme="dark"]) .physical-trends { --trend-cloud: #84b7f2; --trend-burnable: #e8be70; --trend-ratio: #c5a0e8; --trend-transmission: #8ec8df; }
   header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }

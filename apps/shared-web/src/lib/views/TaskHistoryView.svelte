@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { History, RefreshCw, RotateCcw, Trash2, List, X, ExternalLink, Ellipsis, Eye } from "@lucide/svelte";
+  import { History, RefreshCw, RotateCcw, Trash2, List, X, ExternalLink, Ellipsis, Eye, CircleCheck, CircleX, CirclePause, Clock } from "@lucide/svelte";
   import FireSkyMark from "./FireSkyMark.svelte";
   import { openReport, rpcRequest } from "../ipc";
   import { TaskHistoryController, canRestoreResult, taskMethod, taskStatus, type HistoryState, type HistoryTask, type RetryRequest } from "../task-history";
@@ -27,6 +27,8 @@
   let restoring = $state<string | null>(null);
   let restoreError = $state("");
   let confirmDialog: HTMLDialogElement;
+  let restoreDialog: HTMLDialogElement;
+  let restoreTarget = $state<string | null>(null);
   const visibleTasks = $derived.by(() => {
     if (kindFilter === "active") return historyState.tasks.filter((item) => item.method !== "data_sync");
     if (kindFilter === "sync") return historyState.tasks.filter((item) => item.method === "data_sync");
@@ -66,6 +68,7 @@
     void controller.select(item.task_id);
   }
   async function restoreResult() {
+    restoreTarget = null;
     const publication = controller.publication();
     if (!publication || !online || retryDisabled || restoring) return;
     const connection = generation;
@@ -112,6 +115,7 @@
     previouslyOnline = online;
     controller.reset();
     forgetTarget = null;
+    restoreTarget = null;
     restoreError = "";
     restoring = null;
   });
@@ -126,6 +130,10 @@
     if (forgetTarget && visible) confirmDialog?.showModal();
     else confirmDialog?.close();
   });
+  $effect(() => {
+    if (restoreTarget && visible && online && restoreTarget === historyState.selectedId) restoreDialog?.showModal();
+    else { restoreDialog?.close(); restoreTarget = null; }
+  });
   onMount(() => {
     alive = true;
     return () => { alive = false; controller.dispose(); };
@@ -135,7 +143,7 @@
 <section class="history-section" aria-labelledby="history-title">
   <header class="history-bar">
     <div>
-      <h2 id="history-title"><History size={17} />最近任务</h2>
+      <h2 id="history-title" class="sr-only">任务历史</h2>
       <p class="summary muted" aria-live="polite">{!online ? "引擎未连接，暂时无法读取历史。" : historyState.loaded ? `显示最近 ${historyState.tasks.length} 项 · 共 ${historyState.total} 项` : historyState.loading ? "正在读取任务记录…" : "尚未读取任务记录"}</p>
     </div>
     <div class="bar-controls">
@@ -153,18 +161,23 @@
   {#if historyState.issues}<p class="error banner" role="status">{historyState.issues} 项记录无法核验，未将未知状态标为中断。</p>{/if}
 
   <div class="master-detail" class:has-detail={!!historyState.selectedId}>
-    <div class="task-list glass-card">
+    <div class="task-list">
       {#each visibleTasks as item (item.task_id)}
         <article class="task-row" class:selected={historyState.selectedId === item.task_id} aria-label={`${taskMethod(item.method)} ${taskStatus(item.status, item.cancel_requested)}`}>
-          <div class="task-main">
+          <button class="task-main" aria-label={`查看${taskMethod(item.method)}详情`} aria-expanded={historyState.selectedId === item.task_id} onclick={() => select(item)}>
+            <span class="task-symbol" class:done={item.status === "done"} class:failed={item.status === "failed"}>
+              {#if item.status === "done"}<CircleCheck size={19} />{:else if item.status === "failed"}<CircleX size={19} />{:else if item.status === "interrupted" || item.status === "cancelled"}<CirclePause size={19} />{:else}<Clock size={19} />{/if}
+            </span>
+            <span class="task-copy">
             <div class="task-heading">
-              <button class="task-title" aria-label={`查看${taskMethod(item.method)}详情`} aria-expanded={historyState.selectedId === item.task_id} onclick={() => select(item)}>{kindTitle(item)}{taskMethod(item.method)}</button>
+              <span class="task-title">{kindTitle(item)}{taskMethod(item.method)}</span>
               <span
                 class="status-chip"
                 class:done={item.status === "done"}
                 class:failed={item.status === "failed"}
                 class:attention={item.status === "interrupted" || item.status === "running"}
               >{taskStatus(item.status, item.cancel_requested)}</span>
+              {#if item.retry_request}<span class="model-chip">{item.retry_request.kind === "nowcast" ? "卫星" : String(item.retry_request.payload.model_source ?? "both") === "both" ? "GFS + EC" : String(item.retry_request.payload.model_source).toUpperCase()}</span>{/if}
             </div>
             {#if context(item)}<p class="context">{context(item)}</p>{/if}
             <p class="muted task-meta"><time datetime={item.created_at_utc}>{localTime(item.created_at_utc)}</time>
@@ -172,14 +185,16 @@
               {#if item.status === "running" && item.progress.percent != null}<span>{item.progress.percent}%</span>{/if}
               {#if item.status === "interrupted"}<span>不会自动重跑</span>{/if}
             </p>
-          </div>
+            </span>
+          </button>
           <div class="actions">
             <details class="task-menu" name="history-task-actions">
               <summary title="任务操作" aria-label={`${kindTitle(item)}${taskMethod(item.method)}操作`}><Ellipsis size={17} /></summary>
               <div class="task-menu-items">
+                {#if canRestoreResult(item)}<button disabled={!online || retryDisabled || !!restoring} onclick={(event) => { event.currentTarget.closest("details")!.open = false; select(item); restoreTarget = item.task_id; }}><Eye size={15} />查看该次结果</button>{/if}
                 <button disabled={!online || !!historyState.forgetting} onclick={(event) => select(item, event)}><List size={15} />查看详情与事件</button>
-                {#if item.retry_request}<button title="恢复参数后需重新检查数据" disabled={!online || retryDisabled || item.status === "running" || !!restoring || !!historyState.forgetting} onclick={(event) => { event.currentTarget.closest("details")!.open = false; void restore(item); }}><RotateCcw size={14} />恢复参数</button>{/if}
-                <button class="destructive" disabled={!online || item.status === "running" || !!historyState.forgetting} onclick={(event) => { event.currentTarget.closest("details")!.open = false; forgetTarget = item; }}><Trash2 size={14} />删除记录</button>
+                {#if item.retry_request}<button title="恢复参数后需重新检查数据" disabled={!online || retryDisabled || item.status === "running" || !!restoring || !!historyState.forgetting} onclick={(event) => { event.currentTarget.closest("details")!.open = false; void restore(item); }}><RotateCcw size={14} />恢复参数并重新检查数据</button>{/if}
+                <button class="destructive" disabled title="远程服务未开放删除任务记录；请在 macOS 服务端操作"><Trash2 size={14} />删除记录</button>
               </div>
             </details>
           </div>
@@ -193,10 +208,11 @@
           </div>
         {/if}
       {/each}
+      {#if historyState.hasMore}<button class="load-older" disabled={!online || historyState.loading} onclick={() => controller.refresh({ older: true })}><History size={14} />{historyState.loading ? "正在读取…" : "加载更早任务"}</button>{/if}
     </div>
 
     {#if historyState.selectedId}
-      <aside class="events glass-card">
+      <aside class="events">
         <header>
           <div>
             <h3>{selected ? `${kindTitle(selected)}${taskMethod(selected.method)}` : "任务"}详情</h3>
@@ -206,6 +222,9 @@
         </header>
         {#if selected}
           <dl class="detail-facts"><div><dt>状态</dt><dd>{taskStatus(selected.status, selected.cancel_requested)}</dd></div><div><dt>创建时间</dt><dd>{localTime(selected.created_at_utc)}</dd></div><div><dt>更新时间</dt><dd>{localTime(selected.updated_at_utc)}</dd></div></dl>
+          {#if selected.status === "running" && selected.progress.percent != null}<progress max="100" value={selected.progress.percent} aria-label="历史任务进度"></progress>{/if}
+          {#if selected.cancel_requested}<p class="muted">已请求取消，等待任务停止</p>{/if}
+          {#if canRestoreResult(selected)}<div class="result-actions"><button class="primary" disabled={!online || retryDisabled || !!restoring || historyState.resultLoading || !historyState.result} onclick={() => { restoreTarget = selected!.task_id; }}><Eye size={14} />{restoring ? "恢复中…" : "查看该次结果"}</button>{#each reports as report}<button disabled={!online} onclick={() => showReport(report.path)}><ExternalLink size={14} />完整{report.label}</button>{/each}</div>{/if}
           {#if canRestoreResult(selected)}
             <section class="result-detail" aria-label="历史预测结果">
               <h4>已发布结果</h4>
@@ -215,7 +234,6 @@
                 {#each resultSummaryRows as row}
                   <div class="history-model"><strong>{row.name}</strong>{#if row.available}<b>{row.score!.toFixed(3)} / 2.5</b><span>{row.level}</span><p>最佳 {row.best} · 窗口 {row.window}</p>{:else}<p class="error">{row.error || "暂无有效结果"}</p>{/if}</div>
                 {/each}
-                <div class="result-actions"><button disabled={!online || retryDisabled || !!restoring} onclick={restoreResult}><Eye size={14} />{restoring ? "恢复中…" : "恢复结果"}</button>{#each reports as report}<button disabled={!online} onclick={() => showReport(report.path)}><ExternalLink size={14} />打开{report.label}</button>{/each}</div>
               {/if}
             </section>
           {/if}
@@ -240,8 +258,23 @@
   <footer><button disabled={!!historyState.forgetting} onclick={() => { forgetTarget = null; }}>保留记录</button><button class="destructive" disabled={!online || !!historyState.forgetting} onclick={forget}><Trash2 size={15} />{historyState.forgetting ? "删除中…" : "删除记录"}</button></footer>
 </dialog>
 
+<dialog bind:this={restoreDialog} class="confirm-dialog" aria-labelledby="restore-title" oncancel={(event) => { event.preventDefault(); restoreTarget = null; }}>
+  <h2 id="restore-title">查看该次结果？</h2>
+  <p>工作台会切到该次已发布结果并回填其原始参数；当前未保存的输入会被替换。恢复结果不会重新检查数据。</p>
+  <footer><button onclick={() => { restoreTarget = null; }}>取消</button><button class="primary" disabled={!online || retryDisabled || !!restoring || historyState.resultLoading || !historyState.result || restoreTarget !== historyState.selectedId} onclick={restoreResult}><Eye size={15} />恢复并查看</button></footer>
+</dialog>
+
 <style>
-  .history-section { display: flex; flex-direction: column; gap: 14px; padding: 18px 24px 32px; max-width: 1360px; margin: 0 auto; }
+  .history-section { display: flex; flex-direction: column; gap: 0; height: 100%; min-height: 0; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .history-bar { padding: 10px 20px; border-bottom: 1px solid var(--fs-border); background: var(--fs-toolbar); backdrop-filter: var(--fs-glass-filter); }
+  .task-symbol { width: 22px; flex: 0 0 22px; color: var(--fs-warning); align-self: flex-start; padding-top: 1px; }
+  .task-symbol.done { color: var(--fs-teal); }
+  .task-symbol.failed { color: var(--fs-error); }
+  .task-copy { min-width: 0; flex: 1; display: block; }
+  .model-chip { padding: 2px 6px; font-size: 10px; background: var(--fs-hover); border-radius: 20px; color: var(--fs-ink2); }
+  .load-older { margin: 12px auto; }
+  button.primary { background: var(--fs-accent); color: var(--fs-on-accent); }
   .history-bar, h2, .task-heading, .task-meta, .actions, button, footer, .bar-controls { display: flex; align-items: center; gap: 8px; }
   .history-bar { justify-content: space-between; flex-wrap: wrap; gap: 12px 16px; }
   h2 { font-size: 18px; margin: 0; font-weight: 700; }
@@ -254,23 +287,15 @@
   .filter-segments button { min-height: 28px; padding: 3px 11px; border: 0; border-radius: 6px; background: transparent; color: var(--fs-ink2); font-size: 11px; box-shadow: none; }
   .filter-segments button.active { background: var(--fs-control); color: var(--fs-ink); font-weight: 600; box-shadow: var(--fs-segment-shadow); }
   .banner { padding: 10px 14px; border-radius: 10px; background: var(--fs-chip-failed-bg); margin: 0; }
-  .master-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
+  .master-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; flex: 1; min-height: 0; align-items: stretch; }
   .master-detail.has-detail { grid-template-columns: minmax(0, 1fr) 360px; }
-  .glass-card {
-    padding: 14px 16px;
-    border: 1px solid var(--fs-border);
-    border-radius: 16px;
-    background: var(--fs-glass);
-    backdrop-filter: var(--fs-glass-filter);
-    -webkit-backdrop-filter: var(--fs-glass-filter);
-    box-shadow: var(--fs-panel-shadow);
-  }
-  .task-list.glass-card { padding: 0; border: 0; border-radius: 0; background: transparent; backdrop-filter: none; box-shadow: none; }
-  .task-row { display: flex; align-items: center; gap: 10px; padding: 12px 10px; border-radius: 10px; border-bottom: 1px solid var(--fs-border); transition: background 0.15s; }
+  .task-list { min-height: 0; overflow-y: auto; }
+  .events { min-height: 0; overflow-y: auto; padding: 18px; border-left: 1px solid var(--fs-border); background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); }
+  .task-row { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 0; border-bottom: 1px solid var(--fs-border); transition: background 0.15s; }
   .task-row:last-child { border-bottom: 0; }
   .task-row:hover { background: var(--fs-hover); }
   .task-row.selected { background: var(--fs-selection); }
-  .task-main { flex: 1 1 0; min-width: 0; }
+  button.task-main { flex: 1 1 0; min-width: 0; padding: 0; gap: 12px; background: transparent; border: 0; text-align: left; justify-content: flex-start; }
   .task-heading, .task-meta { flex-wrap: wrap; }
   .task-title { padding: 0; min-height: 28px; background: transparent; border: 0; font-size: 12.5px; font-weight: 600; text-align: left; }
   .task-title:hover:enabled { color: var(--fs-accent); background: transparent; }
@@ -279,9 +304,9 @@
   .task-menu summary::-webkit-details-marker { display: none; }
   .task-menu summary:hover, .task-menu[open] summary { background: var(--fs-hover); }
   .task-menu[open] { z-index: 3; }
-  .task-menu-items { position: absolute; top: 34px; right: 0; width: 184px; padding: 4px; background: var(--fs-surface-strong); border: 1px solid var(--fs-border); border-radius: 8px; box-shadow: var(--fs-shadow); }
+  .task-menu-items { position: absolute; top: 34px; right: 0; width: 240px; max-width: 80vw; padding: 4px; background: var(--fs-surface-strong); border: 1px solid var(--fs-border); border-radius: 8px; box-shadow: var(--fs-shadow); }
   .task-menu-items button { justify-content: flex-start; width: 100%; border: 0; background: transparent; }
-  .detail-facts { margin: 12px 0; font-size: 11px; }
+  .detail-facts { margin: 12px 0; padding: 12px; font-size: 11px; border-radius: 8px; background: var(--fs-grouped); }
   .detail-facts div { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; }
   .detail-facts dt { color: var(--fs-ink2); flex-shrink: 0; }
   .detail-facts dd { margin: 0; overflow-wrap: anywhere; text-align: right; font-variant-numeric: tabular-nums; }
@@ -316,7 +341,6 @@
   .confirm-dialog::backdrop { background: #0006; backdrop-filter: blur(4px); }
   .confirm-dialog h2 { margin-bottom: 12px; font-size: 17px; }
   footer { justify-content: end; flex-wrap: wrap; margin-top: 18px; }
-  @media (max-width: 960px) { .master-detail.has-detail { grid-template-columns: minmax(0, 1fr); } }
-  @media (max-width: 700px) { .history-section { padding: 14px 14px 24px; } }
+  @media (max-width: 960px) { .master-detail.has-detail { grid-template-columns: minmax(0, 1fr); overflow-y: auto; } .events { border-left: 0; border-top: 1px solid var(--fs-border); overflow: visible; } .task-list { overflow: visible; } }
   @media (pointer: coarse) { button { min-height: 42px; } .icon-button { width: 42px; flex-basis: 42px; } }
 </style>

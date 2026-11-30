@@ -3,6 +3,7 @@
   import LeafletMapView from "./LeafletMapView.svelte";
   import { DEVELOPMENT_GRID, sanitizeGrid, type BaseId, type GridCell, type MapSpot, type MapViewError, type SourceId } from "../map-grid";
   import type { RegionBounds } from "../map-region";
+  import type { GridStyle } from "../grid-interpolation";
 
   let {
     spot = null, onPick = null, onReady = null, onError = null, onGridSelect = null,
@@ -24,6 +25,7 @@
 
   interface MapMethods {
     fsSetGrid(cells: unknown, spacing?: number): void;
+    fsSetGridStyle(style: GridStyle): void;
     fsClearGrid(): void;
     fsFocusGridCell(lat: number, lon: number): void;
     fsSetView(lat: number, lon: number, zoom?: number, name?: string): void;
@@ -35,6 +37,7 @@
   let cells = $state<GridCell[]>([]);
   let hasGrid = $state(false);
   let spacing = .25;
+  let gridStyle: GridStyle = { smooth: false, outlines: true, samples: false };
   let focus: [number, number] | null = null;
   let view: [number, number, number, string?] | null = null;
   let bounds: [number, number, number, number] | null = null;
@@ -47,6 +50,7 @@
     if (!child) return;
     if (view) child.fsSetView(...view);
     if (hasGrid) child.fsSetGrid(cells, spacing);
+    child.fsSetGridStyle(gridStyle);
     if (bounds) child.fsFitBounds(...bounds);
     if (focus) child.fsFocusGridCell(...focus);
   }
@@ -58,6 +62,7 @@
     focus = null; bounds = null; child?.fsSetGrid(cells, spacing);
   }
   export function fsClearGrid() { cells = []; hasGrid = false; selected = null; focus = null; bounds = null; child?.fsClearGrid(); }
+  export function fsSetGridStyle(style: GridStyle) { gridStyle = style; child?.fsSetGridStyle(style); }
   export function fsFocusGridCell(lat: number, lon: number) { focus = [lat, lon]; child?.fsFocusGridCell(lat, lon); }
   export function fsSetView(lat: number, lon: number, zoom = 11, name?: string) { view = [lat, lon, zoom, name]; bounds = null; focus = null; child?.fsSetView(...view); }
   export function fsFitBounds(west: number, south: number, east: number, north: number) { bounds = [west, south, east, north]; focus = null; child?.fsFitBounds(...bounds); }

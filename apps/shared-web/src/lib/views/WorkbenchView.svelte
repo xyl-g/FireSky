@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import { Search, LocateFixed, Star, Maximize2, SlidersHorizontal, RotateCcw, Download, Square, MapPin, Map, ChevronDown, CalendarDays, RefreshCw, ExternalLink, X } from "@lucide/svelte";
+  import { Search, LocateFixed, Star, Maximize2, SlidersHorizontal, RotateCcw, Download, Square, SquareDashed, Play, MapPin, Map, ChevronDown, CalendarDays, RefreshCw, ExternalLink, X } from "@lucide/svelte";
   import MapView from "./MapView.svelte";
   import ForecastResults from "./ForecastResults.svelte";
   import ForecastWelcome from "./ForecastWelcome.svelte";
@@ -34,8 +34,10 @@
   let localError = $state("");
   let favorites = $state<ObservationSpot[]>([]);
   let selectedRegions = $state(["east-asia"]);
+  let defaultRegions = $state(["east-asia"]);
   let customRegion = $state(false);
   let showBounds = $state(false);
+  let drawing = $state(false);
   let west = $state(119.5), east = $state(120.5), south = $state(29.75), north = $state(30.75);
   let preflightOpen = $state(false);
   let cycleAgeConfirmed = $state(false);
@@ -51,6 +53,15 @@
   const busy = $derived(["checking", "preparing", "forecasting", "cancelling"].includes(session.phase));
   const regionOptions = $derived(regions.filter((item) => typeof item.code === "string" && typeof item.label === "string"));
   const regionTitle = $derived([...regionOptions.filter((item) => selectedRegions.includes(String(item.code))).map((item) => String(item.label)), ...(customRegion ? ["自定义范围"] : [])].join("、"));
+  const regionMenuTitle = $derived.by(() => {
+    const labels = regionOptions.filter((item) => selectedRegions.includes(String(item.code))).map((item) => String(item.label));
+    const count = labels.length + (customRegion ? 1 : 0);
+    return labels.length ? labels[0] + (count > 1 ? `+${count - 1}` : "") : customRegion ? "自定义范围" : "预测区域";
+  });
+  function saveDefaultRegions() {
+    try { localStorage.setItem("firesky.defaultRegions", JSON.stringify(selectedRegions)); defaultRegions = [...selectedRegions]; }
+    catch { localError = "浏览器未允许保存默认区域。"; }
+  }
   const progress = $derived(Math.max(0, Math.min(100, session.progress?.percent ?? 0)));
   const payload = $derived({
     name: spot.name, lat: spot.lat, lon: spot.lon, elevation_m: spot.elevation_m, timezone_name: spot.timezone_name,
@@ -279,6 +290,10 @@
       const stored: unknown = JSON.parse(localStorage.getItem("firesky.favorites") ?? "[]");
       if (Array.isArray(stored)) favorites = stored.filter((item) => typeof item?.name === "string" && Number.isFinite(item.lat) && Number.isFinite(item.lon) && Math.abs(item.lat) <= 90 && Math.abs(item.lon) <= 180 && Number.isFinite(item.elevation_m) && typeof item.timezone_name === "string").map((item) => ({ ...item, metadataReady: item.elevation_m !== -1 }));
     } catch { /* A corrupt optional favorites list must not block the workbench. */ }
+    try {
+      const stored: unknown = JSON.parse(localStorage.getItem("firesky.defaultRegions") ?? "null");
+      if (Array.isArray(stored) && stored.length && stored.every((value) => typeof value === "string" && /^[a-z0-9-]{1,64}$/.test(value))) selectedRegions = defaultRegions = [...new Set(stored)];
+    } catch { /* Ignore an invalid optional regional preference. */ }
     return () => { alive = false; window.clearInterval(clock); ++locationRevision; stop?.(); controller.dispose(); onBusy(false); };
   });
 </script>
@@ -303,33 +318,42 @@
   {/if}
 {/snippet}
 
+<svelte:window onkeydown={(event) => { if (event.key === "Escape") showBounds = false; }} />
+
 <div class="workbench" class:regional={kind === "regional"}>
   {#if kind === "regional"}
     <fieldset class="regional-toolbar" disabled={busy}>
       <details class="region-menu">
-        <summary><Map size={14} />预测区域<ChevronDown size={12} /></summary>
+        <summary title={regionTitle}><Map size={14} />{regionMenuTitle}<ChevronDown size={12} /></summary>
         <div class="region-options">
           {#each regionOptions as item}<label><input type="checkbox" checked={selectedRegions.includes(String(item.code))} onchange={(event) => { const code = String(item.code); selectedRegions = event.currentTarget.checked ? [...selectedRegions, code] : selectedRegions.filter((value) => value !== code); }} />{String(item.label)}</label>{/each}
           <label><input type="checkbox" bind:checked={customRegion} />自定义范围</label>
+          <hr /><button class="plain" disabled={!selectedRegions.length} onclick={saveDefaultRegions}>将当前区域设为默认</button>
+          <button class="plain" onclick={() => { selectedRegions = [...defaultRegions]; customRegion = false; drawing = false; }}>恢复默认区域</button>
         </div>
       </details>
+      <button class="plain" class:active={drawing} aria-pressed={drawing} onclick={() => { drawing = !drawing; }}><SquareDashed size={14} />绘制范围</button>
+      <div class="bounds-anchor">
       <button class="icon-button" title="编辑区域坐标" aria-label="编辑区域坐标" aria-expanded={showBounds} onclick={() => { showBounds = !showBounds; }}><SlidersHorizontal size={14} /></button>
+      {#if showBounds}<fieldset class="custom-bounds" disabled={busy}>
+      <label><input type="checkbox" bind:checked={customRegion} />启用自定义范围</label>
+      {#each ["西界", "东界", "南界", "北界"] as label, index}<label>{label}<input aria-label={label} type="number" min={index < 2 ? -180 : -90} max={index < 2 ? 180 : 90} step=".25" value={[west, east, south, north][index]} oninput={(event) => { const value = event.currentTarget.valueAsNumber; if (index === 0) west = value; else if (index === 1) east = value; else if (index === 2) south = value; else north = value; }} /></label>{/each}
+      <p>各网格时区按经纬度自动计算</p><button class="plain" onclick={() => { showBounds = false; }}>确定</button>
+    </fieldset>{/if}
+      </div>
+      {#if customRegion}<button class="icon-button" title="清除绘制范围" aria-label="清除绘制范围" onclick={() => { customRegion = false; drawing = false; }}><X size={14} /></button>{/if}
       <label class="regional-date"><CalendarDays size={14} /><input aria-label="区域目标日期" type="date" bind:value={targetDate} onchange={() => { dateTab = "自定义"; }} required /></label>
       {@render eventControls()}
       <div class="segments" role="group" aria-label="区域模式">
         {#each [["gfs", "GFS"], ["ec", "EC"]] as [value, title]}<button class:active={regionalModel === value} aria-pressed={regionalModel === value} onclick={() => { regionalModel = value; }}>{title}</button>{/each}
       </div>
       <span class="spacing-label">0.25° × 0.25°</span>
-      <button class="primary" disabled={!online || busy} onclick={beginCheck}>开始预测</button>
+      <button class="primary" disabled={!online || busy} onclick={beginCheck}><Play size={13} />开始预测</button>
     </fieldset>
-    {#if showBounds}<fieldset class="custom-bounds" disabled={busy}>
-      <label><input type="checkbox" bind:checked={customRegion} />启用自定义范围</label>
-      {#each ["西界", "东界", "南界", "北界"] as label, index}<label>{label}<input aria-label={label} type="number" min={index < 2 ? -180 : -90} max={index < 2 ? 180 : 90} step=".25" value={[west, east, south, north][index]} oninput={(event) => { const value = event.currentTarget.valueAsNumber; if (index === 0) west = value; else if (index === 1) east = value; else if (index === 2) south = value; else north = value; }} /></label>{/each}
-      <label>时区<input aria-label="区域时区" bind:value={spot.timezone_name} /></label>
-    </fieldset>{/if}
     {#if published}<p class="published-context">{published.requestSnapshot.label} · {resultDate} {resultPhenomenon === "dawn" ? "朝霞" : "晚霞"}</p>{/if}
+    {#if resultIsStale}<p class="stale-result" role="status">参数已修改，当前结果仍对应上一次预测。<button class="plain" disabled={!online || busy} onclick={beginCheck}>重新检查</button></p>{/if}
     {@render publicationActions()}
-    <RegionalResults {result} publication={published} {online} {generation} {mapOptions} spot={resultSpot} {busy}
+    <RegionalResults {result} publication={published} {online} {generation} {mapOptions} spot={resultSpot} {busy} model={regionalModel} bind:drawing
       selectionBounds={customRegion ? { west, south, east, north } : null}
       onBounds={(bounds) => {
         if (bounds) {
@@ -497,12 +521,18 @@
   .region-menu summary::-webkit-details-marker { display: none; }
   .region-options { position: absolute; z-index: 20; top: calc(100% + 6px); left: 0; min-width: 200px; max-height: 280px; overflow: auto; padding: 7px; background: var(--fs-bg-strong); border: 1px solid var(--fs-border); border-radius: 6px; box-shadow: 0 10px 30px #0002; }
   .region-options label { padding: 7px; }
+  .region-options button { width: 100%; justify-content: flex-start; }
+  .region-options hr { border: 0; border-top: 1px solid var(--fs-border); }
   .region-options input, .custom-bounds input[type="checkbox"] { width: 14px; height: 14px; accent-color: var(--fs-accent); }
   .spacing-label { color: var(--fs-ink2); font-size: 10px; margin-left: auto; }
-  .custom-bounds { display: flex; gap: 12px; flex-wrap: wrap; }
+  .bounds-anchor { position: relative; }
+  .custom-bounds { position: absolute; z-index: 30; top: calc(100% + 8px); left: 0; width: min(310px, calc(100vw - 44px)); display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; padding: 18px; border: 1px solid var(--fs-border); border-radius: 8px; background: var(--fs-glass-strong); backdrop-filter: var(--fs-glass-filter); box-shadow: var(--fs-shadow); }
+  .custom-bounds label:first-child, .custom-bounds p { grid-column: 1 / -1; }
+  .custom-bounds p { margin: 0; color: var(--fs-ink2); font-size: 10px; }
+  .custom-bounds button { grid-column: 2; justify-self: end; }
   .custom-bounds label { display: flex; align-items: center; gap: 6px; font-size: 10px; }
   .custom-bounds input { width: 85px; }
-  .custom-bounds input[aria-label="区域时区"] { width: 150px; }
+  @media (max-width: 600px) { .custom-bounds { position: fixed; top: 106px; left: 70px; right: 14px; width: auto; max-height: calc(100dvh - 126px); overflow-y: auto; } .custom-bounds input { width: 100%; min-width: 0; } }
   .preflight { --preflight-x: 26px; --preflight-y: 26px; width: min(490px, calc(100vw - 28px)); max-height: calc(100dvh - 28px); overflow: auto; overscroll-behavior: contain; margin: auto; border: 1px solid var(--fs-control-border); border-radius: 8px; padding: var(--preflight-y) var(--preflight-x); background: var(--fs-bg-strong); color: var(--fs-ink); box-shadow: inset 0 1px 0 var(--fs-edge), 0 16px 56px #0004; }
   .preflight::backdrop { background: #0005; backdrop-filter: blur(4px); }
   .preflight header h2 { font-size: 20px; }
