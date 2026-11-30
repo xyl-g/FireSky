@@ -44,6 +44,7 @@ public sealed class PreflightDialog : ContentDialog
     private readonly ProgressBar bar = new() { Minimum = 0, Maximum = 100, Visibility = Visibility.Collapsed };
     private readonly Button refresh = new() { Content = new SymbolIcon(Symbol.Refresh) };
     private readonly Grid dialogContent;
+    private readonly Grid preflightBody;
     private readonly Action<string>? onSwitchAerosolSource;
     private CancellationTokenSource? operation;
     private string? session;
@@ -108,7 +109,8 @@ public sealed class PreflightDialog : ContentDialog
         content.Children.Add(state);
         content.Children.Add(quickSwitchAerosol);
         Content = dialogContent = new Grid();
-        dialogContent.Children.Add(WrapScrollable(content));
+        preflightBody = WrapScrollable(content);
+        dialogContent.Children.Add(preflightBody);
         Opened += async (_, _) => await Check();
         refresh.Click += async (_, _) => await Check();
         PrimaryButtonClick += async (_, e) =>
@@ -303,35 +305,8 @@ public sealed class PreflightDialog : ContentDialog
         DefaultButton = ContentDialogButton.Primary;
         refresh.IsEnabled = !working;
         dialogContent.Children.Clear();
-        dialogContent.Children.Add(BuildPreflightBody());
+        dialogContent.Children.Add(preflightBody);
         Busy(working);
-    }
-
-    private Grid BuildPreflightBody()
-    {
-        var content = new StackPanel { Spacing = 16 };
-        var header = new StackPanel { Spacing = 6 };
-        header.Children.Add(new TextBlock
-        {
-            Text = payload["name"]?.GetValue<string>() ?? L10n.T("本次区域"),
-            FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-        });
-        header.Children.Add(headerSubtitle);
-        var headerGrid = new Grid();
-        headerGrid.Children.Add(header);
-        refresh.HorizontalAlignment = HorizontalAlignment.Right;
-        refresh.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(refresh, 1);
-        headerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        headerGrid.Children.Add(refresh);
-        content.Children.Add(headerGrid);
-        content.Children.Add(rows);
-        content.Children.Add(autoStartCheck);
-        content.Children.Add(bar);
-        content.Children.Add(state);
-        content.Children.Add(quickSwitchAerosol);
-        return WrapScrollable(content);
     }
 
     private static Grid WrapScrollable(StackPanel content)
