@@ -8,7 +8,7 @@ const exports = {};
 vm.runInNewContext(ts.transpileModule(readFileSync(new URL("./forecast-time.ts", import.meta.url), "utf8"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText, { exports, Date, Set });
-const { utcTime, stepUtc, forecastTimes, defaultForecastTime } = exports;
+const { utcTime, stepUtc, forecastTimes, defaultForecastTime, skyTimeline } = exports;
 
 test("UTC identity retains microseconds and normalizes offset-equivalent instants", () => {
   assert.equal(utcTime("2026-11-11T18:00:00.123456+08:00"), "2026-11-11T10:00:00.123456Z");
@@ -30,4 +30,23 @@ test("time choices deduplicate instants without rounding sub-millisecond rows", 
   assert.equal(defaultForecastTime(report), "2026-11-11T10:00:00.123457Z");
   assert.equal(defaultForecastTime({ ...report, best_time_local: "2026-11-11T18:00:00.123456+08:00" }), "2026-11-11T10:00:00.123456Z");
   assert.equal(defaultForecastTime({ steps: [] }), null);
+});
+
+test("timeline countdown uses report date and observation timezone, never today's browser date", () => {
+  const report = { target_date: "2026-11-30", timing_window: { start_time_local: "16:30", end_time_local: "17:30" }, best_time_local: "17:00" };
+  assert.equal(skyTimeline(report, "Asia/Shanghai", Date.parse("2026-11-30T08:40:00Z")).countdown, "20 分钟后");
+  assert.equal(skyTimeline(report, "Asia/Shanghai", Date.parse("2026-12-01T08:40:00Z")).countdown, null);
+  assert.equal(skyTimeline(report, "UTC", Date.parse("2026-11-30T08:40:00Z")).countdown, null);
+  assert.equal(skyTimeline(report, "invalid", Date.parse("2026-11-30T08:40:00Z")).countdown, null);
+  assert.equal(skyTimeline(report, "Asia/Shanghai", Date.parse("2026-11-30T09:10:00Z")).countdown, null);
+});
+
+test("timeline preserves cross-midnight windows and explicit DST offsets", () => {
+  const report = { target_date: "2026-11-30", timing_window: { start_time_local: "23:30", end_time_local: "00:30" }, best_time_local: "00:00" };
+  const cross = skyTimeline(report, "Asia/Shanghai", Date.parse("2026-11-30T15:45:00Z"));
+  assert.equal(cross.bestPct, 50);
+  assert.equal(cross.countdown, "15 分钟后");
+  assert.equal(skyTimeline({ timing_window: { start_time_local: "2026-11-01T01:00:00-04:00", end_time_local: "2026-11-01T02:30:00-05:00" }, best_time_local: "2026-11-01T01:30:00-05:00" }, "America/New_York", Date.parse("2026-11-01T05:30:00Z")).countdown, "1 小时 0 分后");
+  assert.equal(skyTimeline(null, "UTC"), null);
+  assert.equal(skyTimeline({ timing_window: { start_time_local: "24:00", end_time_local: "01:00" } }, "UTC"), null);
 });

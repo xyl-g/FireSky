@@ -345,9 +345,32 @@ struct SettingsView: View {
                     HStack(spacing: 8) {
                         Text(L10n.text("跨域 Web", "Web Origins"))
                             .font(.caption).foregroundStyle(.secondary).frame(width: 72, alignment: .leading)
-                        TextField(L10n.text("选填允许跨域的 Web 来源，如 https://example.github.io（停止后修改生效）",
-                                            "Optional allowed Web origins, e.g. https://example.github.io (restart to apply)"),
-                                  text: $localServer.allowedWebOrigins)
+                        TextField(L10n.text("选填允许跨域的 Web 来源，如 https://example.github.io（自动去除路径）",
+                                            "Optional allowed Web origins, e.g. https://example.github.io (path stripped automatically)"),
+                                  text: Binding(
+                                      get: { localServer.allowedWebOrigins },
+                                      set: { raw in
+                                          let trailingSep = raw.last.map { $0 == "," || $0.isWhitespace } ?? false
+                                          let cleaned = raw
+                                              .split(whereSeparator: { $0 == "," || $0.isWhitespace })
+                                              .map { token -> String in
+                                                  let str = String(token).trimmingCharacters(in: .whitespacesAndNewlines)
+                                                  if let comps = URLComponents(string: str),
+                                                     let scheme = comps.scheme?.lowercased(),
+                                                     (scheme == "http" || scheme == "https"),
+                                                     let host = comps.host, !host.isEmpty,
+                                                     (!comps.path.isEmpty || comps.query != nil || comps.fragment != nil) {
+                                                      let port = comps.port.map { ":\($0)" } ?? ""
+                                                      return "\(scheme)://\(host)\(port)"
+                                                  }
+                                                  return str
+                                              }
+                                              .filter { !$0.isEmpty }
+                                          localServer.allowedWebOrigins = trailingSep
+                                              ? raw
+                                              : cleaned.joined(separator: ",")
+                                      }
+                                  ))
                             .textFieldStyle(.roundedBorder)
                             .font(.caption.monospaced())
                             .disabled(localServer.running || localServer.starting)

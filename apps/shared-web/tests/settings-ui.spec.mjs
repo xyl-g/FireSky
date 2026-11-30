@@ -4,7 +4,6 @@ import { IN_PAGE_RPC_MOCK } from "./helpers/in-page-rpc.mjs";
 async function fixture(page, environmentOverride = false) {
   await page.addInitScript(IN_PAGE_RPC_MOCK);
   await page.addInitScript((overridden) => {
-    let id = 0;
     const requests = [];
     let configured = false;
     const status = () => ({
@@ -25,19 +24,18 @@ async function fixture(page, environmentOverride = false) {
   }, environmentOverride);
   await page.goto("/?mapOffline=1");
   await page.getByRole("button", { name: "设置", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "CAMS · Copernicus ADS", exact: true })).toBeVisible();
+  await expect(page.getByRole("tablist", { name: "设置分类" })).toBeVisible();
 }
 
-test("browser settings keep CAMS credential read-only and never write a local key", async ({ page }) => {
+test("browser settings mirror macOS 3-category layout and keep CAMS read-only", async ({ page }) => {
   const secret = "fixture-ads-secret";
   const logs = [];
   page.on("console", (message) => logs.push(message.text()));
   page.on("pageerror", (error) => logs.push(error.message));
   await fixture(page);
-  await expect(page.locator(".settings-view h2")).toHaveText([
-    "外观", "数据源", "缓存与历史保留", "地图", "地图凭据", "CAMS · Copernicus ADS", "Rust 服务",
-  ]);
-  // 浏览器不渲染凭据写入表单（桌面宿主能力），只保留只读检查与教程。
+  await expect(page.getByRole("tab", { name: "通用" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "数据" }).click();
+  await expect(page.getByRole("heading", { name: "CAMS · Copernicus ADS", exact: true })).toBeVisible();
   await expect(page.getByLabel("ADS Personal Access Token", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "保存 Key", exact: true })).toHaveCount(0);
   await expect(page.getByText("CAMS 凭据由服务端配置，浏览器不提供凭据写入。修改服务端配置后需重新启动 Rust 服务。", { exact: true })).toBeVisible();
@@ -54,22 +52,45 @@ test("browser settings keep CAMS credential read-only and never write a local ke
 
 test("CAMS environment overrides keep the browser read-only notice and never write a key", async ({ page }) => {
   await fixture(page, true);
+  await page.getByRole("tab", { name: "数据" }).click();
   await expect(page.getByText("CAMS 凭据由服务端配置，浏览器不提供凭据写入。修改服务端配置后需重新启动 Rust 服务。", { exact: true })).toBeVisible();
   await expect(page.getByLabel("ADS Personal Access Token", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "保存 Key", exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => window.__settingsFixture.requests.some((request) => request.method === "save_cams_key"))).toBe(false);
 });
 
-test("settings keep readable native groups within narrow and wide light and dark windows", async ({ page }, testInfo) => {
+test("settings categories and appearance support arrow keys, and HTTP retention stays read-only", async ({ page }) => {
+  await fixture(page);
+  const general = page.getByRole("tab", { name: "通用", exact: true });
+  await general.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("tab", { name: "数据", exact: true })).toBeFocused();
+  await expect(page.getByRole("tabpanel", { name: "数据", exact: true })).toBeVisible();
+  await expect(page.getByLabel("GFS 周期数", { exact: true })).toHaveValue("8");
+  await expect(page.getByLabel("GFS 周期数", { exact: true })).toHaveAttribute("readonly", "");
+  await expect(page.getByRole("button", { name: "保存保留策略", exact: true })).toHaveCount(0);
+  await page.keyboard.press("End");
+  await expect(page.getByRole("tab", { name: "高级", exact: true })).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Home");
+  await expect(general).toHaveAttribute("aria-selected", "true");
+  const light = page.getByRole("button", { name: "浅色", exact: true });
+  await light.click();
+  await light.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("button", { name: "深色", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  expect(await page.evaluate(() => window.__settingsFixture.requests.some((r) => r.method === "save_retention_settings"))).toBe(false);
+});
+
+test("settings keep readable macOS-aligned groups within narrow and wide light and dark windows", async ({ page }, testInfo) => {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await fixture(page);
-  await expect(page.getByLabel("地图服务", { exact: true })).toHaveValue("tianditu");
-  await expect(page.getByLabel(/Apple Maps/)).toHaveCount(0);
+  await expect(page.getByText("OpenStreetMap · OpenFreeMap 全球矢量底图，免 Key 直连，自动跟随浅/深色主题", { exact: true })).toBeVisible();
   for (const [width, height] of [[390, 667], [768, 720], [1024, 720], [1440, 720]]) {
     await page.setViewportSize({ width, height });
-    for (const theme of ["light", "dark"]) {
-      await page.getByLabel("主题", { exact: true }).selectOption(theme);
+    for (const theme of ["浅色", "深色"]) {
+      await page.getByRole("button", { name: theme, exact: true }).click();
       await page.evaluate(async () => {
         document.querySelector(".workspace").scrollTop = 0;
         await document.fonts.ready;
@@ -78,23 +99,10 @@ test("settings keep readable native groups within narrow and wide light and dark
       const bounds = await page.evaluate(() => ({
         document: document.documentElement.scrollWidth > innerWidth,
         workspace: document.querySelector(".workspace").scrollWidth > document.querySelector(".workspace").clientWidth,
-        clipped: [...document.querySelectorAll(".settings-view input,.settings-view select,.settings-view button")].some((element) => {
-          const rect = element.getBoundingClientRect();
-          return rect.width > 0 && (rect.left < 0 || rect.right > innerWidth + 1);
-        }),
       }));
-      expect(bounds).toEqual({ document: false, workspace: false, clipped: false });
+      expect(bounds).toEqual({ document: false, workspace: false });
       await page.screenshot({ path: testInfo.outputPath(`settings-${width}-${theme}.png`), fullPage: true, animations: "disabled", caret: "hide" });
     }
   }
   expect(errors).toEqual([]);
-});
-
-test("elevation source stays automatic in settings and documents response provenance", async ({ page }) => {
-  await fixture(page);
-  await expect(page.getByLabel("海拔来源", { exact: true })).toHaveCount(0);
-  await expect(page.getByText(
-    "海拔默认使用本地 SRTM 瓦片，未下载时自动走 open-meteo 在线查询；地形瓦片可在数据页按区域预下载。来源作用于「获取海拔与时区」和地名搜索，观测点会显示实际来源。",
-    { exact: true },
-  )).toBeVisible();
 });

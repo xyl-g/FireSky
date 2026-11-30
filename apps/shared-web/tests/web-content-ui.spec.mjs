@@ -80,7 +80,7 @@ async function startForecast(page) {
   await expect(dialog).not.toBeVisible();
 }
 
-test("Web details and complete hourly fields inhabit the existing four-tab UI", async ({ page }, testInfo) => {
+test("Web details and complete hourly fields use three tabs and a separate diagnostic dialog", async ({ page }, testInfo) => {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.addInitScript(() => {
@@ -89,14 +89,15 @@ test("Web details and complete hourly fields inhabit the existing four-tab UI", 
   });
   await fixture(page);
   await startForecast(page);
-  await expect(page.getByRole("tab")).toHaveText(["概览", "大气剖面", "诊断与时间窗", "逐时台账"]);
+  await expect(page.getByRole("tab")).toHaveText(["概览", "大气剖面", "逐时台账"]);
   await expect(page.getByRole("region", { name: "时间与数据周期" })).toContainText("17:04");
   await expect(page.getByRole("region", { name: "云场与色彩诊断" })).toContainText("橙红");
   await expect(page.getByRole("region", { name: "云场与色彩诊断" })).toContainText("冰比例 0%");
   await expect(page.getByRole("region", { name: "物理与气象分析结论" }).getByRole("listitem")).toHaveCount(2);
   await page.getByRole("button", { name: "打开GFS 诊断报告", exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__openedReports)).toHaveLength(1);
-  await page.getByRole("tab", { name: "诊断与时间窗", exact: true }).click();
+  await page.getByRole("button", { name: "诊断", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "诊断与时间窗", exact: true })).toBeVisible();
   const boundary = page.getByRole("region", { name: "目标云边界位置敏感度" });
   await expect(boundary).toContainText("0 - 50 km");
   await expect(boundary).toContainText("敏感");
@@ -114,6 +115,7 @@ test("Web details and complete hourly fields inhabit the existing four-tab UI", 
       await page.screenshot({ path: testInfo.outputPath(`web-details-${width}-${theme}.png`), fullPage: true });
     }
   }
+  await page.getByRole("button", { name: "关闭诊断", exact: true }).click();
   await page.getByRole("tab", { name: "逐时台账", exact: true }).click();
   const ledger = page.getByRole("region", { name: "逐时质量明细" });
   await expect(ledger.getByRole("columnheader")).toHaveCount(13);
@@ -138,7 +140,7 @@ test("workbench navigation and refresh shortcuts work without desktop-only actio
   await expect(page.getByLabel("搜索地名", { exact: true })).toBeFocused();
   await page.getByRole("button", { name: "区域预测", exact: true }).click();
   await expect(page.getByRole("heading", { name: "区域预测", exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "数据与下载", exact: true }).click();
+  await page.getByRole("button", { name: "数据管理", exact: true }).click();
   // 浏览器不渲染「打开缓存目录」宿主按钮；刷新快捷键仍重读库存。
   await expect(page.getByRole("button", { name: /打开 .* 缓存目录/ })).toHaveCount(0);
   const count = await page.evaluate(() => window.__desktopFixture.calls.filter((call) => call.method === "inventory").length);

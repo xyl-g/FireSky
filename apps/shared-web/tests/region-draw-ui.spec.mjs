@@ -24,7 +24,7 @@ async function fixture(page) {
   });
   await page.route(/https:\/\/(?:[^/]+\.)?(?:tianditu\.gov\.cn|openfreemap\.org)\//, (route) => route.abort());
   await page.goto("/?mapOffline=1");
-  await expect(page.locator(".engine-badge.ok")).toContainText("引擎已连接");
+  await expect(page.locator(".service-pill.ok")).toBeVisible();
   await page.getByRole("button", { name: "区域预测", exact: true }).click();
   await expect(page.locator(".model-map .fs-map-root")).toHaveAttribute("data-map-state", "ready");
 }

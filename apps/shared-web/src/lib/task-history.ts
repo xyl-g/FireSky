@@ -1,4 +1,5 @@
 import type { ForecastKind } from "./workbench-types";
+import type { PublishedForecast } from "./forecast-session";
 
 type Row = Record<string, unknown>;
 export type TaskStatus = "running" | "done" | "failed" | "cancelled" | "interrupted";
@@ -15,6 +16,7 @@ export interface HistoryTask {
   cancel_requested: boolean;
   event_seq: number;
   retry_request: RetryRequest | null;
+  result_ref: Row;
   progress: { stage?: string; source?: string; percent?: number };
 }
 export interface HistoryEvent {
@@ -36,6 +38,9 @@ export interface HistoryState {
   eventsError: string;
   truncated: boolean;
   forgetting: string | null;
+  result: Row | null;
+  resultLoading: boolean;
+  resultError: string;
 }
 interface Transport {
   request<T>(method: string, params: Row): Promise<T>;
@@ -53,6 +58,7 @@ const statuses = new Set(["running", "done", "failed", "cancelled", "interrupted
 const initial = (): HistoryState => ({
   tasks: [], total: 0, issues: 0, loaded: false, loading: false, error: "",
   selectedId: null, events: [], eventsLoading: false, eventsError: "", truncated: false, forgetting: null,
+  result: null, resultLoading: false, resultError: "",
 });
 
 function task(value: unknown): HistoryTask {
@@ -73,6 +79,7 @@ function task(value: unknown): HistoryTask {
     event_seq: Number(item.event_seq),
     retry_request: ["point", "regional", "nowcast"].includes(String(kind)) && retry.payload === payload
       ? { kind: kind as ForecastKind, payload: structuredClone(payload) } : null,
+    result_ref: structuredClone(row(item.result_ref)),
     progress: {
       stage: text(progress.stage, 128), source: text(progress.source, 128),
       ...(typeof percent === "number" && Number.isFinite(percent) && percent >= 0 && percent <= 100 ? { percent } : {}),
@@ -87,6 +94,7 @@ export class TaskHistoryController {
   private listRevision = 0;
   private eventRevision = 0;
   private loadedEventsSeq = 0;
+  private resultRevision = 0;
   private refreshing = false;
   private disposed = false;
   constructor(private readonly transport: Transport, private readonly notify: (state: HistoryState) => void) {}
@@ -101,6 +109,7 @@ export class TaskHistoryController {
     ++this.revision;
     ++this.listRevision;
     ++this.eventRevision;
+    ++this.resultRevision;
     this.loadedEventsSeq = 0;
     this.refreshing = false; // 作废旧代请求后不得阻塞下一代读取。
     this.update(initial());
@@ -145,6 +154,12 @@ export class TaskHistoryController {
     const current = () => !this.disposed && revision === this.revision && eventRevision === this.eventRevision;
     const same = this.state.selectedId === taskId;
     this.update({ selectedId: taskId, events: same ? this.state.events : [], eventsLoading: true, eventsError: "", truncated: same && this.state.truncated });
+    if (!same) {
+      ++this.resultRevision;
+      this.update({ result: null, resultLoading: false, resultError: "" });
+    }
+    const selected = this.state.tasks.find((item) => item.task_id === taskId)!;
+    if (canRestoreResult(selected) && !this.state.result && !this.state.resultLoading && !this.state.resultError) void this.loadResult();
     try {
       const response = row(await this.transport.request("task_events", { task_id: taskId, after_seq: 0 }));
       if (!current()) return;
@@ -170,8 +185,42 @@ export class TaskHistoryController {
 
   closeEvents() {
     ++this.eventRevision;
+    ++this.resultRevision;
     this.loadedEventsSeq = 0;
-    this.update({ selectedId: null, events: [], eventsLoading: false, eventsError: "", truncated: false });
+    this.update({ selectedId: null, events: [], eventsLoading: false, eventsError: "", truncated: false, result: null, resultLoading: false, resultError: "" });
+  }
+
+  async loadResult() {
+    const selected = this.state.tasks.find((item) => item.task_id === this.state.selectedId);
+    if (this.disposed || !selected || !canRestoreResult(selected) || this.state.resultLoading) return;
+    const revision = ++this.resultRevision;
+    const current = () => !this.disposed && revision === this.resultRevision && this.state.selectedId === selected.task_id;
+    this.update({ result: null, resultLoading: true, resultError: "" });
+    try {
+      const result = await this.transport.request("result_restore", { task_id: selected.task_id });
+      if (!current()) return;
+      const data = row(result);
+      const nowcast = selected.retry_request?.kind === "nowcast";
+      if (data !== result || !Object.keys(data).length
+        || (!nowcast && !Object.keys(row(data.model_results)).length)
+        || (nowcast && !Object.keys(row(data.nowcast)).length)) throw new Error("历史结果快照不完整，无法恢复。");
+      this.update({ result: structuredClone(data) });
+    } catch (error) {
+      if (current()) this.update({ resultError: errorText(error) });
+    } finally {
+      if (current()) this.update({ resultLoading: false });
+    }
+  }
+
+  publication(): PublishedForecast | null {
+    const selected = this.state.tasks.find((item) => item.task_id === this.state.selectedId);
+    if (this.disposed || !selected?.retry_request || !canRestoreResult(selected) || !this.state.result) return null;
+    const request = selected.retry_request;
+    return structuredClone({
+      kind: request.kind, result: this.state.result,
+      requestSnapshot: { ...request, label: typeof request.payload.name === "string" ? request.payload.name : "历史结果" },
+      requestId: selected.task_id, publishedAtUtc: selected.updated_at_utc,
+    });
   }
 
   retry(taskId: string): RetryRequest | null {
@@ -208,6 +257,7 @@ export class TaskHistoryController {
     ++this.revision;
     ++this.listRevision;
     ++this.eventRevision;
+    ++this.resultRevision;
   }
 }
 
@@ -215,4 +265,7 @@ export const taskStatus = (value: TaskStatus, cancelling = false) =>
   value === "running" ? cancelling ? "取消中" : "运行中"
   : value === "done" ? "已完成" : value === "failed" ? "失败" : value === "cancelled" ? "已取消" : "已中断";
 export const taskMethod = (method: string) =>
-  ({ check: "数据检查", prepare: "数据准备", forecast: "预测计算", publications: "发布核验", network_probe: "下载探测" } as Record<string, string>)[method] ?? "任务";
+  ({ check: "数据检查", prepare: "数据准备", forecast: "预测计算", publications: "发布核验", network_probe: "下载探测", data_sync: "后台同步", terrain_download: "地形下载" } as Record<string, string>)[method] ?? "任务";
+
+export const canRestoreResult = (item: HistoryTask) => item.method === "forecast" && item.status === "done"
+  && !!item.retry_request && Object.keys(row(item.result_ref.snapshot)).length > 0;

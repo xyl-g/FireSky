@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { smokeHttpRuntime } from "./smoke-http-runtime.mjs";
 
-function fixture({ python = false, asset = true, identity = true, terminal = "done",
+function fixture({ python = false, asset = true, identity = true, terminal = "done", title = "FireSky",
   instance = "fixture", store = { tasks: [], total: 0, automatic_restart: false, issues: [] } } = {}) {
   const calls = [];
   const registrations = [];
@@ -15,7 +15,7 @@ function fixture({ python = false, asset = true, identity = true, terminal = "do
       calls.push(path);
       const json = (value) => new Response(JSON.stringify(value));
       if (path.endsWith("/health")) return json({ status: "ok", engine: "firesky-rust", python_required: false });
-      if (path === "/") return new Response(`<title>FireSky</title><script type="module" src="/assets/app.js"></script>`);
+      if (path === "/") return new Response(`<title>${title}</title><script type="module" src="/assets/app.js"></script>`);
       if (path === "/assets/app.js") return new Response(asset ? "/* real shared SPA fixture */".repeat(10) : "<!doctype html>");
       if (path.endsWith("/status")) return json({ running: true, protocol: 1, engine: "firesky-rust", instance_id: instance });
       if (path.endsWith("/jobs")) {
@@ -64,6 +64,15 @@ test("authenticated smoke sends the token only in headers, never URLs or receipt
   };
   const result = await smokeHttpRuntime("http://localhost:18765", { ...f, fetcher, token });
   assert.equal(JSON.stringify(result).includes(token), false);
+});
+
+test("container smoke accepts the production branded title and rejects unrelated pages", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const title = html.match(/<title>([^<]+)<\/title>/)[1];
+  assert.equal((await smokeHttpRuntime("http://localhost:18765", fixture({ title }))).spa, true);
+  for (const title of ["Other App", "FireSkyImpersonator"]) {
+    await assert.rejects(smokeHttpRuntime("http://localhost:18765", fixture({ title })), /entrypoint/);
+  }
 });
 
 test("history smoke seeds only an invalid local check and verifies unchanged failure after a new runtime instance", async () => {

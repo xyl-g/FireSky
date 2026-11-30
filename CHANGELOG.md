@@ -8,6 +8,19 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.5.0 (2026-11-30)
+
+- **GEOS-FP 发布完整性与跨域配置**：最新发布周期须连续覆盖 120 小时，跳过仍在上传或中间缺文件的周期；macOS 跨域来源输入自动去除 URL 路径、查询和片段。
+  **Publication completeness and origins**: requires contiguous 120-hour GEOS-FP coverage before advertising a cycle, and strips paths, queries and fragments from macOS Web origin entries.
+- **Web 工作台对齐当前 macOS**：统一紧凑导航、274px 参数栏、底部预测操作、浅深色玻璃材质和首次预测入口；结果采用三个分析标签及独立诊断窗口，修正观测时区、跨午夜摄影窗口和最佳时刻倒计时。
+  **Web workbench alignment**: matches the current macOS navigation, parameter rail, forecast actions, light/dark glass surfaces and first-forecast entry; adds three analysis tabs with separate diagnostics and timezone-aware photography timelines.
+- **完整工作流与历史恢复**：运行中可进入设置、库存和历史并返回或取消预测；历史加载冻结结果、恢复原始参数并打开完整报告，无需重新计算。下载探测与同步状态移入设置数据分类，切换分类或页面保留正在执行的探测。
+  **Workflow continuity and history**: keeps running forecasts accessible across management pages; restores immutable historical results and original parameters without computation, and preserves download probes across navigation.
+- **Web 远程默认配置与可访问性**：Pages 预置公开 HTTPS 服务与公共访问令牌，允许浏览器覆盖及恢复默认值；自定义服务不继承默认令牌。完善键盘分类切换、只读服务配置、紧凑地图版权及连接失败布局，更新 OpenFreeMap/WebGL 与响应式回归覆盖。
+  **Remote defaults and accessibility**: provides public Pages connection defaults with user overrides, isolates credentials for custom servers, improves keyboard navigation and read-only server settings, and refreshes OpenFreeMap/WebGL and responsive coverage.
+- **Docker 发布检查修复**：冒烟脚本接受生产页面的品牌副标题，继续校验真实 JavaScript 与 Rust HTTP 身份，避免将正常 SPA 误报为缺失。
+  **Docker release smoke**: accepts the production branded page title while retaining JavaScript and Rust HTTP identity checks.
+
 ## v2.4.1 (2026-11-30)
 
 - **Web 端视觉对齐与体验升级**：1:1 移植原生立体火烧云品牌图标 `FireSkyMark` 与矢量 Favicon，对齐原生 Design System v2 双主题配色、环境光渐变与玻璃拟态表面；将「Rust 服务与远端连接」置顶并新增顶栏状态胶囊，「解析配对」验证通过后自动保存至 `localStorage` 并重连；默认地图底图统一切换为免 Key 的 OpenStreetMap（OpenFreeMap 矢量底图）并移除天地图 Key 配置项。

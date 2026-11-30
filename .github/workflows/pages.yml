@@ -50,7 +50,9 @@ jobs:
         working-directory: apps/shared-web
         env:
           VITE_BASE_PATH: ${{ inputs.base_path != '' && inputs.base_path || format('/{0}/', github.event.repository.name) }}
-          VITE_API_ORIGIN: ${{ vars.FIRESKY_API_ORIGIN || '' }}
+          VITE_API_ORIGIN: ${{ vars.FIRESKY_API_ORIGIN || 'https://earthquake-loading-continuing-humans.trycloudflare.com' }}
+          # Public browser credential, intentionally included in the Pages bundle.
+          VITE_API_TOKEN: ${{ vars.FIRESKY_API_TOKEN || '5bfabaee73c7c2d9e48fdacf034e32b26dc20c1f240196ade47b260711c4f27f' }}
         run: npm run build
 
       - name: Upload Pages artifact

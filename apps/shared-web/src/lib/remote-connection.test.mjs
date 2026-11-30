@@ -36,3 +36,20 @@ test("remote storage clears obsolete tokens and tolerates unavailable storage", 
   assert.equal(isMixedContentBlocked("https:", "http://192.168.1.2"), true);
   assert.equal(isMixedContentBlocked("https:", "http://[::1]:8000"), false);
 });
+
+test("public defaults connect without storage and never leak credentials to an override", () => {
+  const defaults = ["https://public.example", "public-token"];
+  assert.equal(loadRemoteConfig(undefined, ...defaults).token, "public-token");
+  const values = new Map();
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) };
+  saveRemoteConfig(storage, { url: "https://private.example", token: "private-token" });
+  assert.equal(loadRemoteConfig(storage, ...defaults).token, "private-token");
+  saveRemoteConfig(storage, { url: "https://private.example", token: "" });
+  assert.equal(loadRemoteConfig(storage, ...defaults).token, "");
+  saveRemoteConfig(storage, { url: "", token: "" });
+  assert.equal(loadRemoteConfig(storage, ...defaults).url, "");
+  assert.equal(loadRemoteConfig(storage, ...defaults).token, "");
+  clearRemoteConfig(storage);
+  assert.equal(loadRemoteConfig(storage, ...defaults).token, "public-token");
+  assert.equal(loadRemoteConfig(undefined, "", "public-token").token, "");
+});

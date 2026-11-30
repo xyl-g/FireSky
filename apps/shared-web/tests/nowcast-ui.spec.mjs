@@ -100,7 +100,7 @@ async function analyze(page) {
 test("nowcast uses its own explicit preparation and root report without automatically downloading or forecasting", async ({ page }) => {
   await fixture(page);
   await expect(page.locator(".model-summary")).toHaveCount(1);
-  await expect(page.getByText("卫星实况", { exact: true })).toBeVisible();
+  await expect(page.locator(".model-heading").getByText("卫星实况", { exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__nowcastFixture.requests.filter((item) =>
     ["check", "prepare", "forecast", "network_probe", "publications"].includes(item.method)))).toEqual([]);
   await analyze(page);

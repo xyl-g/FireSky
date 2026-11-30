@@ -952,6 +952,22 @@ fn load_cycle_axes_with_progress(
     }))
 }
 
+/// Minimum contiguous forecast horizon (hours) a GEOS-FP cycle must cover
+/// before `latest_publication_cycle` advertises it as published. Both 00Z
+/// (10-day) and 12Z (5-day) cycles publish through at least +120 h, matching
+/// the background sync ceiling (`horizon.min(120)`).
+const PUBLICATION_MIN_LEAD_HOURS: i64 = 120;
+
+fn axes_cover_horizon(axes: &CycleAxes, min_lead_hours: i64) -> bool {
+    let Some(target_end) = axes.cycle.checked_add_signed(Duration::hours(min_lead_hours)) else {
+        return false;
+    };
+    axes.aod_time.index_of(axes.cycle).is_some()
+        && axes.ext_time.index_of(axes.cycle).is_some()
+        && axes.aod_time.index_of(target_end).is_some()
+        && axes.ext_time.index_of(target_end).is_some()
+}
+
 pub fn latest_publication_cycle(
     now: DateTime<Utc>,
     timeout_seconds: f64,
@@ -970,8 +986,10 @@ fn latest_publication_cycle_with_base(
     let candidates = candidate_cycles(now, 6)?;
     for cycle in candidates {
         match load_cycle_axes(&client, base, cycle, 1, &cancel) {
-            Ok(Some(_)) => return Ok(cycle),
-            Ok(None) => continue,
+            Ok(Some(axes)) if axes_cover_horizon(&axes, PUBLICATION_MIN_LEAD_HOURS) => {
+                return Ok(cycle);
+            }
+            Ok(Some(_)) | Ok(None) => continue,
             // A failed newer probe cannot establish that an older cycle is latest.
             Err(e) => return Err(e),
         }
@@ -1627,15 +1645,38 @@ fn probe_sample_with_base(
 mod tests {
     use super::*;
 
+    fn mock_archive_listing(cycle: DateTime<Utc>, max_hour: i64, skip_hour: Option<i64>) -> String {
+        let mut out = String::new();
+        let tag = cycle.format("%Y%m%d_%H");
+        for hour in 0..=max_hour {
+            if skip_hour == Some(hour) {
+                continue;
+            }
+            let valid = (cycle + Duration::hours(hour)).format("%Y%m%d_%H%M");
+            out.push_str(&format!(
+                r#"<a href="GEOS.fp.fcst.{COL_2D_AOD}.{tag}%2B{valid}.V01.nc4">file</a>"#
+            ));
+            if hour % 3 == 0 {
+                out.push_str(&format!(
+                    r#"<a href="GEOS.fp.fcst.{COL_3D_EXT}.{tag}%2B{valid}.V01.nc4">file</a>"#
+                ));
+            }
+        }
+        out
+    }
+
     #[test]
     fn latest_publication_does_not_certify_older_cycle_after_newer_probe_error() {
         use std::io::{BufRead, BufReader, Write};
+        let older_cycle = Utc.with_ymd_and_hms(2026, 11, 29, 12, 0, 0).unwrap();
+        let older_listing = mock_archive_listing(older_cycle, 120, None);
         for newest_status in [503, 404] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let base = format!("http://{}/forecast", listener.local_addr().unwrap());
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let server_stop = stop.clone();
+            let older_body = older_listing.clone();
             let server = std::thread::spawn(move || {
                 while !server_stop.load(Ordering::Acquire) {
                     let Ok((mut stream, _)) = listener.accept() else {
@@ -1653,13 +1694,7 @@ mod tests {
                             break;
                         }
                     }
-                    let body = if newest {
-                        String::new()
-                    } else {
-                        [COL_2D_AOD, COL_3D_EXT].iter().map(|col| format!(
-                            r#"<a href="GEOS.fp.fcst.{col}.20261129_12%2B20261129_1200.V01.nc4">file</a>"#
-                        )).collect::<String>()
-                    };
+                    let body = if newest { String::new() } else { older_body.clone() };
                     let status = if newest { newest_status } else { 200 };
                     let _ = write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 }
@@ -1671,8 +1706,55 @@ mod tests {
             if newest_status == 503 {
                 assert!(result.unwrap_err().contains("503"));
             } else {
-                assert_eq!(result.unwrap(), now.date_naive().pred_opt().unwrap().and_hms_opt(12, 0, 0).unwrap().and_utc());
+                assert_eq!(result.unwrap(), older_cycle);
             }
+        }
+    }
+
+    #[test]
+    fn latest_publication_skips_half_published_or_gapped_cycle() {
+        use std::io::{BufRead, BufReader, Write};
+        let newest_cycle = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
+        let older_cycle = Utc.with_ymd_and_hms(2026, 11, 29, 12, 0, 0).unwrap();
+        let older_listing = mock_archive_listing(older_cycle, 120, None);
+        for newest_listing in [
+            // Still uploading: only published through +30h (missing +33h .. +120h).
+            mock_archive_listing(newest_cycle, 30, None),
+            // Gapped upload: +120h exists, but +33h is missing in the middle.
+            mock_archive_listing(newest_cycle, 120, Some(33)),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}/forecast", listener.local_addr().unwrap());
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let server_stop = stop.clone();
+            let older_body = older_listing.clone();
+            let server = std::thread::spawn(move || {
+                while !server_stop.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(StdDuration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let newest = line.contains("/D30/H00/");
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                            break;
+                        }
+                    }
+                    let body = if newest { newest_listing.clone() } else { older_body.clone() };
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            });
+            let now = Utc.with_ymd_and_hms(2026, 11, 30, 7, 44, 0).unwrap();
+            let result = latest_publication_cycle_with_base(&base, now, 2.0).unwrap();
+            stop.store(true, Ordering::Release);
+            server.join().unwrap();
+            assert_eq!(result, older_cycle);
         }
     }
 

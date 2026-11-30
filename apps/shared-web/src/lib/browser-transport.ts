@@ -22,6 +22,7 @@ interface Connection {
 interface Active {
   generation: number;
   reject(error: unknown): void;
+  abort?: () => void;
 }
 
 /** The browser reconnects its own session; it never restarts the shared service. */
@@ -42,6 +43,7 @@ export class BrowserTransport {
     private readonly fetcher: typeof fetch = (...args) => fetch(...args),
     private readonly delay: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     private readonly configProvider: () => RemoteServerConfig = defaultRemoteConfig,
+    private readonly useSSE: boolean = typeof TextDecoder === "function" && typeof AbortController === "function",
   ) { this.config = { ...configProvider() }; }
 
   private emitStatus() {
@@ -50,7 +52,10 @@ export class BrowserTransport {
 
   private invalidate() {
     ++this.generation;
-    for (const operation of this.active.values()) operation.reject(disconnected());
+    for (const operation of this.active.values()) {
+      operation.abort?.();
+      operation.reject(disconnected());
+    }
     this.active.clear();
   }
 
@@ -106,6 +111,122 @@ export class BrowserTransport {
     }
     if (!object(value)) throw fail("operation_failed", "Rust 服务响应必须是对象。");
     return value;
+  }
+
+  /**
+   * 尝试消费服务端实时 SSE 事件流（GET /desktop/jobs/{id}/events）。
+   * 若服务端不支持（404 / 非 event-stream）或流中途断开，返回 `{ fallback: true }` 无感回退轮询。
+   */
+  private async tryConsumeSSE<T>(
+    requestId: string,
+    connection: Connection,
+    state: { lastProgress: number },
+    release: () => void,
+    signal: AbortSignal,
+  ): Promise<{ fallback: true } | { fallback: false; value: T }> {
+    const { url, token } = this.config;
+    const path = `/jobs/${encodeURIComponent(requestId)}/events?instance_id=${encodeURIComponent(connection.instance)}`;
+    const target = url ? `${url}${PREFIX}${path}` : `${PREFIX}${path}`;
+    const headers: Record<string, string> = { Accept: "text/event-stream" };
+    if (token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
+    let response: Response;
+    try {
+      response = await this.fetcher(target, {
+        method: "GET",
+        credentials: url ? "omit" : "same-origin",
+        cache: "no-store",
+        headers,
+        signal,
+      });
+    } catch {
+      this.assertConnection(connection);
+      return { fallback: true };
+    }
+    this.assertConnection(connection);
+    if (response.status === 409) {
+      this.offline("服务连接已变化，请重新检查数据；已提交的服务端任务可能仍在执行。");
+      throw disconnected();
+    }
+    if (response.status === 401 || response.status === 403) {
+      const msg = response.status === 401
+        ? "访问令牌无效或未配置，请在设置页检查远端服务器令牌。"
+        : `Rust 服务拒绝访问 (${response.status})。`;
+      this.offline(msg);
+      throw fail("operation_failed", msg);
+    }
+    const contentType = response.headers?.get?.("content-type") ?? "";
+    if (!response.ok || !response.body || !contentType.toLowerCase().includes("text/event-stream")) {
+      return { fallback: true };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        this.assertConnection(connection);
+        if (value) buffer += decoder.decode(value, { stream: !done });
+        const normalized = buffer.replace(/\r\n/g, "\n");
+        const frames = normalized.split("\n\n");
+        buffer = done ? "" : (frames.pop() ?? "");
+        for (const frame of frames) {
+          const dataLines: string[] = [];
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+          }
+          if (!dataLines.length) continue;
+          let row: unknown;
+          try { row = JSON.parse(dataLines.join("\n")); }
+          catch { continue; }
+          if (!object(row)) continue;
+          const settled = this.handleJobRow<T>(requestId, connection, row, state, release);
+          if (settled) return { fallback: false, value: settled.value };
+        }
+        if (done) return { fallback: true };
+      }
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error) throw error;
+      this.assertConnection(connection);
+      return { fallback: true };
+    } finally {
+      try { await reader.cancel(); } catch { /* Stream already closed. */ }
+    }
+  }
+
+  private handleJobRow<T>(
+    requestId: string,
+    connection: Connection,
+    row: Row,
+    state: { lastProgress: number },
+    release: () => void,
+  ): { value: T } | null {
+    this.assertConnection(connection);
+    if (row.request_id !== requestId || row.instance_id !== connection.instance
+      || !Number.isSafeInteger(row.progress_seq) || (row.progress_seq as number) < state.lastProgress) {
+      throw fail("operation_failed", "Rust 服务任务身份或进度序号不匹配。");
+    }
+    const seq = row.progress_seq as number;
+    if (seq > state.lastProgress && object(row.progress)) {
+      for (const handler of this.progressHandlers) handler(requestId, row.progress as ProgressEvent);
+    }
+    state.lastProgress = seq;
+    if (row.status === "done") {
+      release();
+      if (!("result" in row)) throw fail("operation_failed", "Rust 服务任务缺少结果。");
+      return { value: row.result as T };
+    }
+    if (row.status === "cancelled") { release(); throw fail("cancelled", "任务已取消。"); }
+    if (row.status === "failed") {
+      release();
+      const error = object(row.error) ? row.error : {};
+      throw fail(
+        typeof error.code === "string" ? error.code as FailureCode : "operation_failed",
+        typeof error.message === "string" ? error.message : "Rust 服务任务失败。",
+      );
+    }
+    if (row.status !== "running") throw fail("operation_failed", "Rust 服务任务状态无效。");
+    return null;
   }
 
   status(): Promise<EngineStatus> {
@@ -165,47 +286,36 @@ export class BrowserTransport {
     const result = started.then(async () => {
       let rejectStale!: (error: unknown) => void;
       const stale = new Promise<never>((_, reject) => { rejectStale = reject; });
-      const operation = { generation: connection.generation, reject: rejectStale };
+      const controller = this.useSSE && typeof AbortController === "function" ? new AbortController() : null;
+      const operation: Active = {
+        generation: connection.generation,
+        reject: rejectStale,
+        abort: controller ? () => controller.abort() : undefined,
+      };
       this.active.set(requestId, operation);
-      let lastProgress = 0;
+      const progressState = { lastProgress: 0 };
       const release = () => {
         void this.json(`/jobs/${encodeURIComponent(requestId)}/release`, { instance_id: connection.instance }, false)
           .catch(() => undefined);
       };
-      const polling = (async () => {
+      const monitor = (async () => {
+        if (this.useSSE && controller) {
+          const sse = await this.tryConsumeSSE<T>(requestId, connection, progressState, release, controller.signal);
+          if (!sse.fallback) return sse.value;
+        }
         for (;;) {
           this.assertConnection(connection);
           const row = await this.json(`/jobs/${encodeURIComponent(requestId)}?instance_id=${encodeURIComponent(connection.instance)}`);
-          this.assertConnection(connection);
-          if (row.request_id !== requestId || row.instance_id !== connection.instance
-            || !Number.isSafeInteger(row.progress_seq) || (row.progress_seq as number) < lastProgress) {
-            throw fail("operation_failed", "Rust 服务任务身份或进度序号不匹配。");
-          }
-          const seq = row.progress_seq as number;
-          if (seq > lastProgress && object(row.progress)) {
-            for (const handler of this.progressHandlers) handler(requestId, row.progress as ProgressEvent);
-          }
-          lastProgress = seq;
-          if (row.status === "done") {
-            release();
-            if (!("result" in row)) throw fail("operation_failed", "Rust 服务任务缺少结果。");
-            return row.result as T;
-          }
-          if (row.status === "cancelled") { release(); throw fail("cancelled", "任务已取消。"); }
-          if (row.status === "failed") {
-            release();
-            const error = object(row.error) ? row.error : {};
-            throw fail(
-              typeof error.code === "string" ? error.code as FailureCode : "operation_failed",
-              typeof error.message === "string" ? error.message : "Rust 服务任务失败。",
-            );
-          }
-          if (row.status !== "running") throw fail("operation_failed", "Rust 服务任务状态无效。");
+          const settled = this.handleJobRow<T>(requestId, connection, row, progressState, release);
+          if (settled) return settled.value;
           await this.delay(300);
         }
       })();
-      try { return await Promise.race([polling, stale]); }
-      finally { if (this.active.get(requestId) === operation) this.active.delete(requestId); }
+      try { return await Promise.race([monitor, stale]); }
+      finally {
+        controller?.abort();
+        if (this.active.get(requestId) === operation) this.active.delete(requestId);
+      }
     });
     void result.catch(() => undefined);
     return {
