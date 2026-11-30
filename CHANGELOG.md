@@ -16,6 +16,8 @@ Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
   **Workflow continuity and history**: keeps running forecasts accessible across management pages; restores immutable historical results and original parameters without computation, and preserves download probes across navigation.
 - **Web 远程默认配置与可访问性**：Pages 预置公开 HTTPS 服务与公共访问令牌，允许浏览器覆盖及恢复默认值；自定义服务不继承默认令牌。完善键盘分类切换、只读服务配置、紧凑地图版权及连接失败布局，更新 OpenFreeMap/WebGL 与响应式回归覆盖。
   **Remote defaults and accessibility**: provides public Pages connection defaults with user overrides, isolates credentials for custom servers, improves keyboard navigation and read-only server settings, and refreshes OpenFreeMap/WebGL and responsive coverage.
+- **Docker 发布检查修复**：冒烟脚本接受生产页面的品牌副标题，继续校验真实 JavaScript 与 Rust HTTP 身份，避免将正常 SPA 误报为缺失。
+  **Docker release smoke**: accepts the production branded page title while retaining JavaScript and Rust HTTP identity checks.
 
 ## v2.4.1 (2026-11-30)
 

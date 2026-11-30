@@ -25,7 +25,7 @@ export async function smokeHttpRuntime(base, {
   if (health.status !== "ok" || health.engine !== "firesky-rust" || health.python_required !== false) throw new Error("Rust health contract mismatch");
   const html = await (await request("/")).text();
   const asset = html.match(/<script\b[^>]*\bsrc=["'](\/assets\/[^"']+\.js)["']/)?.[1];
-  if (!/<title>FireSky<\/title>/i.test(html) || !asset) throw new Error("Shared SPA entrypoint missing");
+  if (!/<title>\s*FireSky(?:\s+[^<]*)?\s*<\/title>/i.test(html) || !asset) throw new Error("Shared SPA entrypoint missing");
   const script = await (await request(asset)).text();
   if (script.length < 100 || /^\s*<!doctype html/i.test(script)) throw new Error("Shared SPA JavaScript missing");
   const status = await (await request("/api/v1/firesky/desktop/status")).json();
