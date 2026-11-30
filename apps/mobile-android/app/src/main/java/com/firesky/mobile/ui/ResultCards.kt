@@ -1622,6 +1622,7 @@ private fun LedgerContent(result: JSONObject, model: String) {
 private fun DiagnosticContent(result: JSONObject, model: String, showHeader: Boolean = true) {
     val report = modelReport(result, model)
     val err = modelError(result, model)
+    val tnumStyle = TextStyle(fontFeatureSettings = "tnum")
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (showHeader) {
             Text(stringResource(R.string.tab_diagnostic), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
