@@ -35,6 +35,25 @@ function fixture(handler, delay = async () => {}) {
   return { transport, calls };
 }
 
+test("remote requests pin their server and token until an explicit reconnect", async () => {
+  let config = { url: "https://first.example", token: "first-token" };
+  const calls = [];
+  const transport = new BrowserTransport(async (url, init) => {
+    calls.push({ url, auth: init.headers.Authorization, credentials: init.credentials });
+    if (url.endsWith("/status")) return response(status());
+    if (url.endsWith("/release")) return response({ released: true });
+    if (url.endsWith("/jobs")) return response(snapshot("remote", "running"));
+    return response(snapshot("remote", "done", { result: { ok: true } }));
+  }, async () => {}, () => config);
+  await transport.status();
+  config = { url: "https://second.example", token: "second-token" };
+  await transport.start("remote", "inventory", {}).result;
+  assert.ok(calls.every(row => row.url.startsWith("https://first.example/") && row.auth === "Bearer first-token" && row.credentials === "omit"));
+  await transport.restart();
+  assert.equal(calls.at(-1).url, `https://second.example${PREFIX}/status`);
+  assert.equal(calls.at(-1).auth, "Bearer second-token");
+});
+
 test("HTTP transport preserves native DTOs, stable request identity and same-origin methods", async () => {
   const { transport, calls } = fixture(({ path, body }) => {
     if (path === "/jobs") return response(snapshot(body.request_id, "running"));

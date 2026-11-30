@@ -295,13 +295,7 @@ final class Updater: ObservableObject {
                 bytesPerSecond = 0
                 phase = .installing
                 let installed = try await installArchive(archive, version: info.version)
-                prepareForRelaunch?()
-                try Self.launchRelaunchRelay(appURL: installed)
-                NSApp.terminate(nil)
-                // 若 SwiftUI 弹层动画拦截了 terminate，引擎与本地服务已在 prepareForRelaunch 中安全关闭，兜底退出以便接力进程拉起新版本。
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    Darwin.exit(0)
-                }
+                try Self.relaunchApplication(at: installed) { self.prepareForRelaunch?() }
             } catch is CancellationError {
                 bytesPerSecond = 0
                 phase = .available
@@ -314,7 +308,18 @@ final class Updater: ObservableObject {
         }
     }
 
-    /// 启动脱离父进程 stdio/SIGHUP 的接力进程：等待当前 PID 真正退出后，再以 `open -n` 拉起新版本，避免 `sleep 1` 竞态导致重启失败。
+    /// 清理可能同步等待 FFI 任务；接力与退出兜底必须先启动，且不能依赖主线程。
+    static func relaunchApplication(at appURL: URL, exitTimeout: TimeInterval = 15,
+                                    prepare: () -> Void) throws {
+        try launchRelaunchRelay(appURL: appURL)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + exitTimeout) {
+            Darwin._exit(0)
+        }
+        prepare()
+        NSApp.terminate(nil)
+    }
+
+    /// 等待旧进程退出后再打开新版；错误留在日志中，避免静默丢失重启失败。
     nonisolated static func launchRelaunchRelay(appURL: URL) throws {
         let relay = Process()
         relay.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -324,16 +329,41 @@ final class Updater: ObservableObject {
         pid="$1"
         app="$2"
         i=0
-        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
+        printf '%s waiting for pid %s; app=%s\n' "$(date -u)" "$pid" "$app"
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 600 ]; do
           sleep 0.1
           i=$((i + 1))
         done
-        /usr/bin/open -n "$app"
+        if kill -0 "$pid" 2>/dev/null; then
+          printf '%s old process did not exit\n' "$(date -u)"
+          exit 1
+        fi
+        i=0
+        while [ "$i" -lt 3 ]; do
+          if /usr/bin/open -n "$app"; then
+            printf '%s launch request accepted\n' "$(date -u)"
+            exit 0
+          fi
+          i=$((i + 1))
+          sleep 1
+        done
+        printf '%s launch failed\n' "$(date -u)"
+        exit 1
         """
         relay.arguments = ["-c", script, "_", String(pid), appURL.path]
         relay.standardInput = FileHandle.nullDevice
-        relay.standardOutput = FileHandle.nullDevice
-        relay.standardError = FileHandle.nullDevice
+        let logs = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/FireSky", isDirectory: true)
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let logURL = logs.appendingPathComponent("updater-relaunch.log")
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
+        let log = try FileHandle(forWritingTo: logURL)
+        defer { try? log.close() }
+        try log.seekToEnd()
+        relay.standardOutput = log
+        relay.standardError = log
         try relay.run()
     }
 

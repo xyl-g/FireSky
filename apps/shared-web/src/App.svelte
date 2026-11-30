@@ -70,7 +70,8 @@
   let mapBase = $state<BaseId>(preference<BaseId>("firesky.mapBase", ["vector", "imagery", "terrain"], "imagery"));
   const dark = $derived(appearance === "dark" || appearance === "system" && systemDark);
   const mapOptions = $derived<MapOptions>({ provider: mapProvider, tdtKey, base: mapBase, dark });
-  const subtitle = $derived.by(() => current === "data" ? "原始数据 · 周期与时效 · 按需下载" : current === "history" ? "最近任务 · 状态与事件 · 恢复参数" : current === "settings" ? "外观、数据源与 Rust 服务" : current === "regional" ? "区域质量分布 · GFS / EC 双模式" : `${spot.name} · ${spot.lat.toFixed(4)}° N, ${spot.lon.toFixed(4)}° E`);
+  const formatCoords = (lat: number, lon: number) => `${Math.abs(lat).toFixed(4)}° ${lat >= 0 ? "N" : "S"}, ${Math.abs(lon).toFixed(4)}° ${lon >= 0 ? "E" : "W"}`;
+  const subtitle = $derived.by(() => current === "data" ? "原始数据 · 周期与时效 · 按需下载" : current === "history" ? "最近任务 · 状态与事件 · 恢复参数" : current === "settings" ? "外观、数据源与 Rust 服务" : current === "regional" ? "区域质量分布 · GFS / EC 双模式" : `${spot.name} · ${formatCoords(spot.lat, spot.lon)}`);
   let alive = false;
   let connectionAttempt = 0;
   let generation = -1;
@@ -346,7 +347,7 @@
       <span class="dot">●</span>
       <span>
         {engineOk === null ? "连接中" : engineOk ? "引擎已连接" : "引擎未连接"}
-        {#if engineOk === false}<small title={engineDetail}>{engineDetail}</small><button class="reconnect" disabled={reconnecting || forecastBusy} onclick={reconnect}><RefreshCw size={11} />{reconnecting ? "重连中…" : "重新连接"}</button>{/if}
+        {#if engineOk === false}<small title={engineDetail}>{engineDetail}</small><div class="badge-actions"><button class="reconnect" disabled={reconnecting || forecastBusy} onclick={reconnect}><RefreshCw size={11} />{reconnecting ? "重连中…" : "重新连接"}</button><button class="reconnect" disabled={forecastBusy} onclick={() => { current = "settings"; }}><Settings size={11} />配置服务</button></div>{/if}
         {#if subscriptionError}<small title={subscriptionError}>{subscriptionError}</small>{/if}
       </span>
     </div>
@@ -448,7 +449,8 @@
   .engine-badge.ok .dot { color: var(--fs-teal); }
   .engine-badge.bad .dot { color: var(--fs-accent); }
   .engine-badge small { display: block; max-width: 143px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
-  .reconnect { display: flex; align-items: center; gap: 6px; margin-top: 7px; padding: 4px 8px; border: 1px solid var(--fs-border); border-radius: 6px; color: var(--fs-ink2); background: var(--fs-surface); cursor: pointer; font: inherit; font-size: 10px; }
+  .badge-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+  .reconnect { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border: 1px solid var(--fs-border); border-radius: 6px; color: var(--fs-ink2); background: var(--fs-surface); cursor: pointer; font: inherit; font-size: 10px; }
   .reconnect:disabled { cursor: wait; opacity: 0.6; }
   .content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   .topbar { display: flex; flex: 0 0 72px; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 22px; border-bottom: 1px solid var(--fs-border); background: var(--fs-toolbar); }

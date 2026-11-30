@@ -38,6 +38,15 @@ fun windowLabel(report: JSONObject?): String {
     return "${timeLabel(window.optString("start_time_local"))} – ${timeLabel(window.optString("end_time_local"))}"
 }
 
+/** 蓝调 / 金色时刻（light_windows.<key>.start_local – end_local）。 */
+fun lightWindowRange(report: JSONObject?, key: String): String? {
+    val window = report?.optJSONObject("light_windows")?.optJSONObject(key) ?: return null
+    val start = timeLabel(window.optString("start_local"))
+    val end = timeLabel(window.optString("end_local"))
+    if (start == "—" || end == "—") return null
+    return "$start–$end"
+}
+
 /** 解析本地 ISO 时间（yyyy-MM-ddTHH:mm:ss）供曲线 x 轴使用。 */
 fun parseLocalTime(value: String?): LocalDateTime? = runCatching {
     LocalDateTime.parse(value, DateTimeFormatter.ISO_LOCAL_DATE_TIME)
@@ -213,6 +222,15 @@ fun modelSourceNote(model: String): String =
     if (model == MODEL_EC) stringResource(R.string.model_source_ec)
     else stringResource(R.string.model_source_gfs)
 
+/** 经纬度按正负号区分 N/S、E/W，避免南/西半球显示为负值加 N/E。 */
+fun formatLatLon(lat: Double, lon: Double, digits: Int = 4): String {
+    val latHem = if (lat >= 0.0) "N" else "S"
+    val lonHem = if (lon >= 0.0) "E" else "W"
+    return "%.${digits}f° %s, %.${digits}f° %s".format(
+        kotlin.math.abs(lat), latHem, kotlin.math.abs(lon), lonHem,
+    )
+}
+
 /** F3：引擎内部状态码与协议级错误映射，抑制内部码（如 native-nowcast-map-publication-not-requested）。 */
 fun friendlyEngineMessage(message: String): String {
     val text = message.trim()
@@ -226,19 +244,59 @@ fun friendlyEngineMessage(message: String): String {
         "another data sync is active" -> "已有一轮数据同步正在进行，请稍候再试。"
         "network probe is already active" -> "网络探测正在进行，请稍候再试。"
         "desktop operation cancelled", "nowcast preparation cancelled", "nowcast operation cancelled" -> "操作已取消。"
+        "nowcast targets more than four hours in the future" ->
+            "实况观测仅支持距朝霞/晚霞时刻 4 小时以内的目标；当前时间距离太远，请在事件前 4 小时内再来，或改用单点/区域预测。"
+        "native nowcast preparation requires two recent HSD frames" ->
+            "实况分析需要最近两帧卫星数据，当前缓存不足；请检查网络后点击「下载缺失数据」重试。"
+        "native nowcast preparation requires a non-fast context" ->
+            "实况准备需要先完成完整预检，请刷新预检后再下载数据。"
+        "nowcast GFS requirements exceed the bounded hour limit" ->
+            "实况所需 GFS 时次超出上限，请刷新预检后重试；若持续出现请更换目标日期。"
+        "HSD preflight frames missing", "HSD preflight frame time missing" ->
+            "卫星数据预检结果不完整，请刷新预检后重试。"
+        "nowcast cycle is missing" -> "实况数据周期缺失，请刷新预检后重试。"
+        "native nowcast requires fresh paired motion for a future event" ->
+            "未来时刻的实况分析需要最新成对卫星运动数据，请先点击「下载缺失数据」补齐卫星数据。"
+        "HSD observation precedes GFS prior cycle" ->
+            "卫星观测早于 GFS 先验周期，暂无可用组合；请稍后刷新预检重试。"
         "data cycle is unverified or older than the latest release; explicit cycle-age confirmation is required" ->
             "数据周期未核验或不是最新发布，请在确认提示中选择「使用当前缓存继续」，或先更新数据。"
         "explicit confirmation is required before forecast" -> "请先在预检窗口确认后再开始预测。"
         "inputs are missing; prepare data before forecasting" -> "本次预测数据不完整，请先点击「下载缺失数据」补齐。"
         "strict input integrity check failed" -> "数据完整性校验未通过，请重新下载本次数据后再试。"
+        "assessment main bundle exceeds bounded output size" ->
+            "区域范围或格点密度超出单次输出上限，请缩小区域、降低密度或改用自定义格点后重试。"
+        "Himawari calibrated scan is outside the supported five-minute nowcast window" ->
+            "卫星扫描与目标时刻相差超过 30 分钟，实况窗口尚未开启；请在朝霞/晚霞时刻前半小时再来，或改用单点/区域预测。"
+        "cross-section offset must exactly match the event's five-minute grid" ->
+            "剖面时刻与事件网格不匹配，请重新发起预测；若持续出现请刷新预检后重试。"
+        "native terrain prepass did not produce a final event plan" ->
+            "地形数据预下载未完成，请重试「下载缺失数据」；若持续失败请检查网络后刷新预检。"
+        "unknown regional domain" -> "所选预测区域无效，请重新选择区域或自定义范围。"
+        "invalid EC data operation/planning limits" ->
+            "EC 数据计划超出规模限制，请缩小预测区域或减少目标日期后重试。"
         "data sync is not enabled" -> "后台数据同步未启用，请先在设置中开启。"
         "native-report-has-no-map-cells" -> "本次结果未生成地图格网（单点报告不含区域地图）。"
         else -> {
-            if (text.startsWith("data sync source ") && text.endsWith(" is not enabled in settings")) {
-                val name = text.removePrefix("data sync source ").removeSuffix(" is not enabled in settings")
-                "数据源 ${name.uppercase()} 未在设置中启用，请先勾选后再同步。"
-            } else {
-                message
+            val lower = text.lowercase()
+            when {
+                text.startsWith("data sync source ") && text.endsWith(" is not enabled in settings") -> {
+                    val name = text.removePrefix("data sync source ").removeSuffix(" is not enabled in settings")
+                    "数据源 ${name.uppercase()} 未在设置中启用，请先勾选后再同步。"
+                }
+                lower.startsWith("geos-fp http timed out") ->
+                    "NASA GEOS-FP 响应超时，请稍后重试、检查代理，或临时改用 CAMS。"
+                lower.startsWith("geos-fp http connect error") || lower.startsWith("geos-fp http request error") ->
+                    "无法连接 NASA GEOS-FP 服务，请检查网络或代理设置，也可临时改用 CAMS。"
+                lower.startsWith("no published geos-fp") || lower.startsWith("no usable geos-fp") ->
+                    "暂未找到可用的 NASA GEOS-FP 预报周期，请稍后重试或临时改用 CAMS。"
+                text.startsWith("all model forecasts failed") &&
+                    (text.contains("wrapped GFS segments overlap") ||
+                        text.contains("wrapped GFS segments carry different fields")) ->
+                    "跨日界线区域的数据段拼接失败，请重新点击「开始预测」重试；若持续出现请刷新预检后重试。"
+                text.startsWith("all model forecasts failed") ->
+                    "模型预测失败，请检查数据完整性后重试；若持续出现请刷新预检或缩小预测区域。"
+                else -> message
             }
         }
     }

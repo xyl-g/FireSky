@@ -142,7 +142,7 @@ class MockEngineChainTest {
                 val rows = response.optJSONArray("datasets")
                 assertEquals(3, rows?.length())
                 assertEquals(listOf("gfs", "ec", "cams"), (0 until (rows?.length() ?: 0)).map { rows!!.getJSONObject(it).optString("source") })
-                assertEquals("GEOS-FP · NASA OPeNDAP", rows?.getJSONObject(2)?.optString("title"))
+                assertEquals("GEOS-FP · NASA HTTPS", rows?.getJSONObject(2)?.optString("title"))
                 for (index in 0 until (rows?.length() ?: 0)) {
                     val row = rows!!.getJSONObject(index)
                     assertEquals("passed", row.optString("state"))

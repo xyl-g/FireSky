@@ -64,6 +64,9 @@ swiftc -parse-as-library -swift-version 5 -target "$TARGET" \
     "$ROOT/apps/macos/Tests/UpdaterChecks.swift" \
     -o "$FIXTURE_DIR/updater-checks"
 "$FIXTURE_DIR/updater-checks" >/dev/null
+if [ "${FIRESKY_TEST_RELAUNCH:-0}" = "1" ]; then
+    "$FIXTURE_DIR/updater-checks" --relaunch-integration
+fi
 
 swiftc -parse-as-library -swift-version 5 -target "$TARGET" \
     "$ROOT/apps/macos/Sources/FireSkyNative/JSONTypes.swift" \

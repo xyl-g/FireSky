@@ -30,9 +30,21 @@ public sealed class PreflightDialog : ContentDialog
     private readonly StackPanel rows = new() { Spacing = 0 };
     private readonly TextBlock headerSubtitle = new() { FontSize = 13, Opacity = .8, TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock state = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly CheckBox autoStartCheck = new()
+    {
+        Content = L10n.T("下载完成后自动开始预测"),
+        IsChecked = true,
+        Visibility = Visibility.Collapsed,
+    };
+    private readonly Button quickSwitchAerosol = new()
+    {
+        Visibility = Visibility.Collapsed,
+        HorizontalAlignment = HorizontalAlignment.Left,
+    };
     private readonly ProgressBar bar = new() { Minimum = 0, Maximum = 100, Visibility = Visibility.Collapsed };
     private readonly Button refresh = new() { Content = new SymbolIcon(Symbol.Refresh) };
     private readonly Grid dialogContent;
+    private readonly Action<string>? onSwitchAerosolSource;
     private CancellationTokenSource? operation;
     private string? session;
     private bool ready, working, closed;
@@ -43,11 +55,12 @@ public sealed class PreflightDialog : ContentDialog
     public string? ConfirmedSession { get; private set; }
     public bool CycleAgeConfirmed { get; private set; }
 
-    public PreflightDialog(EngineClient engine, string kind, JsonObject payload)
+    public PreflightDialog(EngineClient engine, string kind, JsonObject payload, Action<string>? onSwitchAerosolSource = null)
     {
         this.engine = engine;
         this.kind = kind;
         this.payload = payload;
+        this.onSwitchAerosolSource = onSwitchAerosolSource;
         isNowcast = kind == "nowcast";
         var confirmTitle = isNowcast ? L10n.T("确定分析") : L10n.T("确定预测");
         Title = isNowcast ? L10n.T("实况准备") : L10n.T("预测准备");
@@ -57,6 +70,19 @@ public sealed class PreflightDialog : ContentDialog
         CloseButtonText = L10n.T("取消");
         IsPrimaryButtonEnabled = false;
         DefaultButton = ContentDialogButton.Primary;
+        autoStartCheck.Content = isNowcast ? L10n.T("下载完成后自动开始分析") : L10n.T("下载完成后自动开始预测");
+        autoStartCheck.Checked += (_, _) => { if (!working) Busy(false); };
+        autoStartCheck.Unchecked += (_, _) => { if (!working) Busy(false); };
+        quickSwitchAerosol.Click += async (_, _) =>
+        {
+            if (working) return;
+            var current = payload["aerosol_source"]?.GetValue<string>() ?? "cams";
+            var next = current == "geos-fp" ? "cams" : "geos-fp";
+            payload["aerosol_source"] = next;
+            onSwitchAerosolSource?.Invoke(next);
+            quickSwitchAerosol.Visibility = Visibility.Collapsed;
+            await Check();
+        };
         var content = new StackPanel { Spacing = 16, MinWidth = 460 };
         var header = new StackPanel { Spacing = 6 };
         header.Children.Add(new TextBlock
@@ -76,9 +102,11 @@ public sealed class PreflightDialog : ContentDialog
         headerGrid.Children.Add(refresh);
         content.Children.Add(headerGrid);
         content.Children.Add(rows);
+        content.Children.Add(autoStartCheck);
         content.Children.Add(bar);
         state.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
         content.Children.Add(state);
+        content.Children.Add(quickSwitchAerosol);
         Content = dialogContent = new Grid();
         dialogContent.Children.Add(WrapScrollable(content));
         Opened += async (_, _) => await Check();
@@ -299,8 +327,10 @@ public sealed class PreflightDialog : ContentDialog
         headerGrid.Children.Add(refresh);
         content.Children.Add(headerGrid);
         content.Children.Add(rows);
+        content.Children.Add(autoStartCheck);
         content.Children.Add(bar);
         content.Children.Add(state);
+        content.Children.Add(quickSwitchAerosol);
         return WrapScrollable(content);
     }
 
@@ -319,8 +349,14 @@ public sealed class PreflightDialog : ContentDialog
     {
         working = value;
         refresh.IsEnabled = !value && mode == "preflight";
+        autoStartCheck.Visibility = mode == "preflight" && !ready && session != null
+            ? Visibility.Visible : Visibility.Collapsed;
+        autoStartCheck.IsEnabled = !value;
         PrimaryButtonText = mode == "cycleage" ? L10n.T("更新到最新数据")
-            : ready ? ConfirmTitle : L10n.T("下载缺失数据");
+            : ready ? ConfirmTitle
+            : autoStartCheck.IsChecked == true
+                ? (isNowcast ? L10n.T("下载并开始分析") : L10n.T("下载并开始预测"))
+                : L10n.T("下载缺失数据");
         SecondaryButtonText = mode == "cycleage" ? L10n.T("使用当前缓存继续")
             : ready ? L10n.T("更新数据") : ConfirmTitle;
         IsPrimaryButtonEnabled = !value && session != null;
@@ -380,7 +416,9 @@ public sealed class PreflightDialog : ContentDialog
     private async Task Prepare()
     {
         if (session == null || working || mode != "preflight") return;
-        revision++; ready = false; operation = new(); Busy(true); state.Text = L10n.T("正在准备数据");
+        revision++; ready = false; quickSwitchAerosol.Visibility = Visibility.Collapsed;
+        operation = new(); Busy(true); state.Text = L10n.T("正在准备数据");
+        var shouldAutoStart = autoStartCheck.IsChecked == true;
         try
         {
             var response = await engine.Call("prepare", new() { ["session"] = session },
@@ -394,11 +432,23 @@ public sealed class PreflightDialog : ContentDialog
                         ? $"正在准备 {e["source"]?.GetValue<string>()} · {bar.Value:0}%"
                         : message;
                 }), cancellation: operation.Token);
-            if (!closed && mode == "preflight") Render(response);
+            if (!closed && mode == "preflight")
+            {
+                Render(response);
+                if (shouldAutoStart && ready && !NeedsCycleAgeConfirmation)
+                {
+                    ConfirmedSession = session;
+                    Hide();
+                }
+            }
         }
         catch (Exception error)
         {
-            if (!closed && mode == "preflight") state.Text = FriendlyMessages.Map(error.Message);
+            if (!closed && mode == "preflight")
+            {
+                state.Text = FriendlyMessages.Map(error.Message);
+                UpdateQuickSwitchAerosol(error.Message);
+            }
         }
         finally { Busy(false); }
     }
@@ -428,8 +478,12 @@ public sealed class PreflightDialog : ContentDialog
             var latest = item["is_latest"]?.GetValue<bool>() ?? false;
             var old = verified && !latest;
             var count = item["missing_count"]?.GetValue<int>() ?? 0;
-            var detail = !available ? (count > 0 ? L10n.T("本次预测数据不完整") : L10n.T("尚未下载本次预测数据"))
+            var baseDetail = !available ? (count > 0 ? L10n.T("本次预测数据不完整") : L10n.T("尚未下载本次预测数据"))
                 : old ? L10n.T("有新发布的数据可更新") : verified ? L10n.T("发布周期已核验") : L10n.T("更新待核验");
+            var cycleHint = FormatCycleHint(
+                item["latest_local_cycle"]?.GetValue<string>() ?? item["request_cycle"]?.GetValue<string>() ?? "",
+                item["latest_available_cycle_utc"]?.GetValue<string>() ?? "");
+            var detail = cycleHint.Length > 0 ? $"{baseDetail} · {cycleHint}" : baseDetail;
             var badgeText = !available ? L10n.T("需下载") : old ? L10n.T("可更新") : verified ? L10n.T("已下载") : L10n.T("待核验");
             checkRows.Add(new CheckRow
             {
@@ -490,5 +544,53 @@ public sealed class PreflightDialog : ContentDialog
             : isNowcast ? L10n.T("数据已齐，可开始分析") : L10n.T("数据已齐，可开始预测");
         headerSubtitle.Text = state.Text;
         Busy(false);
+    }
+
+    private void UpdateQuickSwitchAerosol(string? rawError)
+    {
+        if (onSwitchAerosolSource == null || string.IsNullOrWhiteSpace(rawError))
+        {
+            quickSwitchAerosol.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var current = payload["aerosol_source"]?.GetValue<string>() ?? "cams";
+        var isGeosErr = rawError.Contains("GEOS-FP", StringComparison.OrdinalIgnoreCase);
+        var isCamsErr = rawError.Contains("CAMS", StringComparison.OrdinalIgnoreCase)
+            || rawError.Contains("ADS", StringComparison.OrdinalIgnoreCase)
+            || rawError.Contains("cdsapi", StringComparison.OrdinalIgnoreCase);
+        if (current == "geos-fp" && isGeosErr)
+        {
+            quickSwitchAerosol.Content = L10n.T("临时改用 CAMS 重新检查");
+            quickSwitchAerosol.Visibility = Visibility.Visible;
+        }
+        else if (current != "geos-fp" && isCamsErr)
+        {
+            quickSwitchAerosol.Content = L10n.T("临时改用 GEOS-FP 重新检查");
+            quickSwitchAerosol.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            quickSwitchAerosol.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private static string ShortCycleLabel(string raw)
+    {
+        var s = raw.Trim();
+        if (s.Length < 13) return s;
+        return $"{s.Substring(5, 5)} {s.Substring(11, 2)}Z";
+    }
+
+    private static string FormatCycleHint(string localCycle, string latestCycle)
+    {
+        var l = ShortCycleLabel(localCycle);
+        var r = ShortCycleLabel(latestCycle);
+        if (l.Length > 0 && r.Length > 0 && l != r)
+            return L10n.IsEnglish ? $"Local {l} / Latest {r}" : $"本地 {l} / 最新 {r}";
+        if (l.Length > 0)
+            return L10n.IsEnglish ? $"Cycle {l}" : $"周期 {l}";
+        if (r.Length > 0)
+            return L10n.IsEnglish ? $"Latest {r}" : $"最新 {r}";
+        return "";
     }
 }

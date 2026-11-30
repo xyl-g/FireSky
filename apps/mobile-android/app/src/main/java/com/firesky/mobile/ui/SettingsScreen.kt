@@ -592,7 +592,7 @@ private fun AerosolSourceCard(store: WorkbenchStore, state: WorkbenchState) {
                 onSelect = { store.setAerosolSource("geos-fp") },
             )
             Text(
-                "CAMS 需在服务端配置 ADS Key；NASA GEOS-FP 通过 OPeNDAP 免密钥直连。",
+                "CAMS 需在服务端配置 ADS Key；NASA GEOS-FP 通过 HTTPS 免密钥直连。",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
             )

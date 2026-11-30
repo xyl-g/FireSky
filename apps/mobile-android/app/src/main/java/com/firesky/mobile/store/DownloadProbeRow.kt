@@ -26,7 +26,7 @@ data class DownloadProbeRow(
             DownloadProbeRow("ec", "EC · ECMWF Open Data"),
             DownloadProbeRow(
                 "cams",
-                if (aerosolSource == "geos-fp") "GEOS-FP · NASA OPeNDAP" else "CAMS · Copernicus ADS",
+                if (aerosolSource == "geos-fp") "GEOS-FP · NASA HTTPS" else "CAMS · Copernicus ADS",
             ),
         )
 

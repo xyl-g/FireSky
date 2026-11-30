@@ -8,6 +8,17 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.4.0 (2026-11-30)
+
+- **GEOS-FP HTTPS 恢复**：默认改用 NASA HTTPS NetCDF4 归档，通过带身份校验和重试的 Range 请求读取 AOD 与 11 层消光廓线，保留 FSOPT 缓存与自定义 OPeNDAP 兼容路径。完整廓线仍需传输较大的全球压缩块，首次下载可能耗时数分钟。
+  **GEOS-FP HTTPS recovery**: reads NASA NetCDF4 archives through validated, retryable HTTP ranges while retaining FSOPT caching and custom OPeNDAP compatibility. Global compressed chunks still make first profile downloads substantial.
+- **摄影时段与多端显示**：引擎新增黄金/蓝调时段，macOS、Windows、iOS、Android 与 Web 展示对应时间；修正南/西半球经纬度方向及 Windows 数组摘要显示。
+  **Photography windows and client fixes**: adds golden/blue-hour times across clients, corrects southern/western coordinates, and renders array summaries on Windows.
+- **预检与更新器**：桌面端支持下载后自动预测及气溶胶源失败后切换重查，显示本地/最新周期；macOS 更新重启接力提前启动，清理阻塞时由独立退出兜底保障重启；实况气溶胶下载响应取消。
+  **Preflight and updater**: adds automatic forecasting after preparation, source switching and cycle labels; hardens macOS relaunch against blocked cleanup and propagates nowcast aerosol cancellation.
+- **Web 远程连接**：新增服务器/令牌与配对链接设置、严格来源白名单 CORS 和静态 Pages 构建；修复连接切换任务隔离、远程报告弹窗处理及 Rust/Web 构建错误。
+  **Remote Web access**: adds server/token pairing, explicit-origin CORS and Pages builds; fixes connection isolation, report popup handling, and Rust/Web compilation.
+
 ## v2.3.0 (2026-11-29)
 
 全栈稳定性与边界缺陷专项修复：覆盖 Rust 引擎取消/锁隔离/跨日期变更线/Windows 原子替换、GEOS-FP 与 EC 镜像缓存复用、后台同步源实时生效，以及 macOS/Windows/Android/iOS/Web 客户端修复。

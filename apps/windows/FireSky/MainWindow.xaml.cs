@@ -186,6 +186,23 @@ public sealed partial class MainWindow : Window
     internal static string Text(JsonNode? node, string key) => node?[key] is System.Text.Json.Nodes.JsonValue value
         && value.GetValueKind() == System.Text.Json.JsonValueKind.String
         ? value.GetValue<string>() : "";
+
+    internal static string SummaryText(JsonNode? node)
+    {
+        if (node is System.Text.Json.Nodes.JsonValue value
+            && value.GetValueKind() == System.Text.Json.JsonValueKind.String)
+            return value.GetValue<string>().Trim();
+        if (node is JsonArray array)
+        {
+            var lines = array
+                .OfType<System.Text.Json.Nodes.JsonValue>()
+                .Where(item => item.GetValueKind() == System.Text.Json.JsonValueKind.String)
+                .Select(item => item.GetValue<string>().Trim())
+                .Where(text => text.Length > 0);
+            return string.Join("\n", lines);
+        }
+        return "";
+    }
     private static bool Flag(JsonNode? node, string key) => node?[key]?.GetValue<bool>() ?? false;
     internal static double Number(JsonNode? node, string key)
     {
@@ -1567,7 +1584,14 @@ public sealed partial class MainWindow : Window
         JsonObject payload;
         try { payload = Payload(); } catch (Exception error) { Fail(error, page); return; }
         var kind = page;
-        var dialog = new PreflightDialog(engine, kind, payload) { XamlRoot = Root.XamlRoot };
+        var dialog = new PreflightDialog(engine, kind, payload, next =>
+        {
+            aerosolSource = next == "geos-fp" ? "geos-fp" : "cams";
+            AerosolSourcePicker.SelectedIndex = aerosolSource == "geos-fp" ? 1 : 0;
+            ProbeEcNote.Text = ProbeSourceNote();
+            SaveSettings();
+            _ = SyncDownloadSourcesToDataSyncAsync();
+        }) { XamlRoot = Root.XamlRoot };
         await dialog.ShowAsync();
         if (dialog.ConfirmedSession is not { } token) return;
         await RunForecast(token, kind, payload, dialog.CycleAgeConfirmed);
@@ -2332,7 +2356,7 @@ public sealed partial class MainWindow : Window
                 ["samples"] = samples,
             },
         };
-        report["summary"] = "界面测试数据，非真实实况分析。";
+        report["summary"] = new JsonArray { "界面测试数据，非真实实况分析。" };
         return report;
     }
 
@@ -2425,7 +2449,7 @@ public sealed partial class MainWindow : Window
             ["duration_minutes"] = ec ? 31 : 18,
             ["confidence_score"] = ec ? 0.79 : 0.61,
             ["selected_regime"] = "burnable_cloud_field",
-            ["summary"] = "界面测试样例，用于离线 UI 审计验证（非真实气象预测）。",
+            ["summary"] = new JsonArray { "界面测试样例，用于离线 UI 审计验证（非真实气象预测）。" },
             ["timing_window"] = new JsonObject
             {
                 ["start_time_local"] = "2026-11-09T17:00:00+08:00",

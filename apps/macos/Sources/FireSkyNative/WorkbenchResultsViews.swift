@@ -2492,6 +2492,12 @@ struct WorkDiagnosticView: View {
                 WorkDiagnosticGroup(title: "运行与时间") {
                     diagnosticRow("预测周期", report["cycle_time_utc"])
                     diagnosticRow("本地锚点", report["anchor_local"])
+                    if let golden = lightWindowRange(report, "golden_hour") {
+                        diagnosticRow(L10n.text("金色时刻", "Golden Hour"), golden)
+                    }
+                    if let blue = lightWindowRange(report, "blue_hour") {
+                        diagnosticRow(L10n.text("蓝调时刻", "Blue Hour"), blue)
+                    }
                     diagnosticRow("时区", report["timezone_name"])
                     diagnosticRow("模式", report["forecast_mode"])
                     diagnosticRow("计算后端", report["compute_backend"])
@@ -3972,6 +3978,17 @@ private struct WorkGenusPhaseDiagnosis: View {
 
 /// B1 天空语义：观测窗口时段条（方案 UI_REFRESH B1）——渐变窗口区间 +
 /// 最佳时刻点 + 观测点时区倒计时；无窗口数据时回退文字行。
+private func lightWindowRange(_ report: JSONObject?, _ key: String) -> String? {
+    guard let windows = report?["light_windows"] as? JSONObject,
+          let window = windows[key] as? JSONObject,
+          let startRaw = window["start_local"] as? String,
+          let endRaw = window["end_local"] as? String else { return nil }
+    let start = timeLabel(startRaw)
+    let end = timeLabel(endRaw)
+    guard start != "—", end != "—" else { return nil }
+    return "\(start)–\(end)"
+}
+
 struct SkyTimeline: View {
     let report: JSONObject?
     let timezone: String
@@ -4003,20 +4020,50 @@ struct SkyTimeline: View {
         return hours > 0 ? "\(hours) 小时 \(minutesValue) 分" : "\(minutesValue) 分钟"
     }
 
+    @ViewBuilder
+    private var lightWindowsRow: some View {
+        let golden = lightWindowRange(report, "golden_hour")
+        let blue = lightWindowRange(report, "blue_hour")
+        if golden != nil || blue != nil {
+            HStack(spacing: 6) {
+                if let golden {
+                    HStack(spacing: 3) {
+                        Image(systemName: "sun.horizon.fill")
+                            .foregroundStyle(Color(red: 0.85, green: 0.56, blue: 0.14))
+                        Text("\(L10n.text("金色", "Golden")) \(golden)")
+                            .monospacedDigit()
+                    }
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                }
+                if let blue {
+                    HStack(spacing: 3) {
+                        Image(systemName: "moon.stars.fill")
+                            .foregroundStyle(Color(red: 0.25, green: 0.45, blue: 0.85))
+                        Text("\(L10n.text("蓝调", "Blue")) \(blue)")
+                            .monospacedDigit()
+                    }
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     var body: some View {
-        if let window = report?["timing_window"] as? JSONObject,
-           let startRaw = window["start_time_local"] as? String,
-           let endRaw = window["end_time_local"] as? String,
-           let start = minutes(startRaw), let end = minutes(endRaw) {
-            let bestRaw = report?["best_time_local"] as? String
-            let best = bestRaw.flatMap(minutes)
-            let span = (end - start <= 0) ? end - start + 1440 : end - start
-            let now = Date()
-            let startDate = pointDate(start, start: start)
-            let endDate = pointDate(end % 1440, start: start)
-            let inWindow = now >= startDate && now <= endDate
-            let bestDate = best.map { pointDate($0, start: start) }
-            VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 4) {
+            if let window = report?["timing_window"] as? JSONObject,
+               let startRaw = window["start_time_local"] as? String,
+               let endRaw = window["end_time_local"] as? String,
+               let start = minutes(startRaw), let end = minutes(endRaw) {
+                let bestRaw = report?["best_time_local"] as? String
+                let best = bestRaw.flatMap(minutes)
+                let span = (end - start <= 0) ? end - start + 1440 : end - start
+                let now = Date()
+                let startDate = pointDate(start, start: start)
+                let endDate = pointDate(end % 1440, start: start)
+                let inWindow = now >= startDate && now <= endDate
+                let bestDate = best.map { pointDate($0, start: start) }
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         Capsule().fill(.quaternary.opacity(0.5))
@@ -4049,10 +4096,11 @@ struct SkyTimeline: View {
                 .font(.system(size: 9)).monospacedDigit().foregroundStyle(.secondary)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("观测窗口 \(startRaw) 至 \(endRaw)\(bestRaw.map { "，最佳时刻 \($0)" } ?? "")")
+            } else {
+                Text(L10n.tf("推荐窗口 %@", windowLabel(report)))
+                    .fireSkyFont(size: 10, relativeTo: .caption).foregroundStyle(.secondary)
             }
-        } else {
-            Text(L10n.tf("推荐窗口 %@", windowLabel(report)))
-                .fireSkyFont(size: 10, relativeTo: .caption).foregroundStyle(.secondary)
+            lightWindowsRow
         }
     }
 }

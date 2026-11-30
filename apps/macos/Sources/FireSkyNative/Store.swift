@@ -103,12 +103,14 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     @Published var locating = false
     @Published var status = "正在连接引擎"
     @Published var error = ""
+    @Published var lastRawError = ""
     /// 错误归属页面；nil 表示全局错误（如引擎未连接），非 nil 时仅在对应页面展示，不串屏。
     @Published var errorPage: Page? = nil
     @Published var online = false
     @Published var percent = 0.0
     @Published var showPreflight = false
     @Published var showCycleAgeConfirm = false
+    @Published var autoForecastAfterPrepare = true
     @Published var checking = false
     @Published var publicationsPending = false
     @Published var rows: [DataRow] = []
@@ -576,7 +578,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             if page == .data || page == .history {
                 loadTaskHistory()
             }
-        } catch { self.error = error.localizedDescription; self.errorPage = nil; status = "引擎未连接" }
+        } catch { self.lastRawError = error.localizedDescription; self.error = friendlyEngineMessage(error.localizedDescription); self.errorPage = nil; status = "引擎未连接" }
     }
 
     func search() {
@@ -795,6 +797,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         rows = (report["datasets"] as? [JSONObject] ?? []).map {
             let verified = $0["verified"] as? Bool ?? false
             let latest = $0["is_latest"] as? Bool ?? false
+            let localCycle = ($0["latest_local_cycle"] as? String)
+                ?? ($0["request_cycle"] as? String) ?? ""
+            let latestCycle = ($0["latest_available_cycle_utc"] as? String) ?? ""
             return DataRow(source: $0["source"] as? String ?? "",
                     ready: $0["ready"] as? Bool ?? false,
                     old: verified && !latest,
@@ -802,7 +807,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                     latest: latest,
                     missing: $0["missing_count"] as? Int ?? 0,
                     policy: $0["policy"] as? String ?? "",
-                    aerosolSource: $0["aerosol_source"] as? String ?? "")
+                    aerosolSource: $0["aerosol_source"] as? String ?? "",
+                    localCycle: localCycle,
+                    latestCycle: latestCycle)
         }
         status = ready ? "本次数据已下载" : "缺少 " + rows.filter { !$0.ready }.map(\.title).joined(separator: "、")
     }
@@ -830,18 +837,34 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         ready = false
         percent = 0
         error = ""
+        lastRawError = ""
         status = "正在准备数据"
         let revision = generation
         operation = Task {
-            defer { if generation == revision { busy = false; checking = false } }
+            var shouldAutoStart = false
+            defer {
+                if generation == revision { busy = false; checking = false }
+                if shouldAutoStart { confirm() }
+            }
             do {
                 let response = try await engine.call("prepare", ["session": session], progress: updateProgress)
                 try Task.checkCancellation()
                 guard generation == revision, showPreflight else { return }
                 applyReport(response)
-                // Deliberately stay in the sheet until the user confirms.
+                if autoForecastAfterPrepare && ready && !needsCycleAgeConfirmation {
+                    shouldAutoStart = true
+                }
             } catch { if generation == revision { fail(error, page: requestKind) } }
         }
+    }
+
+    func switchAerosolSourceAndRecheck() {
+        guard !busy else { return }
+        aerosolSource = usesGeosFP ? "cams" : "geos-fp"
+        requestPayload["aerosol_source"] = aerosolSource
+        error = ""
+        lastRawError = ""
+        refreshCheck()
     }
 
     /// Mirrors the engine's `needs_cycle_age_confirmation`: a ready dataset
@@ -1324,7 +1347,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                taskHistoryError = error.localizedDescription
+                taskHistoryError = friendlyEngineMessage(error.localizedDescription)
             }
         }
     }
@@ -1386,7 +1409,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 taskHistoryEventsTruncated = response["truncated"] as? Bool ?? false
             } catch {
                 guard !Task.isCancelled else { return }
-                taskHistoryEventsError = error.localizedDescription
+                taskHistoryEventsError = friendlyEngineMessage(error.localizedDescription)
             }
         }
     }
@@ -1438,7 +1461,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 taskResultState = .loaded
             } catch is CancellationError {
             } catch {
-                taskResultState = .unavailable(error.localizedDescription)
+                taskResultState = .unavailable(friendlyEngineMessage(error.localizedDescription))
             }
         }
     }
@@ -1467,7 +1490,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 if selectedTaskHistoryID == taskID { clearTaskHistorySelection() }
                 loadTaskHistory()
             } catch {
-                taskHistoryError = error.localizedDescription
+                taskHistoryError = friendlyEngineMessage(error.localizedDescription)
             }
         }
     }
@@ -1521,7 +1544,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 error = ""
             } catch {
                 guard !Task.isCancelled else { return }
-                taskHistoryError = error.localizedDescription
+                taskHistoryError = friendlyEngineMessage(error.localizedDescription)
             }
         }
     }
@@ -1561,6 +1584,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     }
 
     func fail(_ error: Error, page targetPage: Page? = nil) {
+        self.lastRawError = error.localizedDescription
         self.error = friendlyEngineMessage(error.localizedDescription)
         self.errorPage = targetPage ?? self.page
         status = Task.isCancelled ? "已取消" : "操作未完成"
@@ -1568,6 +1592,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     func clearError() {
         error = ""
+        lastRawError = ""
         errorPage = nil
     }
 
@@ -1685,7 +1710,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 guard !Task.isCancelled else { return }
                 regionalProfile = nil
                 regionalProfileState = "error"
-                regionalProfileError = error.localizedDescription
+                regionalProfileError = friendlyEngineMessage(error.localizedDescription)
             }
         }
     }
@@ -1771,7 +1796,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 guard !Task.isCancelled else { return }
                 frozenProfile = nil
                 frozenProfileState = "error"
-                frozenProfileError = error.localizedDescription
+                frozenProfileError = friendlyEngineMessage(error.localizedDescription)
             }
         }
     }
@@ -1872,7 +1897,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             retentionMessage = ""
             retentionSaveFailed = false
         } catch {
-            retentionMessage = error.localizedDescription
+            retentionMessage = friendlyEngineMessage(error.localizedDescription)
             retentionSaveFailed = true
         }
     }
@@ -1911,7 +1936,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 // 同步页的「未配置保留」软警告依赖 retention_configured，一并刷新。
                 await refreshDataSyncState()
             } catch {
-                retentionMessage = error.localizedDescription
+                retentionMessage = friendlyEngineMessage(error.localizedDescription)
                 retentionSaveFailed = true
             }
         }
@@ -1991,7 +2016,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             let response = try await engine.call("data_sync_settings")
             applyDataSyncStatus(response)
         } catch {
-            dataSyncMessage = error.localizedDescription
+            dataSyncMessage = friendlyEngineMessage(error.localizedDescription)
             dataSyncSaveFailed = true
         }
     }
@@ -2058,7 +2083,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                     : "后台同步已关闭。"
                 dataSyncSaveFailed = false
             } catch {
-                dataSyncMessage = error.localizedDescription
+                dataSyncMessage = friendlyEngineMessage(error.localizedDescription)
                 dataSyncSaveFailed = true
             }
         }
@@ -2159,7 +2184,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             let response = try await engine.call("alert_settings")
             applyAlertStatus(response, overwriteDraft: true)
         } catch {
-            alertMessage = error.localizedDescription
+            alertMessage = friendlyEngineMessage(error.localizedDescription)
             alertMessageFailed = true
         }
     }
@@ -2392,7 +2417,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 helperMessage = "后台助手已安装；关闭应用后仍按间隔同步。"
                 helperMessageFailed = false
             case .failure(let error):
-                helperMessage = error.localizedDescription
+                helperMessage = friendlyEngineMessage(error.localizedDescription)
                 helperMessageFailed = true
             }
             refreshHelperStatus()
@@ -2417,7 +2442,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 helperMessage = "后台助手已卸载，在途同步已停止。"
                 helperMessageFailed = false
             case .failure(let error):
-                helperMessage = error.localizedDescription
+                helperMessage = friendlyEngineMessage(error.localizedDescription)
                 helperMessageFailed = true
             }
             refreshHelperStatus()
@@ -2802,5 +2827,21 @@ func friendlyEngineMessage(_ message: String) -> String {
         }
         return "模型预测失败，请检查数据完整性后重试；若持续出现请刷新预检或缩小预测区域。"
     }
+    let lower = text.lowercased()
+    if lower.contains("geos-fp http timed out") || (lower.contains("geos-fp") && lower.contains("timed out")) {
+        return "NASA GEOS-FP 服务当前响应超时（常见于服务端维护或海外链路抖动），可稍后重试或改用 CAMS 气溶胶源。"
+    }
+    if lower.contains("geos-fp http connect error") || lower.contains("geos-fp http request error") || lower.contains("geos-fp http error") {
+        return "无法连接到 NASA GEOS-FP 服务，请检查网络或代理，或改用 CAMS 气溶胶源。"
+    }
+    if lower.contains("no published geos-fp") || lower.contains("no usable geos-fp") {
+        return "NASA GEOS-FP 最近周期暂不可用，请稍后重试或改用 CAMS 气溶胶源。"
+    }
     return message
+}
+
+func formatLatLon(_ lat: Double, _ lon: Double, digits: Int = 4) -> String {
+    let latDir = lat >= 0 ? "N" : "S"
+    let lonDir = lon >= 0 ? "E" : "W"
+    return String(format: "%." + String(digits) + "f° %@, %." + String(digits) + "f° %@", abs(lat), latDir, abs(lon), lonDir)
 }

@@ -433,6 +433,20 @@ private fun HeroSummary(result: JSONObject, model: String, modifier: Modifier = 
             style = tnumStyle,
             color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f),
         )
+        val golden = lightWindowRange(report, "golden_hour")
+        val blue = lightWindowRange(report, "blue_hour")
+        if (golden != null || blue != null) {
+            val parts = buildList {
+                if (golden != null) add("${stringResource(R.string.golden_hour_short)} $golden")
+                if (blue != null) add("${stringResource(R.string.blue_hour_short)} $blue")
+            }
+            Text(
+                parts.joinToString(" · "),
+                fontSize = 10.sp,
+                style = tnumStyle,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+            )
+        }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -1630,6 +1644,22 @@ private fun DiagnosticContent(result: JSONObject, model: String, showHeader: Boo
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
             )
+            lightWindowRange(report, "golden_hour")?.let { golden ->
+                Text(
+                    "${stringResource(R.string.golden_hour_label)}  $golden",
+                    fontSize = 11.sp,
+                    style = tnumStyle,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
+                )
+            }
+            lightWindowRange(report, "blue_hour")?.let { blue ->
+                Text(
+                    "${stringResource(R.string.blue_hour_label)}  $blue",
+                    fontSize = 11.sp,
+                    style = tnumStyle,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
+                )
+            }
             report.optJSONObject("cloud_genus_proxy")?.let { proxy ->
                 CloudGenusProxyCard(proxy)
             }

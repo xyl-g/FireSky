@@ -808,6 +808,23 @@ func friendlyEngineMessage(_ message: String) -> String {
     case "native-report-has-no-map-cells":
         return "本次结果未生成地图格网（单点报告不含区域地图）。"
     default:
-        return message
+        break
     }
+    let lower = text.lowercased()
+    if lower.contains("geos-fp http timed out") || (lower.contains("geos-fp") && lower.contains("timed out")) {
+        return "NASA GEOS-FP 服务当前响应超时（常见于服务端维护或海外链路抖动），可稍后重试或在设置中改用 CAMS 气溶胶源。"
+    }
+    if lower.contains("geos-fp http connect error") || lower.contains("geos-fp http request error") || lower.contains("geos-fp http error") {
+        return "无法连接到 NASA GEOS-FP 服务，请检查网络或代理，或在设置中改用 CAMS 气溶胶源。"
+    }
+    if lower.contains("no published geos-fp") || lower.contains("no usable geos-fp") {
+        return "NASA GEOS-FP 最近周期暂不可用，请稍后重试或在设置中改用 CAMS 气溶胶源。"
+    }
+    return message
+}
+
+func formatLatLon(_ lat: Double, _ lon: Double, digits: Int = 4) -> String {
+    let latDir = lat >= 0 ? "N" : "S"
+    let lonDir = lon >= 0 ? "E" : "W"
+    return String(format: "%.\(digits)f° %@, %.\(digits)f° %@", abs(lat), latDir, abs(lon), lonDir)
 }

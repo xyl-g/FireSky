@@ -379,7 +379,7 @@ fn download_cams(
     };
     let aerosol_source = input.payload["aerosol_source"].as_str().unwrap_or("cams");
     let parsed_source = crate::cams_cache::AerosolSource::parse(Some(aerosol_source))?;
-    // GEOS-FP 零排队且按 bbox 服务端裁剪：交互式 prepare 只下当前请求范围，数十秒内完成。
+    // GEOS-FP uses HTTPS ranges and crops decoded grids to the requested domain.
     let cycle_scope = scope
         && areas.len() == 1
         && parsed_source == crate::cams_cache::AerosolSource::Cams;
@@ -669,7 +669,7 @@ pub fn execute_cancellable(
             "percent": 55,
             "source": "cams",
             "message": if is_geos_fp {
-                "正在准备 NASA GEOS-FP 全球气溶胶数据（OPeNDAP 免排队下载）"
+                "正在准备 NASA GEOS-FP 气溶胶数据（HTTPS 分段下载）"
             } else {
                 "正在准备 CAMS 全球大气数据（ADS 排队与整周期下载，耗时数分钟属正常）"
             },

@@ -342,6 +342,16 @@ struct SettingsView: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.caption.monospaced())
                     }
+                    HStack(spacing: 8) {
+                        Text(L10n.text("跨域 Web", "Web Origins"))
+                            .font(.caption).foregroundStyle(.secondary).frame(width: 72, alignment: .leading)
+                        TextField(L10n.text("选填允许跨域的 Web 来源，如 https://example.github.io（停止后修改生效）",
+                                            "Optional allowed Web origins, e.g. https://example.github.io (restart to apply)"),
+                                  text: $localServer.allowedWebOrigins)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption.monospaced())
+                            .disabled(localServer.running || localServer.starting)
+                    }
                     HStack(alignment: .center, spacing: 14) {
                         if let qrImage = localServer.pairingQRImage(size: 120) {
                             Image(nsImage: qrImage)

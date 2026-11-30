@@ -321,6 +321,20 @@ private fun NowcastHeroCard(
                         style = tnumStyle,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f),
                     )
+                    val golden = lightWindowRange(report, "golden_hour")
+                    val blue = lightWindowRange(report, "blue_hour")
+                    if (golden != null || blue != null) {
+                        val parts = buildList {
+                            if (golden != null) add("${stringResource(R.string.golden_hour_short)} $golden")
+                            if (blue != null) add("${stringResource(R.string.blue_hour_short)} $blue")
+                        }
+                        Text(
+                            parts.joinToString(" · "),
+                            fontSize = 10.sp,
+                            style = tnumStyle,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+                        )
+                    }
                 }
 
                 Box(Modifier.width(0.5.dp).height(128.dp).background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f)))
@@ -1557,6 +1571,12 @@ private fun NowcastDiagnosticContent(
 
         WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 12.dp) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                lightWindowRange(report, "golden_hour")?.let { golden ->
+                    DiagLine(stringResource(R.string.golden_hour_label), golden)
+                }
+                lightWindowRange(report, "blue_hour")?.let { blue ->
+                    DiagLine(stringResource(R.string.blue_hour_label), blue)
+                }
                 DiagLine(stringResource(R.string.nowcast_diag_coverage), "${profileStats.statusLabel} · ${profileStats.coverageText}")
                 DiagLine(
                     stringResource(R.string.nowcast_diag_lagrangian),

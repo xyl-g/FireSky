@@ -326,6 +326,10 @@
     <string name="tab_ledger">逐时台账</string>
     <string name="best_time">最佳时刻</string>
     <string name="recommended_window">推荐窗口 %1$s</string>
+    <string name="golden_hour_label">金色时刻</string>
+    <string name="blue_hour_label">蓝调时刻</string>
+    <string name="golden_hour_short">金色</string>
+    <string name="blue_hour_short">蓝调</string>
     <string name="quality_index_fallback">峰值质量指数</string>
     <string name="curve_title">霞光质量变化</string>
     <string name="no_curve">暂无质量曲线</string>
@@ -524,7 +528,7 @@
     <string name="terrain_point_subtitle">显示本地已有地形瓦片。</string>
     <string name="tile_exists">已有本地瓦片</string>
     <string name="tile_missing">未下载</string>
-    <string name="terrain_target_line">目标 %1$s（%2$.4f° N, %3$.4f° E）· 瓦片 %4$s · %5$s</string>
+    <string name="terrain_target_line">目标 %1$s（%2$s）· 瓦片 %3$s · %4$s</string>
 
     <!-- 地图选点与只读瘦客户端边界 -->
     <string name="map_expand">大地图</string>

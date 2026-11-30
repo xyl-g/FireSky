@@ -602,7 +602,7 @@ private fun HeaderLine(store: WorkbenchStore, state: WorkbenchState) {
     }
     val subtitle = when (state.workbenchMode) {
         "regional" -> "${state.selectedRegionPreset.label} · ${state.regionalModel.uppercase()} · ${state.targetDate}"
-        else -> "%s · %.4f° N, %.4f° E".format(loc.name, loc.lat, loc.lon)
+        else -> "%s · %s".format(loc.name, formatLatLon(loc.lat, loc.lon))
     }
     val dark = LocalFireSkyDark.current
     Row(
@@ -899,9 +899,8 @@ private fun LocationCard(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                "%.2f°N, %.2f°E · %s".format(
-                                    loc.lat,
-                                    loc.lon,
+                                "%s · %s".format(
+                                    formatLatLon(loc.lat, loc.lon, digits = 2),
                                     if (loc.metadataReady) stringResource(R.string.elevation_m, loc.elevation)
                                     else stringResource(R.string.elevation_unconfirmed),
                                 ),

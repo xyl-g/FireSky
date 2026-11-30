@@ -501,8 +501,8 @@ class MockTransport : EngineTransport {
             Triple("ec", "EC · ECMWF Open Data", "data.ecmwf.int"),
             Triple(
                 "cams",
-                if (aerosolSource == "geos-fp") "GEOS-FP · NASA OPeNDAP" else "CAMS · Copernicus ADS",
-                if (aerosolSource == "geos-fp") "opendap.nccs.nasa.gov" else "ads.atmosphere.copernicus.eu",
+                if (aerosolSource == "geos-fp") "GEOS-FP · NASA HTTPS" else "CAMS · Copernicus ADS",
+                if (aerosolSource == "geos-fp") "portal.nccs.nasa.gov" else "ads.atmosphere.copernicus.eu",
             ),
         )
         for ((source, title, host) in sources) {

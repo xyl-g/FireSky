@@ -535,6 +535,18 @@ public sealed partial class MainWindow
         RenderOverviewSummaryCard(nowcastMode: false);
     }
 
+    private static string? LightWindowRange(JsonObject? report, string key)
+    {
+        if (report?["light_windows"] is not JsonObject lw || lw[key] is not JsonObject win) return null;
+        var startRaw = Text(win, "start_local");
+        var endRaw = Text(win, "end_local");
+        if (startRaw.Length < 16 || endRaw.Length < 16) return null;
+        var start = TimeLabel(startRaw);
+        var end = TimeLabel(endRaw);
+        if (start is "--" or "—" || end is "--" or "—") return null;
+        return $"{start}–{end}";
+    }
+
     private void RenderOverviewSummaryCard(bool nowcastMode)
     {
         if (OverviewSummaryCard == null || OverviewSummaryHost == null) return;
@@ -565,6 +577,16 @@ public sealed partial class MainWindow
             head.Children.Add(lvl);
             col.Children.Add(head);
             col.Children.Add(new TextBlock { Text = card.Window.Text, FontSize = 11, Opacity = .8 });
+            var rep = nowcastMode ? SelectedReport() : ModelReport(m);
+            var golden = LightWindowRange(rep, "golden_hour");
+            var blue = LightWindowRange(rep, "blue_hour");
+            if (golden != null || blue != null)
+            {
+                var parts = new List<string>();
+                if (golden != null) parts.Add(L10n.IsEnglish ? $"Golden {golden}" : $"金色 {golden}");
+                if (blue != null) parts.Add(L10n.IsEnglish ? $"Blue {blue}" : $"蓝调 {blue}");
+                col.Children.Add(new TextBlock { Text = string.Join(" · ", parts), FontSize = 10.5, Opacity = .75 });
+            }
             if (card.Chips.Text.Length > 0)
                 col.Children.Add(new TextBlock { Text = card.Chips.Text, FontSize = 10.5, Opacity = .68, TextWrapping = TextWrapping.Wrap });
             if (card.GenusBadge.Visibility == Visibility.Visible && card.GenusText.Text.Length > 0)
@@ -2024,7 +2046,7 @@ public sealed partial class MainWindow
         }
         DiagnosticPanel.Children.Add(new TextBlock
         {
-            Text = Text(report, "summary") is { Length: > 0 } summary ? summary : "—",
+            Text = SummaryText(report["summary"]) is { Length: > 0 } summary ? summary : "—",
             TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
         });
         void Group(string title, params (string, string)[] rows)
@@ -2058,16 +2080,26 @@ public sealed partial class MainWindow
                 BorderThickness = new Thickness(1),
             });
         }
-        Group(L10n.T("运行与时间"),
+        var runtimeRows = new List<(string, string)>
+        {
             (L10n.T("预测周期"), DiagnosticText(report["cycle_time_utc"])),
             (L10n.T("本地锚点"), DiagnosticText(report["anchor_local"])),
+        };
+        if (LightWindowRange(report, "golden_hour") is { } diagGolden)
+            runtimeRows.Add((L10n.IsEnglish ? "Golden Hour" : "金色时刻", diagGolden));
+        if (LightWindowRange(report, "blue_hour") is { } diagBlue)
+            runtimeRows.Add((L10n.IsEnglish ? "Blue Hour" : "蓝调时刻", diagBlue));
+        runtimeRows.AddRange(
+        [
             (L10n.T("时区"), DiagnosticText(report["timezone_name"])),
             (L10n.T("模式"), DiagnosticText(report["forecast_mode"])),
             (L10n.T("计算后端"), DiagnosticText(report["compute_backend"])),
             (L10n.T("分析半径"), DiagnosticText(report["analysis_radius_km"], 0, " km")),
             (L10n.T("选中场景"), Text(report, "selected_regime") is { Length: > 0 } regime ? regime : "—"),
             (L10n.T("持续时长"), DiagnosticText(report["duration_minutes"], 0, L10n.T(" 分钟"))),
-            (L10n.T("跨模式分歧"), L10n.T("当前后端未计算，GFS/EC 请并列比较")));
+            (L10n.T("跨模式分歧"), L10n.T("当前后端未计算，GFS/EC 请并列比较")),
+        ]);
+        Group(L10n.T("运行与时间"), [.. runtimeRows]);
         if (report["cache"] is JsonObject cache)
             Group(L10n.T("缓存状态"),
                 (L10n.T("状态"), DiagnosticText(cache["status"])),

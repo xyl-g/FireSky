@@ -320,7 +320,7 @@ import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastS
         </form>
         {#if locationTab === "地图"}<div class="mini-map"><MapView {...mapOptions} {spot} mini onPick={(lat, lon) => { spot = { ...spot, lat, lon, name: "地图选点", metadataReady: false, metadataSource: undefined }; }} /></div>
         {:else}<div class="favorites">{#each favorites as favorite (`${favorite.lat},${favorite.lon}`)}<div class="favorite-row"><button onclick={() => { ++locationRevision; locationBusy = false; locating = false; spot = { ...favorite }; }}><MapPin size={13} />{favorite.name}</button><button class="favorite-remove" title={`删除收藏 ${favorite.name}`} aria-label={`删除收藏 ${favorite.name}`} onclick={() => removeFavorite(favorite)}><X size={12} /></button></div>{:else}<p>暂无收藏地点</p>{/each}</div>{/if}
-        <div class="location-name"><i></i><div><strong>{spot.name}</strong><span class="coordinates">{spot.lat.toFixed(4)}° N, {spot.lon.toFixed(4)}° E</span></div></div>
+        <div class="location-name"><i></i><div><strong>{spot.name}</strong><span class="coordinates">{Math.abs(spot.lat).toFixed(4)}° {spot.lat >= 0 ? "N" : "S"}, {Math.abs(spot.lon).toFixed(4)}° {spot.lon >= 0 ? "E" : "W"}</span></div></div>
         <div class="location-meta"><span>{spot.metadataReady ? `海拔 ${spot.elevation_m.toFixed(0)} m` : "海拔未确认"}</span><span>{spot.timezone_name}</span>{#if spotSourceTitle}<span>{spotSourceTitle}</span>{/if}</div>
         <div class="location-actions"><button class="plain" onclick={starLocation}><Star size={13} />收藏当前点</button><button class="plain" onclick={onOpenMap}><Maximize2 size={13} />大地图</button></div>
       </fieldset>

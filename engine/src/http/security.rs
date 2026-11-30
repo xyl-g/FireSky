@@ -1,7 +1,7 @@
 //! Single-user HTTP boundary. Secrets are never included in diagnostics.
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -21,6 +21,7 @@ use std::{
 pub(super) struct Policy {
     allow_remote: bool,
     token_digest: Option<Arc<[u8; 32]>>,
+    allowed_origins: Arc<Vec<String>>,
 }
 
 impl Policy {
@@ -28,13 +29,29 @@ impl Policy {
         Self {
             allow_remote: false,
             token_digest: None,
+            allowed_origins: Arc::new(Vec::new()),
         }
     }
 
+    #[cfg(test)]
     fn configured(allow_remote: bool, token: Option<String>) -> Result<Self, String> {
+        Self::configured_with_origins(allow_remote, token, Vec::new())
+    }
+
+    fn configured_with_origins(
+        allow_remote: bool,
+        token: Option<String>,
+        allowed_origins: Vec<String>,
+    ) -> Result<Self, String> {
         if allow_remote && token.is_none() {
             return Err(
                 "remote HTTP requires FIRESKY_HTTP_TOKEN or FIRESKY_HTTP_TOKEN_FILE".into(),
+            );
+        }
+        if !allowed_origins.is_empty() && !allow_remote {
+            return Err(
+                "FIRESKY_HTTP_ALLOW_ORIGINS requires FIRESKY_HTTP_ALLOW_REMOTE=1 and an HTTP token"
+                    .into(),
             );
         }
         let token_digest = token
@@ -54,6 +71,7 @@ impl Policy {
         Ok(Self {
             allow_remote,
             token_digest,
+            allowed_origins: Arc::new(allowed_origins),
         })
     }
 
@@ -77,7 +95,12 @@ impl Policy {
             Some(path) => Some(read_token(Path::new(&path))?),
             None => token,
         };
-        Self::configured(allow_remote, token)
+        let allowed_origins = match std::env::var("FIRESKY_HTTP_ALLOW_ORIGINS") {
+            Ok(raw) => parse_allowed_origins(&raw)?,
+            Err(std::env::VarError::NotPresent) => Vec::new(),
+            Err(_) => return Err("FIRESKY_HTTP_ALLOW_ORIGINS is not valid UTF-8".into()),
+        };
+        Self::configured_with_origins(allow_remote, token, allowed_origins)
     }
 
     pub(super) fn validate_bind(&self, address: SocketAddr) -> Result<(), String> {
@@ -88,6 +111,21 @@ impl Policy {
             );
         }
         Ok(())
+    }
+
+    fn matched_cors_origin(&self, request: &Request) -> Option<String> {
+        if self.allowed_origins.is_empty() {
+            return None;
+        }
+        if request.headers().get_all(header::ORIGIN).iter().count() != 1 {
+            return None;
+        }
+        let raw = request.headers().get(header::ORIGIN)?.to_str().ok()?;
+        let normalized = parse_single_origin(raw).ok()?;
+        self.allowed_origins
+            .iter()
+            .any(|allowed| allowed == &normalized)
+            .then_some(normalized)
     }
 
     fn authenticated(&self, request: &Request) -> bool {
@@ -238,16 +276,98 @@ fn denied(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
+fn parse_single_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return Err(
+            "FIRESKY_HTTP_ALLOW_ORIGINS entries must be bare http(s) origins without wildcards"
+                .into(),
+        );
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|_| {
+        "FIRESKY_HTTP_ALLOW_ORIGINS entries must be valid http(s) origins (e.g. https://example.github.io)"
+            .to_owned()
+    })?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(
+            "FIRESKY_HTTP_ALLOW_ORIGINS entries must be bare http(s) origins without path, query, or credentials"
+                .into(),
+        );
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn parse_allowed_origins(raw: &str) -> Result<Vec<String>, String> {
+    let mut origins = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = parse_single_origin(trimmed)?;
+        if !origins.contains(&normalized) {
+            origins.push(normalized);
+        }
+    }
+    Ok(origins)
+}
+
+fn apply_cors_headers(headers: &mut HeaderMap, origin: &str, preflight: bool) {
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    let vary = match headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
+        Some(existing) if existing.split(',').any(|p| p.trim().eq_ignore_ascii_case("origin")) => {
+            None
+        }
+        Some(existing) if !existing.trim().is_empty() => {
+            HeaderValue::from_str(&format!("{existing}, Origin")).ok()
+        }
+        _ => Some(HeaderValue::from_static("Origin")),
+    };
+    if let Some(value) = vary {
+        headers.insert(header::VARY, value);
+    }
+    if preflight {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Authorization, Content-Type, Accept"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
+        );
+    }
+}
+
 pub(super) async fn enforce(
     State(policy): State<Policy>,
     request: Request,
     next: Next,
 ) -> Response {
+    let cors_origin = policy.matched_cors_origin(&request);
+    let is_options = request.method() == Method::OPTIONS;
     let health = matches!(
         request.uri().path(),
         "/api/health" | "/api/v1/firesky/health"
     );
-    let mut response = if health {
+    let mut response = if is_options && cors_origin.is_some() {
+        let mut preflight = StatusCode::NO_CONTENT.into_response();
+        if let Some(origin) = &cors_origin {
+            apply_cors_headers(preflight.headers_mut(), origin, true);
+        }
+        preflight
+    } else if health {
         next.run(request).await
     } else if !policy.allow_remote
         && authority(&request).is_some_and(|host| !loopback_authority(host))
@@ -257,7 +377,7 @@ pub(super) async fn enforce(
             "untrusted_host",
             "local HTTP requires a loopback Host",
         )
-    } else if !same_origin(&request) {
+    } else if cors_origin.is_none() && !same_origin(&request) {
         denied(
             StatusCode::FORBIDDEN,
             "untrusted_origin",
@@ -277,6 +397,11 @@ pub(super) async fn enforce(
     } else {
         next.run(request).await
     };
+    if let Some(origin) = &cors_origin {
+        if !is_options {
+            apply_cors_headers(response.headers_mut(), origin, false);
+        }
+    }
     response.headers_mut().insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
@@ -475,5 +600,110 @@ mod tests {
             fs::set_permissions(file.path(), fs::Permissions::from_mode(0o644)).unwrap();
             assert!(read_token(file.path()).is_err());
         }
+    }
+    #[tokio::test]
+    async fn allowlisted_cors_origins_support_preflight_and_authenticated_requests() {
+        assert!(parse_allowed_origins("*").is_err());
+        assert!(parse_allowed_origins("https://web.example/FireSky").is_err());
+        assert!(parse_allowed_origins("ftp://web.example").is_err());
+        assert_eq!(
+            parse_allowed_origins(" https://web.example/ , http://localhost:5173 ").unwrap(),
+            vec!["https://web.example", "http://localhost:5173"]
+        );
+        assert!(Policy::configured_with_origins(
+            false,
+            None,
+            vec!["https://web.example".into()]
+        )
+        .is_err());
+
+        let policy = Policy::configured_with_origins(
+            true,
+            Some(TOKEN.into()),
+            vec!["https://web.example".into()],
+        )
+        .unwrap();
+
+        let preflight = app(policy.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/v1/firesky/data/prune")
+                    .header("host", "api.firesky.example")
+                    .header("origin", "https://web.example")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static("https://web.example"))
+        );
+        assert!(preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Authorization"));
+
+        let unauth = app(policy.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/firesky/data/prune")
+                    .header("host", "api.firesky.example")
+                    .header("origin", "https://web.example")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static("https://web.example"))
+        );
+
+        let authed = app(policy.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/firesky/data/prune")
+                    .header("host", "api.firesky.example")
+                    .header("origin", "https://web.example")
+                    .header("sec-fetch-site", "cross-site")
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+        assert_eq!(
+            authed.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static("https://web.example"))
+        );
+
+        let rejected = app(policy)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/firesky/data/prune")
+                    .header("host", "api.firesky.example")
+                    .header("origin", "https://other.example")
+                    .header("sec-fetch-site", "cross-site")
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        assert!(rejected
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
     }
 }

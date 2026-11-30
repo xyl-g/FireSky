@@ -35,7 +35,7 @@ struct DownloadProbeRow: Identifiable {
         [Self(source: "gfs", title: "GFS · NOAA NOMADS"),
          Self(source: "ec", title: "EC · ECMWF Open Data"),
          Self(source: "cams", title: aerosolSource == "geos-fp"
-            ? "GEOS-FP · NASA OPeNDAP"
+            ? "GEOS-FP · NASA HTTPS"
             : "CAMS · Copernicus ADS")]
     }
     init(source: String, title: String) { self.source = source; self.title = title }

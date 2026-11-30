@@ -240,7 +240,7 @@ public sealed partial class MainWindow
         ProbeFooter.Text = probingDownloads
             ? (cancellingProbe ? L10n.T("正在停止探测")
                 : aerosolSource == "geos-fp"
-                    ? L10n.T("正在验证真实数据下载 · GEOS-FP OPeNDAP")
+                    ? L10n.T("正在验证真实数据下载 · GEOS-FP HTTPS")
                     : L10n.T("正在验证真实数据下载 · CAMS 等待上限约 90 秒"))
             : probeDate != null
                 ? $"{probeDate:HH:mm:ss} · {probeRows.Count(row => row.Passed)}/3 项下载验证通过"

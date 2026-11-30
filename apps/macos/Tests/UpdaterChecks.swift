@@ -1,13 +1,84 @@
+import AppKit
 import Foundation
 
 @main
 enum UpdaterChecksMain {
-    static func main() {
+    @MainActor static func main() throws {
+        if let marker = Bundle.main.object(forInfoDictionaryKey: "FireSkyRelaunchMarker") as? String {
+            try Data(String(getpid()).utf8).write(to: URL(fileURLWithPath: marker))
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--relaunch-child" {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.prohibited)
+            let destination = URL(fileURLWithPath: CommandLine.arguments[2])
+            let blocked = CommandLine.arguments[3] == "blocked"
+            DispatchQueue.main.async {
+                do {
+                    try Updater.relaunchApplication(at: destination, exitTimeout: 1.5) {
+                        if blocked { Thread.sleep(forTimeInterval: 30) }
+                    }
+                } catch { fatalError("relaunch failed: \(error)") }
+            }
+            app.run()
+            return
+        }
         UpdaterChecks.run()
+        if CommandLine.arguments.contains("--relaunch-integration") {
+            try UpdaterChecks.checkRelaunch()
+        }
     }
 }
 
 struct UpdaterChecks {
+    static func checkRelaunch() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("firesky-relaunch-\(UUID().uuidString)")
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        for mode in ["normal", "blocked"] {
+            // A separate bundle checks real Launch Services dispatch without starting the production app.
+            let app = root.appendingPathComponent("\(mode) space's test.app")
+            let contents = app.appendingPathComponent("Contents")
+            let executable = contents.appendingPathComponent("MacOS/RelaunchFixture")
+            let marker = root.appendingPathComponent("\(mode).launched")
+            try manager.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try manager.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[0]), to: executable)
+            let plist: [String: Any] = [
+                "CFBundleExecutable": "RelaunchFixture", "CFBundlePackageType": "APPL",
+                "CFBundleIdentifier": "app.firesky.relaunch-test.\(UUID().uuidString)",
+                "CFBundleName": "RelaunchFixture", "LSUIElement": true,
+                "FireSkyRelaunchMarker": marker.path,
+            ]
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            child.arguments = ["--relaunch-child", app.path, mode]
+            child.standardInput = FileHandle.nullDevice
+            try child.run()
+            if mode == "blocked" {
+                Thread.sleep(forTimeInterval: 0.5)
+                precondition(child.isRunning, "blocked: fixture did not reach the blocked cleanup")
+                precondition(!manager.fileExists(atPath: marker.path), "replacement launched before old process exited")
+            }
+            let deadline = Date().addingTimeInterval(12)
+            while child.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+            if child.isRunning {
+                child.terminate()
+                kill(child.processIdentifier, SIGKILL)
+                child.waitUntilExit()
+                preconditionFailure("\(mode): old process did not exit")
+            }
+            precondition(child.terminationStatus == 0, "\(mode): old process failed")
+            while !manager.fileExists(atPath: marker.path) && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            precondition(manager.fileExists(atPath: marker.path), "\(mode): replacement app did not launch")
+            print("relaunch \(mode): old process exited and replacement app launched")
+        }
+    }
+
     static func run() {
         // tag 归一化
         precondition(Updater.normalizeTag("v1.5.0") == "1.5.0")

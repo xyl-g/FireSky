@@ -86,8 +86,7 @@ public sealed partial class MainWindow
     {
         "active" => taskHistory.Where(row => !row.IsBackgroundSync),
         "sync" => taskHistory.Where(row => row.IsBackgroundSync),
-        // 全部：后台同步轮次默认折叠（UX #13），避免淹没主动任务。
-        _ => taskHistory.Where(row => !row.IsBackgroundSync),
+        _ => taskHistory,
     };
 
     private void OnHistoryFilterChanged(object sender, SelectionChangedEventArgs args)
@@ -724,6 +723,7 @@ public sealed partial class MainWindow
         {
             "check" => L10n.T("数据检查"), "prepare" => L10n.T("数据准备"), "forecast" => L10n.T("预测计算"),
             "publications" => L10n.T("发布核验"), "network_probe" => L10n.T("下载探测"),
+            "terrain_download" => L10n.T("地形下载"),
             "data_sync" => L10n.T("后台同步"), _ => L10n.T("任务"),
         };
 

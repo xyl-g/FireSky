@@ -10,6 +10,9 @@
   const evolution = $derived(record(report?.cloud_evolution));
   const timing = $derived(record(report?.timing_window));
   const geometry = $derived(record(report?.geometry_window));
+  const lightWindows = $derived(record(report?.light_windows));
+  const goldenHour = $derived(record(lightWindows.golden_hour));
+  const blueHour = $derived(record(lightWindows.blue_hour));
   const sections = $derived([...qualitySections(report), ...nowcastSections(report)]);
   const candidates = $derived(Object.entries(record(genus.candidate_scores)).filter(([, value]) => numeric(value) !== null).sort(([, a], [, b]) => Number(b) - Number(a)).slice(0, 3));
   const compatible = $derived(Array.isArray(record(report?.dominant_burnable_cloud_genus_diagnosis).compatible_genera)
@@ -30,6 +33,12 @@
           <div><dt>{report.phenomenon === "dawn" ? "日出时刻" : "日落时刻"}</dt><dd>{displayTime(report.anchor_local, timezone, true)}</dd></div>
           <div><dt>最佳时刻</dt><dd>{displayTime(report.best_time_local, timezone, true)}</dd></div>
           <div><dt>预测窗口</dt><dd>{displayTime(timing.start_time_local ?? geometry.start_time_local, timezone)} - {displayTime(timing.end_time_local ?? geometry.end_time_local, timezone)}</dd></div>
+          {#if goldenHour.start_local && goldenHour.end_local}
+            <div><dt>金色时刻</dt><dd>{displayTime(goldenHour.start_local, timezone)} - {displayTime(goldenHour.end_local, timezone)}</dd></div>
+          {/if}
+          {#if blueHour.start_local && blueHour.end_local}
+            <div><dt>蓝调时刻</dt><dd>{displayTime(blueHour.start_local, timezone)} - {displayTime(blueHour.end_local, timezone)}</dd></div>
+          {/if}
           <div><dt>数据周期 UTC</dt><dd>{#if cycles.length}{#each cycles as [id, time]}<span>{label(id)} {displayTime(time, "UTC", true)}</span>{/each}{:else}{displayTime(report.cycle_time_utc, "UTC", true)}{/if}</dd></div>
         </dl>
       </section>

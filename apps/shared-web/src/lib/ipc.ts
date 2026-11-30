@@ -13,10 +13,50 @@
  */
 
 import { BrowserTransport } from "./browser-transport";
+import {
+  buildApiUrl,
+  clearRemoteConfig,
+  isMixedContentBlocked,
+  loadRemoteConfig,
+  normalizeServerUrl,
+  parsePairingUri,
+  saveRemoteConfig,
+  type RemoteServerConfig,
+} from "./remote-connection";
 
+export { isMixedContentBlocked, normalizeServerUrl, parsePairingUri, type RemoteServerConfig };
+
+const defaultApiOrigin = (import.meta.env?.VITE_API_ORIGIN as string | undefined) ?? "";
+let remoteConfig: RemoteServerConfig = loadRemoteConfig(
+  typeof localStorage !== "undefined" ? localStorage : undefined,
+  defaultApiOrigin,
+);
 let browser: BrowserTransport | undefined;
-const browserClient = () => browser ??= new BrowserTransport();
+const browserClient = () => browser ??= new BrowserTransport(undefined, undefined, () => remoteConfig);
 const browserHandles = new Map<string, RpcRequestHandle<unknown>>();
+
+export function getRemoteServerConfig(): RemoteServerConfig {
+  return { ...remoteConfig };
+}
+
+export function setRemoteServerConfig(next: RemoteServerConfig): RemoteServerConfig {
+  remoteConfig = saveRemoteConfig(typeof localStorage !== "undefined" ? localStorage : undefined, next);
+  return { ...remoteConfig };
+}
+
+export function clearRemoteServerConfig(): RemoteServerConfig {
+  clearRemoteConfig(typeof localStorage !== "undefined" ? localStorage : undefined);
+  remoteConfig = loadRemoteConfig(undefined, defaultApiOrigin);
+  return { ...remoteConfig };
+}
+
+export async function testRemoteServerConnection(config: RemoteServerConfig): Promise<{ workspace: string }> {
+  const url = normalizeServerUrl(config.url);
+  const token = config.token.trim();
+  const probe = new BrowserTransport(undefined, undefined, () => ({ url, token }));
+  const status = await probe.status();
+  return { workspace: status.workspace ?? "" };
+}
 
 function newRequestId(): string {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -169,12 +209,48 @@ export function onDesktopAction(_handler: (action: DesktopAction) => void): Prom
 /**
  * 打开服务端发布的报告。浏览器只能打开当前 Rust 服务发布的
  * /api/v1/firesky/reports/{sha256}.html；不接受任意路径。
+ * 远端模式下携带 Bearer Token 拉取 HTML 后通过 Blob URL 打开。
  */
 export async function openReport(path: string): Promise<void> {
   if (!/^\/api\/v1\/firesky\/reports\/[a-f0-9]{64}(?:\.html)?$/.test(path)) {
     throw new RpcError("invalid_request", "只能打开当前 Rust 服务发布的报告。");
   }
-  window.open(path, "_blank", "noopener,noreferrer");
+  const { url, token } = remoteConfig;
+  if (!url && !token) {
+    window.open(path, "_blank", "noopener,noreferrer");
+    return;
+  }
+  const opened = window.open("about:blank", "_blank");
+  if (!opened) {
+    throw new RpcError("operation_failed", "浏览器拦截了新标签页弹窗，请允许弹窗后重试。");
+  }
+  opened.opener = null;
+  try {
+    const target = buildApiUrl(url, path);
+    const headers: Record<string, string> = { Accept: "text/html" };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const response = await fetch(target, {
+      method: "GET",
+      credentials: url ? "omit" : "same-origin",
+      cache: "no-store",
+      headers,
+    });
+    if (!response.ok) {
+      throw new RpcError(
+        "operation_failed",
+        response.status === 401
+          ? "访问令牌无效，无法打开报告。"
+          : `无法打开报告 (${response.status})。`,
+      );
+    }
+    const html = await response.text();
+    const blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+    opened.location.replace(blobUrl);
+  } catch (error) {
+    opened.close();
+    throw error;
+  }
 }
 
 /** 浏览器不能打开服务端本地缓存目录（桌面宿主能力，由原生 UI 提供）。 */
