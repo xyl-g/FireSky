@@ -334,6 +334,7 @@ test("current macOS workbench starts with a 274px rail and first-forecast action
     railBottom: document.querySelector(".control-rail").getBoundingClientRect().bottom,
   }));
   expect(geometry.buttonBottom).toBeCloseTo(geometry.railBottom, 0);
+  expect(geometry.buttonBottom).toBeLessThanOrEqual(900);
   await page.getByRole("button", { name: "明天", exact: true }).click();
   await expect(page.getByRole("button", { name: "明天", exact: true })).toHaveAttribute("aria-pressed", "true");
   await page.getByRole("button", { name: "自定义", exact: true }).click();

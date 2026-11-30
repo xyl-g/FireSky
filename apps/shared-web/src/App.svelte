@@ -641,7 +641,7 @@
   .active-task-bar button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .active-task-bar button:hover { color: var(--fs-accent); }
   .active-task-bar .cancel-task { flex-shrink: 0; }
-  .workspace > div:not([hidden]) { min-height: 100%; }
+  .workspace > div:not([hidden]) { height: 100%; min-height: 100%; }
   .map-dialog { width: min(900px, calc(100vw - 28px)); height: min(620px, calc(100dvh - 28px)); max-width: none; max-height: none; margin: auto; padding: 0; border: 1px solid var(--fs-border); border-radius: 14px; color: var(--fs-ink); background: var(--fs-bg-strong); box-shadow: 0 24px 80px #0003, 0 0 0 1px #00000008; overflow: hidden; }
   .map-dialog[open] { display: flex; flex-direction: column; }
   .map-dialog::backdrop { background: #0005; backdrop-filter: blur(4px); }
