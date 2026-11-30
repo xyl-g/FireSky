@@ -495,6 +495,7 @@ fn color(step: &Map<String, Value>, valid: bool, instant: f64) -> Result<(), Str
 struct Validated {
     anchor: DateTime<FixedOffset>,
     best: Option<usize>,
+    light_windows: Value,
 }
 fn validate(request: &Request, core: &Value) -> Result<Validated, String> {
     request.check()?;
@@ -888,7 +889,11 @@ fn validate(request: &Request, core: &Value) -> Result<Validated, String> {
         (number(&c["overall_score"], "overall")? - overall / f64::from(valid_count)).abs() <= 1e-7,
         "overall normalized score",
     )?;
-    Ok(Validated { anchor, best })
+    Ok(Validated {
+        anchor,
+        best,
+        light_windows: solar["light_windows"].clone(),
+    })
 }
 
 fn fixed_iso(time: DateTime<FixedOffset>) -> String {
@@ -998,6 +1003,7 @@ pub fn materialize(request: &Request, core: &Value) -> Result<Value, String> {
     result["target_date"] = json!(request.target_date);
     result["timezone_name"] = json!(request.timezone_name);
     result["anchor_local"] = json!(fixed_iso(validated.anchor));
+    result["light_windows"] = validated.light_windows;
     result["best_time_local"] = best.map_or(Value::Null, |b| b["valid_time_local"].clone());
     for k in [
         "intensity_score",

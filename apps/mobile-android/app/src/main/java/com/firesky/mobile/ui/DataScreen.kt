@@ -385,7 +385,7 @@ private fun terrainSubtitle(state: WorkbenchState): String {
     val loc = state.location
     return stringResource(
         R.string.terrain_target_line,
-        loc.name, loc.lat, loc.lon,
+        loc.name, formatLatLon(loc.lat, loc.lon),
         tile.optString("name"),
         if (tile.optBoolean("exists", false)) stringResource(R.string.tile_exists)
         else stringResource(R.string.tile_missing),

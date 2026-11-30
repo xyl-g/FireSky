@@ -11,6 +11,12 @@ struct PreflightView: View {
     private var actions: PreparationActions {
         PreparationActions(ready: store.ready, busy: store.busy, hasSession: store.session != nil)
     }
+    private var canQuickSwitchAerosol: Bool {
+        let raw = (store.lastRawError.isEmpty ? store.error : store.lastRawError).lowercased()
+        guard !raw.isEmpty else { return false }
+        if store.usesGeosFP { return raw.contains("geos-fp") || raw.contains("geos") }
+        return raw.contains("cams") || raw.contains("ads") || raw.contains("cdsapi")
+    }
     private var summary: String {
         if !store.ready {
             let missing = store.rows.filter { !$0.ready }.map(\.title).joined(separator: "、")
@@ -88,19 +94,45 @@ struct PreflightView: View {
                         .strokeBorder(warm.opacity(0.18), lineWidth: 1)
                 }
             }
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 if store.checking {
                     ProgressView(value: store.percent, total: 100)
                     Text(store.status).font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else if !store.error.isEmpty {
                     Text(store.error).font(.callout).foregroundStyle(.red).lineLimit(3).textSelection(.enabled)
+                    if canQuickSwitchAerosol {
+                        Button {
+                            store.switchAerosolSourceAndRecheck()
+                        } label: {
+                            Label(
+                                store.usesGeosFP
+                                    ? L10n.text("临时改用 CAMS 重新检查", "Switch to CAMS & Recheck")
+                                    : L10n.text("临时改用 GEOS-FP 重新检查", "Switch to GEOS-FP & Recheck"),
+                                systemImage: "arrow.triangle.2.circlepath"
+                            )
+                            .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.busy)
+                    }
                 } else {
                     HStack(spacing: 6) {
                         Label(summary, systemImage: store.ready ? "checkmark.circle" : "arrow.down.circle")
                             .fontWeight(.medium)
                         if store.publicationsPending { ProgressView().controlSize(.mini) }
                     }.font(.callout).foregroundStyle(.primary)
+                }
+                if actions.primary == .download && store.session != nil {
+                    Toggle(isOn: $store.autoForecastAfterPrepare) {
+                        Text(isNowcast
+                             ? L10n.text("下载完成后自动开始分析", "Start analysis automatically after download")
+                             : L10n.text("下载完成后自动开始预测", "Start forecast automatically after download"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .toggleStyle(.checkbox)
+                    .disabled(store.busy)
                 }
             }
             .padding(.top, 2)
@@ -109,7 +141,12 @@ struct PreflightView: View {
                     .keyboardShortcut(.cancelAction)
                 Spacer()
                 if actions.primary == .download {
-                    Button(L10n.t("下载缺失数据"), systemImage: "arrow.down.to.line") { store.prepare() }
+                    Button(
+                        store.autoForecastAfterPrepare
+                            ? (isNowcast ? L10n.text("下载并开始分析", "Download & Analyze") : L10n.text("下载并开始预测", "Download & Forecast"))
+                            : L10n.t("下载缺失数据"),
+                        systemImage: "arrow.down.to.line"
+                    ) { store.prepare() }
                         .buttonStyle(.borderedProminent).disabled(!actions.canDownload)
                         .foregroundStyle(scheme == .dark ? Color.black : Color.white)
                         .keyboardShortcut(.defaultAction)
@@ -617,7 +654,7 @@ struct TerrainPanelView: View {
         }
         let name = tile["name"] as? String ?? ""
         let exists = tile["exists"] as? Bool == true
-        let location = String(format: "%.4f° N, %.4f° E", store.lat, store.lon)
+        let location = formatLatLon(store.lat, store.lon)
         return L10n.tf("目标 %@（%@）· 瓦片 %@ · %@", store.name, location, name, exists ? L10n.t("已有本地瓦片") : L10n.t("未下载"))
     }
 

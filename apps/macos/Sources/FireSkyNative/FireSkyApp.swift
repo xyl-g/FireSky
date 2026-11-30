@@ -277,12 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         do {
             try fileManager.copyItem(at: Bundle.main.bundleURL, to: destination)
-            beginUpdaterRelaunch()
-            try Updater.launchRelaunchRelay(appURL: destination)
-            NSApp.terminate(nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                Darwin.exit(0)
-            }
+            try Updater.relaunchApplication(at: destination) { beginUpdaterRelaunch() }
         } catch {
             if let backup = trashedURL as URL? {
                 try? fileManager.moveItem(at: backup, to: destination)

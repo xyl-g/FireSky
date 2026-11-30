@@ -265,7 +265,7 @@ private struct GlowPosterCardView: View {
                 Text(store.name)
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(.white)
-                Text(String(format: "%@ · %.3f° N, %.3f° E%@", store.resultTitle, store.lat, store.lon,
+                Text(String(format: "%@ · %@%@", store.resultTitle, formatLatLon(store.lat, store.lon, digits: 3),
                             note.isEmpty ? "" : " · \(note)"))
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.82))

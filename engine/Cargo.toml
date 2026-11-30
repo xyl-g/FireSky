@@ -1,6 +1,6 @@
 [package]
 name = "firesky-engine"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 license = "GPL-3.0-only"
 
@@ -22,6 +22,7 @@ fs2 = "0.4"
 futures-util = "0.3"
 flate2 = "1.1"
 geo = { version = "0.33", default-features = false }
+hdf5-pure = "=0.48.0"
 # macOS 系统代理（GUI 启动无环境变量时，reqwest 遵循 SystemConfiguration）：
 # macos-system-configuration 仅在 macOS 目标生效，其余平台无副作用。
 reqwest = { version = "0.12", default-features = false, features = [

@@ -326,6 +326,10 @@
     <string name="tab_ledger">Hourly ledger</string>
     <string name="best_time">Best time</string>
     <string name="recommended_window">Recommended window %1$s</string>
+    <string name="golden_hour_label">Golden Hour</string>
+    <string name="blue_hour_label">Blue Hour</string>
+    <string name="golden_hour_short">Golden</string>
+    <string name="blue_hour_short">Blue</string>
     <string name="quality_index_fallback">Peak quality index</string>
     <string name="curve_title">Glow quality curve</string>
     <string name="no_curve">No quality curve</string>
@@ -524,7 +528,7 @@
     <string name="terrain_point_subtitle">Shows local terrain tiles.</string>
     <string name="tile_exists">Local tile exists</string>
     <string name="tile_missing">Not downloaded</string>
-    <string name="terrain_target_line">Target %1$s (%2$.4f° N, %3$.4f° E) · tile %4$s · %5$s</string>
+    <string name="terrain_target_line">Target %1$s (%2$s) · tile %3$s · %4$s</string>
 
     <!-- Map picker & read-only thin-client boundaries -->
     <string name="map_expand">Full Map</string>

@@ -15,6 +15,7 @@ final class LocalServerController: ObservableObject {
         static let autoStart = "lanServerAutoStart"
         static let requireToken = "lanServerRequireToken"
         static let tunnelURL = "lanServerTunnelURL"
+        static let allowedWebOrigins = "lanServerAllowedWebOrigins"
     }
 
     @Published private(set) var running: Bool = false
@@ -41,6 +42,9 @@ final class LocalServerController: ObservableObject {
     @Published var tunnelURL: String {
         didSet { UserDefaults.standard.set(tunnelURL, forKey: DefaultsKey.tunnelURL) }
     }
+    @Published var allowedWebOrigins: String {
+        didSet { UserDefaults.standard.set(allowedWebOrigins, forKey: DefaultsKey.allowedWebOrigins) }
+    }
     @Published private(set) var token: String = ""
     @Published private(set) var lanAddress: String = ""
     @Published private(set) var statusMessage: String = ""
@@ -61,6 +65,7 @@ final class LocalServerController: ObservableObject {
             ? true
             : defaults.bool(forKey: DefaultsKey.requireToken)
         tunnelURL = defaults.string(forKey: DefaultsKey.tunnelURL) ?? ""
+        allowedWebOrigins = defaults.string(forKey: DefaultsKey.allowedWebOrigins) ?? ""
         lanAddress = Self.detectLANAddress()
     }
 
@@ -439,6 +444,12 @@ final class LocalServerController: ObservableObject {
             env["FIRESKY_HTTP_TOKEN_FILE"] = tokenPath
         } else {
             env.removeValue(forKey: "FIRESKY_HTTP_TOKEN_FILE")
+        }
+        let trimmedOrigins = allowedWebOrigins.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (bindLAN || needsToken), !trimmedOrigins.isEmpty {
+            env["FIRESKY_HTTP_ALLOW_ORIGINS"] = trimmedOrigins
+        } else {
+            env.removeValue(forKey: "FIRESKY_HTTP_ALLOW_ORIGINS")
         }
         return env
     }

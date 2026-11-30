@@ -188,7 +188,7 @@ struct SettingsView: View {
                             healthy: store.dataSyncConfigured || store.camsConfigured || store.usesGeosFP)
                 statusBadge(title: store.usesGeosFP ? "GEOS-FP" : "CAMS ADS",
                             value: store.usesGeosFP
-                                ? L10n.text("免密钥直连", "No-key OPeNDAP")
+                                ? L10n.text("免密钥直连", "No-key HTTPS")
                                 : (store.camsConfigured ? L10n.text("已配置", "Configured") : L10n.t("未配置")),
                             healthy: store.usesGeosFP || store.camsConfigured)
                 statusBadge(title: L10n.text("保留策略", "Retention"),
@@ -505,8 +505,8 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.menu)
             }
-            Text(L10n.text("CAMS 需在服务端配置 ADS Key；NASA GEOS-FP 通过 OPeNDAP 免密钥直连。",
-                           "CAMS requires a server ADS key; NASA GEOS-FP connects via OPeNDAP without a key."))
+            Text(L10n.text("CAMS 需在服务端配置 ADS Key；NASA GEOS-FP 通过 HTTPS 免密钥直连。",
+                           "CAMS requires a server ADS key; NASA GEOS-FP connects via HTTPS without a key."))
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }

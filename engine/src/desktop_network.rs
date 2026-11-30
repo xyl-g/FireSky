@@ -114,7 +114,7 @@ impl<'a, F: Fn(Value) -> Result<(), String>> Transfer<'a, F> {
                 },
             ),
             "cams" if aerosol_source == "geos-fp" => {
-                ("GEOS-FP · NASA OPeNDAP", "opendap.nccs.nasa.gov")
+                ("GEOS-FP · NASA HTTPS", "portal.nccs.nasa.gov")
             }
             "cams" => ("CAMS · Copernicus ADS", "ads.atmosphere.copernicus.eu"),
             _ => return Err(fail("invalid_source", "下载源设置无效。")),
@@ -551,7 +551,7 @@ fn geos_fp<F: Fn(Value) -> Result<(), String>>(
 ) -> ProbeResult<String> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let timed_out = std::sync::atomic::AtomicBool::new(false);
-    let _ = transfer.tick("正在连接 NASA GEOS-FP OPeNDAP")?;
+    let _ = transfer.tick("正在连接 NASA GEOS-FP HTTPS 归档")?;
     let bytes = std::sync::atomic::AtomicUsize::new(0);
     let outcome = crate::geos_fp::probe_sample(now, &cancel, &|n| {
         if Instant::now() >= transfer.deadline {

@@ -231,6 +231,7 @@ pub(crate) fn materialize(
     let mut report = json!({
         "observer_name":request.name,"phenomenon":request.phenomenon,"model_source":"ec",
         "target_date":request.target_date,"timezone_name":request.timezone_name,"anchor_local":events["anchor_time_local"],
+        "light_windows":events["light_windows"],
         "cycle_time_utc":iso(cycle),"model_cycles":{"ec":iso(cycle)},
         "aerosol":{"aod550":core["aerosol"]["aod550"],"source":core["aerosol"]["source"],
             "quality":aerosol_quality,"observer_lat":request.point.lat,"observer_lon":request.point.lon,
@@ -286,6 +287,7 @@ pub(crate) fn web_payload(report: &Value, quality: &Value, elevation: f64) -> Va
         "target_date",
         "timezone_name",
         "anchor_local",
+        "light_windows",
         "cycle_time_utc",
         "model_cycles",
         "best_time_local",

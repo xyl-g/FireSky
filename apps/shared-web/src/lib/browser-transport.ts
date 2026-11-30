@@ -1,4 +1,5 @@
 import type { EngineStatus, ProgressEvent, RpcRequestHandle } from "./ipc";
+import type { RemoteServerConfig } from "./remote-connection";
 
 const PREFIX = "/api/v1/firesky/desktop";
 const METHODS = new Set([
@@ -12,6 +13,7 @@ type Row = Record<string, unknown>;
 const object = (value: unknown): value is Row => typeof value === "object" && value !== null && !Array.isArray(value);
 const fail = (code: FailureCode, message: string) => Object.assign(new Error(message), { code });
 const disconnected = () => fail("engine_exited", "服务连接已变化，请重新检查数据；已提交的服务端任务可能仍在执行。");
+const defaultRemoteConfig = (): RemoteServerConfig => ({ url: "", token: "" });
 
 interface Connection {
   instance: string;
@@ -24,6 +26,7 @@ interface Active {
 
 /** The browser reconnects its own session; it never restarts the shared service. */
 export class BrowserTransport {
+  private config: RemoteServerConfig;
   private generation = 0;
   private instance: string | null = null;
   private current: EngineStatus = {
@@ -38,7 +41,8 @@ export class BrowserTransport {
   constructor(
     private readonly fetcher: typeof fetch = (...args) => fetch(...args),
     private readonly delay: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  ) {}
+    private readonly configProvider: () => RemoteServerConfig = defaultRemoteConfig,
+  ) { this.config = { ...configProvider() }; }
 
   private emitStatus() {
     for (const handler of this.statusHandlers) handler({ ...this.current });
@@ -63,17 +67,25 @@ export class BrowserTransport {
     const notifyOffline = (message: string) => {
       if (notifyDisconnect && generation === this.generation && revision === this.statusRevision) this.offline(message);
     };
+    const { url, token } = this.config;
+    const target = url ? `${url}${PREFIX}${path}` : `${PREFIX}${path}`;
+    const headers: Record<string, string> = body === undefined
+      ? { Accept: "application/json" }
+      : { Accept: "application/json", "Content-Type": "application/json" };
+    if (token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
     let response: Response;
     try {
-      response = await this.fetcher(`${PREFIX}${path}`, {
+      response = await this.fetcher(target, {
         method: body === undefined ? "GET" : "POST",
-        credentials: "same-origin",
+        credentials: url ? "omit" : "same-origin",
         cache: "no-store",
-        headers: body === undefined ? { Accept: "application/json" } : { Accept: "application/json", "Content-Type": "application/json" },
+        headers,
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
     } catch {
-      const message = "无法连接 Rust 服务；已提交的任务可能仍在执行，请重新连接后检查。";
+      const message = url
+        ? "无法连接远端 Rust 服务，请检查服务器地址、Cloudflare Tunnel 与跨域白名单配置。"
+        : "无法连接 Rust 服务；已提交的任务可能仍在执行，请重新连接后检查。";
       notifyOffline(message);
       throw fail("engine_unavailable", message);
     }
@@ -85,9 +97,11 @@ export class BrowserTransport {
     if (!response.ok) {
       const detail = object(value) ? value.error : undefined;
       const code = object(detail) && typeof detail.code === "string" ? detail.code : response.status === 400 ? "invalid_request" : "operation_failed";
-      const message = object(detail) && typeof detail.message === "string"
-        ? detail.message : typeof detail === "string" ? detail : `Rust 服务请求失败 (${response.status})。`;
-      if (code === "engine_exited") notifyOffline(message);
+      const message = response.status === 401
+        ? "访问令牌无效或未配置，请在设置页检查远端服务器令牌。"
+        : object(detail) && typeof detail.message === "string"
+          ? detail.message : typeof detail === "string" ? detail : `Rust 服务请求失败 (${response.status})。`;
+      if (code === "engine_exited" || response.status === 401 || response.status === 403) notifyOffline(message);
       throw fail(code as FailureCode, message);
     }
     if (!object(value)) throw fail("operation_failed", "Rust 服务响应必须是对象。");
@@ -125,6 +139,7 @@ export class BrowserTransport {
     this.pendingStatus = null;
     this.invalidate();
     this.instance = null;
+    this.config = { ...this.configProvider() };
     this.current = { ...this.current, running: false, generation: this.generation, spawnError: null };
     this.emitStatus();
     return this.status();

@@ -167,6 +167,26 @@ fn event(
     Ok(second)
 }
 
+fn light_window_json(
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
+    tz: Tz,
+) -> Result<Value, String> {
+    let (Some(start), Some(end)) = (start, end) else {
+        return Ok(Value::Null);
+    };
+    let secs = (end - start).num_milliseconds() as f64 / 1000.0;
+    if secs <= 0.0 {
+        return Ok(Value::Null);
+    }
+    let duration_minutes = (secs / 60.0 * 10.0).round() / 10.0;
+    Ok(json!({
+        "start_local": local_iso(start, tz)?,
+        "end_local": local_iso(end, tz)?,
+        "duration_minutes": duration_minutes,
+    }))
+}
+
 pub fn events(params: EventsParams) -> Result<Value, String> {
     let point = params.point.validate()?;
     let date = parse_date(&params.date)?;
@@ -177,6 +197,20 @@ pub fn events(params: EventsParams) -> Result<Value, String> {
     let sunrise = event(point, date, tz, 90.0 + 32.0 / (60.0 * 2.0), true)?;
     let sunset = event(point, date, tz, 90.0 + 32.0 / (60.0 * 2.0), false)?;
     let dusk = event(point, date, tz, 96.0, false)?;
+    // Photography standard (Astral / PhotoPills): Blue Hour (-6° to -4°), Golden Hour (-4° to +6°).
+    // Use .ok() so high-latitude edge cases degrade to null instead of failing solar events.
+    let morning_blue_end = event(point, date, tz, 94.0, true).ok();
+    let morning_golden_end = event(point, date, tz, 84.0, true).ok();
+    let evening_golden_start = event(point, date, tz, 84.0, false).ok();
+    let evening_blue_start = event(point, date, tz, 94.0, false).ok();
+    let morning_blue = light_window_json(Some(dawn), morning_blue_end, tz)?;
+    let morning_golden = light_window_json(morning_blue_end, morning_golden_end, tz)?;
+    let evening_golden = light_window_json(evening_golden_start, evening_blue_start, tz)?;
+    let evening_blue = light_window_json(evening_blue_start, Some(dusk), tz)?;
+    let (blue_hour, golden_hour) = match params.phenomenon {
+        Phenomenon::Dawn => (morning_blue.clone(), morning_golden.clone()),
+        Phenomenon::Dusk => (evening_blue.clone(), evening_golden.clone()),
+    };
     let minutes = SolarTerms::at(julian_day(date.year(), date.month(), date.day(), 0))
         .noon_minutes(point.lon);
     let hours = minutes / 60.0;
@@ -197,6 +231,18 @@ pub fn events(params: EventsParams) -> Result<Value, String> {
         "events": {
             "dawn": local_iso(dawn,tz)?, "sunrise": local_iso(sunrise,tz)?,
             "noon": local_iso(noon,tz)?, "sunset": local_iso(sunset,tz)?, "dusk": local_iso(dusk,tz)?,
+        },
+        "light_windows": {
+            "blue_hour": blue_hour,
+            "golden_hour": golden_hour,
+            "morning": {
+                "blue_hour": morning_blue,
+                "golden_hour": morning_golden,
+            },
+            "evening": {
+                "blue_hour": evening_blue,
+                "golden_hour": evening_golden,
+            },
         }}),
     )
 }
@@ -383,5 +429,32 @@ mod tests {
         })
         .is_err());
         assert!(zone("not/a/timezone").is_err());
+    }
+
+    #[test]
+    fn mid_latitude_events_include_contiguous_blue_and_golden_hours() {
+        let payload = events(EventsParams {
+            point: Point {
+                lat: 39.9042,
+                lon: 116.4074,
+                elevation_m: 50.0,
+            },
+            date: "2026-06-21".into(),
+            timezone_name: "Asia/Shanghai".into(),
+            phenomenon: Phenomenon::Dusk,
+        })
+        .expect("mid-latitude solar events");
+        let lw = &payload["light_windows"];
+        let golden = &lw["golden_hour"];
+        let blue = &lw["blue_hour"];
+        assert_eq!(golden["end_local"], blue["start_local"]);
+        assert_eq!(blue["end_local"], payload["events"]["dusk"]);
+        assert!(golden["duration_minutes"].as_f64().unwrap_or(0.0) > 20.0);
+        assert!(blue["duration_minutes"].as_f64().unwrap_or(0.0) > 5.0);
+        assert_eq!(lw["morning"]["blue_hour"]["start_local"], payload["events"]["dawn"]);
+        assert_eq!(
+            lw["morning"]["blue_hour"]["end_local"],
+            lw["morning"]["golden_hour"]["start_local"]
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! NASA GEOS-FP OPeNDAP client and self-validating binary optical cache (.fsopt).
+//! NASA GEOS-FP HTTPS archive client and self-validating optical cache (.fsopt).
 //!
 //! Provides the two optical fields required by FireSky without registration, API
 //! keys, queues, or extra native NetCDF/HDF5 libraries:
@@ -31,7 +31,7 @@ use std::{
     time::{Duration as StdDuration, Instant, SystemTime},
 };
 
-pub const DEFAULT_BASE_URL: &str = "https://opendap.nccs.nasa.gov/dods/GEOS-5/fp/0.25_deg/fcast";
+pub const DEFAULT_BASE_URL: &str = crate::geos_fp_https::BASE;
 pub const COL_2D_AOD: &str = "inst1_2d_hwl_Nx";
 pub const COL_3D_EXT: &str = "inst3_3d_ext_Np";
 pub const FSOPT_MAGIC: &[u8; 8] = b"FSOPT001";
@@ -731,6 +731,33 @@ impl From<FetchError> for String {
     }
 }
 
+fn format_reqwest_error(error: &reqwest::Error) -> String {
+    let kind = if error.is_timeout() {
+        "timed out"
+    } else if error.is_connect() {
+        "connect error"
+    } else {
+        "request error"
+    };
+    let mut detail = String::new();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !detail.contains(&text) {
+            if !detail.is_empty() {
+                detail.push_str(": ");
+            }
+            detail.push_str(&text);
+        }
+        source = cause.source();
+    }
+    if detail.is_empty() {
+        format!("GEOS-FP HTTP {kind}: {error}")
+    } else {
+        format!("GEOS-FP HTTP {kind} ({detail}): {error}")
+    }
+}
+
 fn fetch_bytes(
     client: &Client,
     url: &str,
@@ -763,7 +790,7 @@ fn fetch_bytes(
         {
             Ok(r) => r,
             Err(e) => {
-                last_err = format!("GEOS-FP HTTP error: {e}");
+                last_err = format_reqwest_error(&e);
                 continue;
             }
         };
@@ -886,6 +913,16 @@ fn load_cycle_axes_with_progress(
     cancel: &AtomicBool,
     on_bytes: &impl Fn(usize) -> Result<(), String>,
 ) -> Result<Option<CycleAxes>, String> {
+    if crate::geos_fp_https::is_archive(base) {
+        let url = crate::geos_fp_https::directory(base, cycle);
+        let bytes = match fetch_bytes(client, &url, attempts, cancel, on_bytes) {
+            Ok(b) => b,
+            Err(FetchError::DatasetUnavailable(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| "invalid GEOS-FP archive directory")?;
+        return crate::geos_fp_https::parse_axes(text, cycle);
+    }
     let aod_url = das_url(base, COL_2D_AOD, cycle);
     let ext_url = das_url(base, COL_3D_EXT, cycle);
     let aod_bytes = match fetch_bytes(client, &aod_url, attempts, cancel, on_bytes) {
@@ -924,14 +961,18 @@ pub fn latest_publication_cycle(
     let client = http_client(timeout)?;
     let cancel = AtomicBool::new(false);
     let candidates = candidate_cycles(now, 6)?;
+    let mut last_error: Option<String> = None;
     for cycle in candidates {
         match load_cycle_axes(&client, &base, cycle, 1, &cancel) {
             Ok(Some(_)) => return Ok(cycle),
             Ok(None) => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                last_error = Some(e);
+                continue;
+            }
         }
     }
-    Err("no published GEOS-FP 00Z/12Z cycle available".into())
+    Err(last_error.unwrap_or_else(|| "no published GEOS-FP 00Z/12Z cycle available".into()))
 }
 
 #[derive(Clone)]
@@ -1025,7 +1066,7 @@ fn choose_runs_for_targets(
     }
     if loaded.is_empty() {
         return Err(last_error.unwrap_or_else(|| {
-            "no usable GEOS-FP 00Z/12Z forecast cycles found on OPeNDAP".into()
+            "no usable GEOS-FP 00Z/12Z forecast cycles found".into()
         }));
     }
     let mut chosen = Vec::with_capacity(targets.len());
@@ -1035,7 +1076,7 @@ fn choose_runs_for_targets(
             .find_map(|axes| step_for_target(axes, target, refresh_before))
             .ok_or_else(|| {
                 let base_msg = format!(
-                    "GEOS-FP OPeNDAP does not cover requested valid time {}",
+                    "GEOS-FP does not cover requested valid time {}",
                     time_contract::iso(target)
                 );
                 match &last_error {
@@ -1252,6 +1293,12 @@ fn fetch_step_to_fsopt(
     }
 
     let subset = compute_subset(area_bounds)?;
+    let (lat_axis, lon_axis, aod, extinction) = if crate::geos_fp_https::is_archive(base) {
+        let (aod, seam, ext, ext_seam) = crate::geos_fp_https::grids(
+            client, base, step.axes.cycle, step.target, &subset, cancel, on_bytes,
+        )?;
+        assemble_step_tensors(&subset, &aod, seam.as_ref(), &ext, ext_seam.as_deref())?
+    } else {
     let s = subset.stride;
     let q2d = format!(
         "totexttau[{}:{}][{}:{}:{}][{}:{}:{}]",
@@ -1319,13 +1366,14 @@ fn fetch_step_to_fsopt(
         None
     };
 
-    let (lat_axis, lon_axis, aod, extinction) = assemble_step_tensors(
+    assemble_step_tensors(
         &subset,
         &grids_2d[0],
         grid_2d_seam.as_ref(),
         &grids_3d,
         grids_3d_seam.as_deref(),
-    )?;
+    )?
+    };
     let bounds_written = [
         *lat_axis.last().unwrap(),
         lon_axis[0],
@@ -1395,7 +1443,7 @@ pub(crate) fn download_targets_with_base(
             "stage": stage,
             "source": "cams",
             "aerosol_source": "geos-fp",
-            "message": format!("正在查询 NASA GEOS-FP OPeNDAP 可用周期（{} 个时次）", targets.len()),
+            "message": format!("正在查询 NASA GEOS-FP 可用周期（{} 个时次）", targets.len()),
         }))?;
     }
     let steps = choose_runs_for_targets(&client, &base, targets, refresh_before, cancel)?;
@@ -1513,22 +1561,42 @@ fn probe_sample_with_base(
     cancel: &AtomicBool,
     on_bytes: &impl Fn(usize) -> Result<(), String>,
 ) -> Result<String, String> {
-    let client = http_client(StdDuration::from_secs(15))?;
+    let client = http_client(StdDuration::from_secs(25))?;
     let candidates = candidate_cycles(now, 6)?;
     let mut chosen = None;
+    let mut last_error: Option<String> = None;
     for cycle in candidates {
         on_bytes(0)?;
         if cancel.load(Ordering::Acquire) {
             return Err("desktop operation cancelled".into());
         }
-        if let Some(axes) =
-            load_cycle_axes_with_progress(&client, base, cycle, 1, cancel, on_bytes)?
-        {
-            chosen = Some(axes);
-            break;
+        match load_cycle_axes_with_progress(&client, base, cycle, 1, cancel, on_bytes) {
+            Ok(Some(axes)) => {
+                chosen = Some(axes);
+                break;
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(e);
+                }
+                last_error = Some(e);
+                continue;
+            }
         }
     }
-    let axes = chosen.ok_or("未找到已发布的 NASA GEOS-FP 00Z/12Z 预报周期")?;
+    let axes = match chosen {
+        Some(axes) => axes,
+        None => {
+            return Err(last_error
+                .unwrap_or_else(|| "未找到已发布的 NASA GEOS-FP 00Z/12Z 预报周期".into()));
+        }
+    };
+    if crate::geos_fp_https::is_archive(base) {
+        let target = axes.ext_time.start.max(axes.cycle);
+        crate::geos_fp_https::probe(&client, base, axes.cycle, target, cancel, on_bytes)?;
+        return Ok(format!("GEOS-FP HTTPS 样本已下载并校验（周期 {}，550nm AOD + 3D 消光）", axes.cycle.format("%Y-%m-%d %HZ")));
+    }
     let url_2d = dods_url(&base, COL_2D_AOD, axes.cycle, "totexttau[2:2][480:481][960:961]");
     let b2d = fetch_bytes(&client, &url_2d, 1, cancel, on_bytes).map_err(String::from)?;
     let g2d = parse_dods_grids(&b2d, &[3])?;
@@ -1554,6 +1622,44 @@ fn probe_sample_with_base(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "downloads real NASA HTTPS archive data"]
+    fn live_https_archive_to_fsopt() {
+        let now = DateTime::<Utc>::from(SystemTime::now());
+        let cycle = latest_publication_cycle(now, 20.0).unwrap();
+        let target = cycle + Duration::hours(3);
+        let root = tempfile::tempdir().unwrap();
+        let bytes = AtomicU64::new(0);
+        let started = Instant::now();
+        let last = AtomicU64::new(0);
+        let progress = |v: Value| {
+            if let Some(n) = v["bytes"].as_u64() {
+                bytes.store(n, Ordering::Relaxed);
+                let elapsed = started.elapsed().as_secs();
+                if elapsed.saturating_sub(last.load(Ordering::Relaxed)) >= 5 {
+                    eprintln!("HTTPS: {n} bytes in {elapsed}s");
+                    last.store(elapsed, Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        };
+        let cancel = AtomicBool::new(false);
+        let paths = download_targets(root.path(), [30.5,120.0,30.0,120.5], "live-https", &[target], None,
+            "test", &cancel, Some(&progress)).unwrap();
+        let optics = decode_fsopt(&paths[&target]).unwrap();
+        assert_eq!(optics.valid_time, target);
+        assert!(optics.aod.iter().any(|v| *v > 0.0));
+        assert!(optics.extinction.iter().any(|v| *v > 0.0));
+        eprintln!("HTTPS full profile: cycle={cycle}, target={target}, bytes={}, elapsed={:?}, path={}",
+            bytes.load(Ordering::Relaxed), started.elapsed(), paths[&target].display());
+        let client = http_client(READ_TIMEOUT).unwrap();
+        let axes = load_cycle_axes(&client, DEFAULT_BASE_URL, cycle, 1, &cancel).unwrap().unwrap();
+        let step = step_for_target(&axes, target, None).unwrap();
+        let cached = fetch_step_to_fsopt(&client, DEFAULT_BASE_URL, root.path(), [30.5,120.0,30.0,120.5], "live-https", &step, &cancel,
+            &|_| Err("cache hit should not transfer".into())).unwrap();
+        assert!(!cached.1);
+    }
 
     #[test]
     fn parses_grads_time_and_das_offsets() {

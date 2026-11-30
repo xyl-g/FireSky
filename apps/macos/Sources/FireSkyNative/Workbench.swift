@@ -292,7 +292,7 @@ struct WorkbenchRootView: View {
                 // 副标题只在该页面有地点语义时显示；管理页不借用预测地点上下文。
                 if store.page.showsLocationSubtitle {
                     Text(store.page == .regional ? store.regionalTitle
-                         : String(format: "%@ · %.4f° N, %.4f° E", store.name, store.lat, store.lon))
+                         : "\(store.name) · \(formatLatLon(store.lat, store.lon))")
                         .fireSkyFont(size: 10.5, relativeTo: .caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -602,7 +602,7 @@ struct WorkLocationView: View {
                 Circle().fill(store.metadataReady ? warm : Color.orange).frame(width: 7, height: 7)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(store.name).fireSkyFont(size: 12.5, weight: .semibold)
-                    Text(String(format: "%.4f° N, %.4f° E", store.lat, store.lon))
+                    Text(formatLatLon(store.lat, store.lon))
                         .fireSkyFont(size: 10.5, relativeTo: .caption).foregroundStyle(.secondary)
                 }
             }

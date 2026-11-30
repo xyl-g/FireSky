@@ -365,7 +365,7 @@ struct WorkLocationView: View {
                 Circle().fill(store.metadataReady ? warm : Color.orange).frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(store.name).font(.subheadline.weight(.semibold))
-                    Text(String(format: "%.4f° N, %.4f° E", store.lat, store.lon))
+                    Text(formatLatLon(store.lat, store.lon))
                         .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
@@ -1962,6 +1962,12 @@ struct WorkDiagnosticView: View {
                 WorkDiagnosticGroup(title: L10n.text("运行与时间", "Runtime & Timing")) {
                     diagnosticRow(L10n.text("预测周期", "Cycle"), report["cycle_time_utc"])
                     diagnosticRow(L10n.text("本地锚点", "Anchor"), report["anchor_local"])
+                    if let golden = lightWindowRange(report, "golden_hour") {
+                        diagnosticRow(L10n.text("金色时刻", "Golden Hour"), golden)
+                    }
+                    if let blue = lightWindowRange(report, "blue_hour") {
+                        diagnosticRow(L10n.text("蓝调时刻", "Blue Hour"), blue)
+                    }
                     diagnosticRow(L10n.t("时区"), report["timezone_name"])
                     diagnosticRow(L10n.text("模式", "Mode"), report["forecast_mode"])
                     diagnosticRow(L10n.text("选中场景", "Regime"), sceneLabel(report["selected_regime"]))

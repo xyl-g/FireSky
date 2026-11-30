@@ -68,7 +68,7 @@ export function initialProbes(aerosolSource = "cams"): ProbeRow[] {
     { source: "ec", title: "EC · ECMWF Open Data", state: "idle", detail: "尚未探测" },
     {
       source: "cams",
-      title: aerosolSource === "geos-fp" ? "GEOS-FP · NASA OPeNDAP" : "CAMS · Copernicus ADS",
+      title: aerosolSource === "geos-fp" ? "GEOS-FP · NASA HTTPS" : "CAMS · Copernicus ADS",
       state: "idle",
       detail: "尚未探测",
     },

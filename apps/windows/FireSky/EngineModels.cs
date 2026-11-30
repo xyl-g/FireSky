@@ -40,7 +40,7 @@ public sealed class ProbeRow
         new()
         {
             Source = "cams",
-            Title = aerosolSource == "geos-fp" ? "GEOS-FP · NASA OPeNDAP" : "CAMS · Copernicus ADS",
+            Title = aerosolSource == "geos-fp" ? "GEOS-FP · NASA HTTPS" : "CAMS · Copernicus ADS",
         },
     ];
 

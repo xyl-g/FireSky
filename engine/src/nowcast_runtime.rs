@@ -263,9 +263,11 @@ fn cams_paths_for_time(
     exact: bool,
     allow_download: bool,
     aerosol_source: Option<&str>,
+    cancel: &AtomicBool,
 ) -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
     for area in areas {
+        check_cancel(cancel)?;
         let params = serde_json::from_value(json!({
             "operation":"resolve", "cache_dir":cache_dir,
             "area":area, "target_utc":target_iso,
@@ -273,7 +275,7 @@ fn cams_paths_for_time(
             "aerosol_source":aerosol_source,
         }))
         .map_err(|e| e.to_string())?;
-        let result = crate::cams_data::execute(params)?;
+        let result = crate::cams_data::execute_cancellable(params, cancel, None)?;
         let file = result["files"].as_array().and_then(|v| v.first()).ok_or(
             "native nowcast requires a usable CAMS optical cache; no clear-air fallback is allowed",
         )?;
@@ -339,7 +341,9 @@ fn aerosol_reading(
     context: &Value,
     azimuth: f64,
     allow_download: bool,
+    cancel: &AtomicBool,
 ) -> Result<Value, String> {
+    check_cancel(cancel)?;
     if let Some(aerosol) = payload.get("aerosol").filter(|v| v.is_object()) {
         return Ok(aerosol.clone());
     }
@@ -367,7 +371,9 @@ fn aerosol_reading(
             true,
             allow_download,
             aerosol_source,
+            cancel,
         );
+        check_cancel(cancel)?;
         let right = cams_paths_for_time(
             &areas,
             &cache_dir,
@@ -375,7 +381,9 @@ fn aerosol_reading(
             true,
             allow_download,
             aerosol_source,
+            cancel,
         );
+        check_cancel(cancel)?;
         if let (Ok(left_paths), Ok(right_paths)) = (left, right) {
             if !left_paths.iter().chain(&right_paths).all(|p| crate::geos_fp::is_fsopt_file(p))
                 && codes.is_none()
@@ -407,6 +415,7 @@ fn aerosol_reading(
             false,
             allow_download,
             aerosol_source,
+            cancel,
         )?;
         if !paths.iter().all(|p| crate::geos_fp::is_fsopt_file(p)) && codes.is_none() {
             codes = Some(crate::grib::EcCodes::load()?);
@@ -650,7 +659,7 @@ fn ordinary_payload(
     } else {
         encoded
     };
-    let aerosol = aerosol_reading(payload, &context, azimuth, allow_download)?;
+    let aerosol = aerosol_reading(payload, &context, azimuth, allow_download, cancel)?;
     let mut result = payload.clone();
     result["cached_nowcast"] = json!({
         "target_time_utc":time_contract::iso(target),"timezone_name":context["request"]["timezone_name"],
@@ -1132,15 +1141,43 @@ fn report_payload(
             fields.entry(key).or_insert(Value::Null);
         }
     }
+    let target_date = payload["target_date"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| anchor.date_naive().to_string());
+    let phenomenon_str = payload["phenomenon"].as_str().unwrap_or("dusk");
+    let observer_elevation_m = payload["observer_elevation_m"].as_f64().unwrap_or(0.0);
+    let light_windows = request["point_lat"]
+        .as_f64()
+        .zip(request["point_lon"].as_f64())
+        .and_then(|(lat, lon)| {
+            astronomy::events(astronomy::EventsParams {
+                point: astronomy::Point {
+                    lat,
+                    lon,
+                    elevation_m: observer_elevation_m,
+                },
+                date: target_date.clone(),
+                timezone_name: request["timezone_name"].as_str()?.to_owned(),
+                phenomenon: if phenomenon_str == "dawn" {
+                    astronomy::Phenomenon::Dawn
+                } else {
+                    astronomy::Phenomenon::Dusk
+                },
+            })
+            .ok()
+            .map(|v| v["light_windows"].clone())
+        })
+        .unwrap_or(Value::Null);
     let mut report = json!({
         "contract":"rust-nowcast-runtime-v1","runtime_python_used":false,
         "observer_name":payload["name"].as_str().unwrap_or("观测点"),
-        "phenomenon":payload["phenomenon"].as_str().unwrap_or("dusk"),
+        "phenomenon":phenomenon_str,
         "model_source":"satellite","forecast_mode":"nowcast",
-        "target_date":payload["target_date"].as_str().map(str::to_owned).unwrap_or_else(||anchor.date_naive().to_string()),
+        "target_date":target_date,
         "analysis_radius_km":request["radius_km"],"timezone_name":request["timezone_name"],
-        "observer_elevation_asl_m":payload["observer_elevation_m"].as_f64().unwrap_or(0.0),
-        "anchor_local":time_contract::iso(anchor),"cycle_time_utc":adjustment["image_valid_time_utc"],
+        "observer_elevation_asl_m":observer_elevation_m,
+        "anchor_local":time_contract::iso(anchor),"light_windows":light_windows,"cycle_time_utc":adjustment["image_valid_time_utc"],
         "model_cycles":{},"model_weights":{},"best_time_local":best_step.map(|v|v["valid_time_local"].clone()),
         "overall_score":(event_score/2.5).clamp(0.0,1.0),"burn_score":(peak_score/2.5).clamp(0.0,1.0),
         "intensity_score":best_step.map_or(0.0,|v|number(&v["intensity_score"])),
@@ -1428,6 +1465,18 @@ mod tests {
         assert!(compute_with_cancel(&json!({}), &cancelled)
             .unwrap_err()
             .contains("cancelled"));
+        let dir = tempfile::tempdir().unwrap();
+        let err = cams_paths_for_time(
+            &[json!([35.0, 115.0, 25.0, 125.0])],
+            dir.path(),
+            "2026-11-10T09:00:00Z",
+            true,
+            true,
+            Some("cams"),
+            &cancelled,
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
     }
 
     #[test]

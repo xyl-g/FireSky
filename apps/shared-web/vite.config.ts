@@ -6,7 +6,11 @@ import { visualizer } from "rollup-plugin-visualizer";
 // `FIRESKY_ANALYZE=1 npm run build` 时额外产出 bundle-stats.html（产物体积分析）。
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, ".", "FIRESKY_ANALYZE");
+  const baseEnv = loadEnv(mode, ".", "VITE_");
+  const rawBase = (baseEnv.VITE_BASE_PATH || "/").trim();
+  const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
   return {
+    base,
     plugins: [
       svelte(),
       ...(env.FIRESKY_ANALYZE === "1"

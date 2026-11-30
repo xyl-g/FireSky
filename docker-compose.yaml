@@ -20,6 +20,7 @@ services:
       FIRESKY_ECMWF_CACHE_DIR: /data/cache/firesky/ecmwf
       FIRESKY_CAMS_CACHE_DIR: /data/cams
       FIRESKY_TASK_HISTORY_DIR: /data/state/tasks
+      FIRESKY_HTTP_ALLOW_ORIGINS: ${FIRESKY_HTTP_ALLOW_ORIGINS:-}
     volumes:
       - firesky-cache:/data/cache
       - firesky-cams:/data/cams

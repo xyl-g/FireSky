@@ -553,9 +553,8 @@ fun MapPickerDialog(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    "%.4f° N, %.4f° E · %s".format(
-                                        loc.lat,
-                                        loc.lon,
+                                    "%s · %s".format(
+                                        formatLatLon(loc.lat, loc.lon),
                                         if (loc.metadataReady) stringResource(R.string.elevation_m, loc.elevation)
                                         else stringResource(R.string.elevation_unconfirmed),
                                     ),

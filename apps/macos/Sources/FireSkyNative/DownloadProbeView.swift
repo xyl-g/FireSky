@@ -87,7 +87,7 @@ struct DownloadProbeView: View {
                     Text(store.cancellingDownloadProbe
                          ? L10n.text("正在停止探测…", "Stopping probe…")
                          : (store.usesGeosFP
-                            ? L10n.text("正在验证真实数据下载 · GEOS-FP OPeNDAP", "Verifying downloads · GEOS-FP OPeNDAP")
+                            ? L10n.text("正在验证真实数据下载 · GEOS-FP HTTPS", "Verifying downloads · GEOS-FP HTTPS")
                             : L10n.text("正在验证真实数据下载 · CAMS 等待上限约 90 秒", "Verifying downloads · CAMS ~90s limit")))
                 } else if let checked = store.downloadProbeDate {
                     Text(checked, format: .dateTime.hour().minute().second())

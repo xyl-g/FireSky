@@ -526,7 +526,7 @@ struct TerrainPanelView: View {
             return L10n.t("显示本地已有地形瓦片。")
         }
         let exists = tile["exists"] as? Bool == true
-        let location = String(format: "%.4f° N, %.4f° E", store.lat, store.lon)
+        let location = formatLatLon(store.lat, store.lon)
         return L10n.tf("目标 %@（%@）· 瓦片 %@ · %@", store.name, location, tile["name"] as? String ?? "",
                        exists ? L10n.t("已有本地瓦片") : L10n.t("未下载"))
     }
@@ -606,7 +606,7 @@ struct DownloadProbeView: View {
                 if store.probingDownloads {
                     Text(store.cancellingDownloadProbe
                          ? "正在停止探测"
-                         : (store.usesGeosFP ? "正在验证真实数据下载 · GEOS-FP OPeNDAP" : "正在验证真实数据下载 · CAMS 等待上限约 90 秒"))
+                         : (store.usesGeosFP ? "正在验证真实数据下载 · GEOS-FP HTTPS" : "正在验证真实数据下载 · CAMS 等待上限约 90 秒"))
                 } else if let checked = store.downloadProbeDate {
                     Text(checked, format: .dateTime.hour().minute().second())
                     Text("· \(store.downloadProbeRows.filter(\.passed).count)/3 项下载验证通过")

@@ -163,6 +163,17 @@ func windowLabel(_ report: JSONObject?) -> String {
     return "\(timeLabel(value["start_time_local"] as? String)) – \(timeLabel(value["end_time_local"] as? String))"
 }
 
+func lightWindowRange(_ report: JSONObject?, _ key: String) -> String? {
+    guard let windows = report?["light_windows"] as? JSONObject,
+          let window = windows[key] as? JSONObject,
+          let startRaw = window["start_local"] as? String,
+          let endRaw = window["end_local"] as? String else { return nil }
+    let start = timeLabel(startRaw)
+    let end = timeLabel(endRaw)
+    guard start != "—", end != "—" else { return nil }
+    return "\(start)–\(end)"
+}
+
 func percent(_ value: Any?) -> String {
     guard let number = value as? NSNumber, number.doubleValue.isFinite else { return "—" }
     return String(format: "%.0f%%", number.doubleValue * 100)
@@ -365,18 +376,48 @@ struct SkyTimeline: View {
         return h * 60 + m
     }
 
+    @ViewBuilder
+    private var lightWindowsRow: some View {
+        let golden = lightWindowRange(report, "golden_hour")
+        let blue = lightWindowRange(report, "blue_hour")
+        if golden != nil || blue != nil {
+            HStack(spacing: 8) {
+                if let golden {
+                    HStack(spacing: 3) {
+                        Image(systemName: "sun.horizon.fill")
+                            .foregroundStyle(Color(red: 0.85, green: 0.56, blue: 0.14))
+                        Text("\(L10n.text("金色", "Golden")) \(golden)")
+                            .monospacedDigit()
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+                if let blue {
+                    HStack(spacing: 3) {
+                        Image(systemName: "moon.stars.fill")
+                            .foregroundStyle(Color(red: 0.25, green: 0.45, blue: 0.85))
+                        Text("\(L10n.text("蓝调", "Blue")) \(blue)")
+                            .monospacedDigit()
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     var body: some View {
-        if let window = report?["timing_window"] as? JSONObject,
-           let startRaw = window["start_time_local"] as? String,
-           let endRaw = window["end_time_local"] as? String {
-            let startLabel = timeLabel(startRaw)
-            let endLabel = timeLabel(endRaw)
-            let bestRaw = report?["best_time_local"] as? String
-            let bestLabel = timeLabel(bestRaw)
-            let startMin = minutes(startLabel)
-            let endMin = minutes(endLabel)
-            let bestMin = minutes(bestLabel)
-            VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 5) {
+            if let window = report?["timing_window"] as? JSONObject,
+               let startRaw = window["start_time_local"] as? String,
+               let endRaw = window["end_time_local"] as? String {
+                let startLabel = timeLabel(startRaw)
+                let endLabel = timeLabel(endRaw)
+                let bestRaw = report?["best_time_local"] as? String
+                let bestLabel = timeLabel(bestRaw)
+                let startMin = minutes(startLabel)
+                let endMin = minutes(endLabel)
+                let bestMin = minutes(bestLabel)
                 if let startMin, let endMin {
                     let span = (endMin - startMin <= 0) ? endMin - startMin + 1440 : endMin - startMin
                     GeometryReader { geo in
@@ -406,10 +447,11 @@ struct SkyTimeline: View {
                     Text(endLabel).monospacedDigit()
                 }
                 .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+            } else {
+                Text(L10n.tf("推荐窗口 %@", windowLabel(report)))
+                    .font(.caption2).foregroundStyle(.secondary)
             }
-        } else {
-            Text(L10n.tf("推荐窗口 %@", windowLabel(report)))
-                .font(.caption2).foregroundStyle(.secondary)
+            lightWindowsRow
         }
     }
 }

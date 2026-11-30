@@ -1,8 +1,16 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import { KeyRound, Map, Check, Palette, Database, RefreshCw, CircleCheck, Cpu, HardDrive, Save } from "@lucide/svelte";
+  import { KeyRound, Map, Check, Palette, Database, RefreshCw, CircleCheck, Cpu, HardDrive, Save, Link2, Plug } from "@lucide/svelte";
   import type { BaseId, SourceId } from "../map-grid";
-  import { rpcRequest } from "../ipc";
+  import {
+    clearRemoteServerConfig,
+    getRemoteServerConfig,
+    isMixedContentBlocked,
+    parsePairingUri,
+    rpcRequest,
+    setRemoteServerConfig,
+    testRemoteServerConnection,
+  } from "../ipc";
   import { camsConfiguration, camsDescription, elevationSourceDescription, type AerosolSource, type CamsConfiguration, type ElevationSource } from "../settings-state";
 
   let {
@@ -16,6 +24,16 @@
     online?: boolean; engineWorkspace?: string; engineBinary?: string;
     onReconnect?: () => void; reconnecting?: boolean; generation?: number;
   } = $props();
+  const initialRemote = getRemoteServerConfig();
+  let remoteUrlDraft = $state(initialRemote.url);
+  let remoteTokenDraft = $state(initialRemote.token);
+  let pairingDraft = $state("");
+  let remoteTesting = $state(false);
+  let remoteMessage = $state("");
+  let remoteFailed = $state(false);
+  const mixedContentWarning = $derived(
+    typeof window !== "undefined" && isMixedContentBlocked(window.location.protocol, remoteUrlDraft.trim()),
+  );
   let tdtDraft = $state("");
   let message = $state("");
   let failed = $state(false);
@@ -169,7 +187,7 @@
       </select>
     </div>
     <p class="muted">海拔默认使用本地 SRTM 瓦片，未下载时自动走 open-meteo 在线查询；地形瓦片可在数据页按区域预下载。来源作用于「获取海拔与时区」和地名搜索，观测点会显示实际来源。</p>
-    <p class="muted">GFS · NOAA NOMADS；CAMS 需 ADS 凭据，GEOS-FP · NASA OPeNDAP 免密钥直连。</p>
+    <p class="muted">GFS · NOAA NOMADS；CAMS 需 ADS 凭据，GEOS-FP · NASA HTTPS 免密钥直连。</p>
   </section>
   <section aria-labelledby="retention-settings">
     <h2 id="retention-settings"><HardDrive size={17} />缓存与历史保留</h2>
@@ -240,6 +258,137 @@
   <section aria-labelledby="engine-settings">
     <h2 id="engine-settings"><Cpu size={17} />Rust 服务</h2>
     <div class="engine-row"><span>服务工作区</span><code>{engineWorkspace || "未连接"}</code></div>
+    <div class="remote-box">
+      <div class="credential-row">
+        <label for="pairing-uri">一键粘贴配对链接<span>支持 Mac 桌面端配对链接</span></label>
+        <div class="inline-field">
+          <input
+            id="pairing-uri"
+            type="text"
+            bind:value={pairingDraft}
+            placeholder="粘贴桌面端复制的配对链接"
+            autocomplete="off"
+            spellcheck={false}
+          />
+          <button
+            type="button"
+            disabled={!pairingDraft.trim() || remoteTesting}
+            onclick={() => {
+              try {
+                const parsed = parsePairingUri(pairingDraft);
+                remoteUrlDraft = parsed.url;
+                remoteTokenDraft = parsed.token;
+                pairingDraft = "";
+                remoteFailed = false;
+                remoteMessage = "已识别配对信息，正在测试连接…";
+                remoteTesting = true;
+                void testRemoteServerConnection(parsed)
+                  .then((res) => {
+                    if (!alive) return;
+                    remoteFailed = false;
+                    remoteMessage = res.workspace ? `连接测试通过：${res.workspace}` : "连接测试通过，点击「保存并连接」生效。";
+                  })
+                  .catch((err) => {
+                    if (!alive) return;
+                    remoteFailed = true;
+                    remoteMessage = err instanceof Error ? err.message : String(err);
+                  })
+                  .finally(() => {
+                    if (alive) remoteTesting = false;
+                  });
+              } catch (err) {
+                remoteFailed = true;
+                remoteMessage = err instanceof Error ? err.message : String(err);
+              }
+            }}
+          ><Link2 size={14} />解析配对</button>
+        </div>
+      </div>
+      <div class="credential-row">
+        <label for="remote-url">远端服务地址<span>留空使用当前同源服务</span></label>
+        <input
+          id="remote-url"
+          type="url"
+          bind:value={remoteUrlDraft}
+          placeholder="填写 Cloudflare Tunnel HTTPS 地址"
+          autocomplete="off"
+          spellcheck={false}
+        />
+      </div>
+      {#if mixedContentWarning}
+        <p class="error" role="alert">当前页面为 HTTPS，浏览器会拦截局域网纯 HTTP 请求；请填写 Cloudflare Tunnel 的 HTTPS 地址。</p>
+      {/if}
+      <div class="credential-row">
+        <label for="remote-token">访问令牌（Bearer）<span>仅保存在本机浏览器</span></label>
+        <input
+          id="remote-token"
+          type="password"
+          bind:value={remoteTokenDraft}
+          placeholder="粘贴 Mac 桌面端生成的访问令牌"
+          autocomplete="off"
+          spellcheck={false}
+        />
+      </div>
+      <div class="actions">
+        <button
+          type="button"
+          disabled={remoteTesting || reconnecting}
+          onclick={() => {
+            remoteUrlDraft = "";
+            remoteTokenDraft = "";
+            pairingDraft = "";
+            clearRemoteServerConfig();
+            remoteFailed = false;
+            remoteMessage = "已恢复同源默认服务，正在重新连接…";
+            onReconnect();
+          }}
+        >恢复同源默认</button>
+        <div class="button-group">
+          <button
+            type="button"
+            disabled={remoteTesting}
+            onclick={() => {
+              remoteTesting = true;
+              remoteFailed = false;
+              remoteMessage = "正在测试连接…";
+              void testRemoteServerConnection({ url: remoteUrlDraft, token: remoteTokenDraft })
+                .then((res) => {
+                  if (!alive) return;
+                  remoteFailed = false;
+                  remoteMessage = res.workspace ? `连接成功：${res.workspace}` : "连接成功（FireSky 服务在线）。";
+                })
+                .catch((err) => {
+                  if (!alive) return;
+                  remoteFailed = true;
+                  remoteMessage = err instanceof Error ? err.message : String(err);
+                })
+                .finally(() => {
+                  if (alive) remoteTesting = false;
+                });
+            }}
+          ><Plug size={14} />{remoteTesting ? "测试中…" : "测试连接"}</button>
+          <button
+            type="button"
+            class="primary"
+            disabled={remoteTesting || reconnecting}
+            onclick={() => {
+              try {
+                const saved = setRemoteServerConfig({ url: remoteUrlDraft, token: remoteTokenDraft });
+                remoteUrlDraft = saved.url;
+                remoteTokenDraft = saved.token;
+                remoteFailed = false;
+                remoteMessage = saved.url ? `已保存远端地址 ${saved.url}，正在连接…` : "已切换为同源服务，正在连接…";
+                onReconnect();
+              } catch (err) {
+                remoteFailed = true;
+                remoteMessage = err instanceof Error ? err.message : String(err);
+              }
+            }}
+          ><Check size={14} />保存并连接</button>
+        </div>
+      </div>
+      {#if remoteMessage}<p class:error={remoteFailed} role="status">{remoteMessage}</p>{/if}
+    </div>
     <div class="actions engine-actions"><span class="engine-state"><span class:connected={online} class="status-dot"></span>{online ? "引擎已连接" : "引擎未连接"}</span><button type="button" onclick={onReconnect} disabled={reconnecting}><RefreshCw size={15} />{reconnecting ? "重连中…" : "重新连接"}</button></div>
   </section>
 </div>
@@ -286,6 +435,10 @@
   a:hover { text-decoration: underline; }
   .engine-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 16px; align-items: baseline; padding: 9px 0; font-size: 12px; }
   .engine-row code { min-width: 0; overflow-wrap: anywhere; font-size: 11px; color: var(--fs-ink2); }
+  .remote-box { margin-top: 8px; padding: 12px 14px; border: 1px solid var(--fs-border); border-radius: 8px; background: var(--fs-surface); }
+  .inline-field { display: flex; gap: 8px; align-items: center; }
+  .inline-field input { flex: 1; }
+  .button-group { display: flex; flex-wrap: wrap; gap: 8px; }
   .engine-state { display: inline-flex; align-items: center; gap: 7px; color: var(--fs-ink2); font-size: 11px; }
   .status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fs-ink2); }
   .status-dot.connected { background: var(--fs-teal); }
