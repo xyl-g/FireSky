@@ -1372,9 +1372,23 @@ fn sync_cams(
         ));
     }
     let mut value = result;
+    if synced_cycle_from_files(&value).is_none() {
+        return Err("CAMS sync has no valid file cycle metadata".into());
+    }
     value["envelope"] = json!(envelope);
     value["area_key"] = json!(area_key);
     Ok(value)
+}
+
+fn synced_cycle_from_files(value: &Value) -> Option<DateTime<Utc>> {
+    // A newer file cannot prove that every requested target reached that cycle.
+    value["files"]
+        .as_array()?
+        .iter()
+        .map(|row| time_contract::parse_utc(row["run_time_utc"].as_str()?).ok())
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .min()
 }
 
 /// 逐文件下载的工作线程池大小。NOMADS 允许的连接数远高于此；GFS 缓存
@@ -2011,10 +2025,37 @@ pub fn run(
         } else {
             "synced"
         };
+        // When CAMS falls back from a prematurely advertised cycle to the
+        // previous archived cycle, record the actual downloaded run_time_utc
+        // so the next round still upgrades once the newer cycle lands in MARS.
+        let effective_cycle = if status == "synced" && *name == "cams" && aerosol_source != "geos-fp" {
+            outcome
+                .as_ref()
+                .ok()
+                .and_then(synced_cycle_from_files)
+                .or_else(|| publication.as_ref().and_then(|p| p.cycle))
+        } else {
+            publication.as_ref().and_then(|p| p.cycle)
+        };
+        let effective_cycle_json = effective_cycle
+            .map(|cycle| json!(time_contract::iso(cycle)))
+            .unwrap_or_else(|| cycle_json.clone());
+        let effective_label_json = if effective_cycle_json != cycle_json {
+            effective_cycle
+                .map(|cycle| json!(cycle.format("%Y-%m-%d %HZ").to_string()))
+                .unwrap_or_else(|| label_json.clone())
+        } else {
+            label_json.clone()
+        };
         let mut source = match outcome {
             Ok(mut value) => {
-                value["cycle"] = cycle_json.clone();
-                value["cycle_label"] = label_json.clone();
+                value["cycle"] = effective_cycle_json.clone();
+                value["cycle_label"] = effective_label_json;
+                if effective_cycle_json != cycle_json {
+                    value["publication_cycle"] = cycle_json.clone();
+                    value["publication_cycle_label"] = label_json.clone();
+                    value["cycle_fallback"] = json!(true);
+                }
                 value["publication_verified"] = json!(true);
                 value["retention"] = Value::Null;
                 value["task_id"] = task_json.clone();
@@ -2038,9 +2079,7 @@ pub fn run(
             name: (*name).to_owned(),
             status,
             last_cycle: if status == "synced" {
-                publication
-                    .and_then(|p| p.cycle)
-                    .map(|cycle| time_contract::iso(cycle))
+                effective_cycle.map(time_contract::iso)
             } else {
                 None
             },
@@ -3097,5 +3136,48 @@ mod tests {
         }
         assert!(!sentinel.exists());
         assert!(started.elapsed() < std::time::Duration::from_millis(300));
+    }
+
+    #[test]
+    fn synced_cycle_from_files_extracts_actual_fallback_run_time() {
+        let payload = json!({
+            "files": [
+                {"run_time_utc": "2026-11-29T12:00:00+00:00"},
+                {"run_time_utc": "2026-11-29T12:00:00+00:00"}
+            ]
+        });
+        assert_eq!(
+            synced_cycle_from_files(&payload),
+            Some(Utc.with_ymd_and_hms(2026, 11, 29, 12, 0, 0).unwrap())
+        );
+        assert_eq!(synced_cycle_from_files(&json!({"files": []})), None);
+        assert_eq!(synced_cycle_from_files(&json!({"files": [{}]})), None);
+        assert_eq!(
+            synced_cycle_from_files(&json!({"files": [
+                {"run_time_utc": "2026-11-30T00:00:00+00:00"},
+                {"run_time_utc": "invalid"}
+            ]})),
+            None
+        );
+    }
+
+    #[test]
+    fn mixed_cams_cycles_keep_newer_publication_due() {
+        let older = Utc.with_ymd_and_hms(2026, 11, 29, 12, 0, 0).unwrap();
+        let newer = older + Duration::hours(12);
+        let cycle = synced_cycle_from_files(&json!({"files": [
+            {"run_time_utc": time_contract::iso(newer)},
+            {"run_time_utc": time_contract::iso(older)}
+        ]})).unwrap();
+        assert_eq!(cycle, older);
+        let state = SourceState {
+            last_cycle: Some(time_contract::iso(cycle)),
+            ..Default::default()
+        };
+        let (due, reason) = due_for_source(
+            &state, 15, Some(&publication(Some(newer), true)), newer, true,
+        );
+        assert!(due, "{reason}");
+        assert!(reason.starts_with("new_cycle:"), "{reason}");
     }
 }

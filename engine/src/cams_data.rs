@@ -24,7 +24,17 @@ use std::{
 };
 
 const MAX_TARGETS: usize = 256;
+/// Maximum CAMS cycle selection rounds when the newest ADS-advertised run
+/// fails in MARS because its fields are not yet archived (e.g. `Expected N,
+/// got 0`). Caps fallback to 2 earlier cycles so we never loop indefinitely.
+const MAX_RUN_FALLBACK_ROUNDS: usize = 3;
+
+fn is_unavailable_run_error(error: &str) -> bool {
+    error == crate::ads::UNAVAILABLE_RUN_ERROR
+}
 static SLOTS: OnceLock<(Mutex<usize>, Condvar, usize)> = OnceLock::new();
+#[cfg(test)]
+pub(crate) static DOWNLOAD_SLOT_TEST_LOCK: Mutex<()> = Mutex::new(());
 struct Slot;
 impl Slot {
     fn acquire(seconds: f64, cancel: &AtomicBool) -> Result<Self, String> {
@@ -295,6 +305,7 @@ struct Availability {
     base: Value,
     constrained: Value,
     days: BTreeMap<NaiveDate, Value>,
+    excluded_runs: BTreeSet<(NaiveDate, String)>,
 }
 impl Availability {
     fn from_base(ads: &mut Ads, base: Value) -> Result<Self, String> {
@@ -303,14 +314,16 @@ impl Availability {
             base,
             constrained,
             days: BTreeMap::new(),
+            excluded_runs: BTreeSet::new(),
         })
     }
     fn new(ads: &mut Ads, area: &Area) -> Result<Self, String> {
         Self::from_base(ads, base_query(area))
     }
+    fn exclude_run(&mut self, run: &Run) {
+        self.excluded_runs.insert((run.day, run.clock.clone()));
+    }
     fn choose(&mut self, ads: &mut Ads, target: DateTime<Utc>) -> Result<Option<Run>, String> {
-        let mut best = None;
-        let mut rank = None;
         for day in dates(
             self.constrained.get("date").unwrap_or(&json!([])),
             target.date_naive(),
@@ -321,13 +334,28 @@ impl Availability {
                 query["date"] = json!([day.to_string()]);
                 self.days.insert(day, ads.constraints(&query)?);
             }
-            let constraints = &self.days[&day];
+        }
+        self.choose_from_loaded(target)
+    }
+    fn choose_from_loaded(&self, target: DateTime<Utc>) -> Result<Option<Run>, String> {
+        let mut best = None;
+        let mut rank = None;
+        for day in dates(
+            self.constrained.get("date").unwrap_or(&json!([])),
+            target.date_naive(),
+        )? {
+            let Some(constraints) = self.days.get(&day) else {
+                continue;
+            };
             let clocks = strings(constraints.get("time"), &["00:00", "12:00"])?;
             let leads = strings(constraints.get("leadtime_hour"), &["0"])?;
             if clocks.len() > 48 || leads.len() > 1024 {
                 return Err("ADS day constraints exceed 48 run times or 1024 leads".into());
             }
             for clock in &clocks {
+                if self.excluded_runs.contains(&(day, clock.clone())) {
+                    continue;
+                }
                 if clock.len() != 5 || clock.as_bytes()[2] != b':' {
                     return Err("invalid ADS run time".into());
                 }
@@ -753,40 +781,63 @@ fn single(
     config: &Config,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    let run = availability
-        .choose(&mut session.ads, target)?
-        .ok_or("no CAMS forecast run is available for target")?;
-    if exact && run.time + Duration::hours(run.lead.into()) != target {
-        return Err("CAMS did not provide the exact requested valid time".into());
-    }
-    let eligible: BTreeSet<u32> = strings(
-        availability.constrained.get("leadtime_hour"),
-        &[&run.lead.to_string()],
-    )?
-    .into_iter()
-    .map(|v| v.parse().map_err(|_| "invalid ADS lead constraint".into()))
-    .collect::<Result<_, String>>()?;
-    let candidates = fallback_candidates(run.time, run.lead, target, exact, &eligible)?;
-    for candidate in candidates {
-        check_cancelled(cancel)?;
-        let result = retrieve_group(
-            session,
-            root,
-            area,
-            &run,
-            &[candidate].into_iter().collect(),
-            config,
-            &availability.base,
-            cancel,
-        )?;
-        if let Some(path) = result.get(&candidate) {
-            return Ok(path.clone());
+    let mut last_unavailable_error: Option<String> = None;
+    for round in 0..MAX_RUN_FALLBACK_ROUNDS {
+        let Some(run) = availability.choose(&mut session.ads, target)? else {
+            return Err(last_unavailable_error
+                .unwrap_or_else(|| "no CAMS forecast run is available for target".into()));
+        };
+        if exact && run.time + Duration::hours(run.lead.into()) != target {
+            return Err(last_unavailable_error
+                .unwrap_or_else(|| "CAMS did not provide the exact requested valid time".into()));
+        }
+        let eligible: BTreeSet<u32> = strings(
+            availability.constrained.get("leadtime_hour"),
+            &[&run.lead.to_string()],
+        )?
+        .into_iter()
+        .map(|v| v.parse().map_err(|_| "invalid ADS lead constraint".into()))
+        .collect::<Result<_, String>>()?;
+        let candidates = fallback_candidates(run.time, run.lead, target, exact, &eligible)?;
+        let mut run_failed_in_mars = false;
+        for candidate in candidates {
+            check_cancelled(cancel)?;
+            match retrieve_group(
+                session,
+                root,
+                area,
+                &run,
+                &[candidate].into_iter().collect(),
+                config,
+                &availability.base,
+                cancel,
+            ) {
+                Ok(result) => {
+                    if let Some(path) = result.get(&candidate) {
+                        return Ok(path.clone());
+                    }
+                }
+                Err(error)
+                    if is_unavailable_run_error(&error)
+                        && round + 1 < MAX_RUN_FALLBACK_ROUNDS =>
+                {
+                    availability.exclude_run(&run);
+                    last_unavailable_error = Some(error);
+                    run_failed_in_mars = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !run_failed_in_mars {
+            return Err(
+                "downloaded CAMS optical profile failed strict validation at every eligible fallback lead"
+                    .into(),
+            );
         }
     }
-    Err(
-        "downloaded CAMS optical profile failed strict validation at every eligible fallback lead"
-            .into(),
-    )
+    Err(last_unavailable_error
+        .unwrap_or_else(|| "no CAMS forecast run is available for target".into()))
 }
 
 /// Strict-validation retry leads for one CAMS run. The ±3/+6 neighbors exist
@@ -1059,68 +1110,124 @@ fn run<'a>(
                     );
                     fallbacks = 1;
                 } else {
-                    let mut groups =
-                        BTreeMap::<(NaiveDate, String), Vec<(DateTime<Utc>, Run)>>::new();
-                    for &target in &missing {
-                        check_cancelled(cancel)?;
-                        if let Some(run) = availability.choose(&mut session.ads, target)? {
-                            groups
-                                .entry((run.day, run.clock.clone()))
-                                .or_default()
-                                .push((target, run));
-                        }
-                    }
-                    groups_count = groups.len();
-                    for group in groups.values() {
-                        check_cancelled(cancel)?;
-                        let run = &group[0].1;
-                        let mut leads: BTreeSet<_> = group
+                    let mut last_fallback_error: Option<String> = None;
+                    for round in 0..MAX_RUN_FALLBACK_ROUNDS {
+                        let pending: Vec<_> = missing
                             .iter()
-                            .filter_map(|(target, _)| {
-                                let seconds = (*target - run.time).num_seconds();
-                                (seconds >= 0).then_some((seconds / 3600) as u32)
-                            })
+                            .copied()
+                            .filter(|t| !results.contains_key(t))
                             .collect();
-                        if params.all_leads {
-                            let constraints = availability
-                                .days
-                                .get(&run.day)
-                                .ok_or("missing CAMS day constraints for full-cycle download")?;
-                            for value in strings(constraints.get("leadtime_hour"), &[])? {
-                                let lead: u32 = value
-                                    .parse()
-                                    .map_err(|_| "invalid ADS lead constraint".to_string())?;
-                                if lead > 999 {
-                                    return Err(
-                                        "ADS lead exceeds three-digit CAMS cache range".into()
-                                    );
-                                }
-                                leads.insert(lead);
+                        if pending.is_empty() {
+                            break;
+                        }
+                        let mut groups =
+                            BTreeMap::<(NaiveDate, String), Vec<(DateTime<Utc>, Run)>>::new();
+                        for &target in &pending {
+                            check_cancelled(cancel)?;
+                            if let Some(run) = availability.choose(&mut session.ads, target)? {
+                                groups
+                                    .entry((run.day, run.clock.clone()))
+                                    .or_default()
+                                    .push((target, run));
                             }
                         }
-                        match retrieve_group(
-                            &mut session,
-                            &params.cache_dir,
-                            &area,
-                            run,
-                            &leads,
-                            &params.config,
-                            &availability.base,
-                            cancel,
-                        ) {
-                            Ok(written) => {
-                                for (target, _) in group {
-                                    let lead = ((*target - run.time).num_seconds() / 3600) as u32;
-                                    if let Some(path) = written.get(&lead) {
-                                        results.insert(*target, path.clone());
+                        if groups.is_empty() {
+                            break;
+                        }
+                        groups_count += groups.len();
+                        let mut fallback_triggered = false;
+                        for group in groups.values() {
+                            check_cancelled(cancel)?;
+                            let run = &group[0].1;
+                            let mut leads: BTreeSet<_> = group
+                                .iter()
+                                .filter_map(|(target, _)| {
+                                    let seconds = (*target - run.time).num_seconds();
+                                    (seconds >= 0).then_some((seconds / 3600) as u32)
+                                })
+                                .collect();
+                            if params.all_leads {
+                                let constraints = availability
+                                    .days
+                                    .get(&run.day)
+                                    .ok_or("missing CAMS day constraints for full-cycle download")?;
+                                for value in strings(constraints.get("leadtime_hour"), &[])? {
+                                    let lead: u32 = value
+                                        .parse()
+                                        .map_err(|_| "invalid ADS lead constraint".to_string())?;
+                                    if lead > 999 {
+                                        return Err(
+                                            "ADS lead exceeds three-digit CAMS cache range".into(),
+                                        );
+                                    }
+                                    leads.insert(lead);
+                                }
+                            }
+                            match retrieve_group(
+                                &mut session,
+                                &params.cache_dir,
+                                &area,
+                                run,
+                                &leads,
+                                &params.config,
+                                &availability.base,
+                                cancel,
+                            ) {
+                                Ok(written) => {
+                                    if params.all_leads
+                                        && leads.iter().any(|lead| !written.contains_key(lead))
+                                    {
+                                        errors.push(format!(
+                                            "CAMS full-cycle download is incomplete for {} {} UTC",
+                                            run.day, run.clock
+                                        ));
+                                        continue;
+                                    }
+                                    for (target, _) in group {
+                                        let lead =
+                                            ((*target - run.time).num_seconds() / 3600) as u32;
+                                        if let Some(path) = written.get(&lead) {
+                                            results.insert(*target, path.clone());
+                                        }
                                     }
                                 }
+                                Err(error)
+                                    if is_unavailable_run_error(&error)
+                                        && round + 1 < MAX_RUN_FALLBACK_ROUNDS =>
+                                {
+                                    availability.exclude_run(run);
+                                    last_fallback_error = Some(error);
+                                    fallback_triggered = true;
+                                    if let Some(outer) = progress {
+                                        outer(json!({
+                                            "stage": stage,
+                                            "source": "cams",
+                                            "message": format!(
+                                                "CAMS 周期 {} {} UTC 数据尚未在服务端落齐，自动回退至上一周期重试",
+                                                run.day, run.clock
+                                            ),
+                                        }))?;
+                                    }
+                                }
+                                Err(error) => errors.push(error),
                             }
-                            Err(error) => errors.push(error),
+                            check_cancelled(cancel)?;
                         }
-                        check_cancelled(cancel)?;
+                        if !fallback_triggered {
+                            break;
+                        }
+                    }
+                    if missing.iter().any(|t| !results.contains_key(t)) && errors.is_empty() {
+                        if let Some(error) = last_fallback_error {
+                            errors.push(error);
+                        }
                     }
                     if params.operation == "resolve" {
+                        // Do not restart the cycle retry budget as single-target
+                        // requests after the grouped archive fallbacks ran out.
+                        if let Some(error) = errors.iter().find(|e| is_unavailable_run_error(e)) {
+                            return Err(error.clone());
+                        }
                         for &target in &missing {
                             if results.contains_key(&target) {
                                 continue;
@@ -1227,6 +1334,7 @@ mod tests {
 
     #[test]
     fn download_slots_bound_concurrency_timeout_and_release() {
+        let _guard = DOWNLOAD_SLOT_TEST_LOCK.lock().unwrap();
         let none = AtomicBool::new(false);
         let prime = Slot::acquire(0.0, &none).unwrap();
         let limit = SLOTS.get().unwrap().2;
@@ -1383,5 +1491,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(siblings.get(&target), Some(&vec![newer]));
+    }
+
+    #[test]
+    fn unavailable_run_error_detector_matches_ads_and_mars_failures() {
+        assert!(is_unavailable_run_error(crate::ads::UNAVAILABLE_RUN_ERROR));
+        assert!(!is_unavailable_run_error("ADS job ended with status failed"));
+        assert!(!is_unavailable_run_error("ADS job ended with status rejected"));
+        assert!(!is_unavailable_run_error("MarsRuntimeError: invalid request"));
+        assert!(!is_unavailable_run_error("desktop operation cancelled"));
+        assert!(!is_unavailable_run_error("ADS API HTTP status 403"));
+    }
+
+    #[test]
+    fn availability_choose_falls_back_to_previous_cycle_when_newest_excluded() {
+        let d29 = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let d30 = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let leads: Vec<String> = (0..=120).step_by(3).map(|h| h.to_string()).collect();
+        let mut days = BTreeMap::new();
+        days.insert(
+            d29,
+            json!({"time": ["00:00", "12:00"], "leadtime_hour": leads}),
+        );
+        days.insert(
+            d30,
+            json!({"time": ["00:00"], "leadtime_hour": leads}),
+        );
+        let mut availability = Availability {
+            base: json!({}),
+            constrained: json!({"date": ["2026-11-29/2026-11-30"]}),
+            days,
+            excluded_runs: BTreeSet::new(),
+        };
+        let target = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+        let first = availability.choose_from_loaded(target).unwrap().unwrap();
+        assert_eq!(first.day, d30);
+        assert_eq!(first.clock, "00:00");
+        assert_eq!(first.lead, 12);
+
+        availability.exclude_run(&first);
+        let fallback = availability.choose_from_loaded(target).unwrap().unwrap();
+        assert_eq!(fallback.day, d29);
+        assert_eq!(fallback.clock, "12:00");
+        assert_eq!(fallback.lead, 24);
+
+        availability.exclude_run(&fallback);
+        let last = availability.choose_from_loaded(target).unwrap().unwrap();
+        assert_eq!(last.day, d29);
+        assert_eq!(last.clock, "00:00");
+        assert_eq!(last.lead, 36);
+
+        availability.exclude_run(&last);
+        assert!(availability.choose_from_loaded(target).unwrap().is_none());
     }
 }

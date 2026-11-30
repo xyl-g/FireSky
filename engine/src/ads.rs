@@ -22,6 +22,8 @@ use std::{
 };
 
 pub(crate) const DATASET: &str = "cams-global-atmospheric-composition-forecasts";
+pub(crate) const UNAVAILABLE_RUN_ERROR: &str =
+    "ADS job ended with status failed (CAMS fields are not yet archived)";
 const MAX_JSON: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 const JOB_LEDGER_CONTRACT: &str = "firesky-ads-jobs-v1";
@@ -33,6 +35,34 @@ fn http_failure(deadline: Instant, deadline_limited_timeout: bool) -> String {
     } else {
         "ADS HTTP request failed (URL/body redacted)".into()
     }
+}
+
+fn missing_fields_detail(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.split("Expected ").skip(1).any(|tail| {
+            let Some((expected, actual)) = tail.split_once(", got ") else {
+                return false;
+            };
+            expected.parse::<u64>().is_ok_and(|n| n > 0)
+                && actual.split(|c: char| !c.is_ascii_digit()).next() == Some("0")
+        }),
+        Value::Array(rows) => rows.iter().any(missing_fields_detail),
+        Value::Object(fields) => fields.values().any(missing_fields_detail),
+        _ => false,
+    }
+}
+
+fn job_failure(state: &Value) -> String {
+    let status = state["status"].as_str().unwrap_or("unknown");
+    if status == "failed"
+        && ["error", "message", "reason"]
+            .iter()
+            .any(|key| missing_fields_detail(&state[*key]))
+    {
+        return UNAVAILABLE_RUN_ERROR.into();
+    }
+    // Keep provider bodies and URLs out of errors exposed to remote clients.
+    format!("ADS job ended with status {status}")
 }
 
 #[derive(Clone, Deserialize)]
@@ -805,10 +835,7 @@ impl<'a> Ads<'a> {
                                         &fingerprint,
                                     );
                                 }
-                                return Err(format!(
-                                    "ADS job ended with status {}",
-                                    state["status"].as_str().unwrap()
-                                ));
+                                return Err(job_failure(&state));
                             }
                             _ => {
                                 if let Some(path) = ledger_path.as_deref() {
@@ -1236,6 +1263,164 @@ mod tests {
             orphan_job_max_age_seconds: 3600.0,
         };
         (rc, config)
+    }
+
+    #[test]
+    fn failed_job_only_identifies_unarchived_fields_with_explicit_evidence() {
+        for (state, expected) in [
+            (
+                json!({"status": "failed", "error": {"message":
+                    "MarsRuntimeError: Expected 451, got 0. https://private.example/token"}}),
+                UNAVAILABLE_RUN_ERROR,
+            ),
+            (
+                json!({"status": "failed", "message": "Expected 10, got 0"}),
+                UNAVAILABLE_RUN_ERROR,
+            ),
+            (
+                json!({"status": "failed", "error": "MarsRuntimeError: invalid request"}),
+                "ADS job ended with status failed",
+            ),
+            (
+                json!({"status": "rejected", "error": "Expected 10, got 0"}),
+                "ADS job ended with status rejected",
+            ),
+            (
+                json!({"status": "failed", "error": "Expected 10, got 01"}),
+                "ADS job ended with status failed",
+            ),
+            (
+                json!({"status": "failed", "error": "Expected 0, got 0"}),
+                "ADS job ended with status failed",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = dir.path().join("ads-jobs.json");
+            let server = MockAds::start(move |method, path, _| {
+                if method == "GET" && path == format!("/retrieve/v1/processes/{DATASET}") {
+                    return (200, "application/json", br#"{"id":"cams"}"#.to_vec());
+                }
+                if method == "POST" && path == format!("/retrieve/v1/processes/{DATASET}/execution") {
+                    return (
+                        202,
+                        "application/json",
+                        br#"{"links":[{"rel":"monitor","href":"/retrieve/v1/jobs/bad"}]}"#.to_vec(),
+                    );
+                }
+                if method == "GET" && path == "/retrieve/v1/jobs/bad" {
+                    return (200, "application/json", serde_json::to_vec(&state).unwrap());
+                }
+                (404, "application/json", b"{}".to_vec())
+            });
+            let (_rc, cfg) = test_config(&server.base_url, ledger.clone());
+            let mut ads = Ads::new(cfg).unwrap();
+            let mut out = tempfile::NamedTempFile::new().unwrap();
+            let error = ads
+                .retrieve(&json!({"date": ["2026-11-30"]}), &mut out)
+                .unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(ads.submissions, 1);
+            assert!(read_ledger_unlocked(&ledger).jobs.is_empty());
+        }
+    }
+
+    #[test]
+    fn cams_archive_fallback_is_bounded_and_observes_progress_cancellation() {
+        let _guard = crate::cams_data::DOWNLOAD_SLOT_TEST_LOCK.lock().unwrap();
+        for (operation, unavailable, stop_on_fallback, jobs) in [
+            ("download", true, false, 3),
+            ("batch", true, false, 3),
+            ("resolve", true, false, 3),
+            ("batch", false, false, 1),
+            ("batch", true, true, 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = dir.path().join("ads-jobs.json");
+            let server = MockAds::start(move |method, path, _| {
+                if method == "GET" && path == format!("/retrieve/v1/processes/{DATASET}") {
+                    return (200, "application/json", br#"{"id":"cams"}"#.to_vec());
+                }
+                if method == "POST" && path.ends_with("/constraints") {
+                    return (
+                        200,
+                        "application/json",
+                        serde_json::to_vec(&json!({
+                            "date": ["2026-11-28/2026-11-30"],
+                            "time": ["00:00", "12:00"],
+                            "leadtime_hour": (0..=120).step_by(3)
+                                .map(|h| h.to_string()).collect::<Vec<_>>()
+                        })).unwrap(),
+                    );
+                }
+                if method == "POST" && path.ends_with("/execution") {
+                    return (
+                        202,
+                        "application/json",
+                        br#"{"links":[{"rel":"monitor","href":"/retrieve/v1/jobs/bad"}]}"#.to_vec(),
+                    );
+                }
+                if method == "GET" && path == "/retrieve/v1/jobs/bad" {
+                    return (
+                        200,
+                        "application/json",
+                        serde_json::to_vec(&json!({
+                            "status": "failed",
+                            "message": if unavailable { "Expected 451, got 0." } else { "invalid request" }
+                        })).unwrap(),
+                    );
+                }
+                (404, "application/json", b"{}".to_vec())
+            });
+            let (_rc, cfg) = test_config(&server.base_url, ledger.clone());
+            let progress = |event: Value| {
+                if stop_on_fallback
+                    && event["message"].as_str().is_some_and(|m| m.contains("自动回退"))
+                {
+                    Err("test progress stop".into())
+                } else {
+                    Ok(())
+                }
+            };
+            let result = crate::cams_data::execute_cancellable(
+                crate::cams_data::Params {
+                    operation: operation.into(),
+                    cache_dir: dir.path().join("cams"),
+                    area: json!([31.0, 120.0, 30.0, 121.0]),
+                    target_utcs: vec!["2026-11-30T12:00:00+00:00".into()],
+                    target_utc: None,
+                    config: cfg,
+                    allow_download: true,
+                    require_exact_valid_time: true,
+                    refresh_before_cycle: None,
+                    all_leads: operation == "batch",
+                    model_bbox: None,
+                    aerosol_source: None,
+                },
+                &AtomicBool::new(false),
+                Some(&progress),
+            );
+            if stop_on_fallback {
+                assert_eq!(result.unwrap_err(), "test progress stop");
+            } else if operation == "batch" {
+                let value = result.unwrap();
+                assert_eq!(value["missing_valid_times"].as_array().unwrap().len(), 1);
+                assert_eq!(value["execution_requests"], jobs);
+                assert_eq!(
+                    value["group_errors"][0],
+                    if unavailable { UNAVAILABLE_RUN_ERROR } else { "ADS job ended with status failed" }
+                );
+            } else {
+                assert_eq!(result.unwrap_err(), UNAVAILABLE_RUN_ERROR);
+            }
+            let requests = server.requests.lock().unwrap();
+            assert_eq!(
+                requests.iter().filter(|(method, path)|
+                    method == "POST" && path.ends_with("/execution")
+                ).count(),
+                jobs
+            );
+            assert!(read_ledger_unlocked(&ledger).jobs.is_empty());
+        }
     }
 
     #[test]

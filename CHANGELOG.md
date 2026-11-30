@@ -10,6 +10,10 @@ Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
 ## v2.5.0 (2026-11-30)
 
+- **CAMS 同步周期回退**：ADS 明确报告周期零字段时，最多尝试三个周期并保留精确有效时刻与整周期完整性检查；同步记录和显示实际数据周期，混合周期不阻止后续升级。鉴权、拒绝及其他任务失败不触发周期回退。
+  **CAMS cycle fallback**: tries at most three cycles only when ADS explicitly reports zero archived fields, preserving exact valid times and full-cycle checks; records and displays actual file cycles so mixed or older cycles still upgrade later. Authentication, rejection and unrelated job failures do not trigger cycle fallback.
+- **玻璃材质降级**：遵循系统减少透明度设置；不支持背景模糊的浏览器使用浅深色实底。
+  **Glass fallback**: honors reduced transparency and uses opaque light/dark surfaces when backdrop blur is unsupported.
 - **Web 四页移植**：按当前 macOS 实现迁移区域单地图工作流、原生质量色标与缺测保留插值，补齐卫星实况摘要及云况/运动/雷达指标；数据管理采用地形、周期与缓存清单，历史增加分页与恢复确认，统一浅深色玻璃表面。远程文件管理仍遵循服务端只读边界。
   **Four-page Web port**: follows current macOS regional controls, palette and missing-safe interpolation, satellite summary and metric groups, terrain/cycle/cache inventory, paginated history and restore confirmation, with light/dark glass surfaces and existing remote management boundaries.
 - **GEOS-FP 发布完整性与跨域配置**：最新发布周期须连续覆盖 120 小时，跳过仍在上传或中间缺文件的周期；macOS 跨域来源输入自动去除 URL 路径、查询和片段。
