@@ -1,18 +1,19 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import FireSkyMark from "./lib/views/FireSkyMark.svelte";
   import MapView from "./lib/views/MapView.svelte";
   import WorkbenchView from "./lib/views/WorkbenchView.svelte";
   import SettingsView from "./lib/views/SettingsView.svelte";
   import DataView from "./lib/views/DataView.svelte";
   import TaskHistoryView from "./lib/views/TaskHistoryView.svelte";
-  import { Activity, Database, Map, MapPin, Settings, RefreshCw, History } from "@lucide/svelte";
+  import { Activity, Database, Map, MapPin, Settings, RefreshCw, History, Server } from "@lucide/svelte";
   import type { ForecastKind, MapOptions, ObservationSpot } from "./lib/workbench-types";
   import type { BaseId, SourceId } from "./lib/map-grid";
   import type { RetryRequest } from "./lib/task-history";
   import { parseRestoredRequest } from "./lib/workbench-restore";
   import { loadElevationSource, saveElevationSource, loadAerosolSource, saveAerosolSource, parseAerosolSource, type AerosolSource, type ElevationSource } from "./lib/settings-state";
   import {
-    hello, onDesktopAction, onEngineStatus, quitDesktop, rpcRestart, rpcStatus, RpcError, type DesktopAction, type EngineStatus,
+    getRemoteServerConfig, hello, onDesktopAction, onEngineStatus, quitDesktop, rpcRestart, rpcStatus, RpcError, type DesktopAction, type EngineStatus,
   } from "./lib/ipc";
 
   type ViewId = ForecastKind | "data" | "history" | "settings";
@@ -57,6 +58,15 @@
   let engineOk = $state<boolean | null>(null); // null = 检测中
   let engineDetail = $state("正在连接引擎…");
   let reconnecting = $state(false);
+  let remoteEndpoint = $state(getRemoteServerConfig().url);
+  const remoteHostLabel = $derived.by(() => {
+    if (!remoteEndpoint) return "同源服务";
+    try {
+      return new URL(remoteEndpoint).host;
+    } catch {
+      return remoteEndpoint;
+    }
+  });
   let subscriptionError = $state("");
   let regions = $state<Array<Record<string, unknown>>>([]);
   let engineGeneration = $state(0);
@@ -65,13 +75,13 @@
   let spot = $state<ObservationSpot>({ lat: 30.2741, lon: 120.1551, name: "杭州", elevation_m: 8, timezone_name: "Asia/Shanghai", metadataReady: true });
   let mapState = $state("地图正在加载");
   let mapError = $state("");
-  let mapProvider = $state<SourceId>(preference<SourceId>("firesky.mapProvider", ["tianditu", "openfreemap"], "tianditu"));
+  let mapProvider = $state<SourceId>("openfreemap");
   let tdtKey = $state("");
-  let mapBase = $state<BaseId>(preference<BaseId>("firesky.mapBase", ["vector", "imagery", "terrain"], "imagery"));
+  let mapBase = $state<BaseId>("vector");
   const dark = $derived(appearance === "dark" || appearance === "system" && systemDark);
   const mapOptions = $derived<MapOptions>({ provider: mapProvider, tdtKey, base: mapBase, dark });
   const formatCoords = (lat: number, lon: number) => `${Math.abs(lat).toFixed(4)}° ${lat >= 0 ? "N" : "S"}, ${Math.abs(lon).toFixed(4)}° ${lon >= 0 ? "E" : "W"}`;
-  const subtitle = $derived.by(() => current === "data" ? "原始数据 · 周期与时效 · 按需下载" : current === "history" ? "最近任务 · 状态与事件 · 恢复参数" : current === "settings" ? "外观、数据源与 Rust 服务" : current === "regional" ? "区域质量分布 · GFS / EC 双模式" : `${spot.name} · ${formatCoords(spot.lat, spot.lon)}`);
+  const subtitle = $derived.by(() => current === "data" ? "原始数据 · 周期与时效 · 按需下载" : current === "history" ? "最近任务 · 状态与事件 · 恢复参数" : current === "settings" ? "远端后端、外观与数据源" : current === "regional" ? "区域质量分布 · GFS / EC 双模式" : `${spot.name} · ${formatCoords(spot.lat, spot.lon)}`);
   let alive = false;
   let connectionAttempt = 0;
   let generation = -1;
@@ -117,6 +127,7 @@
 
   async function reconnect() {
     if (reconnecting) return;
+    remoteEndpoint = getRemoteServerConfig().url;
     reconnecting = true;
     engineOk = null;
     engineDetail = "正在重连引擎…";
@@ -317,13 +328,11 @@
 <div class="shell">
   <aside class="sidebar">
     <div class="brand">
-      <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
-        <rect x="1" y="1" width="62" height="62" rx="14" fill="#212b2e" />
-        <path d="M16 33V29a16 16 0 0 1 32 0v4Z" fill="#ff9466" />
-        <path d="M32 6v2m-19 5 2 2m36-2-2 2M23 46h18" stroke="#ff9466" stroke-width="3" stroke-linecap="round" />
-        <path d="M12 37h40" stroke="white" stroke-width="3" stroke-linecap="round" />
-      </svg>
-      <div>FireSky</div>
+      <FireSkyMark size={36} class="brand-mark" />
+      <div class="brand-text">
+        <span class="brand-title">FireSky</span>
+        <span class="brand-sub">朝晚霞观测台</span>
+      </div>
     </div>
     <div class="nav-caption">观测工作台</div>
     <nav aria-label="主要导航">
@@ -356,7 +365,22 @@
   <main class="content">
     <header class="topbar">
       <div><h1>{activePage.label}</h1><p>{subtitle}</p></div>
-      <time class="date-chip">{dateLabel}</time>
+      <div class="topbar-meta">
+        <button
+          type="button"
+          class="service-pill"
+          class:ok={engineOk === true}
+          class:bad={engineOk === false}
+          disabled={forecastBusy}
+          title={engineOk === true ? `当前后端：${remoteEndpoint || "同源服务"}（点击修改）` : "点击前往设置配置 Rust 后端地址"}
+          onclick={() => { current = "settings"; }}
+        >
+          <span class="pill-dot"></span>
+          <Server size={12} />
+          <span>{engineOk === null ? "连接服务中…" : engineOk ? remoteHostLabel : "配置远端服务"}</span>
+        </button>
+        <time class="date-chip">{dateLabel}</time>
+      </div>
     </header>
     <div class="workspace">
     <div hidden={current === "data" || current === "history" || current === "settings"}>
@@ -404,84 +428,136 @@
   .sidebar {
     display: flex;
     flex-direction: column;
-    flex: 0 0 196px;
+    flex: 0 0 212px;
     border-right: 1px solid var(--fs-border);
     background: var(--fs-sidebar);
-    backdrop-filter: blur(24px) saturate(125%);
+    backdrop-filter: blur(26px) saturate(135%);
     box-shadow: inset -1px 0 0 var(--fs-edge);
   }
   .brand {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 22px 21px 28px;
-    font-size: 17px;
-    font-weight: 600;
+    gap: 11px;
+    padding: 20px 18px 22px;
     color: var(--fs-ink);
   }
-  .brand-mark { width: 36px; height: 36px; color: var(--fs-accent); }
-  .nav-caption { padding: 0 21px 10px; font-size: 11px; font-weight: 500; color: var(--fs-ink2); }
-  nav { display: flex; flex-direction: column; flex: 1; gap: 4px; padding: 0 12px 12px; }
+  .brand :global(.brand-mark) {
+    width: 36px;
+    height: 36px;
+    flex: 0 0 36px;
+    border-radius: 9px;
+    box-shadow: 0 4px 12px rgba(15, 41, 77, 0.24);
+  }
+  .brand-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .brand-title { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.15; }
+  .brand-sub { font-size: 10.5px; font-weight: 500; color: var(--fs-ink2); line-height: 1.25; }
+  .nav-caption { padding: 0 20px 8px; font-size: 10.5px; font-weight: 600; letter-spacing: 0.04em; color: var(--fs-ink2); opacity: 0.85; }
+  nav { display: flex; flex-direction: column; flex: 1; gap: 3px; padding: 0 12px 12px; }
   .nav-item {
     display: flex;
     align-items: center;
     gap: 10px;
-    min-height: 40px;
-    padding: 0 10px;
-    border: 0;
-    border-radius: 6px;
+    min-height: 38px;
+    padding: 0 11px;
+    border: 1px solid transparent;
+    border-radius: 10px;
     cursor: pointer;
     text-align: left;
     font: inherit;
     font-size: 13px;
     color: var(--fs-ink2);
     background: transparent;
-    transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+    transition: background 0.15s, color 0.15s, border-color 0.15s, box-shadow 0.15s;
   }
-  .nav-item :global(svg) { width: 18px; height: 18px; flex: 0 0 18px; }
+  .nav-item :global(svg) { width: 17px; height: 17px; flex: 0 0 17px; }
   .nav-item.settings { margin-top: auto; }
   .nav-item:disabled { opacity: .5; cursor: default; }
   .nav-item:hover { background: var(--fs-hover); color: var(--fs-ink); }
-  .nav-item.active { background: var(--fs-selection); color: var(--fs-ink); font-weight: 600; box-shadow: inset 0 1px 0 var(--fs-edge), 0 1px 2px #00000005; }
+  .nav-item.active {
+    background: var(--fs-selection);
+    border-color: color-mix(in srgb, var(--fs-accent) 24%, transparent);
+    color: var(--fs-ink);
+    font-weight: 600;
+    box-shadow: inset 0 1px 0 var(--fs-edge), 0 1px 3px rgba(0, 0, 0, 0.06);
+  }
   .nav-item.active :global(svg) { color: var(--fs-accent); }
   .engine-badge { display: flex; gap: 8px; margin: 0 14px; padding: 12px 6px 16px; border-top: 1px solid var(--fs-border); font-size: 11px; line-height: 1.6; color: var(--fs-ink2); }
   .engine-badge .dot { color: var(--fs-ink2); font-size: 9px; }
   .engine-badge.ok .dot { color: var(--fs-teal); }
   .engine-badge.bad .dot { color: var(--fs-accent); }
-  .engine-badge small { display: block; max-width: 143px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+  .engine-badge small { display: block; max-width: 158px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
   .badge-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
-  .reconnect { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border: 1px solid var(--fs-border); border-radius: 6px; color: var(--fs-ink2); background: var(--fs-surface); cursor: pointer; font: inherit; font-size: 10px; }
+  .reconnect { display: flex; align-items: center; gap: 5px; padding: 4px 9px; border: 1px solid var(--fs-border); border-radius: 8px; color: var(--fs-ink2); background: var(--fs-surface); cursor: pointer; font: inherit; font-size: 10px; transition: background 0.15s, color 0.15s; }
+  .reconnect:hover:not(:disabled) { background: var(--fs-surface-strong); color: var(--fs-ink); }
   .reconnect:disabled { cursor: wait; opacity: 0.6; }
   .content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-  .topbar { display: flex; flex: 0 0 72px; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 22px; border-bottom: 1px solid var(--fs-border); background: var(--fs-toolbar); }
-  .topbar > div { min-width: 0; }
-  .topbar h1 { margin: 0; font-size: 20px; line-height: 1.3; font-weight: 650; }
-  .topbar p { margin: 4px 0 0; font-size: 11px; color: var(--fs-ink2); overflow-wrap: anywhere; }
-  .date-chip { padding: 5px 8px; border-radius: 5px; border: 1px solid var(--fs-border); background: var(--fs-surface); font-size: 11px; color: var(--fs-ink2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .topbar {
+    display: flex;
+    flex: 0 0 72px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 24px;
+    border-bottom: 1px solid var(--fs-border);
+    background: var(--fs-toolbar);
+    backdrop-filter: blur(22px) saturate(130%);
+  }
+  .topbar > div:first-child { min-width: 0; }
+  .topbar h1 { margin: 0; font-size: 20px; line-height: 1.25; font-weight: 700; letter-spacing: -0.01em; }
+  .topbar p { margin: 3px 0 0; font-size: 11.5px; color: var(--fs-ink2); overflow-wrap: anywhere; }
+  .topbar-meta { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .service-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--fs-border);
+    background: var(--fs-surface);
+    color: var(--fs-ink2);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    max-width: 220px;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+  .service-pill span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .service-pill:hover:not(:disabled) { background: var(--fs-surface-strong); color: var(--fs-ink); }
+  .service-pill.bad {
+    border-color: color-mix(in srgb, var(--fs-accent) 45%, var(--fs-border));
+    background: var(--fs-accent-soft);
+    color: var(--fs-accent);
+    font-weight: 600;
+  }
+  .pill-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fs-ink2); flex-shrink: 0; }
+  .service-pill.ok .pill-dot { background: var(--fs-teal); }
+  .service-pill.bad .pill-dot { background: var(--fs-accent); }
+  .date-chip { padding: 5px 10px; border-radius: 999px; border: 1px solid var(--fs-border); background: var(--fs-surface); font-size: 11px; color: var(--fs-ink2); white-space: nowrap; font-variant-numeric: tabular-nums; }
   .coordinates { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-variant-numeric: tabular-nums; }
   .workspace { flex: 1; min-height: 0; overflow: auto; }
   .workspace > div:not([hidden]) { min-height: 100%; }
-  .map-dialog { width: min(900px, calc(100vw - 28px)); height: min(620px, calc(100dvh - 28px)); max-width: none; max-height: none; margin: auto; padding: 0; border: 1px solid var(--fs-border); border-radius: 8px; color: var(--fs-ink); background: var(--fs-bg-strong); box-shadow: 0 24px 80px #0003, 0 0 0 1px #00000008; overflow: hidden; }
+  .map-dialog { width: min(900px, calc(100vw - 28px)); height: min(620px, calc(100dvh - 28px)); max-width: none; max-height: none; margin: auto; padding: 0; border: 1px solid var(--fs-border); border-radius: 14px; color: var(--fs-ink); background: var(--fs-bg-strong); box-shadow: 0 24px 80px #0003, 0 0 0 1px #00000008; overflow: hidden; }
   .map-dialog[open] { display: flex; flex-direction: column; }
   .map-dialog::backdrop { background: #0005; backdrop-filter: blur(4px); }
   .map-dialog header { display: flex; flex: 0 0 auto; justify-content: space-between; align-items: center; padding: 14px 16px; gap: 12px; border-bottom: 1px solid var(--fs-border); }
   .map-dialog h2 { font-size: 14px; margin: 0 0 4px; }
   .map-dialog .coordinates { font-size: 10px; color: var(--fs-ink2); }
-  .map-dialog header button { min-height: 30px; padding: 5px 12px; color: var(--fs-ink); border: 1px solid var(--fs-border); border-radius: 5px; background: var(--fs-surface-strong); font: inherit; cursor: pointer; }
+  .map-dialog header button { min-height: 30px; padding: 5px 12px; color: var(--fs-ink); border: 1px solid var(--fs-border); border-radius: 8px; background: var(--fs-surface-strong); font: inherit; cursor: pointer; }
   .persistent-map { display: flex; flex: 1; min-height: 0; }
   .map-dialog footer { flex: 0 0 auto; padding: 6px 12px; font-size: 10px; color: var(--fs-ink2); overflow-wrap: anywhere; }
-  .exit-dialog { width: min(480px, calc(100vw - 28px)); padding: 24px; margin: auto; border: 1px solid var(--fs-control-border); border-radius: 8px; background: var(--fs-bg-strong); color: var(--fs-ink); box-shadow: 0 16px 56px #0004; }
+  .exit-dialog { width: min(480px, calc(100vw - 28px)); padding: 24px; margin: auto; border: 1px solid var(--fs-control-border); border-radius: 14px; background: var(--fs-bg-strong); color: var(--fs-ink); box-shadow: 0 16px 56px #0004; }
   .exit-dialog::backdrop { background: #0005; backdrop-filter: blur(4px); }
   .exit-dialog h2 { margin: 0 0 12px; font-size: 18px; }
   .exit-dialog p { font-size: 12px; line-height: 1.7; }
   .exit-dialog footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
-  .exit-dialog button { min-height: 32px; border: 1px solid var(--fs-control-border); border-radius: 5px; padding: 6px 10px; background: var(--fs-control); color: var(--fs-ink); font: inherit; cursor: pointer; }
+  .exit-dialog button { min-height: 32px; border: 1px solid var(--fs-control-border); border-radius: 8px; padding: 6px 12px; background: var(--fs-control); color: var(--fs-ink); font: inherit; cursor: pointer; }
   .exit-dialog button:disabled { opacity: .5; cursor: wait; }
   .exit-dialog .destructive, .exit-dialog .error { color: var(--fs-error); }
   @media (max-width: 700px) {
     .sidebar { flex-basis: 56px; }
     .brand { padding: 14px 10px; }
-    .brand > div, .nav-caption, .engine-badge { display: none; }
+    .brand-text, .nav-caption, .engine-badge { display: none; }
     nav { padding: 0 6px 12px; }
     .nav-item { padding: 0 12px; gap: 20px; width: 44px; overflow: hidden; white-space: nowrap; }
     .nav-item span { display: none; }
@@ -489,6 +565,7 @@
     .topbar p { line-height: 1.5; }
     .topbar h1 { font-size: 19px; }
     .date-chip { display: none; }
+    .service-pill { max-width: 148px; padding: 4px 8px; }
   }
   @media (pointer: coarse) {
     .nav-item { min-height: 44px; }

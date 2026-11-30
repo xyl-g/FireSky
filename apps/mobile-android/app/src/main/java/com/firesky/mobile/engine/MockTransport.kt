@@ -873,6 +873,12 @@ class MockTransport : EngineTransport {
             .put("confidence_score", 0.82)
             .put("selected_regime", "high-canvas")
             .put("timing_window", JSONObject().put("start_time_local", "${date}T17:35:00").put("end_time_local", "${date}T18:10:00"))
+            .put(
+                "light_windows",
+                JSONObject()
+                    .put("golden_hour", JSONObject().put("start_local", "${date}T17:18:00").put("end_local", "${date}T17:58:00").put("duration_minutes", 40))
+                    .put("blue_hour", JSONObject().put("start_local", "${date}T18:06:00").put("end_local", "${date}T18:28:00").put("duration_minutes", 22)),
+            )
             .put("aerosol", JSONObject().put("aod550", 0.24).put("source", "CAMS").put("quality", "cams"))
             .put(
                 "quality_components",
@@ -958,6 +964,12 @@ class MockTransport : EngineTransport {
                 "timing_window",
                 JSONObject().put("start_time_local", windowStart.ifEmpty { "--" })
                     .put("end_time_local", windowEnd.ifEmpty { "--" }),
+            )
+            .put(
+                "light_windows",
+                JSONObject()
+                    .put("golden_hour", JSONObject().put("start_local", "${date}T18:25:00").put("end_local", "${date}T19:05:00").put("duration_minutes", 40))
+                    .put("blue_hour", JSONObject().put("start_local", "${date}T19:12:00").put("end_local", "${date}T19:34:00").put("duration_minutes", 22)),
             )
             .put(
                 "quality_components",

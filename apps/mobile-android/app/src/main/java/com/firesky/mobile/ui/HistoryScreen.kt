@@ -452,6 +452,20 @@ private fun ForecastResultModelRow(model: String, report: JSONObject?, error: St
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
                 )
             }
+            val golden = lightWindowRange(report, "golden_hour")
+            val blue = lightWindowRange(report, "blue_hour")
+            if (golden != null || blue != null) {
+                val parts = buildList {
+                    if (golden != null) add("${stringResource(R.string.golden_hour_short)} $golden")
+                    if (blue != null) add("${stringResource(R.string.blue_hour_short)} $blue")
+                }
+                Text(
+                    parts.joinToString(" · "),
+                    fontSize = 10.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+                )
+            }
         }
         val summary = summaryText(report)
         if (report != null && summary.isNotEmpty()) {

@@ -4001,16 +4001,26 @@ struct SkyTimeline: View {
         return h * 60 + m
     }
 
-    /// 观测点时区下 HH:mm 对应的时刻；早于窗口起点视为次日凌晨（跨午夜）。
-    private func pointDate(_ minutesValue: Int, start: Int) -> Date {
+    /// 观测点时区下 HH:mm 对应的时刻；优先锚定报告 target_date，早于窗口起点视为次日凌晨（跨午夜）。
+    private func pointDate(_ minutesValue: Int, start: Int, targetDate: String?) -> Date {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: timezone) ?? .current
-        var components = calendar.dateComponents([.year, .month, .day], from: Date())
+        var components: DateComponents
+        if let targetDate {
+            let parts = targetDate.split(separator: "-")
+            if parts.count == 3, let y = Int(parts[0]), let mo = Int(parts[1]), let d = Int(parts[2]) {
+                components = DateComponents(year: y, month: mo, day: d)
+            } else {
+                components = calendar.dateComponents([.year, .month, .day], from: Date())
+            }
+        } else {
+            components = calendar.dateComponents([.year, .month, .day], from: Date())
+        }
         components.hour = minutesValue / 60
         components.minute = minutesValue % 60
-        let today = calendar.date(from: components) ?? Date()
-        if minutesValue >= start { return today }
-        return calendar.date(byAdding: .day, value: 1, to: today) ?? today
+        let base = calendar.date(from: components) ?? Date()
+        if minutesValue >= start { return base }
+        return calendar.date(byAdding: .day, value: 1, to: base) ?? base
     }
 
     private func countdown(_ interval: TimeInterval) -> String {
@@ -4055,15 +4065,20 @@ struct SkyTimeline: View {
             if let window = report?["timing_window"] as? JSONObject,
                let startRaw = window["start_time_local"] as? String,
                let endRaw = window["end_time_local"] as? String,
-               let start = minutes(startRaw), let end = minutes(endRaw) {
+               let start = minutes(timeLabel(startRaw)),
+               let end = minutes(timeLabel(endRaw)) {
+                let startLabel = timeLabel(startRaw)
+                let endLabel = timeLabel(endRaw)
                 let bestRaw = report?["best_time_local"] as? String
-                let best = bestRaw.flatMap(minutes)
+                let bestLabel = bestRaw.map { timeLabel($0) }.flatMap { $0 == "—" ? nil : $0 }
+                let best = bestLabel.flatMap(minutes)
                 let span = (end - start <= 0) ? end - start + 1440 : end - start
+                let targetDate = report?["target_date"] as? String
                 let now = Date()
-                let startDate = pointDate(start, start: start)
-                let endDate = pointDate(end % 1440, start: start)
+                let startDate = pointDate(start, start: start, targetDate: targetDate)
+                let endDate = pointDate(end % 1440, start: start, targetDate: targetDate)
                 let inWindow = now >= startDate && now <= endDate
-                let bestDate = best.map { pointDate($0, start: start) }
+                let bestDate = best.map { pointDate($0, start: start, targetDate: targetDate) }
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         Capsule().fill(.quaternary.opacity(0.5))
@@ -4072,30 +4087,32 @@ struct SkyTimeline: View {
                             .fill(FSDesign.accentGradient(dark: scheme == .dark))
                             .frame(width: geo.size.width * CGFloat(span) / CGFloat(max(span, 1)))
                         if let best {
+                            let rel = Double((best < start ? best + 1440 : best) - start) / Double(max(span, 1))
+                            let clamped = min(max(rel, 0.0), 1.0)
                             Circle()
                                 .fill(Color.white)
                                 .frame(width: 8, height: 8)
                                 .overlay { Circle().strokeBorder(FSDesign.chipForeground("done", dark: scheme == .dark), lineWidth: 1.5) }
-                                .offset(x: geo.size.width * CGFloat((best - start <= 0 ? best + 1440 : best) - start) / CGFloat(span) - 4.0)
+                                .offset(x: geo.size.width * CGFloat(clamped) - 4.0)
                         }
                     }
                 }
                 .frame(height: 8)
                 HStack {
-                    Text(startRaw).monospacedDigit()
+                    Text(startLabel).monospacedDigit()
                     Spacer()
-                    if let bestRaw, let bestDate {
-                        Text(inWindow
-                             ? "最佳时刻 \(bestRaw) · \(countdown(bestDate.timeIntervalSinceNow))后"
-                             : "最佳时刻 \(bestRaw)")
+                    if let bestLabel, let bestDate {
+                        Text(inWindow && bestDate > now
+                             ? "最佳时刻 \(bestLabel) · \(countdown(bestDate.timeIntervalSinceNow))后"
+                             : "最佳时刻 \(bestLabel)")
                             .foregroundStyle(FSDesign.chipForeground("done", dark: scheme == .dark))
                     }
                     Spacer()
-                    Text(endRaw).monospacedDigit()
+                    Text(endLabel).monospacedDigit()
                 }
                 .font(.system(size: 9)).monospacedDigit().foregroundStyle(.secondary)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("观测窗口 \(startRaw) 至 \(endRaw)\(bestRaw.map { "，最佳时刻 \($0)" } ?? "")")
+                .accessibilityLabel("观测窗口 \(startLabel) 至 \(endLabel)\(bestLabel.map { "，最佳时刻 \($0)" } ?? "")")
             } else {
                 Text(L10n.tf("推荐窗口 %@", windowLabel(report)))
                     .fireSkyFont(size: 10, relativeTo: .caption).foregroundStyle(.secondary)

@@ -8,6 +8,13 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.4.1 (2026-11-30)
+
+- **Web 端视觉对齐与体验升级**：1:1 移植原生立体火烧云品牌图标 `FireSkyMark` 与矢量 Favicon，对齐原生 Design System v2 双主题配色、环境光渐变与玻璃拟态表面；将「Rust 服务与远端连接」置顶并新增顶栏状态胶囊，「解析配对」验证通过后自动保存至 `localStorage` 并重连；默认地图底图统一切换为免 Key 的 OpenStreetMap（OpenFreeMap 矢量底图）并移除天地图 Key 配置项。
+  **Web UI parity & UX polish**: ported the sculpted `FireSkyMark` brand logo and SVG favicon, aligned light/dark Design System v2 surfaces, moved Remote Server pairing to the top of Settings with a topbar status pill and auto-save on verified pairing, and switched default maps to zero-key OpenStreetMap (OpenFreeMap) while removing Tianditu key setup.
+- **macOS `SkyTimeline` 修复与全端摄影时段补齐**：修复 macOS `SkyTimeline` 直接解析原始 ISO8601 字符串导致渐变时间条和倒计时不渲染的问题，并按报告 `target_date` 锚定基准日期；补齐 macOS 摘要导出、卫星实况诊断、macOS/Android 任务历史详情及 iOS/Android 离线模拟数据的金色/蓝调时刻支持；同步 `engine-mobile` 版本号。
+  **macOS `SkyTimeline` fix & light-window coverage**: fixed `SkyTimeline` ISO8601 parsing and `target_date` anchoring on macOS, added Golden/Blue Hour display to macOS text export, nowcast diagnostics, macOS/Android task history details, and iOS/Android mock transports, and synchronized `engine-mobile` crate versioning.
+
 ## v2.4.0 (2026-11-30)
 
 - **GEOS-FP HTTPS 恢复**：默认改用 NASA HTTPS NetCDF4 归档，通过带身份校验和重试的 Range 请求读取 AOD 与 11 层消光廓线，保留 FSOPT 缓存与自定义 OPeNDAP 兼容路径。完整廓线仍需传输较大的全球压缩块，首次下载可能耗时数分钟。

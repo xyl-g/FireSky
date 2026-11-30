@@ -567,6 +567,22 @@ struct WorkNowcastResultsView: View {
                 if let timing = report?["timing_window"] as? JSONObject {
                     diagnosticRow("推荐窗口", "\(timeLabel(timing["start_time_local"] as? String)) – \(timeLabel(timing["end_time_local"] as? String))")
                 }
+                if let lw = report?["light_windows"] as? JSONObject {
+                    if let golden = lw["golden_hour"] as? JSONObject {
+                        let gs = timeLabel(golden["start_local"] as? String)
+                        let ge = timeLabel(golden["end_local"] as? String)
+                        if gs != "—", ge != "—" {
+                            diagnosticRow(L10n.text("金色时刻", "Golden Hour"), "\(gs)–\(ge)")
+                        }
+                    }
+                    if let blue = lw["blue_hour"] as? JSONObject {
+                        let bs = timeLabel(blue["start_local"] as? String)
+                        let be = timeLabel(blue["end_local"] as? String)
+                        if bs != "—", be != "—" {
+                            diagnosticRow(L10n.text("蓝调时刻", "Blue Hour"), "\(bs)–\(be)")
+                        }
+                    }
+                }
             }
             if let report { WorkSharedDiagnosis(report: report) }
             nowcastScoreComponents

@@ -6,7 +6,7 @@
 
   let {
     spot = null, onPick = null, onReady = null, onError = null, onGridSelect = null,
-    provider = "tianditu", tdtKey = "", dark = false, base = "imagery", mini = false,
+    provider = "openfreemap", tdtKey = "", dark = false, base = "vector", mini = false,
     drawing = false, selectionBounds = null, onBounds = null, onDrawEnd = null,
   }: {
     spot?: MapSpot | null;

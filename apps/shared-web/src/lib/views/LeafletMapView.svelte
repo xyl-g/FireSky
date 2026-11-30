@@ -46,7 +46,7 @@
   let {
     onPick = null, onReady = null, onError = null, onGridSelect = null,
     tdtKey: keyProp = "", dark: darkProp = false, mini: miniProp = false,
-    initialSource = "tianditu", source: sourceProp, base: baseProp = "imagery",
+    initialSource = "openfreemap", source: sourceProp, base: baseProp = "vector",
     spot = null, offline: offlineProp = false, showSourceControl = true,
     drawing = false, selectionBounds = null, onBounds = null, onDrawEnd = null,
   }: MapViewProps = $props();
@@ -62,9 +62,9 @@
   const TDT_TYPES: Record<BaseId, Array<[string, number]>> = {
     imagery: [["img_w", 1], ["cia_w", 2]], vector: [["vec_w", 1], ["cva_w", 2]], terrain: [["ter_w", 1], ["cta_w", 2]],
   };
-  const SOURCE_LABEL: Record<SourceId, string> = { openfreemap: "OpenFreeMap", tianditu: "天地图" };
+  const SOURCE_LABEL: Record<SourceId, string> = { openfreemap: "OpenStreetMap (OpenFreeMap)", tianditu: "天地图" };
   const BASE_LABEL: Record<BaseId, string> = { imagery: "影像", vector: "矢量", terrain: "地形" };
-  const SOURCES: Array<{ id: SourceId; label: string }> = [{ id: "tianditu", label: "天地图" }, { id: "openfreemap", label: "OpenFreeMap" }];
+  const SOURCES: Array<{ id: SourceId; label: string }> = [{ id: "openfreemap", label: "OpenStreetMap" }];
   const BASES: Array<{ id: BaseId; label: string }> = [{ id: "imagery", label: "影像" }, { id: "vector", label: "矢量" }, { id: "terrain", label: "地形" }];
 
   let mapEl: HTMLDivElement;
@@ -74,7 +74,7 @@
   let detachVectorEvents: (() => void) | null = null;
   let gridLayer: ForecastGridLayer | null = null;
   let resizeObserver: ResizeObserver | null = null;
-  let source = $state<SourceId>("tianditu");
+  let source = $state<SourceId>("openfreemap");
   let baseName = $state<BaseId>("imagery");
   let dark = $state(false), mini = $state(false), tdtKey = $state("");
   let fixtureOffline = $state(false);
