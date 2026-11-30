@@ -956,23 +956,27 @@ pub fn latest_publication_cycle(
     now: DateTime<Utc>,
     timeout_seconds: f64,
 ) -> Result<DateTime<Utc>, String> {
-    let base = base_url();
+    latest_publication_cycle_with_base(&base_url(), now, timeout_seconds)
+}
+
+fn latest_publication_cycle_with_base(
+    base: &str,
+    now: DateTime<Utc>,
+    timeout_seconds: f64,
+) -> Result<DateTime<Utc>, String> {
     let timeout = StdDuration::from_secs_f64(timeout_seconds.clamp(1.0, 60.0));
     let client = http_client(timeout)?;
     let cancel = AtomicBool::new(false);
     let candidates = candidate_cycles(now, 6)?;
-    let mut last_error: Option<String> = None;
     for cycle in candidates {
-        match load_cycle_axes(&client, &base, cycle, 1, &cancel) {
+        match load_cycle_axes(&client, base, cycle, 1, &cancel) {
             Ok(Some(_)) => return Ok(cycle),
             Ok(None) => continue,
-            Err(e) => {
-                last_error = Some(e);
-                continue;
-            }
+            // A failed newer probe cannot establish that an older cycle is latest.
+            Err(e) => return Err(e),
         }
     }
-    Err(last_error.unwrap_or_else(|| "no published GEOS-FP 00Z/12Z cycle available".into()))
+    Err("no published GEOS-FP 00Z/12Z cycle available".into())
 }
 
 #[derive(Clone)]
@@ -1622,6 +1626,55 @@ fn probe_sample_with_base(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_publication_does_not_certify_older_cycle_after_newer_probe_error() {
+        use std::io::{BufRead, BufReader, Write};
+        for newest_status in [503, 404] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}/forecast", listener.local_addr().unwrap());
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let server_stop = stop.clone();
+            let server = std::thread::spawn(move || {
+                while !server_stop.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(StdDuration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let newest = line.contains("/D30/H00/");
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                            break;
+                        }
+                    }
+                    let body = if newest {
+                        String::new()
+                    } else {
+                        [COL_2D_AOD, COL_3D_EXT].iter().map(|col| format!(
+                            r#"<a href="GEOS.fp.fcst.{col}.20261129_12%2B20261129_1200.V01.nc4">file</a>"#
+                        )).collect::<String>()
+                    };
+                    let status = if newest { newest_status } else { 200 };
+                    let _ = write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            });
+            let now = Utc.with_ymd_and_hms(2026, 11, 30, 3, 0, 0).unwrap();
+            let result = latest_publication_cycle_with_base(&base, now, 2.0);
+            stop.store(true, Ordering::Release);
+            server.join().unwrap();
+            if newest_status == 503 {
+                assert!(result.unwrap_err().contains("503"));
+            } else {
+                assert_eq!(result.unwrap(), now.date_naive().pred_opt().unwrap().and_hms_opt(12, 0, 0).unwrap().and_utc());
+            }
+        }
+    }
 
     #[test]
     #[ignore = "downloads real NASA HTTPS archive data"]
