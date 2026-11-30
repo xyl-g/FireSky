@@ -45,6 +45,7 @@ async function fixture(page) {
         gfs: {
           cycle_time_utc: "2026-11-11T00:00:00Z", point_count: 3, error_count: 1, frame_data: frameData,
           profile_source: profileSource,
+          city_ranking: { status: "ready", items: [{ name: "杭州", rank: 1, lat: 30.3, lon: 120.2, peak_quality_index: 0, best_time_local: "2026-11-11T17:05:00+08:00" }] },
           precision: { point_spacing_deg: .25, model_grid_spacing_deg: .25, vertical_profiles: true, full_point_coverage: true, aerosol_profile_mode: "cams-full-profile" },
           input_manifest: { sources: [{ role: "cams:2026-11-11T09:00:00Z" }] },
           points: [
@@ -140,7 +141,8 @@ test("regional preparation explicitly confirms a partial model result and keeps 
   await expect(page.locator('[aria-label="GFS 区域摘要"]')).toContainText("预测完成");
   await expect(page.locator('[aria-label="GFS 区域摘要"]')).toContainText("2 有效 · 1 高值");
   await expect(page.locator('[aria-label="GFS 区域摘要"]')).toContainText("1 缺测");
-  await expect(page.locator('[aria-label="EC 区域摘要"]')).toContainText("未完成");
+  await expect(page.locator('[aria-label="EC 区域摘要"]')).toHaveCount(0);
+  await page.getByRole("checkbox", { name: "平滑过渡渲染", exact: true }).uncheck();
 
   const gridCanvas = page.locator('.model-map[aria-label="GFS 区域地图"] .firesky-forecast-grid');
   const painted = await gridCanvas.evaluate((canvas) => {
@@ -148,8 +150,8 @@ test("regional preparation explicitly confirms a partial model result and keeps 
     let zero = false, high = false, missing = false, xSum = 0, ySum = 0, missingCount = 0;
     for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
       const i = (y * width + x) * 4, r = data[i], g = data[i + 1], b = data[i + 2], alpha = data[i + 3];
-      if (alpha >= 150 && r > 120 && r < 150 && g > 130 && g < 160 && b > 145 && b < 175) zero = true;
-      if (alpha >= 150 && r > 180 && g < 70 && b < 70) high = true;
+      if (alpha >= 10 && alpha < 20 && r > 240 && g > 210 && b > 200) zero = true;
+      if (alpha >= 150 && r > 225 && g > 70 && g < 115 && b > 110 && b < 145) high = true;
       if (alpha >= 50 && alpha < 80 && r >= 80 && r < 110 && g >= 80 && g < 120 && b >= 90 && b < 130) {
         missing = true; xSum += x; ySum += y; missingCount++;
       }
@@ -159,7 +161,7 @@ test("regional preparation explicitly confirms a partial model result and keeps 
   expect(painted).toMatchObject({ zero: true, high: true, missing: true });
   await page.locator('.model-map[aria-label="GFS 区域地图"] .leaflet-container').click({ position: { x: painted.missingX, y: painted.missingY } });
   await expect(page.locator(".cell-inspection .cell-reading").first()).toContainText("缺测");
-  await expect(page.locator(".cell-inspection .detail-list dd")).toHaveText(Array(16).fill("--"));
+  await expect(page.locator(".cell-inspection .detail-list dd")).toHaveText(Array(8).fill("--"));
   await expect(page.locator(".leaflet-popup-content")).toHaveCount(1);
   await expect(page.locator(".leaflet-popup-content")).toContainText("缺测 / 计算失败");
 
@@ -170,7 +172,6 @@ test("regional preparation explicitly confirms a partial model result and keeps 
   await ranking.last().click();
   await expect(page.locator(".cell-inspection .coordinate")).toHaveText("30.2500°, 120.0000°");
   await expect(page.locator(".cell-inspection .cell-reading").first().locator("b")).toHaveText("0.00");
-  await expect(page.locator(".cell-inspection .cell-reading").last()).toContainText("缺测");
   const gfsDiagnostics = page.getByLabel("GFS 网格诊断", { exact: true });
   await expect(gfsDiagnostics).toContainText("事件窗口质量0.000");
   await expect(gfsDiagnostics).toContainText("主导可烧压力族无可烧目标云");
@@ -180,7 +181,6 @@ test("regional preparation explicitly confirms a partial model result and keeps 
   await expect(gfsDiagnostics).toContainText("入射修正+0.125");
   await expect(gfsDiagnostics).toContainText("观测修正-0.025");
   await expect(gfsDiagnostics).toContainText("置信度0%");
-  await expect(page.getByLabel("EC 网格诊断", { exact: true }).locator("dd")).toHaveText(Array(8).fill("--"));
   await page.locator(".report-details summary").click();
   const provenance = page.getByLabel("GFS 数据来源与精度", { exact: true });
   await expect(provenance).toContainText("CAMS 起报 UTC未提供");
@@ -194,20 +194,15 @@ test("regional preparation explicitly confirms a partial model result and keeps 
   await expect(page.locator(".leaflet-popup-content")).toHaveCount(1);
   await expect(page.locator(".leaflet-popup-content")).toContainText("峰值 1.750");
 
-  await page.getByRole("checkbox", { name: "显示网格", exact: true }).uncheck();
-  await expect(page.locator(".model-map .fs-map-root")).toHaveAttribute("data-grid-count", "0");
   await page.getByRole("checkbox", { name: "显示网格", exact: true }).check();
   await expect(page.locator(".model-map .fs-map-root")).toHaveAttribute("data-grid-count", "3");
-
-  const modes = page.getByRole("group", { name: "区域地图模式", exact: true });
+  await page.getByRole("checkbox", { name: "显示网格", exact: true }).uncheck();
+  await expect(page.locator(".model-map .fs-map-root")).toHaveAttribute("data-grid-count", "3");
+  const modes = page.getByRole("group", { name: "区域模式", exact: true });
   await modes.getByRole("button", { name: "EC", exact: true }).click();
-  await expect(page.locator('.model-map[aria-label="EC 区域地图"] .fs-map-root')).toHaveAttribute("data-grid-count", "0");
+  await expect(page.locator(".model-map")).toHaveCount(1);
   await expect(page.locator(".model-map .map-message.error")).toHaveText("fixture EC unavailable");
-  await modes.getByRole("button", { name: "双图对照", exact: true }).click();
-  await expect(page.locator(".model-map")).toHaveCount(2);
-  await expect(page.locator('.model-map[aria-label="GFS 区域地图"] .fs-map-root')).toHaveAttribute("data-grid-count", "3");
-  await expect(page.locator('.model-map[aria-label="EC 区域地图"] .fs-map-root')).toHaveAttribute("data-grid-count", "0");
-  await page.getByRole("group", { name: "详情与排行模式", exact: true }).getByRole("button", { name: "GFS", exact: true }).click();
+  await modes.getByRole("button", { name: "GFS", exact: true }).click();
   await page.getByRole("searchbox", { name: "搜索网格", exact: true }).fill("120.2500");
   await expect(ranking).toHaveCount(1);
   await ranking.first().click();
@@ -217,6 +212,11 @@ test("regional preparation explicitly confirms a partial model result and keeps 
   await expect(page.locator(".inspector")).toHaveCount(0);
   await page.getByRole("button", { name: "网格详情与排行", exact: true }).click();
   await expect(page.locator(".inspector")).toBeVisible();
+  await page.getByRole("group", { name: "排行类型", exact: true }).getByRole("button", { name: "城市", exact: true }).click();
+  await page.getByRole("searchbox", { name: "搜索城市", exact: true }).fill("");
+  await page.getByRole("button", { name: /杭州.*0.00/ }).click();
+  await expect(page.locator(".cell-inspection .coordinate")).toHaveText("30.3000°, 120.2000°");
+  await expect(page.locator(".cell-inspection .cell-reading b")).toHaveText("0.00");
   await expect(page.getByLabel("地图服务", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("group", { name: "地图源", exact: true })).toHaveCount(0);
   await expect(page.getByRole("group", { name: "底图类型", exact: true })).toHaveCount(0);
@@ -270,7 +270,6 @@ test("regional maps and inspector fit responsive light and dark workspaces", asy
   page.on("pageerror", (error) => errors.push(error.message));
   await fixture(page);
   await predict(page);
-  await page.getByRole("group", { name: "区域地图模式", exact: true }).getByRole("button", { name: "双图对照", exact: true }).click();
   for (const [width, height] of [[390, 667], [768, 720], [1024, 720], [1440, 720]]) {
     await page.setViewportSize({ width, height });
     for (const theme of ["light", "dark"]) {
@@ -279,7 +278,7 @@ test("regional maps and inspector fit responsive light and dark workspaces", asy
       await page.getByRole("button", { name: "区域预测", exact: true }).click();
       await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
       await expect(page.locator('.model-map[aria-label="GFS 区域地图"] .fs-map-root')).toHaveAttribute("data-grid-count", "3");
-      await expect(page.locator(".model-map")).toHaveCount(2);
+      await expect(page.locator(".model-map")).toHaveCount(1);
       await page.locator(".ranking-row").last().click();
       await page.locator(".report-details").evaluateAll((elements) => elements.forEach((element) => { element.open = true; }));
       await expect(page.getByLabel("GFS 网格诊断", { exact: true })).toContainText("入射修正+0.125");
@@ -298,6 +297,7 @@ test("regional maps and inspector fit responsive light and dark workspaces", asy
       expect(sizes.workspaceOverflow, JSON.stringify({ width, theme, ...sizes })).toBe(false);
       expect(Math.abs(sizes.resultWidth - sizes.toolbarWidth)).toBeLessThanOrEqual(1);
       expect(sizes.maps.every((map) => map.width > 100 && map.height >= 280)).toBe(true);
+      await page.locator(".workspace").evaluate((element) => { element.scrollTop = 0; });
       await page.screenshot({ path: testInfo.outputPath(`regional-${width}-${theme}.png`), fullPage: true });
     }
   }
@@ -335,7 +335,8 @@ test("regional multi-selection validates empty and reversed ranges before sendin
   await page.getByRole("spinbutton", { name: "东界", exact: true }).fill("111.5");
   await page.getByRole("spinbutton", { name: "南界", exact: true }).fill("0");
   await page.getByRole("spinbutton", { name: "北界", exact: true }).fill("1.25");
-  await page.getByRole("textbox", { name: "区域时区", exact: true }).fill("Etc/UTC");
+  await expect(page.getByText("各网格时区按经纬度自动计算", { exact: true })).toBeVisible();
+  await page.locator(".custom-bounds").getByRole("button", { name: "确定", exact: true }).click();
   await page.getByLabel("区域目标日期", { exact: true }).fill("2026-11-13");
   await page.getByRole("group", { name: "观测现象", exact: true }).getByRole("button", { name: "朝霞", exact: true }).click();
   await start.click();
@@ -349,7 +350,7 @@ test("regional multi-selection validates empty and reversed ranges before sendin
     payload: {
       regions: ["china", "custom"],
       custom_bounds: { west: 110.25, east: 111.5, south: 0, north: 1.25 },
-      custom_timezone_name: "Etc/UTC", timezone_name: "Etc/UTC",
+      custom_timezone_name: "Asia/Shanghai", timezone_name: "Asia/Shanghai",
       target_date: "2026-11-13", phenomenon: "dawn", spacing_deg: .25,
     },
   });

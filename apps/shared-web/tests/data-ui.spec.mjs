@@ -88,7 +88,8 @@ async function fixture(page) {
       if (method === "hello") { requests.push({ method, params: undefined }); return { protocol: 1, engine: "firesky-rust", workspace: "/fixture", regions: [
         { code: "east-asia", label: "东亚" }, { code: "china", label: "中国" },
       ] }; }
-      if (method === "inventory") return { datasets };
+      if (method === "inventory") return { datasets, categories: [{ category: "point-forecasts", file_count: 2, bytes: 2048 }] };
+      if (method === "terrain_inventory") return { coverage_ok: true, tile: { name: "N30E120", exists: true }, tile_count: 1, tiles: [{ name: "N30E120" }] };
       if (method === "cams_credentials") return { configured: false, can_save: true, description: "fixture CAMS not configured" };
       if (method === "dismiss") return { dismissed: true };
       if (method === "publications") return { session: "fixture-session", report: report(false) };
@@ -124,41 +125,20 @@ async function fixture(page) {
   await page.goto("/?mapOffline=1");
   await expect(page.locator(".service-pill.ok")).toBeVisible();
   await page.getByRole("button", { name: "数据管理", exact: true }).click();
-  await expect(page.getByText("0.0 MB", { exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "CAMS 库存" }).getByText("0.0 MB", { exact: true })).toBeVisible();
 }
 
-test("data preparation uses an explicit dialog, retains task on navigation, and never forecasts", async ({ page }) => {
+test("data inventory mirrors native terrain, cycles and auxiliary caches without starting computation", async ({ page }) => {
   await fixture(page);
-  await page.getByRole("button", { name: "检查数据", exact: true }).click();
-  await expect(page.getByText("本次数据有缺失", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "准备 / 更新数据" }).click();
-  await expect(page.getByRole("dialog")).toBeVisible();
-  await page.keyboard.press("Control+1");
-  await expect(page.getByRole("heading", { name: "数据管理", exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "确认准备", exact: true }).click();
-  await expect(page.getByText("GFS fixture preparation · 49%")).toBeVisible();
-  await page.getByRole("button", { name: "单点预测", exact: true }).click();
-  await page.getByRole("button", { name: "数据管理", exact: true }).click();
-  await expect(page.getByRole("button", { name: "取消", exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "取消", exact: true }).click();
-  await expect(page.getByRole("button", { name: "取消中…", exact: true })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "检查数据", exact: true })).toBeDisabled();
-  await page.evaluate(() => window.__rpcFixture.finishCancel());
-  await expect(page.getByRole("button", { name: "检查数据", exact: true })).toBeEnabled();
-  await page.getByRole("button", { name: "检查数据", exact: true }).click();
-  await expect(page.getByText("本次数据有缺失", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "准备 / 更新数据" }).click();
-  await page.getByRole("button", { name: "确认准备", exact: true }).click();
-  await expect.poll(() => page.evaluate(() => window.__rpcFixture.hasPending("prepare"))).toBe(true);
-  await page.evaluate(() => window.__rpcFixture.finishPrepare());
-  await expect(page.getByText("本次数据已齐", { exact: true })).toBeVisible();
-  const methods = await page.evaluate(() => window.__rpcFixture.requests.map((request) => request.method));
-  expect(methods).not.toContain("forecast");
-  expect(methods).not.toContain("network_probe");
-  expect(methods).not.toContain("publications");
-  await page.getByRole("combobox", { name: "事件", exact: true }).selectOption("dawn");
-  await expect(page.getByText("尚未检查", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "准备 / 更新数据" })).toBeDisabled();
+  await expect(page.getByRole("region", { name: "地形 SRTM" })).toContainText("N30E120");
+  await expect(page.getByRole("button", { name: "下载区域地形", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "检查数据", exact: true })).toHaveCount(0);
+  await page.getByRole("region", { name: "GFS 库存" }).locator("summary").click();
+  await expect(page.locator(".cycle-row").first()).toContainText("2026111100");
+  await expect(page.getByText("单点预测结果缓存", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "清空该数据源：GFS", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "刷新本地清单", exact: true }).click();
+  expect(await page.evaluate(() => window.__rpcFixture.requests.filter((r) => ["check", "prepare", "forecast", "terrain_download", "data_delete_execute"].includes(r.method)))).toEqual([]);
 });
 
 test("history restores a published snapshot and original parameters without new computation", async ({ page }) => {
@@ -176,9 +156,10 @@ test("history restores a published snapshot and original parameters without new 
   const detail = page.getByRole("region", { name: "历史预测结果" });
   await expect(detail).toContainText("0.000 / 2.5");
   await expect(detail).toContainText("fixture EC unavailable");
-  await detail.getByRole("button", { name: "打开GFS 诊断报告", exact: true }).click();
+  await page.getByRole("button", { name: "完整GFS 诊断报告", exact: true }).click();
   expect(await page.evaluate(() => window.__openedReports)).toEqual([`/api/v1/firesky/reports/${"a".repeat(64)}`]);
-  await detail.getByRole("button", { name: "恢复结果", exact: true }).click();
+  await page.getByRole("button", { name: "查看该次结果", exact: true }).click();
+  await page.getByRole("button", { name: "恢复并查看", exact: true }).click();
   await expect(page.getByRole("heading", { name: "单点预测", exact: true })).toBeVisible();
   await expect(page.locator(".model-summary").first().locator(".score b")).toHaveText("0.00");
   await expect(page.locator(".forecast-hero .context")).toContainText("历史观测点 · 2026-11-15 晚霞");
@@ -196,7 +177,7 @@ test("expired history snapshots can retry and filters close an excluded selectio
   await page.getByRole("button", { name: "任务历史", exact: true }).click();
   await page.getByRole("button", { name: "查看预测计算详情", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("结果快照已清理");
-  await expect(page.getByRole("button", { name: "恢复结果", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "查看该次结果", exact: true })).toBeDisabled();
   await page.evaluate(() => window.__rpcFixture.setHistoryError(""));
   await page.getByRole("button", { name: "重新读取结果", exact: true }).click();
   await expect(page.getByRole("region", { name: "历史预测结果" })).toContainText("1.000 / 2.5");
@@ -206,7 +187,7 @@ test("expired history snapshots can retry and filters close an excluded selectio
   await expect(page.getByRole("button", { name: "后台同步", exact: true })).toHaveAttribute("aria-pressed", "true");
 });
 
-test("probe failures stay distinct from decoded success and reconnect invalidates readiness", async ({ page }) => {
+test("probe failures stay distinct from decoded success and inventory refresh survives reconnect", async ({ page }) => {
   await fixture(page);
   await page.getByRole("button", { name: "同步设置", exact: true }).click();
   await page.getByRole("button", { name: "探测下载", exact: true }).click();
@@ -214,30 +195,21 @@ test("probe failures stay distinct from decoded success and reconnect invalidate
   await page.evaluate(() => window.__rpcFixture.finishProbe());
   await expect(page.getByText("下载解码通过", { exact: true })).toBeVisible();
   await expect(page.getByText("超时", { exact: true })).toBeVisible();
-  await expect(page.getByText("未配置凭据", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "数据管理", exact: true }).click();
-  await page.getByRole("button", { name: "检查数据", exact: true }).click();
-  await expect(page.getByText("本次数据有缺失", { exact: true })).toBeVisible();
   await page.evaluate(() => window.__rpcFixture.disconnect());
-  await expect(page.getByRole("button", { name: "准备 / 更新数据" })).toBeDisabled();
-  await expect(page.getByText("尚未检查", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "刷新本地清单", exact: true })).toBeDisabled();
   await page.evaluate(() => window.__rpcFixture.reconnect());
-  await page.getByRole("button", { name: "设置", exact: true }).click();
-  await page.getByRole("tab", { name: "高级", exact: true }).click();
-  await page.getByRole("button", { name: "重新连接", exact: true }).click();
-  await page.getByRole("button", { name: "数据管理", exact: true }).click();
-  await expect(page.getByRole("button", { name: "检查数据", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "刷新本地清单", exact: true })).toBeEnabled();
 });
 
-test("populated data layout fits narrow and wide windows in both themes", async ({ page }) => {
+test("populated data layout fits narrow and wide windows in both themes", async ({ page }, testInfo) => {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await fixture(page);
-  await page.getByRole("button", { name: "检查数据", exact: true }).click();
   for (const [width, height] of [[390, 667], [768, 720], [1024, 720], [1440, 720]]) {
     await page.setViewportSize({ width, height });
     for (const theme of ["light", "dark"]) {
-      await expect(page.getByRole("button", { name: "检查数据", exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "刷新本地清单", exact: true })).toBeVisible();
       await page.evaluate(async (value) => {
         document.documentElement.dataset.theme = value;
         document.querySelector(".workspace").scrollTop = 0;
@@ -249,6 +221,7 @@ test("populated data layout fits narrow and wide windows in both themes", async 
         workspace: document.querySelector(".workspace").scrollWidth > document.querySelector(".workspace").clientWidth,
       }));
       expect(overflow).toEqual({ document: false, workspace: false });
+      await page.screenshot({ path: testInfo.outputPath(`inventory-current-${width}-${theme}.png`), fullPage: true });
       // 视觉基线（tests/__screenshots__/）：布局回归不再只靠 DOM 断言兜底。
       // 字体敏感区域放 2% 像素差容忍，基线跨次运行必须逐字节稳定。
       await expect(page).toHaveScreenshot(`data-${width}-${theme}.png`, {
@@ -259,45 +232,21 @@ test("populated data layout fits narrow and wide windows in both themes", async 
   expect(errors).toEqual([]);
 });
 
-test("changing EC source does not mislabel an in-flight probe or retain the old check snapshot", async ({ page }) => {
+test("changing EC source invalidates an in-flight probe when returning from inventory", async ({ page }) => {
   await fixture(page);
-  await page.getByRole("button", { name: "检查数据", exact: true }).click();
-  await expect(page.getByText("本次数据有缺失", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "同步设置", exact: true }).click();
   await page.getByRole("button", { name: "探测下载", exact: true }).click();
-  await page.getByRole("tab", { name: "通用", exact: true }).click();
-  await page.getByRole("button", { name: "数据管理", exact: true }).click();
-  await page.getByRole("button", { name: "设置", exact: true }).click();
-  await page.getByRole("tablist", { name: "设置分类" }).getByRole("tab", { name: "数据", exact: true }).click();
   await page.getByLabel("EC 下载源", { exact: true }).selectOption("aws");
-  await expect(page.getByRole("button", { name: "取消探测", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "数据管理", exact: true }).click();
-  await expect(page.getByText("尚未检查", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "准备 / 更新数据" })).toBeDisabled();
-  expect(await page.evaluate(() => window.__rpcFixture.requests.filter((request) => request.method === "cancel"))).toHaveLength(0);
   await page.evaluate(() => window.__rpcFixture.finishProbe());
   await page.getByRole("button", { name: "同步设置", exact: true }).click();
   await expect(page.getByText("下载源已变更，请重新探测当前来源。", { exact: true })).toBeVisible();
   await expect(page.getByText("下载解码通过", { exact: true })).toHaveCount(0);
-  await expect(page.getByText("未探测", { exact: true })).toHaveCount(3);
-  await page.getByRole("button", { name: "数据管理", exact: true }).click();
-  await page.getByRole("button", { name: "检查数据", exact: true }).click();
-  await expect(page.getByText("本次数据有缺失", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "同步设置", exact: true }).click();
-  await page.getByRole("button", { name: "探测下载", exact: true }).click();
-  await expect.poll(() => page.evaluate(() => window.__rpcFixture.requests.filter((request) => request.method === "network_probe").length)).toBe(2);
-  expect(await page.evaluate(() => ({
-    probe: window.__rpcFixture.requests.findLast((request) => request.method === "network_probe").params.ecmwf_source,
-    check: window.__rpcFixture.requests.findLast((request) => request.method === "check").params.payload.ecmwf_source,
-  }))).toEqual({ probe: "aws", check: "aws" });
-  await page.evaluate(() => window.__rpcFixture.finishProbe());
-  await expect(page.getByText("下载解码通过", { exact: true })).toBeVisible();
 });
 
 test("task history exposes interrupted work, replays terminal events, and restores without restarting", async ({ page }) => {
   await fixture(page);
   await page.getByRole("button", { name: "任务历史", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "任务历史", exact: true })).toBeVisible();
   await expect(page.getByText("不会自动重跑", { exact: true })).toBeVisible();
   const row = page.locator(".task-row").filter({ hasText: "历史地点" });
   await row.getByRole("button", { name: "查看预测计算详情", exact: true }).click();
@@ -331,7 +280,7 @@ test("task history exposes interrupted work, replays terminal events, and restor
   }
 
   await row.locator("summary").click();
-  await row.getByRole("button", { name: "恢复参数", exact: true }).click();
+  await row.getByRole("button", { name: "恢复参数并重新检查数据", exact: true }).click();
   await expect(page.getByRole("heading", { name: "单点预测", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "开始预测", exact: true })).toBeEnabled();
   let methods = await page.evaluate(() => window.__rpcFixture.requests.map((request) => request.method));

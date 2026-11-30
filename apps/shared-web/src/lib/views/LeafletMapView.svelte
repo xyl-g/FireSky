@@ -376,6 +376,8 @@
     L.popup().setLatLng([cell[0], cell[1]]).setContent(gridCellText(cell)).openOn(map);
     onGridSelect?.(cell);
   }
+  let gridStyle = { smooth: false, outlines: true, samples: false };
+  export function fsSetGridStyle(style: typeof gridStyle) { gridStyle = style; gridLayer?.setStyle(style); }
   function renderGrid() {
     if (!map || !gridMode) return;
     marker?.remove(); marker = null;
@@ -385,6 +387,7 @@
       onError?.({ kind: "grid", message: gridError });
     });
     gridLayer.setData(gridCells, spacing);
+    gridLayer.setStyle(gridStyle);
     if (!map.hasLayer(gridLayer)) gridLayer.addTo(map);
   }
 

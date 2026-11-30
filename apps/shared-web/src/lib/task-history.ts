@@ -31,6 +31,8 @@ export interface HistoryState {
   issues: number;
   loaded: boolean;
   loading: boolean;
+  hasMore: boolean;
+  nextCursor: string | null;
   error: string;
   selectedId: string | null;
   events: HistoryEvent[];
@@ -56,7 +58,7 @@ const date = (value: unknown) => {
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const statuses = new Set(["running", "done", "failed", "cancelled", "interrupted"]);
 const initial = (): HistoryState => ({
-  tasks: [], total: 0, issues: 0, loaded: false, loading: false, error: "",
+  tasks: [], total: 0, issues: 0, loaded: false, loading: false, hasMore: false, nextCursor: null, error: "",
   selectedId: null, events: [], eventsLoading: false, eventsError: "", truncated: false, forgetting: null,
   result: null, resultLoading: false, resultError: "",
 });
@@ -116,8 +118,10 @@ export class TaskHistoryController {
   }
 
   /** Background polls keep `loading` untouched so the spinner only tracks user-visible reads. */
-  async refresh(options: { background?: boolean } = {}) {
+  async refresh(options: { background?: boolean; older?: boolean } = {}) {
     const background = options.background === true;
+    const older = options.older === true;
+    if (older && (!this.state.hasMore || !this.state.nextCursor)) return;
     if (this.disposed || this.state.loading || this.state.forgetting || this.refreshing) return;
     const revision = this.revision;
     const listing = ++this.listRevision;
@@ -125,15 +129,26 @@ export class TaskHistoryController {
     this.refreshing = true;
     this.update(background ? { error: "" } : { loading: true, error: "" });
     try {
-      const response = row(await this.transport.request("task_history", { limit: 100 }));
+      const response = row(await this.transport.request("task_history", { limit: 100, ...(older ? { before: this.state.nextCursor } : {}) }));
       if (!current()) return;
       if (response.schema !== "firesky-task-history-v1" || response.automatic_restart !== false
         || !Array.isArray(response.tasks) || response.tasks.length > 100
         || !Number.isSafeInteger(response.total) || Number(response.total) < response.tasks.length
         || !Array.isArray(response.issues)) throw new Error("任务历史协议不匹配，请重新连接引擎。");
-      const tasks = response.tasks.map(task);
-      if (new Set(tasks.map((item) => item.task_id)).size !== tasks.length) throw new Error("任务历史包含重复记录。");
-      this.update({ tasks, total: Number(response.total), issues: response.issues.length, loaded: true, error: "" });
+      const page = response.tasks.map(task);
+      if (new Set(page.map((item) => item.task_id)).size !== page.length) throw new Error("任务历史包含重复记录。");
+      const cursor = typeof response.next_cursor === "string" ? response.next_cursor : null;
+      if (response.has_more === true && (!cursor || cursor === this.state.nextCursor && older)) throw new Error("任务历史分页游标无效。");
+      // Polls update the latest page while retaining explicitly loaded older records.
+      const oldest = page.at(-1);
+      const retained = older ? this.state.tasks : background && oldest && response.has_more === true
+        ? this.state.tasks.filter((item) => item.created_at_utc < oldest.created_at_utc || item.created_at_utc === oldest.created_at_utc && item.task_id < oldest.task_id) : [];
+      const entries = new Map(retained.map((item) => [item.task_id, item]));
+      for (const item of page) entries.set(item.task_id, item);
+      const tasks = [...entries.values()].sort((a, b) => b.created_at_utc.localeCompare(a.created_at_utc) || b.task_id.localeCompare(a.task_id));
+      this.update({ tasks, total: Number(response.total), issues: response.issues.length, loaded: true, error: "",
+        ...(!background || this.state.tasks.length <= 100 ? { hasMore: response.has_more === true, nextCursor: cursor } : {}),
+      });
       if (this.state.selectedId) {
         const selected = tasks.find((item) => item.task_id === this.state.selectedId);
         if (!selected) this.closeEvents();

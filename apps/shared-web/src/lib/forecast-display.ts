@@ -36,12 +36,18 @@ export const metrics = [
 export const nowcastMetrics = [
   ["near_cloud_ratio", "近场云量", "观测点附近卫星云覆盖"],
   ["far_cloud_ratio", "远场云量", "太阳方向远场云覆盖"],
+  ["cloud_blanket_score", "云幕", "光学观测 · 卫星云幕评分"],
+  ["cloud_texture_score", "纹理", "光学观测 · 卫星云顶纹理"],
+  ["horizon_clearance_score", "地平线通透", "光学观测 · 地平线通透度"],
   ["satellite_low_cloud_state", "低云状态", "卫星校准与垂直先验"],
+  ["cloud_type_label", "多光谱云类", "桌面实况未计算 · HSD 通道不产生云类概率"],
   ["satellite_motion_quality", "运动质量", "卫星云体运动状态"],
-  ["convective_score_ceiling", "对流顶棚", "对流约束评分上限"],
   ["geometric_path_blocking_risk", "光路阻塞风险", "太阳入射路径"],
   ["calibrated_sample_coverage_ratio", "采样覆盖率", "卫星有效采样比例"],
-  ["confidence", "实况置信度", "卫星反演置信评分"],
+  ["confidence", "实况支持度", "卫星反演支持 · 非命中概率"],
+  ["effective_convective_risk", "区域对流风险", "雷达有效值 · 非事件概率"],
+  ["effective_path_blocking_risk", "光路阻塞风险", "雷达有效值 · 光路约束风险"],
+  ["convective_score_ceiling", "对流顶棚", "评分顶棚 · 约束封顶上限"],
   ["aod", "AOD 550", "事件时刻 · 气溶胶光学厚度"],
 ];
 export function metricValue(key: string, report: RecordValue | null, nowcast = false): string {
@@ -52,7 +58,8 @@ export function metricValue(key: string, report: RecordValue | null, nowcast = f
   if (nowcast) {
     const value = record(report.nowcast)[key];
     if (key === "satellite_motion_quality") return ({ observation: "原始观测", strong: "可靠", decayed: "已衰减", unknown: "未知", "diagnostic-only": "仅供诊断" } as Record<string, string>)[String(value)] ?? (typeof value === "string" ? value : "--");
-    if (key === "satellite_low_cloud_state") return ({ detected: "检出低云", clear: "未检出低云", unknown: "未知", supported: "支持低云", not_supported: "不支持低云" } as Record<string, string>)[String(value)] ?? "--";
+    if (key === "satellite_low_cloud_state") return ({ detected: "检测到低云", clear: "无低云", unknown: "未知" } as Record<string, string>)[String(value)] ?? (typeof value === "string" ? value : "--");
+    if (key === "cloud_type_label") return typeof value === "string" && value ? value : Object.keys(record(report.nowcast)).length ? "未计算" : "--";
     return percent(value);
   }
   switch (key) {

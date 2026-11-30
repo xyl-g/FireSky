@@ -1,6 +1,7 @@
 import L from "leaflet";
 import { gridColor } from "./map-grid";
 import type { GridCell } from "./map-grid";
+import { gridSampler, regionalFill, type GridStyle } from "./grid-interpolation";
 
 /** One viewport canvas for all cells, following desktop/assets/map.html:608-697. */
 export class ForecastGridLayer extends L.Layer {
@@ -8,6 +9,9 @@ export class ForecastGridLayer extends L.Layer {
   private canvas: HTMLCanvasElement | null = null;
   private cells: readonly GridCell[] = [];
   private spacing = 0.25;
+  private style: GridStyle = { smooth: false, outlines: true, samples: false };
+  private raster: HTMLCanvasElement | null = null;
+  private rasterBounds: [[number, number], [number, number]] | null = null;
   painted = 0;
 
   constructor(private onError: () => void) { super(); }
@@ -15,7 +19,38 @@ export class ForecastGridLayer extends L.Layer {
   setData(cells: readonly GridCell[], spacing: number): void {
     this.cells = cells;
     this.spacing = spacing;
+    this.raster = null;
     this.draw();
+  }
+
+  setStyle(style: GridStyle): void { this.style = style; this.draw(); }
+
+  private smoothRaster(): void {
+    if (this.raster || !this.cells.length) return;
+    let south = Infinity, north = -Infinity, west = Infinity, east = -Infinity;
+    for (const [lat, lon] of this.cells) { south = Math.min(south, lat); north = Math.max(north, lat); west = Math.min(west, lon); east = Math.max(east, lon); }
+    if (east - west > 350 || ((north - south) / this.spacing + 1) * ((east - west) / this.spacing + 1) > 400000) return;
+    const half = this.spacing / 2;
+    const sw = L.CRS.EPSG3857.project(L.latLng(Math.max(-85.05, south - half), west - half));
+    const ne = L.CRS.EPSG3857.project(L.latLng(Math.min(85.05, north + half), east + half));
+    const width = ne.x - sw.x, height = ne.y - sw.y, scale = 960 / Math.max(width, height);
+    const raster = document.createElement("canvas");
+    raster.width = Math.max(1, Math.ceil(width * scale)); raster.height = Math.max(1, Math.ceil(height * scale));
+    const ctx = raster.getContext("2d");
+    if (!ctx) return;
+    const sample = gridSampler(this.cells, this.spacing);
+    const pixels = ctx.createImageData(raster.width, raster.height);
+    for (let y = 0; y < raster.height; y++) {
+      const lat = L.CRS.EPSG3857.unproject(L.point(sw.x, ne.y - (y + .5) / raster.height * height)).lat;
+      for (let x = 0; x < raster.width; x++) {
+        const lon = west - half + (x + .5) / raster.width * (east - west + this.spacing);
+        const value = sample(lat, lon);
+        if (value === null) continue;
+        pixels.data.set(regionalFill(value), (y * raster.width + x) * 4);
+      }
+    }
+    ctx.putImageData(pixels, 0, 0); this.raster = raster;
+    this.rasterBounds = [[Math.min(85.05, north + half), west - half], [Math.max(-85.05, south - half), east + half]];
   }
 
   onAdd(owner: L.Map): this {
@@ -50,6 +85,12 @@ export class ForecastGridLayer extends L.Layer {
     if (!ctx) { this.onError(); return; }
     ctx.scale(ratio, ratio);
     const bounds = map.getBounds(), half = this.spacing / 2;
+    if (this.style.smooth) this.smoothRaster();
+    const interpolated = this.style.smooth && this.raster && this.rasterBounds;
+    if (interpolated && this.raster && this.rasterBounds) {
+      const nw = map.latLngToContainerPoint(this.rasterBounds[0]), se = map.latLngToContainerPoint(this.rasterBounds[1]);
+      ctx.drawImage(this.raster, nw.x, nw.y, se.x - nw.x, se.y - nw.y);
+    }
     this.painted = 0;
     for (const cell of this.cells) {
       const [lat, lon, value] = cell;
@@ -61,8 +102,12 @@ export class ForecastGridLayer extends L.Layer {
       const width = Math.max(1, se.x - nw.x), height = Math.max(1, se.y - nw.y);
       ctx.globalAlpha = value === null ? 0.25 : 0.65;
       ctx.fillStyle = gridColor(value);
-      ctx.fillRect(nw.x, nw.y, width, height);
-      if (width >= 5 && height >= 5) {
+      if (this.style.nativePalette && value !== null) {
+        const [r, g, b, alpha] = regionalFill(value);
+        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`; ctx.globalAlpha = alpha / 255;
+      }
+      if (!interpolated) ctx.fillRect(nw.x, nw.y, width, height);
+      if (this.style.outlines && width >= 5 && height >= 5) {
         ctx.globalAlpha = 0.5;
         ctx.strokeStyle = value === null ? "#f1f3f5" : "#ffffff";
         ctx.lineWidth = 0.5;
@@ -70,6 +115,10 @@ export class ForecastGridLayer extends L.Layer {
         if (value === null) {
           ctx.beginPath(); ctx.moveTo(nw.x, nw.y); ctx.lineTo(se.x, se.y); ctx.stroke();
         }
+      }
+      if (this.style.samples && this.painted < 2000 && value !== null) {
+        const center = map.latLngToContainerPoint([lat, lon]);
+        ctx.globalAlpha = .8; ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(center.x, center.y, 2, 0, Math.PI * 2); ctx.fill();
       }
       this.painted += 1;
     }

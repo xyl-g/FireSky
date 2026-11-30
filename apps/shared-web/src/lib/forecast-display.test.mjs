@@ -19,7 +19,7 @@ test("presentation preserves zero, absence and partial model failure", () => {
   assert.equal(exports.metricValue("aod", { aerosol: { aod550: 0 }, quality_aod550: 1 }), "0.00");
 });
 test("nowcast low-cloud labels use the engine's actual detected/clear/unknown enum", () => {
-  for (const [value, expected] of [["detected", "检出低云"], ["clear", "未检出低云"], ["unknown", "未知"]]) {
+  for (const [value, expected] of [["detected", "检测到低云"], ["clear", "无低云"], ["unknown", "未知"]]) {
     assert.equal(exports.metricValue("satellite_low_cloud_state", { nowcast: { satellite_low_cloud_state: value } }, true), expected);
   }
 });

@@ -10,6 +10,8 @@ Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
 ## v2.5.0 (2026-11-30)
 
+- **Web 四页移植**：按当前 macOS 实现迁移区域单地图工作流、原生质量色标与缺测保留插值，补齐卫星实况摘要及云况/运动/雷达指标；数据管理采用地形、周期与缓存清单，历史增加分页与恢复确认，统一浅深色玻璃表面。远程文件管理仍遵循服务端只读边界。
+  **Four-page Web port**: follows current macOS regional controls, palette and missing-safe interpolation, satellite summary and metric groups, terrain/cycle/cache inventory, paginated history and restore confirmation, with light/dark glass surfaces and existing remote management boundaries.
 - **GEOS-FP 发布完整性与跨域配置**：最新发布周期须连续覆盖 120 小时，跳过仍在上传或中间缺文件的周期；macOS 跨域来源输入自动去除 URL 路径、查询和片段。
   **Publication completeness and origins**: requires contiguous 120-hour GEOS-FP coverage before advertising a cycle, and strips paths, queries and fragments from macOS Web origin entries.
 - **Web 工作台对齐当前 macOS**：统一紧凑导航、274px 参数栏、底部预测操作、浅深色玻璃材质和首次预测入口；结果采用三个分析标签及独立诊断窗口，修正观测时区、跨午夜摄影窗口和最佳时刻倒计时。

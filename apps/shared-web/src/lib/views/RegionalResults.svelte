@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import { Grid3X3, Maximize2, PanelRight, X, Search, SquareDashed, Eraser } from "@lucide/svelte";
+  import { Grid3X3, Maximize2, PanelRight, X, Search, Layers, Blend } from "@lucide/svelte";
   import MapView from "./MapView.svelte";
   import ProfileChart from "./ProfileChart.svelte";
   import WebHourlyLedger from "./WebHourlyLedger.svelte";
@@ -17,7 +17,7 @@
   import type { PublishedForecast } from "../forecast-session";
   import { regionalPointSeries, regionalPointTimeSteps } from "../regional-series";
 
-  let { result, publication = null, online = true, generation = 0, mapOptions, spot, onPick, onBounds, busy = false, selectionBounds = null }: {
+  let { result, publication = null, online = true, generation = 0, mapOptions, spot, onPick, onBounds, busy = false, selectionBounds = null, model = "gfs", drawing = $bindable(false) }: {
     result: Record<string, unknown> | null;
     publication?: PublishedForecast | null;
     online?: boolean;
@@ -28,25 +28,29 @@
     onBounds?: (bounds: RegionBounds | null) => void;
     busy?: boolean;
     selectionBounds?: RegionBounds | null;
+    model?: string;
+    drawing?: boolean;
   } = $props();
 
   type Model = "gfs" | "ec";
   interface MapHandle {
     fsSetGrid(cells: unknown, spacing?: number): void;
+    fsSetGridStyle(style: { smooth: boolean; outlines: boolean; samples: boolean; nativePalette?: boolean }): void;
+    fsSetView(lat: number, lon: number, zoom?: number): void;
     fsClearGrid(): void;
     fsFocusGridCell(lat: number, lon: number): void;
     fsFitBounds(west: number, south: number, east: number, north: number): void;
   }
-  let display = $state<Model | "compare">("gfs");
-  let rankingModel = $state<Model>("gfs");
-  let showGrid = $state(true);
+  const display = $derived<Model>(model === "ec" ? "ec" : "gfs");
+  let showGrid = $state(false);
+  let smooth = $state(true);
+  let samples = $state(false);
   let showInspector = $state(true);
   let query = $state("");
   let selected = $state<readonly [number, number] | null>(null);
   let selectedTimes = $state<Record<string, string>>({});
   let detailTab = $state("diagnostics");
   let rankingKind = $state<"grid" | "city">("grid");
-  let drawing = $state(false);
   const maps = $state<Partial<Record<Model, MapHandle>>>({});
   const profileQuery = new ProfileQueryController(rpcStart, (next) => { profile = next; });
   let profile = $state<ProfileQueryState>(profileQuery.state);
@@ -54,8 +58,8 @@
   const reports = $derived({ gfs: modelReport(result, "gfs"), ec: modelReport(result, "ec") });
   const cells = $derived({ gfs: regionalCells(reports.gfs), ec: regionalCells(reports.ec) });
   const rows = $derived({ gfs: indexRows("gfs"), ec: indexRows("ec") });
-  const shownModels = $derived<Model[]>(display === "compare" ? models : [display]);
-  const currentRanking = $derived(display === "compare" ? rankingModel : display);
+  const shownModels = $derived<Model[]>([display]);
+  const currentRanking = $derived(display);
   const selectedRow = $derived(selected ? rowAt(currentRanking, selected) ?? null : null);
   const cityItems = $derived(
     Array.isArray(record(reports[currentRanking]?.city_ranking).items)
@@ -148,22 +152,29 @@
     return indexed;
   }
   function rowAt(model: Model, coordinate: readonly [number, number] | GridCell) {
-    return rows[model].get(`${coordinate[0]},${coordinate[1]}`);
+    const indexed = rows[model].get(`${coordinate[0]},${coordinate[1]}`);
+    if (indexed) return indexed;
+    const cities = record(reports[model]?.city_ranking).items;
+    return Array.isArray(cities) ? cities.map(record).find((city) => city.lat === coordinate[0] && city.lon === coordinate[1]) : undefined;
   }
   function valueAt(model: Model) {
-    return selected ? cells[model].find((cell) => cell[0] === selected![0] && cell[1] === selected![1])?.[2] : null;
+    if (!selected) return null;
+    const cell = cells[model].find((cell) => cell[0] === selected![0] && cell[1] === selected![1]);
+    if (cell) return cell[2];
+    const row = rowAt(model, selected);
+    return numeric(row?.peak_quality_index ?? row?.quality_index);
   }
   function fit(model: Model) {
-    const bounds = gridBounds(display === "compare" ? [...cells.gfs, ...cells.ec] : cells[model], regionalSpacing(reports[model]) ?? .25);
+    const bounds = gridBounds(cells[model], regionalSpacing(reports[model]) ?? .25);
     if (bounds) maps[model]?.fsFitBounds(bounds[0][1], bounds[0][0], bounds[1][1], bounds[1][0]);
   }
   function replay(model: Model) {
     const map = maps[model];
     if (!map) return;
-    if (showGrid) map.fsSetGrid(cells[model], regionalSpacing(reports[model]) ?? .25);
-    else map.fsClearGrid();
+    map.fsSetGrid(cells[model], regionalSpacing(reports[model]) ?? .25);
+    map.fsSetGridStyle({ smooth, outlines: showGrid, samples, nativePalette: true });
     fit(model);
-    if (showGrid && selected) map.fsFocusGridCell(selected[0], selected[1]);
+    if (selected) map.fsFocusGridCell(selected[0], selected[1]);
   }
   function select(cell: GridCell) {
     selected = [cell[0], cell[1]];
@@ -171,9 +182,13 @@
   }
   function focus(cell: GridCell) {
     select(cell);
-    if (showGrid) {
-      for (const model of models) maps[model]?.fsFocusGridCell(cell[0], cell[1]);
-    }
+    maps[display]?.fsFocusGridCell(cell[0], cell[1]);
+  }
+  function focusCity(city: Record<string, unknown>) {
+    const lat = numeric(city.lat), lon = numeric(city.lon);
+    if (lat === null || lon === null) return;
+    selected = [lat, lon]; showInspector = true;
+    maps[currentRanking]?.fsSetView(lat, lon, 8);
   }
   function drawnBounds(bounds: RegionBounds) {
     drawing = false;
@@ -190,10 +205,7 @@
       detailTab = "diagnostics";
       rankingKind = "grid";
       profileQuery.invalidate();
-      if (!modelReport(nextResult, display === "compare" ? rankingModel : display)) {
-        const available = models.find((model) => modelReport(nextResult, model));
-        if (available && display !== "compare") display = available;
-      }
+      void nextResult;
     });
   });
   $effect(() => {
@@ -213,15 +225,19 @@
   });
   onDestroy(() => profileQuery.dispose());
   $effect(() => {
-    const gfs = cells.gfs, ec = cells.ec, visible = showGrid, first = maps.gfs, second = maps.ec;
-    void [gfs, ec, visible, first, second];
+    const gfs = cells.gfs, ec = cells.ec, first = maps.gfs, second = maps.ec;
+    void [gfs, ec, first, second];
     untrack(() => { for (const model of models) replay(model); });
+  });
+  $effect(() => {
+    const style = { smooth, outlines: showGrid, samples, nativePalette: true };
+    for (const model of models) maps[model]?.fsSetGridStyle(style);
   });
 </script>
 
 <div class="regional-results">
-  <div class="regional-summaries" aria-label="区域双模型摘要">
-    {#each models as model (model)}
+  <div class="regional-summaries" aria-label="区域摘要">
+    {#each shownModels as model (model)}
       {@const values = summary(model)}
       <section class="model-summary" aria-label={`${model.toUpperCase()} 区域摘要`}>
         <div class="model-status">
@@ -234,32 +250,24 @@
           <span class:missing={values.missing > 0}>{values.missing > 0 ? `${values.missing} 缺测` : reports[model] ? "无缺测" : "等待数据"}</span>
         </div>
       </section>
+      <div class="regional-metadata"><strong>{model.toUpperCase()}</strong>{#each regionalReportDetails(reports[model]).slice(0, 4) as detail}<span>{detail.label} {detail.value}</span>{/each}</div>
     {/each}
   </div>
 
   <div class="map-controls">
-    <div class="segments" role="group" aria-label="区域地图模式">
-      {#each [...models, "compare"] as mode}
-        <button class:active={display === mode} type="button" aria-pressed={display === mode} onclick={() => { display = mode as Model | "compare"; }}>
-          {mode === "compare" ? "双图对照" : mode.toUpperCase()}
-        </button>
-      {/each}
-    </div>
-    <span class="map-spacing">{regionalSpacingLabel(reports[display === "compare" ? currentRanking : display])}</span>
-    {#if onBounds}
-      <button class="icon-button" class:active={drawing} type="button" title={drawing ? "取消绘制范围" : "绘制范围"} aria-label={drawing ? "取消绘制范围" : "绘制范围"} aria-pressed={drawing} disabled={busy} onclick={() => { drawing = !drawing; }}><SquareDashed size={16} /></button>
-      <button class="icon-button" type="button" title="清除绘制范围" aria-label="清除绘制范围" disabled={busy || !selectionBounds} onclick={() => { drawing = false; onBounds?.(null); }}><Eraser size={16} /></button>
-    {/if}
+    <span class="map-spacing">{regionalSpacingLabel(reports[display])}</span>
+    <label class="icon-toggle" class:active={smooth} title="平滑过渡渲染（关闭则显示原始网格方块）"><input type="checkbox" bind:checked={smooth} aria-label="平滑过渡渲染" /><Blend size={16} /></label>
     <label class="icon-toggle" class:active={showGrid} title="显示网格">
       <input type="checkbox" bind:checked={showGrid} aria-label="显示网格" /><Grid3X3 size={16} />
     </label>
+    <label class="icon-toggle" class:active={samples} title="采样格点（最多显示 2000 个）"><input type="checkbox" bind:checked={samples} aria-label="采样格点" /><Layers size={16} /></label>
     <button class="icon-button" type="button" title="适应预测范围" aria-label="适应预测范围" disabled={!cells.gfs.length && !cells.ec.length} onclick={() => { for (const model of models) fit(model); }}><Maximize2 size={16} /></button>
     <button class="icon-button" class:active={showInspector} type="button" title="网格详情与排行" aria-label="网格详情与排行" aria-expanded={showInspector} onclick={() => { showInspector = !showInspector; }}><PanelRight size={16} /></button>
   </div>
 
   <div class="map-and-inspector" class:with-inspector={showInspector}>
     <div class="map-area">
-      <div class="model-maps" class:comparison={display === "compare"}>
+      <div class="model-maps">
         {#each shownModels as model (model)}
           <section class="model-map" aria-label={`${model.toUpperCase()} 区域地图`}>
             <header><strong class:ec={model === "ec"}>{model.toUpperCase()}</strong><span>{typeof reports[model]?.cycle_time_utc === "string" ? String(reports[model]?.cycle_time_utc).replace("T", " ") : ""}</span></header>
@@ -274,7 +282,7 @@
           </section>
         {/each}
       </div>
-      <div class="legend" aria-label="区域质量图例"><span>质量指数</span><span>0</span><span class="color-scale"></span><span>2.5</span><span class="legend-spacer"></span><span class="no-data"></span><span>缺测</span></div>
+      <div class="legend" aria-label="区域质量图例"><span>质量指数</span><div class="legend-scale"><span class="color-scale"></span><div>{#each [0, .5, 1, 1.5, 2, 2.5] as value}<span>{value}</span>{/each}</div></div><span class="legend-spacer"></span><span class="no-data"></span><span>缺测</span></div>
     </div>
 
     {#if showInspector}
@@ -283,7 +291,7 @@
           <section class="cell-inspection">
             <div class="inspector-heading"><h3>网格详情</h3><button class="icon-button" type="button" title="关闭网格详情" aria-label="关闭网格详情" onclick={() => { selected = null; }}><X size={14} /></button></div>
             <p class="coordinate">{coordinateLabel(selected)}</p>
-            {#each models as model (model)}
+            {#each shownModels as model (model)}
               {@const row = rowAt(model, selected)}
               {@const value = valueAt(model)}
               <div class="cell-reading" title={typeof row?.error === "string" ? row.error : typeof row?.quality_level === "string" ? row.quality_level : ""}>
@@ -308,7 +316,7 @@
             {/if}
             <div class="detail-panel" role="tabpanel" aria-label={detailTab}>
               {#if detailTab === "diagnostics"}
-                {#each models as model (model)}
+                {#each shownModels as model (model)}
                   {@const row = rowAt(model, selected)}
                   {@const value = valueAt(model)}
                   <dl class="detail-list" aria-label={`${model.toUpperCase()} 网格诊断`}>
@@ -336,17 +344,11 @@
         <div class="inspector-heading">
           <h3>{rankingKind === "city" ? "城市排行" : "高值排行"}</h3>
           <div class="inspector-heading-actions">
-            {#if hasCityRanking}
               <div class="segments compact" role="group" aria-label="排行类型">
                 <button class:active={rankingKind === "grid"} type="button" aria-pressed={rankingKind === "grid"} onclick={() => { rankingKind = "grid"; }}>网格</button>
                 <button class:active={rankingKind === "city"} type="button" aria-pressed={rankingKind === "city"} onclick={() => { rankingKind = "city"; }}>城市</button>
               </div>
-            {/if}
-            {#if display === "compare"}
-              <div class="segments compact" role="group" aria-label={selected ? "详情与排行模式" : "排行模式"}>
-                {#each models as model (model)}<button class:active={rankingModel === model} type="button" aria-pressed={rankingModel === model} onclick={() => { rankingModel = model; }}>{model.toUpperCase()}</button>{/each}
-              </div>
-            {:else}<span>{display.toUpperCase()}</span>{/if}
+            <span>{display.toUpperCase()}</span>
           </div>
         </div>
         <label class="search"><Search size={14} /><input type="search" bind:value={query} placeholder={rankingKind === "city" ? "搜索城市" : "搜索网格"} aria-label={rankingKind === "city" ? "搜索城市" : "搜索网格"} /></label>
@@ -354,10 +356,10 @@
           {@const filteredCities = cityItems.filter((item) => !query.trim() || String(item.name ?? "").toLowerCase().includes(query.trim().toLowerCase())).slice(0, 2000)}
           <div class="ranking-list" aria-label="城市排行">
             {#each filteredCities as city (String(city.name ?? city.rank))}
-              <div class="ranking-row city-ranking-row">
+              <button class="ranking-row city-ranking-row" onclick={() => focusCity(city)}>
                 <span><span class="coordinate">{String(city.name ?? "未命名城市")}</span><small>{timeLabel(city.best_time_local)} · {String(city.lat ?? "--")}°, {String(city.lon ?? "--")}°</small></span>
                 <strong>{format(city.peak_quality_index ?? city.quality_index)}</strong>
-              </div>
+              </button>
             {:else}<p class="ranking-empty">{hasCityRanking ? "无匹配城市" : "当前区域没有城市排名"}</p>{/each}
           </div>
           <p class="ranking-count">前 {filteredCities.length} 个城市</p>
@@ -373,7 +375,7 @@
           </div>
           <p class="ranking-count">前 {ranking.length} 个网格</p>
         {/if}
-        {#each models as model (model)}
+        {#each shownModels as model (model)}
           {#if reports[model]}
             <details class="report-details">
               <summary>{model.toUpperCase()} 数据来源与精度</summary>
@@ -392,9 +394,10 @@
 
 <style>
   .regional-results { display: flex; flex-direction: column; gap: 12px; width: 100%; min-width: 0; min-height: 0; height: 100%; }
-  .regional-summaries { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 8px 0 12px; border-bottom: 1px solid var(--fs-border); }
+  .regional-summaries { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; padding: 11px; border: 1px solid var(--fs-border); border-radius: 8px; background: var(--fs-surface); backdrop-filter: blur(24px) saturate(1.3); box-shadow: inset 0 1px 0 var(--fs-edge); }
+  .regional-metadata { display: flex; flex-wrap: wrap; align-content: center; gap: 6px 12px; border-left: 1px solid var(--fs-border); padding-left: 16px; font-size: 10px; color: var(--fs-ink2); }
+  .regional-metadata strong { width: 100%; color: var(--fs-ink); }
   .model-summary { display: flex; align-items: center; gap: 18px; min-width: 0; padding-right: 16px; }
-  .model-summary + .model-summary { padding-right: 0; padding-left: 16px; border-left: 1px solid var(--fs-border); }
   .model-status { display: flex; flex-direction: column; flex: 0 0 60px; gap: 5px; }
   .model-status strong { font-size: 13px; }
   .model-status span, .model-count { font-size: 11px; color: var(--fs-ink2); }
@@ -411,7 +414,7 @@
   .segments { display: flex; flex: 0 0 248px; min-height: 30px; gap: 2px; padding: 2px; border-radius: 6px; background: var(--fs-segment); }
   .segments button { flex: 1; min-width: 0; padding: 4px 8px; border: 0; border-radius: 4px; background: transparent; color: var(--fs-ink2); font-size: 11px; white-space: nowrap; }
   .segments button.active { color: var(--fs-ink); background: var(--fs-control); box-shadow: var(--fs-segment-shadow); font-weight: 500; }
-  .map-spacing { flex: 1; text-align: right; font-size: 10px; color: var(--fs-ink2); white-space: nowrap; }
+  .map-spacing { flex: 1; text-align: left; font-size: 10px; color: var(--fs-ink2); white-space: nowrap; }
   .icon-button, .icon-toggle { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 30px; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--fs-ink2); cursor: pointer; }
   .icon-button:hover, .icon-toggle:hover { background: var(--fs-hover); color: var(--fs-ink); }
   .icon-button.active, .icon-toggle.active { color: var(--fs-accent); background: var(--fs-accent-soft); }
@@ -420,10 +423,9 @@
   .icon-toggle input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
   .icon-toggle:has(input:focus-visible) { outline: 2px solid var(--fs-accent); outline-offset: 2px; }
   .map-and-inspector { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; gap: 12px; min-width: 0; min-height: 420px; }
-  .map-and-inspector.with-inspector { grid-template-columns: minmax(0, 1fr) 236px; }
+  .map-and-inspector.with-inspector { grid-template-columns: minmax(0, 1fr) 264px; }
   .map-area { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border: 1px solid var(--fs-control-border); border-radius: 7px; background: var(--fs-surface); box-shadow: var(--fs-panel-shadow); }
   .model-maps { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; }
-  .model-maps.comparison { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .model-map { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   .model-map + .model-map { border-left: 1px solid var(--fs-border); }
   .model-map header { display: flex; align-items: center; justify-content: space-between; gap: 10px; height: 32px; flex: 0 0 32px; padding: 0 12px; font-size: 11px; background: var(--fs-toolbar); box-shadow: inset 0 1px 0 var(--fs-edge); }
@@ -436,10 +438,12 @@
   .map-message { position: absolute; z-index: 1000; top: 8px; right: 8px; left: 8px; width: fit-content; max-width: calc(100% - 16px); margin: 0 auto; padding: 7px 10px; border-radius: 6px; background: var(--fs-bg-strong); font-size: 10px; line-height: 1.6; overflow-wrap: anywhere; pointer-events: none; color: var(--fs-ink2); }
   .error, .model-status .error { color: var(--fs-error); }
   .legend { display: flex; align-items: center; gap: 7px; flex: 0 0 32px; padding: 0 12px; font-size: 10px; color: var(--fs-ink2); background: var(--fs-toolbar); border-top: 1px solid var(--fs-border); }
-  .color-scale { width: 110px; height: 6px; border-radius: 3px; background: linear-gradient(90deg, #87929e 0% 2%, #d6b56a 2% 16%, #ea7c2c 16% 40%, #c0261b 40% 100%); }
+  .legend-scale { width: 160px; max-width: 50%; }
+  .legend-scale > div { display: flex; justify-content: space-between; font-size: 9px; }
+  .color-scale { display: block; width: 100%; height: 6px; border-radius: 3px; background: linear-gradient(90deg, #fde6dc, #fbb07a 20%, #f57c66 45%, #ed5b82 70%, #c93c91); }
   .legend-spacer { flex: 1; }
   .no-data { width: 9px; height: 9px; border: 1px dashed var(--fs-ink2); }
-  .inspector { display: flex; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; padding-left: 2px; }
+  .inspector { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow-y: auto; padding: 10px; border: 1px solid var(--fs-border); border-radius: 8px; background: var(--fs-surface); backdrop-filter: blur(24px) saturate(1.3); -webkit-backdrop-filter: blur(24px) saturate(1.3); box-shadow: inset 0 1px 0 var(--fs-edge); }
   .inspector-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; }
   h3 { margin: 0; font-size: 12px; font-weight: 600; }
   .inspector-heading-actions > span { font-size: 10px; color: var(--fs-ink2); }
@@ -489,7 +493,7 @@
   .ranking-empty { margin: 32px 0; text-align: center; font-size: 11px; color: var(--fs-ink2); }
   .ranking-count { margin: 0; font-size: 9px; color: var(--fs-ink2); }
   @media (max-width: 1150px) {
-    .map-and-inspector.with-inspector { grid-template-columns: minmax(0, 1fr) 210px; }
+    .map-and-inspector.with-inspector { grid-template-columns: minmax(0, 1fr) 264px; }
     .model-summary { gap: 10px; }
     .model-status { flex-basis: 48px; }
     .model-count { gap: 4px; }
@@ -498,7 +502,6 @@
     .map-and-inspector.with-inspector { grid-template-columns: minmax(0, 1fr); }
     .inspector { padding: 12px 0 0; border-top: 1px solid var(--fs-border); }
     .ranking-list { max-height: 240px; flex: none; }
-    .model-maps.comparison { grid-template-columns: minmax(0, 1fr); }
     .model-map + .model-map { border-left: 0; border-top: 1px solid var(--fs-border); }
     .map-surface { min-height: 340px; }
     .map-area { min-height: 400px; }
@@ -507,7 +510,6 @@
     .regional-results { gap: 10px; height: auto; }
     .regional-summaries { gap: 10px; }
     .model-summary { flex-wrap: wrap; gap: 8px; padding-right: 0; }
-    .model-summary + .model-summary { padding-left: 10px; }
     .model-status { flex-basis: 100%; }
     .model-peak strong { font-size: 23px; }
     .model-count { align-items: flex-start; flex-basis: 100%; }
@@ -517,6 +519,5 @@
     .compact { flex: 0 0 100px; }
     .icon-button, .icon-toggle { width: 44px; height: 44px; flex-basis: 44px; }
     .legend { gap: 5px; padding: 0 8px; }
-    .color-scale { width: 85px; }
   }
 </style>

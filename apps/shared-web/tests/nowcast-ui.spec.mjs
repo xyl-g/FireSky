@@ -25,6 +25,9 @@ async function fixture(page) {
       },
       aerosol: { aod550: 0, source: "cams" },
       nowcast: {
+        source: "Himawari HSD", image_channel: "B07/B13/B15",
+        cloud_blanket_score: 0, cloud_texture_score: .3, horizon_clearance_score: .8,
+        effective_convective_risk: 0, effective_path_blocking_risk: .1,
         image_valid_time_utc: "2026-11-11T10:00:00Z",
         near_cloud_ratio: 0,
         far_cloud_ratio: 0.25,
@@ -100,7 +103,8 @@ async function analyze(page) {
 test("nowcast uses its own explicit preparation and root report without automatically downloading or forecasting", async ({ page }) => {
   await fixture(page);
   await expect(page.locator(".model-summary")).toHaveCount(1);
-  await expect(page.locator(".model-heading").getByText("卫星实况", { exact: true })).toBeVisible();
+  await expect(page.locator(".hero-header").getByText("卫星实况", { exact: true })).toBeVisible();
+  await expect(page.getByRole("tablist", { name: "分析视图" })).toHaveCount(0);
   expect(await page.evaluate(() => window.__nowcastFixture.requests.filter((item) =>
     ["check", "prepare", "forecast", "network_probe", "publications"].includes(item.method)))).toEqual([]);
   await analyze(page);
@@ -119,13 +123,17 @@ test("nowcast uses its own explicit preparation and root report without automati
   const metric = (title) => page.locator(".metric").filter({ has: page.getByRole("heading", { name: title, exact: true }) });
   await expect(metric("近场云量").locator("strong")).toHaveText("0%");
   await expect(metric("远场云量").locator("strong")).toHaveText("25%");
-  await expect(metric("低云状态").locator("strong")).toHaveText("检出低云");
+  await expect(metric("低云状态").locator("strong")).toHaveText("检测到低云");
   await expect(metric("运动质量").locator("strong")).toHaveText("可靠");
   await expect(metric("对流顶棚").locator("strong")).toHaveText("50%");
-  await expect(metric("光路阻塞风险").locator("strong")).toHaveText("0%");
+  await expect(page.getByRole("region", { name: "运动与采样" }).locator(".metric").filter({ has: page.getByRole("heading", { name: "光路阻塞风险", exact: true }) }).locator("strong")).toHaveText("0%");
   await expect(metric("采样覆盖率").locator("strong")).toHaveText("75%");
-  await expect(metric("实况置信度").locator("strong")).toHaveText("0%");
+  await expect(metric("实况支持度").locator("strong")).toHaveText("0%");
   await expect(metric("AOD 550").locator("strong")).toHaveText("0.00");
+  await expect(metric("云幕").locator("strong")).toHaveText("0%");
+  await expect(metric("纹理").locator("strong")).toHaveText("30%");
+  await expect(page.locator(".best-time")).toContainText("Himawari HSD（B07/B13/B15）");
+  await expect(page.getByText("雷达：后端未接入雷达观测", { exact: true })).toBeVisible();
   const curve = page.getByRole("img", { name: "质量指数时间曲线", exact: true });
   await expect(curve).toBeVisible();
   await expect(curve.locator("polyline")).toHaveCount(2);
@@ -134,6 +142,24 @@ test("nowcast uses its own explicit preparation and root report without automati
     lines.map((line) => line.getAttribute("points").split(" ").length))).toEqual([1, 2]);
   expect(await curve.locator("circle").evaluateAll((points) =>
     points.map((point) => point.getAttribute("cy")))).toEqual(["160", "160", "160"]);
+});
+
+test("native nowcast groups and glass surfaces fit desktop and mobile in both themes", async ({ page }, testInfo) => {
+  await fixture(page);
+  await analyze(page);
+  for (const [width, height] of [[390, 844], [768, 900], [1120, 900], [1440, 900]]) {
+    await page.setViewportSize({ width, height });
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate(async (theme) => { document.documentElement.dataset.theme = theme; document.querySelector(".results-column").scrollTop = 0; document.querySelector(".workspace").scrollTop = 0; await document.fonts.ready; await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))); }, theme);
+      await expect(page.getByRole("region", { name: "卫星云况", exact: true }).locator(".metric")).toHaveCount(6);
+      await expect(page.getByRole("region", { name: "运动与采样", exact: true }).locator(".metric")).toHaveCount(4);
+      await expect(page.getByRole("region", { name: "光学与雷达", exact: true }).locator(".metric")).toHaveCount(4);
+      const layout = await page.evaluate(() => ({ overflow: document.querySelector(".workspace").scrollWidth > document.querySelector(".workspace").clientWidth, filter: getComputedStyle(document.querySelector(".forecast-hero")).backdropFilter, outside: [...document.querySelectorAll(".workspace *")].filter((el) => el.getBoundingClientRect().right > innerWidth + 1).slice(0, 15).map((el) => [el.className, el.getBoundingClientRect().width]) }));
+      expect(layout.overflow, JSON.stringify({ width, theme, ...layout })).toBe(false);
+      expect(layout.filter).toContain("blur");
+      await page.screenshot({ path: testInfo.outputPath(`nowcast-current-${width}-${theme}.png`), fullPage: true });
+    }
+  }
 });
 
 test("nowcast ledger distinguishes valid zero, absent readings and missing samples; unavailable profiles stay empty", async ({ page }) => {

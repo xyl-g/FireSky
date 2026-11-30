@@ -21,6 +21,24 @@ function record(task_id = first, status = "interrupted") {
   };
 }
 const response = (...tasks) => ({ schema: "firesky-task-history-v1", tasks, total: tasks.length, issues: [], automatic_restart: false });
+test("history pagination forwards opaque cursors, merges pages and rejects a repeated cursor", async () => {
+  const f = fixture();
+  const cursor = "2026-11-11T09:00:00Z|" + first;
+  let pending = f.controller.refresh();
+  f.requests.at(-1).resolve({ ...response(record()), total: 3, has_more: true, next_cursor: cursor });
+  await pending;
+  pending = f.controller.refresh({ older: true });
+  assert.equal(f.requests.at(-1).params.before, cursor);
+  f.requests.at(-1).resolve({ ...response(record(second)), total: 3, has_more: true, next_cursor: cursor });
+  await pending;
+  assert.notEqual(f.controller.state.error, "");
+  assert.equal(f.controller.state.tasks.length, 1);
+  pending = f.controller.refresh({ older: true });
+  f.requests.at(-1).resolve({ ...response(record(second)), total: 2, has_more: false, next_cursor: null });
+  await pending;
+  assert.equal(f.controller.state.tasks.length, 2);
+  assert.equal(f.controller.state.hasMore, false);
+});
 function fixture() {
   const requests = [], updates = [];
   const controller = new TaskHistoryController({

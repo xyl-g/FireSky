@@ -1366,13 +1366,13 @@ struct SettingsView: View {
         }
         let live = (store.dataSyncRunning && store.dataSyncActiveSource == name)
             ? (store.dataSyncProgress[name] as? JSONObject)
-            : nil
-        let livePercent = (live?["percent"] as? NSNumber)?.doubleValue ?? 0
+            : (inProgress ? (state["live_progress"] as? JSONObject) : nil)
+        let livePercent = (live?["percent"] as? NSNumber)?.doubleValue
         let liveMessage = live?["message"] as? String ?? ""
         return HStack(alignment: .top, spacing: 12) {
             Text(label).font(.callout.weight(.medium)).frame(width: 108, alignment: .leading)
             VStack(alignment: .leading, spacing: 4) {
-                if live != nil {
+                if let livePercent, live != nil, livePercent > 0 {
                     HStack(spacing: 8) {
                         ProgressView(value: livePercent, total: 100).frame(width: 100)
                         Text("\(Int(livePercent))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -1381,10 +1381,12 @@ struct SettingsView: View {
                         Text(liveMessage).font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                } else if inProgress {
+                } else if live != nil || inProgress {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
-                        Text(L10n.t("后台同步中")).font(.callout).foregroundStyle(color)
+                        Text(liveMessage.isEmpty ? L10n.t("后台同步中") : liveMessage)
+                            .font(.callout).foregroundStyle(color)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 } else {
                     Text(badge).font(.callout.weight(.medium)).foregroundStyle(color)
