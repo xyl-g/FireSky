@@ -1,67 +1,81 @@
-/* 主壳视觉参考 apps/macos/Sources/FireSkyNative/Workbench.swift。
+/* 主壳视觉对齐原生 Design System v2（apps/macos/Sources/FireSkyNative/DesignSystem.swift）。
    这里的强调色不是预测质量等级色；业务色标另按既定口径迁移。 */
 :root {
   color-scheme: light;
-  --fs-bg: #f2f2f4;
-  --fs-bg-strong: #fafafa;
-  --fs-backdrop: #f2f2f4;
-  --fs-border: rgba(24, 24, 28, 0.11);
-  --fs-edge: rgba(255, 255, 255, 0.8);
-  --fs-ink: #242426;
-  --fs-ink2: #68686e;
-  --fs-accent: #bc4f43;
+  --fs-bg: #eef3f8;
+  --fs-bg-strong: #fcfdff;
+  --fs-backdrop:
+    radial-gradient(circle at 86% 6%, rgba(244, 210, 174, 0.34), transparent 44%),
+    radial-gradient(circle at 12% 94%, rgba(203, 223, 242, 0.32), transparent 46%),
+    linear-gradient(135deg, #eef3f8 0%, #f8f5f0 52%, #ebf1f6 100%);
+  --fs-border: rgba(201, 213, 225, 0.85);
+  --fs-edge: rgba(255, 255, 255, 0.9);
+  --fs-ink: #1a2332;
+  --fs-ink2: #5d6c82;
+  --fs-accent: #d25a36;
+  --fs-accent-gradient: linear-gradient(135deg, #b84b2e, #9b401f);
   --fs-on-accent: #ffffff;
-  --fs-accent-2: #cb6b5d;
-  --fs-accent-soft: rgba(188, 79, 67, 0.09);
-  --fs-teal: #287f79;
-  --fs-error: #b42335;
-  --fs-surface: rgba(255, 255, 255, 0.72);
+  --fs-accent-2: #e07855;
+  --fs-accent-soft: rgba(210, 90, 54, 0.10);
+  --fs-cool: #4f76b8;
+  --fs-teal: #1f6e5a;
+  --fs-error: #b83e38;
+  --fs-warning: #8a6321;
+  --fs-surface: rgba(252, 253, 255, 0.84);
   --fs-surface-strong: #ffffff;
-  --fs-sidebar: rgba(235, 235, 238, 0.86);
-  --fs-toolbar: rgba(246, 246, 248, 0.9);
-  --fs-selection: rgba(30, 30, 36, 0.075);
-  --fs-hover: rgba(28, 28, 34, 0.045);
+  --fs-grouped: #f3f6fa;
+  --fs-sidebar: rgba(245, 247, 250, 0.86);
+  --fs-toolbar: rgba(247, 249, 252, 0.86);
+  --fs-selection: rgba(210, 90, 54, 0.11);
+  --fs-hover: rgba(42, 60, 88, 0.055);
   --fs-control: #ffffff;
-  --fs-control-border: rgba(24, 24, 28, 0.18);
-  --fs-control-shadow: 0 1px 1px rgba(24, 24, 28, 0.045);
-  --fs-panel-shadow: 0 1px 2px rgba(24, 24, 28, 0.035);
-  --fs-segment: rgba(24, 24, 28, 0.065);
-  --fs-segment-shadow: 0 1px 3px rgba(24, 24, 28, 0.12), 0 0 0 0.5px rgba(24, 24, 28, 0.04);
+  --fs-control-border: rgba(180, 194, 210, 0.85);
+  --fs-control-shadow: 0 1px 2px rgba(42, 60, 88, 0.06);
+  --fs-panel-shadow: 0 6px 20px rgba(42, 60, 88, 0.08), 0 1px 2px rgba(42, 60, 88, 0.04);
+  --fs-segment: rgba(42, 60, 88, 0.065);
+  --fs-segment-shadow: 0 1px 3px rgba(42, 60, 88, 0.12), 0 0 0 0.5px rgba(42, 60, 88, 0.05);
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --fs-bg: #202023;
-  --fs-bg-strong: #29292c;
-  --fs-backdrop: #202023;
-  --fs-border: rgba(255, 255, 255, 0.10);
-  --fs-edge: rgba(255, 255, 255, 0.055);
-  --fs-ink: #f1f1f3;
-  --fs-ink2: #b0b0b7;
-  --fs-accent: #ff9586;
-  --fs-on-accent: #241b1a;
-  --fs-accent-2: #e8aba2;
-  --fs-accent-soft: rgba(255, 149, 134, 0.12);
-  --fs-teal: #76c9be;
-  --fs-error: #ff9aaa;
-  --fs-surface: rgba(255, 255, 255, 0.035);
-  --fs-surface-strong: #353538;
-  --fs-sidebar: rgba(42, 42, 46, 0.92);
-  --fs-toolbar: rgba(38, 38, 42, 0.94);
-  --fs-selection: rgba(255, 255, 255, 0.10);
-  --fs-hover: rgba(255, 255, 255, 0.055);
-  --fs-control: #37373b;
-  --fs-control-border: rgba(255, 255, 255, 0.14);
-  --fs-control-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
-  --fs-panel-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
-  --fs-segment: rgba(0, 0, 0, 0.22);
-  --fs-segment-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --fs-bg: #0b1222;
+  --fs-bg-strong: #182132;
+  --fs-backdrop:
+    radial-gradient(circle at 86% 6%, rgba(138, 85, 70, 0.24), transparent 44%),
+    radial-gradient(circle at 12% 94%, rgba(43, 85, 138, 0.26), transparent 46%),
+    linear-gradient(135deg, #0b1222 0%, #121b2e 52%, #080e18 100%);
+  --fs-border: rgba(75, 93, 120, 0.52);
+  --fs-edge: rgba(255, 255, 255, 0.07);
+  --fs-ink: #eef2f8;
+  --fs-ink2: #9baac0;
+  --fs-accent: #ff9b6a;
+  --fs-accent-gradient: linear-gradient(135deg, #ff9b6a, #ffc273);
+  --fs-on-accent: #241810;
+  --fs-accent-2: #ffc273;
+  --fs-accent-soft: rgba(255, 155, 106, 0.14);
+  --fs-cool: #8eb7ff;
+  --fs-teal: #63d6ab;
+  --fs-error: #ff8a7a;
+  --fs-warning: #ffc273;
+  --fs-surface: rgba(24, 33, 50, 0.78);
+  --fs-surface-strong: #202a3d;
+  --fs-grouped: #1a2436;
+  --fs-sidebar: rgba(17, 24, 38, 0.88);
+  --fs-toolbar: rgba(17, 24, 38, 0.84);
+  --fs-selection: rgba(255, 155, 106, 0.15);
+  --fs-hover: rgba(142, 183, 255, 0.08);
+  --fs-control: #222e42;
+  --fs-control-border: rgba(96, 118, 150, 0.45);
+  --fs-control-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --fs-panel-shadow: 0 8px 24px rgba(0, 0, 0, 0.30), 0 1px 2px rgba(0, 0, 0, 0.18);
+  --fs-segment: rgba(8, 14, 24, 0.45);
+  --fs-segment-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 * { box-sizing: border-box; }
 html, body, #app { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
 body {
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   font-size: 12px;
   color: var(--fs-ink);
   background: var(--fs-backdrop);
@@ -72,4 +86,3 @@ button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-v
 button, input, select { letter-spacing: 0; }
 input::placeholder { color: var(--fs-ink2); opacity: .8; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
-

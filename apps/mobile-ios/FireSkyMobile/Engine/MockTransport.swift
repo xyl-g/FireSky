@@ -547,6 +547,18 @@ final class MockTransport: EngineTransport {
                     "end_time_local": localStamp(calendar.date(byAdding: .minute, value: 65,
                                                                to: calendar.date(byAdding: .minute, value: 30, to: evening)!) ?? now, timezone: timezone),
                 ],
+                "light_windows": [
+                    "golden_hour": [
+                        "start_local": localStamp(calendar.date(byAdding: .minute, value: -35, to: calendar.date(byAdding: .minute, value: 30, to: evening)!) ?? now, timezone: timezone),
+                        "end_local": localStamp(calendar.date(byAdding: .minute, value: 5, to: calendar.date(byAdding: .minute, value: 30, to: evening)!) ?? now, timezone: timezone),
+                        "duration_minutes": 40,
+                    ],
+                    "blue_hour": [
+                        "start_local": localStamp(calendar.date(byAdding: .minute, value: 12, to: calendar.date(byAdding: .minute, value: 30, to: evening)!) ?? now, timezone: timezone),
+                        "end_local": localStamp(calendar.date(byAdding: .minute, value: 34, to: calendar.date(byAdding: .minute, value: 30, to: evening)!) ?? now, timezone: timezone),
+                        "duration_minutes": 22,
+                    ],
+                ],
                 "summary": "模拟报告：傍晚高云层完整，霞光质量指数峰值为 \(String(format: "%.2f", peakVal))，核心窗口约 60 分钟。",
                 "cycle_time_utc": cycleUTC,
                 "duration_minutes": 58,
@@ -888,6 +900,18 @@ final class MockTransport: EngineTransport {
             "selected_regime": "burnable_cloud_field",
             "compute_backend": "cpu",
             "timing_window": timingWindow,
+            "light_windows": [
+                "golden_hour": [
+                    "start_local": localStamp(calendar.date(byAdding: .minute, value: 5, to: start) ?? now, timezone: timezone),
+                    "end_local": localStamp(calendar.date(byAdding: .minute, value: 45, to: start) ?? now, timezone: timezone),
+                    "duration_minutes": 40,
+                ],
+                "blue_hour": [
+                    "start_local": localStamp(calendar.date(byAdding: .minute, value: 52, to: start) ?? now, timezone: timezone),
+                    "end_local": localStamp(calendar.date(byAdding: .minute, value: 74, to: start) ?? now, timezone: timezone),
+                    "duration_minutes": 22,
+                ],
+            ] as JSONObject,
             "summary": ["卫星云场结构稳定，高云层受光良好，建议在最佳窗口期外出观测。"],
             "aerosol": ["aod550": 0.28, "source": "cams", "quality": "cams"] as JSONObject,
             "map_capability": ["available": false, "reason": "native-nowcast-map-publication-not-requested"] as JSONObject,

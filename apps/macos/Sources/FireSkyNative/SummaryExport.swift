@@ -53,6 +53,9 @@ enum SummaryExport {
             if best != "—" || window != "—" {
                 lines.append("\(L10n.text("最佳", "Best")) \(best) · \(L10n.text("窗口", "Window")) \(window)")
             }
+            if let lightLine = lightWindowsText(first) {
+                lines.append(lightLine)
+            }
         }
         lines.append("")
         lines.append(L10n.text("模型状态", "Model status"))
@@ -161,6 +164,25 @@ enum SummaryExport {
               let start = timing["start_time_local"] as? String,
               let end = timing["end_time_local"] as? String else { return "—" }
         return "\(timeText(start)) – \(timeText(end))"
+    }
+
+    private static func lightWindowsText(_ report: [String: Any]) -> String? {
+        guard let windows = report["light_windows"] as? [String: Any] else { return nil }
+        func range(_ key: String) -> String? {
+            guard let obj = windows[key] as? [String: Any],
+                  let start = obj["start_local"] as? String,
+                  let end = obj["end_local"] as? String,
+                  start.count >= 16, end.count >= 16 else { return nil }
+            return "\(String(start.dropFirst(11).prefix(5)))–\(String(end.dropFirst(11).prefix(5)))"
+        }
+        var parts: [String] = []
+        if let golden = range("golden_hour") {
+            parts.append("\(L10n.text("金色时刻", "Golden Hour")) \(golden)")
+        }
+        if let blue = range("blue_hour") {
+            parts.append("\(L10n.text("蓝调时刻", "Blue Hour")) \(blue)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     @MainActor

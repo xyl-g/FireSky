@@ -534,6 +534,9 @@ struct NativeTaskHistoryView: View {
                         .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
+            if let lightText = historyLightWindows(report) {
+                Text(lightText).font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+            }
             if let summary = historySummary(report), !summary.isEmpty {
                 Text(summary).font(.caption2).foregroundStyle(.secondary)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -568,6 +571,22 @@ struct NativeTaskHistoryView: View {
     private func historyWindow(_ report: JSONObject?) -> String {
         guard let window = report?["timing_window"] as? JSONObject else { return "--" }
         return "\(historyTime(window["start_time_local"] as? String)) – \(historyTime(window["end_time_local"] as? String))"
+    }
+
+    private func historyLightWindows(_ report: JSONObject?) -> String? {
+        guard let lw = report?["light_windows"] as? JSONObject else { return nil }
+        var parts: [String] = []
+        if let golden = lw["golden_hour"] as? JSONObject {
+            let s = historyTime(golden["start_local"] as? String)
+            let e = historyTime(golden["end_local"] as? String)
+            if s != "—", e != "—" { parts.append("\(L10n.text("金色", "Golden")) \(s)–\(e)") }
+        }
+        if let blue = lw["blue_hour"] as? JSONObject {
+            let s = historyTime(blue["start_local"] as? String)
+            let e = historyTime(blue["end_local"] as? String)
+            if s != "—", e != "—" { parts.append("\(L10n.text("蓝调", "Blue")) \(s)–\(e)") }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func historySummary(_ report: JSONObject?) -> String? {
