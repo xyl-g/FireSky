@@ -274,9 +274,15 @@ pub fn status(workspace: &Path) -> Result<Value, String> {
                 state.source(name),
                 map.get_mut(name).and_then(Value::as_object_mut),
             ) {
+                let active = source_lock_active(workspace, name);
+                entry.insert("in_progress".into(), json!(active));
                 entry.insert(
-                    "in_progress".into(),
-                    json!(source_lock_active(workspace, name)),
+                    "live_progress".into(),
+                    if active {
+                        read_source_progress(workspace, name).unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    },
                 );
                 let retry_json = settings
                     .interval_minutes
@@ -461,12 +467,67 @@ fn source_lock_path(state_file: &Path, name: &str) -> PathBuf {
     state_file.with_file_name(format!("sync-{name}.lock"))
 }
 
+fn source_progress_path(state_file: &Path, name: &str) -> PathBuf {
+    state_file.with_file_name(format!("sync-{name}.progress.json"))
+}
+
 fn source_lock_active(workspace: &Path, name: &str) -> bool {
     let path = source_lock_path(&state_path(workspace), name);
     if !path.exists() {
         return false;
     }
     crate::cache_lock::Lock::acquire(&path, 0.0).is_err()
+}
+
+/// Read cross-process live progress snapshot written by the active sync
+/// worker for `name` (only surfaced while `sync-{name}.lock` is held).
+fn read_source_progress(workspace: &Path, name: &str) -> Option<Value> {
+    let path = source_progress_path(&state_path(workspace), name);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value.is_object().then_some(value)
+}
+
+fn write_source_progress(path: &Path, event: &Value) {
+    let percent = event
+        .get("source_percent")
+        .or_else(|| event.get("percent"))
+        .and_then(Value::as_f64)
+        .map(|v| v.clamp(0.0, 100.0));
+    let snapshot = json!({
+        "percent": percent,
+        "done_files": event.get("done_files").and_then(Value::as_u64),
+        "total_files": event.get("total_files").and_then(Value::as_u64),
+        "bytes": event.get("bytes").and_then(Value::as_u64),
+        "message": event.get("message").and_then(Value::as_str).map(|s| clip(s, 300)).unwrap_or_default(),
+        "updated_at_utc": time_contract::iso(DateTime::<Utc>::from(SystemTime::now())),
+    });
+    let Ok(bytes) = serde_json::to_vec(&snapshot) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let _ = fs::create_dir_all(parent);
+    if let Ok(mut tmp) = tempfile::Builder::new().prefix(".sync-prog-").tempfile_in(parent) {
+        if tmp.write_all(&bytes).is_ok() {
+            let _ = tmp.persist(path);
+        }
+    }
+}
+
+struct SourceProgressGuard {
+    path: PathBuf,
+}
+
+impl Drop for SourceProgressGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// Cooldown duration (minutes) before a suspended source automatically probes
@@ -1769,12 +1830,14 @@ pub fn run(
                 continue;
             }
         };
+        let progress_path = source_progress_path(&state_file, name);
+        let _progress_guard = SourceProgressGuard {
+            path: progress_path.clone(),
+        };
         let message = format!("正在同步 {} 最新周期", label_for(name));
-        if progress(
-            json!({"stage":"sync","percent":index * 100 / total,"source":name,"message":message}),
-        )
-        .is_err()
-        {
+        let init_event = json!({"stage":"sync","percent":index * 100 / total,"source_percent":0,"source":name,"message":message});
+        write_source_progress(&progress_path, &init_event);
+        if progress(init_event).is_err() {
             stop = true;
             let source = cancelled_row(Value::Null);
             outcomes.push(RoundOutcome {
@@ -1859,7 +1922,20 @@ pub fn run(
                 let source_key: &str = name;
                 let source_started = Instant::now();
                 let yield_workspace = context.workspace.to_path_buf();
-                let file_progress = move |done: u64, total_files: u64, bytes: u64| {
+                let last_disk_ms = AtomicU64::new(0);
+                let persisted_progress = |event: Value| -> Result<(), String> {
+                    let now_ms = source_started.elapsed().as_millis() as u64;
+                    let prev_ms = last_disk_ms.load(Ordering::Acquire);
+                    if now_ms.saturating_sub(prev_ms) >= 800
+                        && last_disk_ms
+                            .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        write_source_progress(&progress_path, &event);
+                    }
+                    progress(event)
+                };
+                let file_progress = |done: u64, total_files: u64, bytes: u64| {
                     // 手动优先：文件粒度让路（秒级生效），错误会置取消位。
                     if take_manual_yield(&yield_workspace) {
                         return Err("manual prepare/forecast takes priority".into());
@@ -1898,7 +1974,7 @@ pub fn run(
                             mibs
                         )
                     };
-                    progress(json!({
+                    persisted_progress(json!({
                         "stage": "sync",
                         "percent": (base_percent + within as usize).min(99),
                         "source_percent": source_percent,
@@ -1913,7 +1989,7 @@ pub fn run(
                 match *name {
                     "cams" => sync_cams(
                         context,
-                        progress,
+                        &persisted_progress,
                         &anchor,
                         cycle,
                         &aerosol_source,
@@ -2970,6 +3046,44 @@ mod tests {
         let message = round["sources"]["cams"]["message"].as_str().unwrap_or("");
         assert!(message.contains("GEOS-FP"), "{message}");
         assert!(message.contains("pid 4242"), "{message}");
+    }
+
+    #[test]
+    fn status_exposes_live_progress_only_while_source_lock_is_active() {
+        let workspace = tempfile::tempdir().unwrap();
+        save(workspace.path(), json!({"settings": settings_enabled()})).unwrap();
+        let state_file = state_path(workspace.path());
+        let lock_path = source_lock_path(&state_file, "cams");
+        let prog_path = source_progress_path(&state_file, "cams");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        {
+            let _held = crate::cache_lock::Lock::acquire(&lock_path, 0.0).unwrap();
+            let _guard = SourceProgressGuard { path: prog_path.clone() };
+            write_source_progress(
+                &prog_path,
+                &json!({
+                    "source_percent": 34,
+                    "done_files": 14,
+                    "total_files": 41,
+                    "bytes": 50_000_000,
+                    "message": "GEOS-FP 正在下载 14/41 · 47.7 MB",
+                }),
+            );
+            let snap = status(workspace.path()).unwrap();
+            let cams = &snap["state"]["sources"]["cams"];
+            assert_eq!(cams["in_progress"], true);
+            assert_eq!(cams["live_progress"]["percent"], 34.0);
+            assert_eq!(cams["live_progress"]["done_files"], 14);
+            assert_eq!(cams["live_progress"]["total_files"], 41);
+            assert_eq!(
+                cams["live_progress"]["message"],
+                "GEOS-FP 正在下载 14/41 · 47.7 MB"
+            );
+        }
+        assert!(!prog_path.exists());
+        let after = status(workspace.path()).unwrap();
+        assert_eq!(after["state"]["sources"]["cams"]["in_progress"], false);
+        assert!(after["state"]["sources"]["cams"]["live_progress"].is_null());
     }
 
     #[test]

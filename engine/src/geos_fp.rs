@@ -1499,10 +1499,17 @@ pub(crate) fn download_targets_with_base(
                     {
                         if let Some(cb) = progress {
                             let finished = done.load(Ordering::Acquire);
+                            let pct = if total == 0 {
+                                0
+                            } else {
+                                (finished * 100 / total).min(99)
+                            };
                             cb(json!({
                                 "stage": stage,
                                 "source": "cams",
                                 "aerosol_source": "geos-fp",
+                                "percent": pct,
+                                "source_percent": pct,
                                 "done_files": finished,
                                 "total_files": total,
                                 "bytes": bytes,
@@ -1532,10 +1539,19 @@ pub(crate) fn download_targets_with_base(
                         let finished = done.fetch_add(1, Ordering::AcqRel) + 1;
                         let bytes = total_bytes.load(Ordering::Acquire);
                         if let Some(cb) = progress {
+                            let pct = if total == 0 {
+                                100
+                            } else if finished >= total {
+                                99
+                            } else {
+                                (finished * 100 / total).min(99)
+                            };
                             if cb(json!({
                                 "stage": stage,
                                 "source": "cams",
                                 "aerosol_source": "geos-fp",
+                                "percent": pct,
+                                "source_percent": pct,
                                 "done_files": finished,
                                 "total_files": total,
                                 "bytes": bytes,

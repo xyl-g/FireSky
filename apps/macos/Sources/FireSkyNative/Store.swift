@@ -422,8 +422,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     private var taskResultTask: Task<Void, Never>?
     private var taskResultCache: [String: JSONObject] = [:]
     private var engineConnection: AnyCancellable?
-    /// 设置页同步状态轮询（v1.9.6）。
+    /// 设置页同步状态轮询（v1.9.6；跨进程同步进行中时提速到 3s）。
     private var syncRefreshTimer: AnyCancellable?
+    private var syncRefreshTick = 0
     private let location = CLLocationManager()
     private var operation: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
@@ -501,16 +502,20 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         elevationSource = ["auto", "http", "srtm"].contains(savedElevationSource) ? savedElevationSource : "auto"
         super.init()
         engineConnection = engine.$connected.sink { [weak self] value in self?.online = value }
-        // v1.9.6：设置页可见时每 15s 轮询同步状态与后台助手状态——后台
-        // 轮次、CAMS 补齐与熔断变化不再依赖手动刷新；手动会话（busy）期间
-        // 跳过，避免覆盖进行中的操作文案。
-        syncRefreshTimer = Timer.publish(every: 15, on: .main, in: .common)
+        // v1.9.6：设置页可见时默认每 15s 轮询；有跨进程后台同步进行中时
+        // 提速到每 3s 刷新一次，让进度条与已下载 MB 实时更新；手动会话（busy）期间跳过。
+        syncRefreshTimer = Timer.publish(every: 3, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 guard let self, self.page == .settings, self.online,
                       !self.busy, !self.dataSyncRunning else { return }
+                self.syncRefreshTick &+= 1
+                let anyBackgroundRunning = ["cams", "gfs", "ec"].contains { key in
+                    (self.dataSyncState[key] as? JSONObject)?["in_progress"] as? Bool == true
+                }
+                guard anyBackgroundRunning || self.syncRefreshTick % 5 == 0 else { return }
                 Task { await self.refreshDataSyncState() }
-                self.refreshHelperStatus()
+                if self.syncRefreshTick % 5 == 0 { self.refreshHelperStatus() }
             }
         favorites = defaults.array(forKey: "favorites") as? [JSONObject] ?? []
         let legacy = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".firesky-desktop")

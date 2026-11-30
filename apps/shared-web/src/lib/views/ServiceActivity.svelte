@@ -33,13 +33,42 @@
     ++revision; loading = false; sync = empty(); alerts = empty(); terrain = empty();
     if (connected) untrack(() => { void refresh(); });
   });
-  onDestroy(() => { alive = false; ++revision; });
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+  $effect(() => {
+    const anyActive = online && ["gfs", "ec", "cams"].some((id) => record(sources[id]).in_progress === true);
+    if (!anyActive) {
+      stopPolling();
+      return;
+    }
+    if (pollTimer === null) {
+      pollTimer = setInterval(() => {
+        if (alive && online && !loading) void refresh();
+      }, 3000);
+    }
+    return () => stopPolling();
+  });
+  onDestroy(() => { alive = false; ++revision; stopPolling(); });
   const text = (value: unknown) => typeof value === "string" && value ? value : "--";
   function sourceState(row: RecordValue) {
-    if (row.in_progress === true) return "同步中";
+    if (row.in_progress === true) {
+      const live = record(row.live_progress);
+      const pct = numeric(live.percent);
+      return pct != null && pct > 0 ? `同步中 ${Math.round(pct)}%` : "同步中";
+    }
     if (row.suspended === true) return "退避等待";
     const status = record(row.last_result).status;
     return ({ synced: "已同步", current: "已是最新", failed: "失败", cancelled: "已取消", skipped: "已跳过" } as Record<string, string>)[String(status)] ?? "尚无记录";
+  }
+  function liveMessage(row: RecordValue): string {
+    if (row.in_progress !== true) return "";
+    const msg = record(row.live_progress).message;
+    return typeof msg === "string" ? msg : "";
   }
 </script>
 
@@ -53,7 +82,8 @@
       <dl><div><dt>检查间隔</dt><dd>{numeric(settings.interval_minutes) ?? "--"} 分钟</dd></div><div><dt>锚定区域</dt><dd>{text(settings.anchor_region)}</dd></div><div><dt>预报时效</dt><dd>{numeric(settings.lead_horizon_hours) ?? "--"} 小时</dd></div></dl>
       <div class="source-list">{#each ["gfs", "ec", "cams"] as id}
         {@const row = record(sources[id])}
-        <div><strong>{id === "cams" && settings.aerosol_source === "geos-fp" ? "GEOS-FP" : id.toUpperCase()}</strong><span>{sourceState(row)}</span><time>{text(row.last_cycle)}</time>{#if row.suspended}<small>下次重试 {displayTime(row.next_retry_at_utc, "UTC", true)} UTC</small>{/if}</div>
+        {@const live = liveMessage(row)}
+        <div><strong>{id === "cams" && settings.aerosol_source === "geos-fp" ? "GEOS-FP" : id.toUpperCase()}</strong><span>{sourceState(row)}</span><time>{text(row.last_cycle)}</time>{#if live}<small class="live-msg">{live}</small>{/if}{#if row.suspended}<small>下次重试 {displayTime(row.next_retry_at_utc, "UTC", true)} UTC</small>{/if}</div>
       {/each}</div>
     {/if}
   </section>
