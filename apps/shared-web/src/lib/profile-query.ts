@@ -41,6 +41,12 @@ export function profileRequestAt(report: Row | null, model: ProfileModel, lat: n
 }
 
 export function profileRequest(published: PublishedForecast | null, report: Row | null, model: ProfileModel, time: string | null): ProfileRequest | null {
+  const crossSection = object(report?.cross_section) ? report.cross_section : null;
+  const observer = object(crossSection?.observer) ? crossSection.observer : null;
+  if (observer) {
+    if (typeof observer.lat !== "number" || typeof observer.lon !== "number") return null;
+    return profileRequestAt(report, model, observer.lat, observer.lon, time);
+  }
   const coordinates = published?.requestSnapshot.payload;
   if (!published || typeof coordinates?.lat !== "number" || typeof coordinates.lon !== "number") return null;
   return profileRequestAt(report, model, coordinates.lat, coordinates.lon, time);

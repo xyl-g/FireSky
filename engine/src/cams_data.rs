@@ -561,6 +561,13 @@ pub(crate) fn sibling_tiles_for_source(
     Ok(result)
 }
 
+fn parse_step_long(value: i64) -> Result<u32, String> {
+    if !(0..=999).contains(&value) {
+        return Err("invalid GRIB forecast step".into());
+    }
+    Ok(value as u32)
+}
+
 fn step(message: &Message<'_>) -> Result<u32, String> {
     let parse = |text: &str| -> Result<u32, String> {
         let value: f64 = text
@@ -586,7 +593,9 @@ fn step(message: &Message<'_>) -> Result<u32, String> {
             None => parse(&text),
         }
     })();
-    range.or_else(|_| parse(&message.string(b"step\0")?))
+    range
+        .or_else(|_| parse(&message.string(b"step\0")?))
+        .or_else(|_| parse_step_long(message.long(b"endStep\0")?))
 }
 
 fn split(
@@ -1543,5 +1552,14 @@ mod tests {
 
         availability.exclude_run(&last);
         assert!(availability.choose_from_loaded(target).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_step_long_validates_end_step_fallback_bounds() {
+        assert_eq!(parse_step_long(0).unwrap(), 0);
+        assert_eq!(parse_step_long(120).unwrap(), 120);
+        assert_eq!(parse_step_long(999).unwrap(), 999);
+        assert!(parse_step_long(-1).is_err());
+        assert!(parse_step_long(1000).is_err());
     }
 }

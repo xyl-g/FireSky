@@ -1349,24 +1349,25 @@ struct SettingsView: View {
                             String(format: "Took %.0f min %.0f s", seconds / 60, seconds.truncatingRemainder(dividingBy: 60)))
                 : L10n.text(String(format: "耗时 %.0f 秒", seconds), String(format: "Took %.0f s", seconds)))
         }
-        if let errors = result["errors"] as? [String], let first = errors.first, !first.isEmpty, !inProgress {
+        let live = (store.dataSyncRunning && store.dataSyncActiveSource == name)
+            ? (store.dataSyncProgress[name] as? JSONObject)
+            : (inProgress ? (state["live_progress"] as? JSONObject) : nil)
+        let isSyncing = inProgress || live != nil
+        if let errors = result["errors"] as? [String], let first = errors.first, !first.isEmpty, !isSyncing {
             details.append(L10n.tf("最近错误：%@", first))
         }
         // v1.9.7 欠账可视化：CAMS 缺哪些周期一眼可见，补齐进展随轮次更新。
-        if let missing = result["missing_cycles"] as? [String], !missing.isEmpty {
+        if let missing = result["missing_cycles"] as? [String], !missing.isEmpty, !isSyncing {
             details.append(L10n.tf("缺 %d 个周期：%@", missing.count, missing.joined(separator: "、")))
         }
-        if failures > 0, !inProgress { details.append(L10n.tf("连续失败 %d 次", failures)) }
-        if suspended, !inProgress {
+        if failures > 0, !isSyncing { details.append(L10n.tf("连续失败 %d 次", failures)) }
+        if suspended, !isSyncing {
             if !nextRetry.isEmpty {
                 details.append(L10n.tf("退避冷却中 · 预计 %@ 自动重试（立即同步可马上重试）", dataSyncTimeText(nextRetry)))
             } else {
                 details.append(L10n.t("退避冷却中（立即同步或重新保存设置可马上重试）"))
             }
         }
-        let live = (store.dataSyncRunning && store.dataSyncActiveSource == name)
-            ? (store.dataSyncProgress[name] as? JSONObject)
-            : (inProgress ? (state["live_progress"] as? JSONObject) : nil)
         let livePercent = (live?["percent"] as? NSNumber)?.doubleValue
         let liveMessage = live?["message"] as? String ?? ""
         return HStack(alignment: .top, spacing: 12) {

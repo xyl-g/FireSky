@@ -1197,13 +1197,100 @@ fn gfs_sync_bbox(anchor: &str) -> Result<[f64; 4], String> {
 /// Footprint for GEOS-FP sync: padded GFS point-domain envelope split across dateline if needed.
 fn geos_fp_sync_areas(anchor: &str) -> Result<Vec<[f64; 4]>, String> {
     let [west, east, north, south] = gfs_sync_bbox(anchor)?;
-    let round = |v: f64| -> f64 { format!("{v:.3}").parse().unwrap() };
+    let round = |v: f64| -> f64 { (v * 1000.0).round() / 1000.0 };
     cams_data::split_areas([
         round((north + 0.6).min(90.0)),
         round(west - 0.6),
         round((south - 0.6).max(-90.0)),
         round(east + 0.6),
     ])
+}
+
+/// Keep brackets around the actual forecast timeline, with an extra hour on
+/// either side for points between spatial samples. Polar/event failures keep
+/// the full grid rather than silently leaving holes in the synced cache.
+fn geos_fp_sync_targets(
+    anchor: &str,
+    cycle: DateTime<Utc>,
+    horizon: u32,
+) -> Result<Vec<String>, String> {
+    let cap = if horizon == 0 { 120 } else { horizon.min(120) };
+    let all_times: Vec<DateTime<Utc>> = (0..=cap)
+        .step_by(3)
+        .map(|h| {
+            time_contract::checked(
+                cycle
+                    .checked_add_signed(Duration::hours(i64::from(h)))
+                    .ok_or("GEOS-FP sync target overflow")?,
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    let [west, east, north, south] = region_bounds(anchor)?;
+    let full = || all_times.iter().copied().map(time_contract::iso).collect();
+    if north >= 60.0 || south <= -60.0 {
+        return Ok(full());
+    }
+    let mut sample_points = Vec::new();
+    let lat_steps = 5;
+    let lon_steps = 7;
+    for i in 0..lat_steps {
+        let lat = south + (north - south) * (i as f64) / ((lat_steps - 1) as f64);
+        for j in 0..lon_steps {
+            let lon = west + (east - west) * (j as f64) / ((lon_steps - 1) as f64);
+            // Enumerate local dates around solar noon; using UTC can put an
+            // eastern sunrise at midnight and make the timeline reject it.
+            let timezone = format!("Etc/GMT{:+}", -(lon / 15.0).round() as i32)
+                .parse::<chrono_tz::Tz>()
+                .map_err(|e| e.to_string())?;
+            sample_points.push(crate::native::timeline::Point {
+                lat,
+                lon,
+                elevation_m: 0.0,
+                timezone,
+            });
+        }
+    }
+    let mut needed = BTreeSet::new();
+    for day in -1..=i64::from(cap / 24 + 1) {
+        let date = (cycle + Duration::days(day)).date_naive();
+        for rising in [true, false] {
+            let timeline = match crate::native::timeline::prepare_with_options(
+                &sample_points,
+                date,
+                rising,
+                None,
+                crate::native::timeline::PreparationOptions {
+                    share_ephemeris: false,
+                    parallel: false,
+                },
+            ) {
+                Ok(timeline) => timeline,
+                Err(_) => return Ok(full()),
+            };
+            for row in timeline.rows {
+                for epoch in row.evaluation {
+                    let t = crate::assessment::from_epoch(epoch)?;
+                    for offset in [-60, 0, 60] {
+                        let (lower, upper, _) = crate::cams::bracket(&time_contract::iso(
+                            t + Duration::minutes(offset),
+                        ))?;
+                        needed.extend([lower, upper]);
+                    }
+                }
+            }
+        }
+    }
+    let filtered: Vec<_> = all_times
+        .iter()
+        .filter(|t| needed.contains(t))
+        .copied()
+        .map(time_contract::iso)
+        .collect();
+    if filtered.is_empty() {
+        Ok(full())
+    } else {
+        Ok(filtered)
+    }
 }
 
 /// The footprint a successful round with these settings would produce. Used
@@ -1284,18 +1371,7 @@ fn sync_cams(
     check(cancel)?;
     if aerosol_source == "geos-fp" {
         let areas = geos_fp_sync_areas(anchor)?;
-        let cap = if horizon == 0 { 120 } else { horizon.min(120) };
-        let targets: Vec<String> = (0..=cap)
-            .step_by(3)
-            .map(|h| {
-                time_contract::checked(
-                    cycle
-                        .checked_add_signed(Duration::hours(i64::from(h)))
-                        .ok_or("GEOS-FP sync target overflow")?,
-                )
-                .map(time_contract::iso)
-            })
-            .collect::<Result<_, _>>()?;
+        let targets = geos_fp_sync_targets(anchor, cycle, horizon)?;
         let mut all_files = Vec::new();
         let mut cache_hits = 0usize;
         for area in &areas {
@@ -3035,6 +3111,87 @@ mod tests {
                 round(east + 0.6),
             ]
         );
+    }
+
+    #[test]
+    fn geos_fp_sync_targets_keep_full_china_coverage_when_windows_span_all_steps() {
+        let cycle = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
+        let targets = geos_fp_sync_targets("china", cycle, 120).unwrap();
+        assert!(!targets.is_empty());
+        // Across China's longitude/latitude range the union of dawn/dusk
+        // brackets can cover every step; pruning these would break forecasts.
+        assert_eq!(targets.len(), 41);
+        // Beijing/Hangzhou dusk (~09Z) and dawn (~23Z) must remain bracketed.
+        assert!(targets.iter().any(|t| t.contains("T09:00:00")));
+        assert!(targets
+            .iter()
+            .any(|t| t.contains("T00:00:00") || t.contains("T21:00:00")));
+    }
+
+    #[test]
+    fn geos_fp_sync_targets_cover_seasonal_forecast_brackets() {
+        use crate::native::timeline::{self, Point, PreparationOptions};
+        for month in [3, 6, 9, 12] {
+            let cycle = Utc.with_ymd_and_hms(2026, month, 21, 0, 0, 0).unwrap();
+            let end = cycle + Duration::hours(120);
+            for (anchor, _, [west, east, north, south]) in desktop_context::REGIONS {
+                let targets: BTreeSet<_> = geos_fp_sync_targets(anchor, cycle, 120)
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                if north >= 60.0 || south <= -60.0 {
+                    assert_eq!(targets.len(), 41, "polar anchors must keep full coverage");
+                }
+                let mut points = Vec::new();
+                for i in 0..4 {
+                    for j in 0..5 {
+                        let lon = west + (east - west) * f64::from(j) / 4.0;
+                        points.push(Point {
+                            lat: south + (north - south) * f64::from(i) / 3.0,
+                            lon,
+                            elevation_m: 0.0,
+                            timezone: format!("Etc/GMT{:+}", -(lon / 15.0).round() as i32)
+                                .parse().unwrap(),
+                        });
+                    }
+                }
+                for day in -1..=6 {
+                    for rising in [true, false] {
+                        for point in &points {
+                            let Ok(timeline) = timeline::prepare_with_options(
+                                std::slice::from_ref(point),
+                                (cycle + Duration::days(day)).date_naive(),
+                                rising,
+                                None,
+                                PreparationOptions {
+                                    share_ephemeris: false,
+                                    parallel: false,
+                                },
+                            ) else {
+                                continue;
+                            };
+                            for row in timeline.rows {
+                                // EC point forecasts also retain samples outside
+                                // the regional valid mask.
+                                for epoch in row.evaluation {
+                                    let t = crate::assessment::from_epoch(epoch).unwrap();
+                                    let (lower, upper, _) =
+                                        crate::cams::bracket(&time_contract::iso(t)).unwrap();
+                                    for required in [lower, upper] {
+                                        if required >= cycle && required <= end {
+                                            assert!(
+                                                targets.contains(&time_contract::iso(required)),
+                                                "{anchor} {month}: missing {required} for {t}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

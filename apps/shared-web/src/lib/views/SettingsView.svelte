@@ -11,7 +11,7 @@
     setRemoteServerConfig,
     testRemoteServerConnection,
   } from "../ipc";
-  import { camsConfiguration, camsDescription, type AerosolSource, type CamsConfiguration, type ElevationSource } from "../settings-state";
+  import { camsConfiguration, camsDescription, parseAerosolSource, parseEcSource, type AerosolSource, type CamsConfiguration, type EcSource, type ElevationSource } from "../settings-state";
   import { selectionKeydown } from "../selection-keyboard";
   import DownloadProbe from "./DownloadProbe.svelte";
   import ServiceActivity from "./ServiceActivity.svelte";
@@ -19,12 +19,18 @@
   let {
     provider = $bindable("openfreemap"), tdtKey = $bindable(""), base = $bindable("vector"),
     appearance = $bindable("system"), ecSource = $bindable("ecmwf"), aerosolSource = $bindable("cams"), elevationSource = $bindable("auto"),
+    serverAerosolSource = null, serverEcSource = null,
+    ecManualOverride = false, aerosolManualOverride = false,
+    onManualEcSource, onManualAerosolSource, onAdoptServerSources,
     online = false, engineWorkspace = "", engineBinary = "", onReconnect = () => {},
     reconnecting = false, generation = 0,
     category = $bindable<"general" | "data" | "advanced">("general"), visible = true, onBusy = () => {},
   }: {
     provider?: SourceId; tdtKey?: string; base?: BaseId;
-    appearance?: "system" | "light" | "dark"; ecSource?: string; aerosolSource?: AerosolSource; elevationSource?: ElevationSource;
+    appearance?: "system" | "light" | "dark"; ecSource?: EcSource; aerosolSource?: AerosolSource; elevationSource?: ElevationSource;
+    serverAerosolSource?: AerosolSource | null; serverEcSource?: EcSource | null;
+    ecManualOverride?: boolean; aerosolManualOverride?: boolean;
+    onManualEcSource?: (value: EcSource) => void; onManualAerosolSource?: (value: AerosolSource) => void; onAdoptServerSources?: () => void;
     online?: boolean; engineWorkspace?: string; engineBinary?: string;
     onReconnect?: () => void; reconnecting?: boolean; generation?: number;
     category?: "general" | "data" | "advanced"; visible?: boolean; onBusy?: (busy: boolean) => void;
@@ -371,16 +377,24 @@
         <h2 id="source-settings"><Database size={16} />下载源</h2>
         <div class="setting-row">
           <label for="ec-source">EC 下载源</label>
-          <select id="ec-source" bind:value={ecSource}>
+          <select id="ec-source" value={ecSource} onchange={(e) => { const next = parseEcSource(e.currentTarget.value); if (onManualEcSource) onManualEcSource(next); else ecSource = next; }}>
             <option value="ecmwf">ECMWF 官方</option><option value="aws">AWS 欧洲镜像</option><option value="google">Google Cloud 镜像</option>
           </select>
         </div>
         <div class="setting-row">
           <label for="aerosol-source">AOD 数据来源</label>
-          <select id="aerosol-source" bind:value={aerosolSource}>
+          <select id="aerosol-source" value={aerosolSource} onchange={(e) => { const next = parseAerosolSource(e.currentTarget.value); if (onManualAerosolSource) onManualAerosolSource(next); else aerosolSource = next; }}>
             <option value="cams">CAMS · Copernicus ADS</option><option value="geos-fp">NASA GEOS-FP（免密钥直连）</option>
           </select>
         </div>
+        {#if ecManualOverride || aerosolManualOverride || (serverAerosolSource && serverAerosolSource !== aerosolSource) || (serverEcSource && serverEcSource !== ecSource)}
+          <div class="setting-row">
+            <span class="muted">当前使用浏览器数据源选择。服务端默认：AOD {serverAerosolSource === "geos-fp" ? "GEOS-FP" : serverAerosolSource === "cams" ? "CAMS" : "未设"}{serverEcSource ? ` · EC ${serverEcSource.toUpperCase()}` : ""}</span>
+            <button type="button" disabled={!online || (!serverAerosolSource && !serverEcSource)} onclick={() => onAdoptServerSources?.()}><RefreshCw size={13} />跟随服务端配置</button>
+          </div>
+        {:else if serverAerosolSource || serverEcSource}
+          <p class="muted">当前已跟随服务端默认数据源配置。</p>
+        {/if}
         <p class="muted">海拔默认使用本地 SRTM 瓦片，未下载时自动走 open-meteo 在线查询；地形瓦片下载由桌面端管理。观测点会显示实际来源。</p>
         <p class="muted">GFS · NOAA NOMADS；CAMS 需 ADS 凭据，GEOS-FP · NASA HTTPS 免密钥直连。</p>
       </section>

@@ -1429,7 +1429,12 @@ fn fetch_step_to_fsopt(
                 let url_seam = dods_url(base, COL_2D_AOD, step.axes.cycle, &q_seam);
                 let b =
                     fetch_bytes(client, &url_seam, 2, cancel, &on_bytes).map_err(String::from)?;
-                Some(parse_dods_grids(&b, &[3])?.into_iter().next().unwrap())
+                Some(
+                    parse_dods_grids(&b, &[3])?
+                        .into_iter()
+                        .next()
+                        .ok_or("missing GEOS-FP 2D seam grid")?,
+                )
             } else {
                 None
             };
@@ -1505,12 +1510,11 @@ fn fetch_step_to_fsopt(
             read(fallback).map_err(|error| format!("{primary}; HTTPS archive fallback: {error}"))?
         }
     };
-    let bounds_written = [
-        *lat_axis.last().unwrap(),
-        lon_axis[0],
-        lat_axis[0],
-        *lon_axis.last().unwrap(),
-    ];
+    let north_written = *lat_axis.last().ok_or("GEOS-FP empty latitude axis")?;
+    let south_written = *lat_axis.first().ok_or("GEOS-FP empty latitude axis")?;
+    let west_written = *lon_axis.first().ok_or("GEOS-FP empty longitude axis")?;
+    let east_written = *lon_axis.last().ok_or("GEOS-FP empty longitude axis")?;
+    let bounds_written = [north_written, west_written, south_written, east_written];
     let header = FsoptHeader {
         contract: FSOPT_CONTRACT.into(),
         source: "geos-fp".into(),
@@ -1589,7 +1593,12 @@ pub(crate) fn download_targets_with_base(
     std::thread::scope(|scope| {
         for _ in 0..DOWNLOAD_WORKERS.min(total.max(1)) {
             scope.spawn(|| loop {
-                if cancel.load(Ordering::Acquire) || first_error.lock().unwrap().is_some() {
+                if cancel.load(Ordering::Acquire)
+                    || first_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some()
+                {
                     return;
                 }
                 let index = cursor.fetch_add(1, Ordering::AcqRel);
@@ -1643,7 +1652,10 @@ pub(crate) fn download_targets_with_base(
                     &on_bytes,
                 ) {
                     Ok((path, _)) => {
-                        results.lock().unwrap().insert(step.target, path);
+                        results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(step.target, path);
                         let finished = done.fetch_add(1, Ordering::AcqRel) + 1;
                         let bytes = total_bytes.load(Ordering::Acquire);
                         if let Some(cb) = progress {
@@ -1677,7 +1689,10 @@ pub(crate) fn download_targets_with_base(
                         }
                     }
                     Err(e) => {
-                        let _ = first_error.lock().unwrap().replace(e);
+                        let _ = first_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .replace(e);
                     }
                 }
             });
@@ -1687,10 +1702,13 @@ pub(crate) fn download_targets_with_base(
     if cancel.load(Ordering::Acquire) {
         return Err("desktop operation cancelled".into());
     }
-    if let Some(err) = first_error.into_inner().unwrap() {
+    if let Some(err) = first_error
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+    {
         return Err(err);
     }
-    Ok(results.into_inner().unwrap())
+    Ok(results.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
 pub fn probe_sample(

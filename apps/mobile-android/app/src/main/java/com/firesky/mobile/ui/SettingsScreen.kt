@@ -945,8 +945,13 @@ private fun SyncSourceStatusRow(label: String, sourceState: JSONObject) {
     val failures = sourceState.optInt("consecutive_failures", 0)
     val suspended = sourceState.optBoolean("suspended", false)
     val inProgress = sourceState.optBoolean("in_progress", false)
+    val live = if (inProgress) sourceState.optJSONObject("live_progress") else null
+    val livePercent = live?.optDouble("percent", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
+    val liveMessage = live?.optString("message").orEmpty()
     val nextRetry = sourceState.optString("next_retry_at_utc")
     val (badge, badgeColor) = when {
+        inProgress && livePercent != null ->
+            "${stringResource(R.string.sync_status_in_progress)} ${livePercent.roundToInt()}%" to coolAccentColor()
         inProgress -> stringResource(R.string.sync_status_in_progress) to coolAccentColor()
         status == "synced" -> stringResource(R.string.sync_status_synced) to Color(0xFF2E8B72)
         status == "current" -> stringResource(R.string.sync_status_current) to Color(0xFF2E8B72)
@@ -956,6 +961,7 @@ private fun SyncSourceStatusRow(label: String, sourceState: JSONObject) {
     }
     // 后台同步中时压制旧连续失败 / 退避冷却等过期告警信息，避免界面杂乱
     val notes = buildList {
+        if (inProgress && liveMessage.isNotEmpty()) add(liveMessage)
         if (cycle.isNotEmpty()) add(stringResource(R.string.sync_last_cycle_fmt, cycle))
         if (!inProgress) {
             if (failures > 0) add(stringResource(R.string.sync_failures_fmt, failures))

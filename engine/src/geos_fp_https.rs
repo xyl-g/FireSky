@@ -61,10 +61,9 @@ pub(crate) fn parse_axes(text: &str, cycle: DateTime<Utc>) -> Result<Option<Cycl
             .filter_map(|c| NaiveDateTime::parse_from_str(&c[1], "%Y%m%d_%H%M").ok())
             .map(|t| t.and_utc())
             .collect();
-        if times.is_empty() {
+        let Some(&start) = times.first() else {
             return Ok(None);
-        }
-        let start = *times.first().unwrap();
+        };
         // Do not advertise a half-published or gapped forecast as complete.
         let size = times
             .iter()

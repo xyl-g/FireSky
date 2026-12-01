@@ -44,6 +44,12 @@ struct App {
     desktop_jobs: Arc<desktop::Registry>,
 }
 
+impl App {
+    fn lock_jobs(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Job>> {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 struct Job {
     id: String,
     request_id: String,
@@ -369,7 +375,7 @@ async fn data_fetch_status(
     Query(params): Query<BTreeMap<String, String>>,
 ) -> ApiResult {
     let id = params.get("job_id").ok_or_else(missing_job)?;
-    let jobs = app.jobs.lock().unwrap();
+    let jobs = app.lock_jobs();
     let job = jobs.get(id).ok_or_else(missing_job)?;
     let mut value = job.result.clone().unwrap_or_else(|| job.snapshot(id));
     value["job_id"] = json!(id);
@@ -386,7 +392,7 @@ async fn data_fetch(State(app): State<App>, Json(payload): Json<Value>) -> ApiRe
             "native workers are busy".into(),
         )
     })?;
-    let mut jobs = app.jobs.lock().unwrap();
+    let mut jobs = app.lock_jobs();
     jobs.retain(|_, j| j.completed_at.is_none() || j.created.elapsed() <= JOB_TTL);
     if jobs.len() >= MAX_JOBS {
         return Err(ApiError(
@@ -427,7 +433,7 @@ async fn data_fetch(State(app): State<App>, Json(payload): Json<Value>) -> ApiRe
             crate::native_data::fetch(&app.workspace, &payload, &cancel)
         }))
         .unwrap_or_else(|_| Err("native data worker panicked".into()));
-        if let Some(job) = app.jobs.lock().unwrap().get_mut(&task) {
+        if let Some(job) = app.lock_jobs().get_mut(&task) {
             job.finish(outcome);
         };
     });
@@ -685,7 +691,7 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
             "native workers are busy".into(),
         )
     })?;
-    let mut jobs = app.jobs.lock().unwrap();
+    let mut jobs = app.lock_jobs();
     jobs.retain(|_, j| j.completed_at.is_none() || j.created.elapsed() <= JOB_TTL);
     if jobs.len() >= MAX_JOBS {
         return Err(ApiError(
@@ -746,7 +752,7 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
             compute(&app.runtime, payload, regional, cancel)
         }))
         .unwrap_or_else(|_| Err("native forecast worker panicked".into()));
-        let mut jobs = app.jobs.lock().unwrap();
+        let mut jobs = app.lock_jobs();
         if let Some(job) = jobs.get_mut(&task_id) {
             // Serialize cancellation against both durable and in-memory completion.
             if let Err(error) = task.finish(&outcome, job.cancel.load(Ordering::Acquire)) {
@@ -794,7 +800,7 @@ async fn list_jobs(
         }
     }
     {
-        let jobs = app.jobs.lock().unwrap();
+        let jobs = app.lock_jobs();
         for (id, job) in jobs.iter() {
             merged.insert(id.clone(), job.snapshot(id));
         }
@@ -827,7 +833,7 @@ fn missing_job() -> ApiError {
 }
 async fn job_detail(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
     if let Some(snapshot) = {
-        let jobs = app.jobs.lock().unwrap();
+        let jobs = app.lock_jobs();
         jobs.get(&id).map(|job| job.snapshot(&id))
     } {
         return Ok(Json(snapshot));
@@ -842,7 +848,7 @@ async fn job_detail(State(app): State<App>, Path(id): Path<String>) -> ApiResult
 }
 async fn job_result(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
     if let Some(result) = {
-        let jobs = app.jobs.lock().unwrap();
+        let jobs = app.lock_jobs();
         if let Some(job) = jobs.get(&id) {
             if let Some(error) = &job.error {
                 return Err(failure(error.clone()));
@@ -901,7 +907,7 @@ async fn job_result(State(app): State<App>, Path(id): Path<String>) -> ApiResult
     }
 }
 async fn cancel_job(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
-    let mut jobs = app.jobs.lock().unwrap();
+    let mut jobs = app.lock_jobs();
     let job = jobs.get_mut(&id).ok_or_else(missing_job)?;
     if job.completed_at.is_some() {
         return Err(ApiError(
@@ -1020,7 +1026,7 @@ async fn events(
             .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
         return history_events(app, id, after).await;
     }
-    if !app.jobs.lock().unwrap().contains_key(&id) {
+    if !app.lock_jobs().contains_key(&id) {
         return Err(missing_job());
     }
     let stream = futures_util::stream::unfold((app, id, false), |(app, id, done)| async move {
@@ -1029,7 +1035,7 @@ async fn events(
         }
         loop {
             let terminal = {
-                let jobs = app.jobs.lock().unwrap();
+                let jobs = app.lock_jobs();
                 jobs.get(&id).map(Job::terminal).unwrap_or_else(|| {
                     Some(json!({
                         "event":"failed","message":"forecast job expired","percent":100

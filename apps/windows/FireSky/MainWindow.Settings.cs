@@ -687,7 +687,9 @@ public sealed partial class MainWindow
             var suspended = BoolValue(state, "suspended") == true;
             var inProgress = BoolValue(state, "in_progress") == true || status == "in_progress";
             var nextRetry = Text(state, "next_retry_at_utc");
-            var live = running && dataSyncActiveSource == source ? dataSyncProgress.GetValueOrDefault(source) : null;
+            var live = running && dataSyncActiveSource == source
+                ? dataSyncProgress.GetValueOrDefault(source)
+                : (inProgress ? state["live_progress"] as JsonObject : null);
             var badge = inProgress
                 ? L10n.T("后台同步中")
                 : status switch
@@ -722,30 +724,48 @@ public sealed partial class MainWindow
                 MinWidth = 44,
             });
             var body = new StackPanel { Spacing = 3 };
-            if (live != null)
+            if (live != null || inProgress)
             {
-                var livePercent = Math.Clamp(DoubleValue(live["source_percent"] ?? live["percent"]) ?? 0, 0, 100);
-                var progressLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-                var bar = new ProgressBar { Width = 90, Minimum = 0, Maximum = 100, Value = livePercent };
-                progressLine.Children.Add(bar);
-                progressLine.Children.Add(new TextBlock
+                var livePercent = live != null
+                    ? Math.Clamp(DoubleValue(live["source_percent"] ?? live["percent"]) ?? 0, 0, 100)
+                    : 0;
+                var liveMessage = live != null ? Text(live, "message") : "";
+                if (live != null && livePercent > 0)
                 {
-                    Text = $"{livePercent:0}%", FontSize = 11, Opacity = .7,
-                });
-                body.Children.Add(progressLine);
-                if (Text(live, "message") is { Length: > 0 } message)
-                    body.Children.Add(new TextBlock
+                    var progressLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                    var bar = new ProgressBar { Width = 90, Minimum = 0, Maximum = 100, Value = livePercent };
+                    progressLine.Children.Add(bar);
+                    progressLine.Children.Add(new TextBlock
                     {
-                        Text = message, FontSize = 11, Opacity = .65, TextWrapping = TextWrapping.Wrap,
+                        Text = $"{livePercent:0}%", FontSize = 11, Opacity = .7,
                     });
+                    body.Children.Add(progressLine);
+                    if (liveMessage.Length > 0)
+                        body.Children.Add(new TextBlock
+                        {
+                            Text = liveMessage, FontSize = 11, Opacity = .65, TextWrapping = TextWrapping.Wrap,
+                        });
+                }
+                else
+                {
+                    var progressLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                    progressLine.Children.Add(new ProgressRing { Width = 14, Height = 14, IsActive = true });
+                    progressLine.Children.Add(new TextBlock
+                    {
+                        Text = liveMessage.Length > 0 ? liveMessage : badge,
+                        FontSize = 12,
+                        Foreground = ThemeBrush("FireSkyCoolAccentBrush"),
+                        TextWrapping = TextWrapping.Wrap,
+                    });
+                    body.Children.Add(progressLine);
+                }
             }
             else
             {
                 body.Children.Add(new TextBlock
                 {
                     Text = badge, FontSize = 12,
-                    Foreground = inProgress ? ThemeBrush("FireSkyCoolAccentBrush")
-                        : status is "synced" or "current" ? new SolidColorBrush(Colors.Green)
+                    Foreground = status is "synced" or "current" ? new SolidColorBrush(Colors.Green)
                         : status == "failed" ? new SolidColorBrush(Colors.Red)
                         : (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
                 });
