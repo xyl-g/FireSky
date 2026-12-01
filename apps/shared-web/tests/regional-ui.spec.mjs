@@ -117,7 +117,7 @@ async function predict(page) {
   await page.getByRole("button", { name: "开始预测", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "预测准备", exact: true });
   await expect(dialog).toBeVisible();
-  await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toHaveCount(0);
   await dialog.getByRole("button", { name: "下载缺失数据", exact: true }).click();
   await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toBeEnabled();
   expect(await page.evaluate(() => window.__regionalFixture.requests.some((call) => call.method === "forecast"))).toBe(false);

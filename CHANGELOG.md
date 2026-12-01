@@ -8,6 +8,15 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.5.1 (2026-12-01)
+
+- **GEOS-FP 下载减量与回退**：优先通过 HTTPS OPeNDAP 在服务端裁剪，失败后回退到同一周期、同一有效时刻的 HTTPS 文件归档；保留七组分与 11 层输出校验，取消和进度回调失败不触发备用下载。归档压缩块增加按 URL、强 ETag、文件长度隔离的 SHA-256 校验磁盘缓存，最多 1 GiB，跨区域复用并自动淘汰旧块。
+  **GEOS-FP downloads**: prefers server-side OPeNDAP subsets over HTTPS, with same-cycle, same-valid-time archive fallback, unchanged optical validation, cancellation preservation, and a bounded 1 GiB identity-checked persistent range cache.
+- **单点与实况布局**：macOS 与 Web 参数栏统一加宽至 310px，增大面板留白、字段间距和地图高度；两个工作流同时生效。
+  **Point and nowcast layout**: widens both macOS and Web control rails to 310px with more space between fields and larger maps.
+- **准备窗口**：Web 单点、区域与实况共用分阶段准备窗口，移除检查时的大面积空白、重复状态和无关禁用操作，保留显式下载、预测及周期确认；修复完成后残留下载进度。macOS 单点与实况准备窗口同步优化间距、状态及操作显示。
+  **Preparation dialogs**: improves all Web forecast modes and shared macOS point/nowcast preparation, showing relevant actions per phase, retaining explicit confirmation, and clearing stale progress after completion.
+
 ## v2.5.0 (2026-11-30)
 
 - **CAMS 同步周期回退**：ADS 明确报告周期零字段时，最多尝试三个周期并保留精确有效时刻与整周期完整性检查；同步记录和显示实际数据周期，混合周期不阻止后续升级。鉴权、拒绝及其他任务失败不触发周期回退。

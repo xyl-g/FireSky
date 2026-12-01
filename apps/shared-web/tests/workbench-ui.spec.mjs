@@ -92,7 +92,7 @@ async function fixture(page) {
 async function forecast(page) {
   await page.getByRole("button", { name: "开始预测", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "预测准备", exact: true });
-  await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toHaveCount(0);
   await expect(dialog.getByText("待下载", { exact: true })).toHaveCount(3);
   await expect(dialog.getByText("所需周期 UTC：2026-11-11 00Z", { exact: true })).toHaveCount(3);
   await expect(dialog.getByText("缺失预报时效：F000、F003", { exact: true })).toHaveCount(2);
@@ -172,7 +172,7 @@ test("preflight remains usable in a short window with long content and announces
   const actionHeights = await dialog.locator(".preflight-secondary button, footer button").evaluateAll((buttons) =>
     buttons.map((button) => button.getBoundingClientRect().height));
   expect(actionHeights.every((height) => height >= 44)).toBe(true);
-  await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toHaveCount(0);
   expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("preflight-390x520-light.png"), animations: "disabled" });
   await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
@@ -319,7 +319,7 @@ test("published identity and report survive edited parameters and failure until 
   }
 });
 
-test("current macOS workbench starts with a 274px rail and first-forecast actions", async ({ page }) => {
+test("current macOS workbench starts with a 310px rail and first-forecast actions", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await fixture(page);
   const navigation = page.getByRole("navigation", { name: "主要导航" });
@@ -328,7 +328,7 @@ test("current macOS workbench starts with a 274px rail and first-forecast action
   await expect(page.getByRole("region", { name: "首次预测", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "准备就绪，开始首次朝晚霞预测", exact: true })).toBeVisible();
   await expect(page.locator(".model-summary")).toHaveCount(0);
-  expect(await page.locator(".control-rail").evaluate((element) => element.getBoundingClientRect().width)).toBe(274);
+  expect(await page.locator(".control-rail").evaluate((element) => element.getBoundingClientRect().width)).toBe(310);
   const geometry = await page.evaluate(() => ({
     buttonBottom: document.querySelector(".start-button").getBoundingClientRect().bottom,
     railBottom: document.querySelector(".control-rail").getBoundingClientRect().bottom,

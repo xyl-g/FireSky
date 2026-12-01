@@ -73,7 +73,7 @@ test("shared browser UI uses HTTP only and keeps preparation and forecast explic
   expect(state.requests.some((row) => ["check", "prepare", "forecast"].includes(row.method))).toBe(false);
   await page.getByRole("button", { name: "开始预测", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "预测准备", exact: true });
-  await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toHaveCount(0);
   await dialog.getByRole("button", { name: "下载缺失数据", exact: true }).click();
   await expect(dialog.getByText("fixture HTTP download", { exact: true })).toBeVisible();
   expect(state.requests.some((row) => row.method === "forecast")).toBe(false);
@@ -153,7 +153,7 @@ test("browser cancellation remains busy until the worker reaches its real termin
   await expect(dialog.getByText("fixture HTTP download", { exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: "取消任务", exact: true }).click();
   await expect(dialog.getByText("正在取消，等待当前阶段结束", { exact: true })).toBeVisible();
-  await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toHaveCount(0);
   expect([...state.jobs.values()].some((job) => job.method === "prepare" && job.cancelRequested)).toBe(true);
   state.cancelComplete = true;
   await expect(dialog.getByText("正在取消，等待当前阶段结束", { exact: true })).toHaveCount(0);

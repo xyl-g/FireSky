@@ -29,34 +29,29 @@ struct PreflightView: View {
             : L10n.tf("数据已齐，可更新 %@", updates)
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text(isNowcast ? "实况准备" : "预测准备").font(.system(size: 16, weight: .semibold))
-                    Text(store.name).font(.caption).foregroundStyle(.secondary)
+                    Text("\(store.name) · \(store.targetDateLabel) · \(L10n.t(store.phenomenon == "dawn" ? "朝霞" : "晚霞"))")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Button { store.refreshCheck() } label: { Image(systemName: "arrow.clockwise") }
                     .help(L10n.t("重新检查")).accessibilityLabel(L10n.t("重新检查"))
                     .buttonStyle(.borderless).disabled(store.busy)
             }
-            if store.rows.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(L10n.t("正在检查本地数据")).font(.callout)
-                }
-                .frame(maxWidth: .infinity, minHeight: 88)
-                .fireSkySurface(role: .content, cornerRadius: 10)
-            } else {
+            if !store.rows.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(store.rows) { row in
                         HStack(spacing: 10) {
                             Image(systemName: row.source == "hsd" ? "antenna.radiowaves.left.and.right" : "externaldrive")
                                 .font(.system(size: 14)).foregroundStyle(.secondary).frame(width: 22)
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 Text(row.title).font(.system(size: 12, weight: .semibold))
-                                Text(row.detail).font(.system(size: 10.5)).foregroundStyle(.secondary)
-                                    .lineLimit(2)
+                                Text(row.detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             Spacer(minLength: 8)
                             StatusChip(
@@ -64,8 +59,8 @@ struct PreflightView: View {
                                 title: row.status,
                             )
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
                         if row.id != store.rows.last?.id { Divider().opacity(0.5) }
                     }
                 }
@@ -94,11 +89,19 @@ struct PreflightView: View {
                         .strokeBorder(warm.opacity(0.18), lineWidth: 1)
                 }
             }
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 12) {
                 if store.checking {
-                    ProgressView(value: store.percent, total: 100)
-                    Text(store.status).font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(store.status).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        if store.percent > 0 {
+                            Text("\(Int(store.percent))%").font(.caption).monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if store.percent > 0 { ProgressView(value: store.percent, total: 100) }
                 } else if !store.error.isEmpty {
                     Text(store.error).font(.callout).foregroundStyle(.red).lineLimit(3).textSelection(.enabled)
                     if canQuickSwitchAerosol {
@@ -117,14 +120,14 @@ struct PreflightView: View {
                         .controlSize(.small)
                         .disabled(store.busy)
                     }
-                } else {
+                } else if !store.rows.isEmpty {
                     HStack(spacing: 6) {
                         Label(summary, systemImage: store.ready ? "checkmark.circle" : "arrow.down.circle")
                             .fontWeight(.medium)
                         if store.publicationsPending { ProgressView().controlSize(.mini) }
                     }.font(.callout).foregroundStyle(.primary)
                 }
-                if actions.primary == .download && store.session != nil {
+                if actions.primary == .download && store.session != nil && !store.busy {
                     Toggle(isOn: $store.autoForecastAfterPrepare) {
                         Text(isNowcast
                              ? L10n.text("下载完成后自动开始分析", "Start analysis automatically after download")
@@ -140,7 +143,10 @@ struct PreflightView: View {
                 Button(L10n.t("取消")) { store.closePreflight() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                if actions.primary == .download {
+                if !store.busy && store.rows.isEmpty {
+                    Button(L10n.t("重新检查"), systemImage: "arrow.clockwise") { store.refreshCheck() }
+                        .buttonStyle(.borderedProminent)
+                } else if !store.busy && actions.primary == .download {
                     Button(
                         store.autoForecastAfterPrepare
                             ? (isNowcast ? L10n.text("下载并开始分析", "Download & Analyze") : L10n.text("下载并开始预测", "Download & Forecast"))
@@ -150,10 +156,7 @@ struct PreflightView: View {
                         .buttonStyle(.borderedProminent).disabled(!actions.canDownload)
                         .foregroundStyle(scheme == .dark ? Color.black : Color.white)
                         .keyboardShortcut(.defaultAction)
-                    Button(confirmTitle) {}.disabled(true)
-                        .help(L10n.t("需先补齐本次数据"))
-                        .accessibilityHint("需先补齐本次数据")
-                } else {
+                } else if !store.busy {
                     Button(L10n.t("更新数据"), systemImage: "arrow.down.to.line") { store.prepare() }
                         .disabled(!actions.canDownload)
                     Button(confirmTitle) { store.confirm() }
@@ -164,7 +167,7 @@ struct PreflightView: View {
             }
             .padding(.top, 2)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.ready)
-        }.padding(14).frame(width: dynamicTypeSize.isAccessibilitySize ? 600 : 476)
+        }.padding(20).frame(width: dynamicTypeSize.isAccessibilitySize ? 600 : 520)
             .background(Color(nsColor: .windowBackgroundColor))
             .sheet(isPresented: $store.showCycleAgeConfirm) {
                 CycleAgeConfirmSheet()

@@ -398,9 +398,9 @@ struct WorkbenchRootView: View {
     }
 
     private var workbenchControls: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 14) {
             ScrollView {
-                VStack(spacing: 10) {
+                VStack(spacing: 14) {
                     WorkLocationView()
                     WorkParametersView()
                 }.padding(.trailing, 2)
@@ -409,7 +409,7 @@ struct WorkbenchRootView: View {
             .scrollIndicators(.hidden)
             workbenchActions
         }
-        .frame(width: 274)
+        .frame(width: 310)
     }
 
     private var workbenchActions: some View {
@@ -495,7 +495,7 @@ struct WorkLocationView: View {
     @EnvironmentObject private var store: Store
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(L10n.t(store.page == .regional ? "预测区域" : "观测点"))
                     .fireSkyFont(size: 12.5, weight: .semibold)
@@ -529,7 +529,7 @@ struct WorkLocationView: View {
                     }
                 }
             }
-            HStack(spacing: 5) {
+            HStack(spacing: 8) {
                 TextField(L10n.text("搜索地名（如西湖、杭州）", "Search place (e.g. West Lake)"), text: $store.query).onSubmit { store.search() }
                     .textFieldStyle(.roundedBorder).controlSize(.regular)
                     .font(.system(size: 11))
@@ -554,7 +554,7 @@ struct WorkLocationView: View {
                     Text("0.25° × 0.25°").foregroundStyle(.secondary).frame(maxWidth: .infinity)
                 }
             } else if store.locationTab == "地图" {
-                ForecastMap(store: store, mini: true).frame(height: 136)
+                ForecastMap(store: store, mini: true).frame(height: 160)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             } else {
                 // UX #7：收藏可删除（右键菜单），空收藏给出引导而不是空白。
@@ -596,7 +596,7 @@ struct WorkLocationView: View {
                             }
                         }.padding(6)
                     }
-                }.frame(height: 144)
+                }.frame(height: 160)
             }
             HStack(spacing: 7) {
                 Circle().fill(store.metadataReady ? warm : Color.orange).frame(width: 7, height: 7)
@@ -608,7 +608,7 @@ struct WorkLocationView: View {
             }
             TextField(L10n.text("机位备注（可选，如：屋顶西南视角）", "Spot note (optional, e.g. rooftop SW view)"), text: $store.spotNote)
                 .textFieldStyle(.roundedBorder)
-                .controlSize(.small)
+                .controlSize(.regular)
                 .font(.system(size: 11))
             Text(store.metadataReady
                  ? L10n.tf("位置已确认 · 海拔 %d m · %@", Int(store.elevation), store.timezone)
@@ -628,7 +628,7 @@ struct WorkLocationView: View {
                 Spacer()
                 Button(L10n.t("大地图"), systemImage: "arrow.up.left.and.arrow.down.right") { store.showMapPicker = true }
             }.buttonStyle(.borderless).fireSkyFont(size: 11, relativeTo: .caption)
-        }.padding(12).workSurface()
+        }.padding(16).workSurface()
     }
     private func coordinate(_ title: String, _ value: Binding<Double>) -> some View {
         HStack {
@@ -643,14 +643,14 @@ struct WorkLocationView: View {
 struct WorkParametersView: View {
     @EnvironmentObject private var store: Store
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(L10n.t("观测参数")).fireSkyFont(size: 12.5, weight: .semibold)
                 Spacer()
                 Button(L10n.t("重置")) { store.chooseDate("今天"); store.phenomenon = "dusk" }
                     .buttonStyle(.borderless).fireSkyFont(size: 11, relativeTo: .caption)
             }
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text(L10n.t("目标日期")).fireSkyFont(size: 10.5, relativeTo: .caption).foregroundStyle(.secondary)
                 WorkSegments(options: ["今天", "明天", "自定义"],
                              selection: Binding(get: { store.dateTab }, set: { store.chooseDate($0) }))
@@ -658,7 +658,7 @@ struct WorkParametersView: View {
             if store.dateTab == "自定义" {
                 WorkDateButton()
             }
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text(L10n.t("观测现象")).fireSkyFont(size: 10.5, relativeTo: .caption).foregroundStyle(.secondary)
                 WorkSegments(options: ["dawn", "dusk"], titles: ["朝霞", "晚霞"],
                              selection: $store.phenomenon, accented: true)
@@ -667,9 +667,9 @@ struct WorkParametersView: View {
                 store.editingCoordinates.toggle()
             }
             .buttonStyle(.borderless).fireSkyFont(size: 11, relativeTo: .caption)
-            .frame(maxWidth: .infinity).padding(.vertical, 2)
+            .frame(maxWidth: .infinity).padding(.vertical, 5)
             if store.editingCoordinates {
-                VStack(spacing: 6) {
+                VStack(spacing: 10) {
                     TextField(L10n.t("名称"), text: $store.name)
                     number(L10n.t("纬度"), $store.lat)
                     number(L10n.t("经度"), $store.lon)
@@ -698,7 +698,7 @@ struct WorkParametersView: View {
                         .help(L10n.t("关闭"))
                 }
             }
-        }.padding(12).workSurface()
+        }.padding(16).workSurface()
     }
     private func number(_ title: String, _ value: Binding<Double>) -> some View {
         HStack {
