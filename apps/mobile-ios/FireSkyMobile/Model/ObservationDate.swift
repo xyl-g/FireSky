@@ -58,7 +58,15 @@ struct ObservationMonth {
     }
 
     var title: String {
-        "\(calendar.component(.year, from: start))年\(calendar.component(.month, from: start))月"
+        if L10n.effective == .english {
+            let formatter = DateFormatter()
+            formatter.calendar = calendar
+            formatter.timeZone = calendar.timeZone
+            formatter.locale = Locale(identifier: "en_US")
+            formatter.dateFormat = "MMMM yyyy"
+            return formatter.string(from: start)
+        }
+        return "\(calendar.component(.year, from: start))年\(calendar.component(.month, from: start))月"
     }
 
     var days: [Date] {

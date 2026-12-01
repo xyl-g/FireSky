@@ -54,6 +54,7 @@ async function fixture(page, pendingForecast = false) {
       if (method === "hello") return { protocol: 1, engine: "firesky-rust", workspace: "/fixture", regions: [] };
       if (method === "dismiss") return { dismissed: true };
       if (method === "cams_credentials") return { configured: false, can_save: true };
+      if (method === "data_sync_settings") return { settings: { enabled: false }, state: { sources: {} } };
       if (method === "inventory") return { datasets: [{ source: "gfs", path: "/fixture/cache/gfs", total_file_count: 0, total_storage_mb: 0, cycles: {} }] };
       return undefined;
     };

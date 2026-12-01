@@ -86,8 +86,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     // 失败/取消不覆盖上一份有效结果的基线约束不变。
     @Published var name = "杭州" { didSet { sessionChanged() } }
     @Published var query = ""
-    @Published var lat = 30.2741 { didSet { metadataReady = false; sessionChanged() } }
-    @Published var lon = 120.1551 { didSet { metadataReady = false; sessionChanged() } }
+    @Published var lat = 30.2741 { didSet { metadataReady = false; metadataTask?.cancel(); metadataTask = nil; sessionChanged() } }
+    @Published var lon = 120.1551 { didSet { metadataReady = false; metadataTask?.cancel(); metadataTask = nil; sessionChanged() } }
     @Published var elevation = 8.0 { didSet { sessionChanged() } }
     @Published var timezone = "Asia/Shanghai" { didSet { sessionChanged() } }
     @Published var metadataReady = true { didSet { sessionChanged() } }
@@ -314,6 +314,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     @Published var retentionReportDays = ""
     @Published var retentionMapDays = ""
     @Published var retentionConfigured = false
+    @Published var retentionLoaded = false
     @Published var savingRetention = false
     @Published var applyingRetention = false
     @Published var retentionMessage = ""
@@ -334,6 +335,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     @Published var dataSyncConfigured = false
     @Published var dataSyncRetentionConfigured = false
     @Published var dataSyncLoaded = false
+    @Published var sidebarVisible = true
+    @Published var focusSearchTrigger = 0
     @Published var savingDataSync = false
     @Published var dataSyncMessage = ""
     @Published var dataSyncSaveFailed = false
@@ -440,6 +443,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     private var syncTickTask: Task<Void, Never>?
     private var syncSourcesTask: Task<Void, Never>?
     private var locationTimeout: Task<Void, Never>?
+    private var metadataTask: Task<Bool, Never>?
     private var generation = UUID()
     private var metadataGeneration = UUID()
     private(set) var requestKind: Page = .point
@@ -616,31 +620,44 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         lookupMetadata()
     }
 
-    func lookupMetadata() {
+    @discardableResult
+    func lookupMetadata() -> Task<Bool, Never> {
         let revision = UUID()
         metadataGeneration = revision
+        metadataTask?.cancel()
         let a = lat, b = lon
         let source = elevationSource
         metadataReady = false
         if !busy { status = "正在获取海拔与时区" }
-        Task {
+        let task = Task { [weak self] () -> Bool in
+            guard let self else { return false }
+            defer {
+                if metadataGeneration == revision { metadataTask = nil }
+            }
             do {
                 let point = try await engine.call("metadata", [
                     "lat": a, "lon": b, "elevation_source": source,
                 ])
+                try Task.checkCancellation()
                 guard metadataGeneration == revision, a == lat, b == lon,
-                      source == elevationSource else { return }
+                      source == elevationSource else { return false }
                 elevation = (point["elevation_m"] as? NSNumber)?.doubleValue ?? 0
                 timezone = point["timezone_name"] as? String ?? timezone
                 elevationSourceActual = point["source"] as? String ?? ""
                 metadataReady = true
+                if errorPage == page { clearError() }
                 if !busy { status = "位置已就绪" }
+                return true
             } catch {
-                guard metadataGeneration == revision else { return }
-                self.error = friendlyEngineMessage(error.localizedDescription)
+                guard metadataGeneration == revision, !Task.isCancelled else { return false }
+                self.lastRawError = error.localizedDescription
+                self.setError(friendlyEngineMessage(error.localizedDescription))
                 if !busy { status = "海拔未获取，可手动填写" }
+                return false
             }
         }
+        metadataTask = task
+        return task
     }
 
     func applyLocation(_ point: JSONObject) {
@@ -666,12 +683,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             guard !Task.isCancelled, locating else { return }
             locating = false
             location.stopUpdatingLocation()
-            error = "定位超时，请检查系统定位权限，或在地图上选点。"
+            setError("定位超时，请检查系统定位权限，或在地图上选点。")
         }
         switch location.authorizationStatus {
         case .denied, .restricted:
             locating = false
-            error = "定位权限未开启，请在系统设置中允许 FireSky 使用位置。"
+            setError("定位权限未开启，请在系统设置中允许 FireSky 使用位置。")
         case .notDetermined: location.requestWhenInUseAuthorization()
         default: location.requestLocation()
         }
@@ -683,7 +700,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             manager.requestLocation()
         } else if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted {
             locating = false
-            error = "定位未获授权，可继续在地图上选点。"
+            setError("定位未获授权，可继续在地图上选点。")
         }
     }
 
@@ -691,7 +708,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         guard let point = locations.last, locating else { return }
         guard point.horizontalAccuracy >= 0, point.horizontalAccuracy <= 5000,
               abs(point.timestamp.timeIntervalSinceNow) <= 120 else {
-            error = "定位精度不足或位置已过期，请重试。"
+            setError("定位精度不足或位置已过期，请重试。")
             locating = false
             return
         }
@@ -704,7 +721,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         locating = false
         locationTimeout?.cancel()
-        self.error = friendlyEngineMessage(error.localizedDescription)
+        lastRawError = error.localizedDescription
+        setError(friendlyEngineMessage(error.localizedDescription))
     }
 
     var targetDateLabel: String { ObservationDate.label(date, timezone: timezone) }
@@ -737,8 +755,34 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     func beginCheck() {
         guard !busy, online else { return }
-        guard page == .regional || metadataReady else {
-            error = "请先获取海拔与时区，或手动确认位置数据。"
+        if page != .regional && !metadataReady {
+            let targetPage = page
+            busy = true
+            checking = true
+            percent = 0
+            status = "正在获取海拔与时区"
+            clearError()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let task = self.metadataTask ?? self.lookupMetadata()
+                let ok = await task.value
+                self.busy = false
+                self.checking = false
+                guard self.page == targetPage else { return }
+                guard ok, self.metadataReady else {
+                    self.editingCoordinates = true
+                    let detail = self.error.isEmpty ? "" : "（\(self.error)）"
+                    self.setError(
+                        L10n.text(
+                            "未能自动获取海拔与时区\(detail)，已展开「编辑坐标」，请手动填写或确认后重试。",
+                            "Could not look up elevation and time zone\(detail); coordinates expanded for manual confirmation."
+                        ),
+                        page: targetPage
+                    )
+                    return
+                }
+                self.beginCheck()
+            }
             return
         }
         if page == .regional && customRegion
@@ -746,11 +790,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 || west < -180 || west > 180 || east < -180 || east > 180
                 || south < -90 || south > 90 || north < -90 || north > 90
                 || east == west || north <= south) {
-            error = "区域边界无效；东界小于西界表示跨越 180°，东界不能等于西界。"
+            setError("区域边界无效；东界小于西界表示跨越 180°，东界不能等于西界。")
             return
         }
         if page == .regional && selectedRegions.isEmpty && !customRegion {
-            error = "请至少选择一个区域。"
+            setError("请至少选择一个区域。")
             return
         }
         generation = UUID()
@@ -760,7 +804,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         session = nil
         rows = []
         ready = false
-        error = ""
+        clearError()
         showPreflight = true
         check(revision: revision)
     }
@@ -841,8 +885,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         checking = true
         ready = false
         percent = 0
-        error = ""
-        lastRawError = ""
+        clearError()
         status = "正在准备数据"
         let revision = generation
         operation = Task {
@@ -867,8 +910,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         guard !busy else { return }
         aerosolSource = usesGeosFP ? "cams" : "geos-fp"
         requestPayload["aerosol_source"] = aerosolSource
-        error = ""
-        lastRawError = ""
+        clearError()
         refreshCheck()
     }
 
@@ -900,6 +942,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         busy = true
         checking = false
         error = ""
+        errorPage = nil
         percent = 0
         status = "正在预测"
         let revision = generation
@@ -961,7 +1004,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         publicationsPending = false
         busy = false
         ready = false
-        error = ""
+        clearError()
         status = "已取消"
     }
 
@@ -1546,7 +1589,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                     if kind == .regional, regionalDisplay != "compare" { regionalDisplay = selectedModel }
                 }
                 status = "已恢复历史结果"
-                error = ""
+                clearError()
             } catch {
                 guard !Task.isCancelled else { return }
                 taskHistoryError = friendlyEngineMessage(error.localizedDescription)
@@ -1590,15 +1633,25 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     func fail(_ error: Error, page targetPage: Page? = nil) {
         self.lastRawError = error.localizedDescription
-        self.error = friendlyEngineMessage(error.localizedDescription)
-        self.errorPage = targetPage ?? self.page
+        setError(friendlyEngineMessage(error.localizedDescription), page: targetPage)
         status = Task.isCancelled ? "已取消" : "操作未完成"
+    }
+
+    func setError(_ message: String, page targetPage: Page? = nil) {
+        error = message
+        errorPage = targetPage ?? page
     }
 
     func clearError() {
         error = ""
         lastRawError = ""
         errorPage = nil
+    }
+
+    func cancelActiveTask() {
+        if busy { cancel() }
+        else if probingDownloads { cancelDownloadProbe() }
+        else if terrainDownloading { cancelTerrainDownload() }
     }
 
     func errorText(for targetPage: Page) -> String {
@@ -1887,6 +1940,33 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         }
     }
 
+    private struct RetentionSnapshot: Equatable {
+        var gfs: String
+        var ecmwf: String
+        var cams: String
+        var satelliteDays: String
+        var reportDays: String
+        var mapDays: String
+    }
+
+    private var savedRetentionSnapshot: RetentionSnapshot?
+
+    private var currentRetentionSnapshot: RetentionSnapshot {
+        RetentionSnapshot(
+            gfs: retentionGFS.trimmingCharacters(in: .whitespacesAndNewlines),
+            ecmwf: retentionECMWF.trimmingCharacters(in: .whitespacesAndNewlines),
+            cams: retentionCAMS.trimmingCharacters(in: .whitespacesAndNewlines),
+            satelliteDays: retentionSatelliteDays.trimmingCharacters(in: .whitespacesAndNewlines),
+            reportDays: retentionReportDays.trimmingCharacters(in: .whitespacesAndNewlines),
+            mapDays: retentionMapDays.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    var retentionHasUnsavedChanges: Bool {
+        guard retentionLoaded, let saved = savedRetentionSnapshot else { return false }
+        return currentRetentionSnapshot != saved
+    }
+
     func loadRetentionSettings() async {
         guard online else { return }
         do {
@@ -1899,6 +1979,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             retentionReportDays = retentionText(settings["report_days"])
             retentionMapDays = retentionText(settings["map_days"])
             retentionConfigured = response["configured"] as? Bool ?? false
+            savedRetentionSnapshot = currentRetentionSnapshot
+            retentionLoaded = true
             retentionMessage = ""
             retentionSaveFailed = false
         } catch {
@@ -1933,6 +2015,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 retentionReportDays = retentionText(settings["report_days"])
                 retentionMapDays = retentionText(settings["map_days"])
                 retentionConfigured = response["configured"] as? Bool ?? false
+                savedRetentionSnapshot = currentRetentionSnapshot
+                retentionLoaded = true
                 retentionMessage = retentionConfigured
                     ? L10n.text("保留设置已保存；可点击「立即按策略清理」，或等待下一次成功准备后自动清理。",
                                 "Retention policy saved; click Clean up now or wait for the next successful prepare.")
@@ -2026,6 +2110,35 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         }
     }
 
+    private struct DataSyncSnapshot: Equatable {
+        var enabled: Bool
+        var cams: Bool
+        var gfs: Bool
+        var ec: Bool
+        var interval: String
+        var anchor: String
+        var leadHorizon: String
+    }
+
+    private var savedDataSyncSnapshot: DataSyncSnapshot?
+
+    private var currentDataSyncSnapshot: DataSyncSnapshot {
+        DataSyncSnapshot(
+            enabled: dataSyncEnabled,
+            cams: dataSyncCAMS,
+            gfs: dataSyncGFS,
+            ec: dataSyncEC,
+            interval: dataSyncInterval.trimmingCharacters(in: .whitespacesAndNewlines),
+            anchor: dataSyncAnchor,
+            leadHorizon: dataSyncLeadHorizon.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    var dataSyncHasUnsavedChanges: Bool {
+        guard dataSyncLoaded, let saved = savedDataSyncSnapshot else { return false }
+        return currentDataSyncSnapshot != saved
+    }
+
     private func applyDataSyncStatus(_ response: JSONObject) {
         let settings = response["settings"] as? JSONObject ?? [:]
         let sources = settings["sources"] as? JSONObject ?? [:]
@@ -2039,6 +2152,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         dataSyncConfigured = response["configured"] as? Bool ?? false
         dataSyncRetentionConfigured = response["retention_configured"] as? Bool ?? false
         dataSyncState = (response["state"] as? JSONObject)?["sources"] as? JSONObject ?? [:]
+        savedDataSyncSnapshot = currentDataSyncSnapshot
         dataSyncLoaded = true
     }
 
@@ -2194,6 +2308,42 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         }
     }
 
+    private struct AlertSnapshot: Equatable {
+        var enabled: Bool
+        var threshold: Double
+        var spotKeys: [String]
+        var webhookURL: String
+        var webhookType: String
+        var notifyDesktop: Bool
+    }
+
+    private var savedAlertSnapshot: AlertSnapshot?
+
+    private static func alertSpotKeys(_ spots: [JSONObject]) -> [String] {
+        spots.map { spot in
+            let lat = (spot["lat"] as? NSNumber)?.doubleValue ?? 0
+            let lon = (spot["lon"] as? NSNumber)?.doubleValue ?? 0
+            let name = spot["name"] as? String ?? ""
+            return String(format: "%.4f,%.4f|%@", lat, lon, name)
+        }.sorted()
+    }
+
+    private var currentAlertSnapshot: AlertSnapshot {
+        AlertSnapshot(
+            enabled: alertEnabled,
+            threshold: alertThreshold,
+            spotKeys: Self.alertSpotKeys(alertSpots),
+            webhookURL: alertWebhookURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            webhookType: alertWebhookType,
+            notifyDesktop: alertNotifyDesktop
+        )
+    }
+
+    var alertHasUnsavedChanges: Bool {
+        guard alertLoaded, let saved = savedAlertSnapshot else { return false }
+        return currentAlertSnapshot != saved
+    }
+
     private func applyAlertStatus(_ response: JSONObject, overwriteDraft: Bool) {
         if overwriteDraft {
             alertEnabled = response["enabled"] as? Bool ?? false
@@ -2202,6 +2352,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             alertWebhookURL = response["webhook_url"] as? String ?? ""
             alertWebhookType = response["webhook_type"] as? String ?? "auto"
             alertNotifyDesktop = response["notify_desktop"] as? Bool ?? true
+            savedAlertSnapshot = currentAlertSnapshot
             alertLoaded = true
         }
         let recent = response["recent_alerts"] as? [JSONObject] ?? []
@@ -2547,7 +2698,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     }
 
     func starLocation() {
-        guard metadataReady else { error = "请先确认海拔与时区。"; return }
+        guard metadataReady else { setError("请先确认海拔与时区。"); return }
         favorites.removeAll { ($0["lat"] as? Double) == lat && ($0["lon"] as? Double) == lon }
         var item: [String: Any] = ["name": name, "lat": lat, "lon": lon,
                                    "elevation_m": elevation, "timezone_name": timezone]
@@ -2734,11 +2885,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     }
 
     /// UX #12：退出确认依据——是否有仍在运行的前台任务/探测/同步。
-    var hasActiveWork: Bool { busy || probingDownloads || dataSyncRunning }
+    var hasActiveWork: Bool { busy || probingDownloads || dataSyncRunning || terrainDownloading }
 
     func shutdown() {
         downloadProbeTask?.cancel()
         locationTimeout?.cancel()
+        metadataTask?.cancel()
         operation?.cancel()
         searchTask?.cancel()
         publicationTask?.cancel()

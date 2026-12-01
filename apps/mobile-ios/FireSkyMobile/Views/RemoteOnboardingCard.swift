@@ -20,7 +20,7 @@ struct RemoteServerConnectionForm: View {
                     showQRScanner = true
                 } label: {
                     Label(L10n.text("扫码配对", "Scan QR"), systemImage: "qrcode.viewfinder")
-                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .tint(warm)
@@ -38,11 +38,11 @@ struct RemoteServerConnectionForm: View {
                         return
                     }
                     if store.parsePairingURI(pasted) {
-                        Task { await store.testRemoteServer() }
+                        Task { await store.saveAndConnectRemoteServer() }
                     }
                 } label: {
                     Label(L10n.text("粘贴配对链接", "Paste Link"), systemImage: "link.badge.plus")
-                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .disabled(store.remoteTesting || store.busy || store.probingDownloads)
@@ -73,7 +73,8 @@ struct RemoteServerConnectionForm: View {
                         }
                         .font(.caption)
                         .buttonStyle(.borderless)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(fsDanger)
+                        .frame(minHeight: 44)
                         .disabled(store.remoteTesting || store.busy)
                     }
                 }
@@ -100,7 +101,7 @@ struct RemoteServerConnectionForm: View {
                         }
                         Text(L10n.text("测试连接", "Test Connection"))
                     }
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .disabled(store.remoteTesting || store.busy || store.probingDownloads || urlIsEmpty)
@@ -112,7 +113,7 @@ struct RemoteServerConnectionForm: View {
                         Image(systemName: "checkmark.circle.fill")
                         Text(L10n.text("保存并连接", "Save & Connect"))
                     }
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(warm)
@@ -123,17 +124,17 @@ struct RemoteServerConnectionForm: View {
             if !store.remoteTestMessage.isEmpty {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: store.remoteTestOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(store.remoteTestOK ? Color.green : Color.red)
+                        .foregroundStyle(store.remoteTestOK ? fsSuccess : fsDanger)
                     Text(store.remoteTestMessage)
                         .font(.caption)
-                        .foregroundStyle(store.remoteTestOK ? Color.green : Color.red)
+                        .foregroundStyle(store.remoteTestOK ? fsSuccess : fsDanger)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                 }
                 .padding(10)
                 .background(
-                    (store.remoteTestOK ? Color.green : Color.red).opacity(0.09),
+                    (store.remoteTestOK ? fsSuccess : fsDanger).opacity(0.09),
                     in: RoundedRectangle(cornerRadius: 8)
                 )
             }
@@ -144,6 +145,7 @@ struct RemoteServerConnectionForm: View {
                 } label: {
                     Label(L10n.text("断开并清除服务器配置", "Disconnect & Clear Server"), systemImage: "trash")
                         .font(.caption)
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderless)
                 .disabled(store.busy || store.remoteTesting || store.probingDownloads)
@@ -152,7 +154,7 @@ struct RemoteServerConnectionForm: View {
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheet { scanned in
                 if store.parsePairingURI(scanned) {
-                    Task { await store.testRemoteServer() }
+                    Task { await store.saveAndConnectRemoteServer() }
                 }
             }
             .tint(warm)

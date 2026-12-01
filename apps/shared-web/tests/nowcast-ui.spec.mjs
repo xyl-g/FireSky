@@ -59,6 +59,8 @@ async function fixture(page) {
     window.__rpcStatus = () => ({ generation: 1 });
     window.__rpcDirect = (method) => {
       if (method === "hello") return { protocol: 1, engine: "firesky-rust", workspace: "/fixture", regions: [] };
+      if (method === "cams_credentials") return { configured: false, can_save: true };
+      if (method === "data_sync_settings") return { settings: { enabled: false }, state: { sources: {} } };
       if (method === "dismiss") return { dismissed: true };
       return undefined;
     };
@@ -102,8 +104,8 @@ async function analyze(page) {
 
 test("nowcast uses its own explicit preparation and root report without automatically downloading or forecasting", async ({ page }) => {
   await fixture(page);
-  await expect(page.locator(".model-summary")).toHaveCount(1);
-  await expect(page.locator(".hero-header").getByText("卫星实况", { exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "实况空态", exact: true })).toBeVisible();
+  await expect(page.locator(".model-summary")).toHaveCount(0);
   await expect(page.getByRole("tablist", { name: "分析视图" })).toHaveCount(0);
   expect(await page.evaluate(() => window.__nowcastFixture.requests.filter((item) =>
     ["check", "prepare", "forecast", "network_probe", "publications"].includes(item.method)))).toEqual([]);

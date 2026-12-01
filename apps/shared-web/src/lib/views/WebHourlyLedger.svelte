@@ -53,4 +53,5 @@
   button { border: 0; color: inherit; background: transparent; font: inherit; padding: 4px 0; min-height: 28px; cursor: pointer; }
   small { margin-left: 6px; font-size: 10px; color: var(--fs-accent); }
   .empty { color: var(--fs-ink2); text-align: center; padding: 40px 12px; }
+  @media (pointer: coarse) { button { min-height: 44px; } }
 </style>

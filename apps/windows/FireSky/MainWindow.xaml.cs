@@ -95,6 +95,7 @@ public sealed partial class MainWindow : Window
     private string locationViewMode = "map";
     private bool coordEditorExpanded;
     private int selectedResultTabIndex;
+    private bool regionalInspectorCollapsed;
     private string selectedResultModel = "gfs";
     private sealed record ChartPoint(string Model, DateTimeOffset Time, double Quality, string Local, int Segment = 0);
     private List<ChartPoint>? chartPoints;
@@ -143,17 +144,26 @@ public sealed partial class MainWindow : Window
         UpdateLocationSummary();
         AddKeyboardAccelerators();
         ApplyTitleBarTheme();
+        UpdateTopbarThemeIcon();
         Root.ActualThemeChanged += (_, _) =>
         {
             if (!initialized) return;
             RefreshSegmentedControlThemes();
             ApplyTitleBarTheme();
+            UpdateTopbarThemeIcon();
             ApplyMapThemeBackground();
+            BuildHeroCards();
             BuildMetrics();
             RenderResult();
             _ = UpdateMap();
             if (page == "data") _ = LoadInventory();
-            UpdateRuntimeSummary();
+            if (page == "history") RenderTaskHistory();
+            if (page == "settings")
+            {
+                RenderProbeRows();
+                RenderSyncStatusRows();
+                UpdateRuntimeSummary();
+            }
         };
         Root.Loaded += async (_, _) =>
         {
@@ -338,7 +348,6 @@ public sealed partial class MainWindow : Window
         errorPage = targetPage ?? page;
         RenderPageErrors();
         Status.Text = error is OperationCanceledException ? L10n.T("已取消") : L10n.T("操作未完成");
-        if (errorPage == "settings") SettingsStatusMessage(message, false);
     }
 
     private void ClearError(string? targetPage = null)
@@ -370,22 +379,17 @@ public sealed partial class MainWindow : Window
         if (string.IsNullOrEmpty(message))
         {
             bar.IsOpen = false;
-            bar.Message = "";
+            bar.Message = string.Empty;
             bar.Content = null;
             return;
         }
-        bar.Message = message;
+        bar.Message = string.Empty;
         bar.Content = new TextBlock
         {
             Text = message, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
             FontSize = 11,
         };
         bar.IsOpen = true;
-    }
-
-    private void SettingsStatusMessage(string message, bool transient)
-    {
-        RetentionStatus.Text = message;
     }
 
     private void CancelActiveWork()
@@ -410,9 +414,17 @@ public sealed partial class MainWindow : Window
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern int MessageBoxW(nint hWnd, string text, string caption, uint type);
 
-    internal Brush ThemeBrush(string key)
+    internal Brush ThemeBrush(string key) => ResolveThemeBrush(key, Root?.ActualTheme);
+
+    internal static Brush ResolveThemeBrush(string key, ElementTheme? theme = null)
     {
-        var themeKey = Root?.ActualTheme == ElementTheme.Dark ? "Dark" : "Light";
+        var effectiveDark = theme switch
+        {
+            ElementTheme.Dark => true,
+            ElementTheme.Light => false,
+            _ => Application.Current.RequestedTheme == ApplicationTheme.Dark,
+        };
+        var themeKey = effectiveDark ? "Dark" : "Light";
         if (Application.Current.Resources.ThemeDictionaries.TryGetValue(themeKey, out var dictObj)
             && dictObj is ResourceDictionary dict
             && dict.TryGetValue(key, out var themed) && themed is Brush themedBrush)
@@ -420,6 +432,78 @@ public sealed partial class MainWindow : Window
         if (Application.Current.Resources.TryGetValue(key, out var value) && value is Brush brush)
             return brush;
         return (Brush)Application.Current.Resources["LayerFillColorDefaultBrush"];
+    }
+
+    /// <summary>DESIGN.md v2 StatusChip：6px 圆角 + 14% 语义底色 + 语义边框 + 11px 图标/文字。</summary>
+    internal static Border CreateStatusChip(string text, string semanticState, ElementTheme? theme = null)
+    {
+        var dark = theme switch
+        {
+            ElementTheme.Dark => true,
+            ElementTheme.Light => false,
+            _ => Application.Current.RequestedTheme == ApplicationTheme.Dark,
+        };
+        var (color, glyph) = semanticState switch
+        {
+            "done" or "success" or "passed" or "ready" or "synced" or "current" or "configured" => (
+                dark ? Windows.UI.Color.FromArgb(255, 0x63, 0xD6, 0xAB) : Windows.UI.Color.FromArgb(255, 0x1F, 0x6E, 0x5A),
+                "\uE73E"),
+            "running" or "info" or "testing" or "in_progress" => (
+                dark ? Windows.UI.Color.FromArgb(255, 0x8E, 0xB7, 0xFF) : Windows.UI.Color.FromArgb(255, 0x4F, 0x76, 0xB8),
+                "\uE895"),
+            "failed" or "danger" or "error" => (
+                dark ? Windows.UI.Color.FromArgb(255, 0xFF, 0x8A, 0x7A) : Windows.UI.Color.FromArgb(255, 0xB8, 0x3E, 0x38),
+                "\uE783"),
+            "update" or "old" => (
+                dark ? Windows.UI.Color.FromArgb(255, 0xFF, 0xC2, 0x73) : Windows.UI.Color.FromArgb(255, 0x8A, 0x63, 0x21),
+                "\uE72C"),
+            "interrupted" or "warning" or "unverified" => (
+                dark ? Windows.UI.Color.FromArgb(255, 0xFF, 0xC2, 0x73) : Windows.UI.Color.FromArgb(255, 0x8A, 0x63, 0x21),
+                "\uE7BA"),
+            "pending" or "missing" or "download" => (
+                dark ? Windows.UI.Color.FromArgb(255, 0xFF, 0x9B, 0x6A) : Windows.UI.Color.FromArgb(255, 0xD2, 0x5A, 0x36),
+                "\uE896"),
+            "cancelled" => (
+                dark ? Windows.UI.Color.FromArgb(255, 0x9B, 0xA4, 0xB6) : Windows.UI.Color.FromArgb(255, 0x6E, 0x77, 0x81),
+                "\uE711"),
+            _ => (
+                dark ? Windows.UI.Color.FromArgb(255, 0x9B, 0xA4, 0xB6) : Windows.UI.Color.FromArgb(255, 0x6E, 0x77, 0x81),
+                "\uE823"),
+        };
+        var fgBrush = new SolidColorBrush(color);
+        var bgBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(0x24, color.R, color.G, color.B));
+        var borderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(0x55, color.R, color.G, color.B));
+        var stack = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 5,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        stack.Children.Add(new FontIcon
+        {
+            Glyph = glyph,
+            FontSize = 11,
+            Foreground = fgBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = text,
+            FontSize = 11,
+            FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+            Foreground = fgBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        return new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(8, 4, 8, 4),
+            Background = bgBrush,
+            BorderBrush = borderBrush,
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = stack,
+        };
     }
 
     // ---------- 连接与启动 ----------
@@ -729,6 +813,7 @@ public sealed partial class MainWindow : Window
         saved["lastSession"] = new JsonObject
         {
             ["name"] = LocationName.Text,
+            ["note"] = SpotNoteBox?.Text?.Trim() ?? "",
             ["lat"] = Latitude.Value, ["lon"] = Longitude.Value,
             ["elevation_m"] = Elevation.Value,
             ["timezone_name"] = Timezone.Text,
@@ -772,6 +857,7 @@ public sealed partial class MainWindow : Window
         try
         {
             if (Text(saved, "name") is { Length: > 0 } name) LocationName.Text = name;
+            if (SpotNoteBox != null) SpotNoteBox.Text = Text(saved, "note");
             if (Number(saved, "lat") is { } lat && double.IsFinite(lat)) Latitude.Value = lat;
             if (Number(saved, "lon") is { } lon && double.IsFinite(lon)) Longitude.Value = lon;
             if (Number(saved, "elevation_m") is { } elevation && double.IsFinite(elevation)) Elevation.Value = elevation;
@@ -831,8 +917,9 @@ public sealed partial class MainWindow : Window
         {
             MiniMapHost.Child = null;
             RegionalMapHost.Child = Map;
+            if (RegionalMapContainer != null) RegionalMapContainer.Visibility = Visibility.Visible;
             RegionalMapHost.Visibility = Visibility.Visible;
-            RegionalInspector.Visibility = Visibility.Visible;
+            ApplyRegionalInspectorVisibility();
             MiniMapHost.Visibility = Visibility.Collapsed;
             if (FavoritesPanel != null) FavoritesPanel.Visibility = Visibility.Collapsed;
             ResultTabs.Visibility = Visibility.Collapsed;
@@ -843,6 +930,7 @@ public sealed partial class MainWindow : Window
         {
             RegionalMapHost.Child = null;
             MiniMapHost.Child = Map;
+            if (RegionalMapContainer != null) RegionalMapContainer.Visibility = Visibility.Collapsed;
             RegionalMapHost.Visibility = Visibility.Collapsed;
             RegionalInspector.Visibility = Visibility.Collapsed;
             SetLocationViewMode(locationViewMode, updateMap: false);
@@ -904,12 +992,90 @@ public sealed partial class MainWindow : Window
         {
             Modifiers = VirtualKeyModifiers.Control, Key = (VirtualKey)188,
         };
-        settings.Invoked += (_, args) =>
+        settings.Invoked += (s, args) =>
         {
             NavigateTo("settings");
             args.Handled = true;
         };
         Root.KeyboardAccelerators.Add(settings);
+
+        var runAccel = new KeyboardAccelerator { Modifiers = VirtualKeyModifiers.Control, Key = VirtualKey.R };
+        runAccel.Invoked += (s, args) =>
+        {
+            if (page is "point" or "regional" or "nowcast")
+            {
+                if (PredictButton.IsEnabled) OnPredict(this, new RoutedEventArgs());
+                args.Handled = true;
+            }
+            else if (page == "data" && online)
+            {
+                _ = LoadInventory();
+                _ = LoadTerrain();
+                args.Handled = true;
+            }
+            else if (page == "history" && online)
+            {
+                _ = LoadTaskHistory();
+                args.Handled = true;
+            }
+        };
+        Root.KeyboardAccelerators.Add(runAccel);
+
+        var findAccel = new KeyboardAccelerator { Modifiers = VirtualKeyModifiers.Control, Key = VirtualKey.F };
+        findAccel.Invoked += (s, args) =>
+        {
+            if (page is "point" or "nowcast")
+            {
+                SearchBox?.Focus(FocusState.Programmatic);
+                args.Handled = true;
+            }
+            else if (page == "regional")
+            {
+                if (regionalInspectorCollapsed)
+                {
+                    regionalInspectorCollapsed = false;
+                    ApplyRegionalInspectorVisibility();
+                }
+                RegionalSearchBox?.Focus(FocusState.Programmatic);
+                args.Handled = true;
+            }
+        };
+        Root.KeyboardAccelerators.Add(findAccel);
+
+        var exportAccel = new KeyboardAccelerator { Modifiers = VirtualKeyModifiers.Control, Key = VirtualKey.E };
+        exportAccel.Invoked += (s, args) =>
+        {
+            if (page is "point" or "nowcast" && result != null && resultKind == page)
+            {
+                _ = ExportSummaryAsync();
+                args.Handled = true;
+            }
+        };
+        Root.KeyboardAccelerators.Add(exportAccel);
+
+        var escAccel = new KeyboardAccelerator { Modifiers = VirtualKeyModifiers.None, Key = VirtualKey.Escape };
+        escAccel.Invoked += (s, args) =>
+        {
+            if (HasActiveWork)
+            {
+                OnCancel(this, new RoutedEventArgs());
+                args.Handled = true;
+            }
+            else if (page == "history" && selectedTaskHistoryId.Length > 0)
+            {
+                ClearTaskHistorySelection();
+                args.Handled = true;
+            }
+            else if (page == "point" && pointSelectedTime.Length > 0)
+            {
+                pointSelectedTime = "";
+                RenderChart();
+                RenderLedger();
+                _ = UpdateMap();
+                args.Handled = true;
+            }
+        };
+        Root.KeyboardAccelerators.Add(escAccel);
     }
 
     private void NavigateTo(string target)
@@ -1049,7 +1215,7 @@ public sealed partial class MainWindow : Window
                 lat = Math.Round(lat * 4) / 4; lon = Math.Round(lon * 4) / 4;
                 West.Value = Math.Max(-180, lon - .5); East.Value = Math.Min(180, lon + .5);
                 South.Value = Math.Max(-89, lat - .5); North.Value = Math.Min(89, lat + .5);
-                result = null; RenderResult(); await UpdateMap();
+                RenderResult(); await UpdateMap();
             }
         }
         else
@@ -1073,10 +1239,12 @@ public sealed partial class MainWindow : Window
         try
         {
             West.Value = west; East.Value = east; South.Value = south; North.Value = north;
+            customRegion = true;
             CustomRegionToggle.IsChecked = true;
+            CustomBoundsFields.Visibility = Visibility.Visible;
         }
         finally { suppressDraftEvents = false; }
-        result = null; ClearRegionalProfile(); RenderResult(); _ = UpdateMap();
+        ClearRegionalProfile(); RenderResult(); _ = UpdateMap();
         ScheduleSessionSave();
     }
 
@@ -1132,7 +1300,7 @@ public sealed partial class MainWindow : Window
             elevationSourceActual = Text(point, "source");
             MetadataReady.IsChecked = true;
             UpdateLocationSummary();
-            result = null; RenderResult(); await UpdateMap();
+            RenderResult(); await UpdateMap();
             Status.Text = L10n.T("位置已就绪");
         }
         catch (Exception error) { Fail(error); }
@@ -1191,7 +1359,7 @@ public sealed partial class MainWindow : Window
             RenderElevationSourceNote();
             MetadataReady.IsChecked = true; Status.Text = L10n.T("位置已就绪");
             UpdateLocationSummary();
-            result = null; RenderResult(); await UpdateMap();
+            RenderResult(); await UpdateMap();
             ScheduleSessionSave();
         }
         catch (Exception error) { if (revision == locationRevision) Fail(error); }
@@ -1242,11 +1410,17 @@ public sealed partial class MainWindow : Window
         ScheduleSessionSave();
     }
 
+    private void OnSpotNoteChanged(object sender, TextChangedEventArgs args)
+    {
+        if (!initialized || restoringSession) return;
+        ScheduleSessionSave();
+    }
+
     private void OnElevationOrZoneChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
         if (!initialized || restoringSession) return;
         UpdateLocationSummary();
-        result = null; RenderResult();
+        RenderResult();
         ScheduleSessionSave();
     }
 
@@ -1254,7 +1428,7 @@ public sealed partial class MainWindow : Window
     {
         if (!initialized || restoringSession) return;
         UpdateLocationSummary();
-        result = null; RenderResult();
+        RenderResult();
         ScheduleSessionSave();
     }
 
@@ -1274,13 +1448,13 @@ public sealed partial class MainWindow : Window
         elevationSourceActual = "";
         RenderElevationSourceNote();
         UpdateLocationSummary();
-        result = null; ClearRegionalProfile(); RenderResult(); _ = UpdateMap();
+        ClearRegionalProfile(); RenderResult(); _ = UpdateMap();
         ScheduleSessionSave();
     }
     private void OnBoundsChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
         if (!initialized || restoringSession || suppressDraftEvents) return;
-        result = null; ClearRegionalProfile(); RenderResult(); _ = UpdateMap();
+        ClearRegionalProfile(); RenderResult(); _ = UpdateMap();
         ScheduleSessionSave();
     }
 
@@ -1321,6 +1495,7 @@ public sealed partial class MainWindow : Window
         favorites.Add(new JsonObject
         {
             ["name"] = LocationName.Text,
+            ["note"] = SpotNoteBox?.Text?.Trim() ?? "",
             ["lat"] = Latitude.Value, ["lon"] = Longitude.Value,
             ["elevation_m"] = Elevation.Value, ["timezone_name"] = Timezone.Text,
         });
@@ -1337,11 +1512,29 @@ public sealed partial class MainWindow : Window
         foreach (var favorite in favorites)
         {
             var name = Text(favorite, "name");
+            var note = Text(favorite, "note").Trim();
             var lat = Number(favorite, "lat");
             var lon = Number(favorite, "lon");
             var row = new Grid { ColumnSpacing = 8 };
             row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            var labelStack = new StackPanel { Spacing = 1 };
+            labelStack.Children.Add(new TextBlock
+            {
+                Text = $"{name}  {LatLonLabel(lat, lon)}",
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+            if (note.Length > 0)
+            {
+                labelStack.Children.Add(new TextBlock
+                {
+                    Text = note,
+                    FontSize = 10,
+                    Opacity = .68,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxLines = 1,
+                });
+            }
             var apply = new Button
             {
                 HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -1349,11 +1542,7 @@ public sealed partial class MainWindow : Window
                 Padding = new Thickness(8, 4, 8, 4),
                 Background = new SolidColorBrush(Colors.Transparent),
                 BorderThickness = new Thickness(0),
-                Content = new TextBlock
-                {
-                    Text = $"{name}  {LatLonLabel(lat, lon)}",
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                },
+                Content = labelStack,
             };
             apply.Click += async (_, _) =>
             {
@@ -1361,6 +1550,7 @@ public sealed partial class MainWindow : Window
                 suppressDraftEvents = true;
                 try
                 {
+                    if (SpotNoteBox != null) SpotNoteBox.Text = note;
                     Latitude.Value = lat; Longitude.Value = lon;
                     if (Number(favorite, "elevation_m") is { } elevation && double.IsFinite(elevation)) Elevation.Value = elevation;
                     if (Text(favorite, "timezone_name") is { Length: > 0 } timezone) Timezone.Text = timezone;
@@ -1370,7 +1560,7 @@ public sealed partial class MainWindow : Window
                 elevationSourceActual = "";
                 UpdateLocationSummary();
                 SetLocationViewMode("map", updateMap: false);
-                result = null; RenderResult(); await UpdateMap();
+                RenderResult(); await UpdateMap();
                 ScheduleSessionSave();
             };
             row.Children.Add(apply);
@@ -1474,7 +1664,7 @@ public sealed partial class MainWindow : Window
 
     private void OnCustomRegionToggled(object sender, RoutedEventArgs args)
     {
-        if (!initialized || restoringSession) return;
+        if (!initialized || restoringSession || suppressDraftEvents) return;
         customRegion = CustomRegionToggle.IsChecked == true;
         CustomBoundsFields.Visibility = customRegion ? Visibility.Visible : Visibility.Collapsed;
         SessionAndRender();
@@ -1482,7 +1672,7 @@ public sealed partial class MainWindow : Window
 
     private void SessionAndRender()
     {
-        result = null; RenderResult(); ScheduleSessionSave(); _ = UpdateMap();
+        RenderResult(); ScheduleSessionSave(); _ = UpdateMap();
     }
 
     /// <summary>区域地图叠加开关：平滑渲染、网格线与采样点标注（对齐 macOS regional-6）。</summary>
@@ -1589,6 +1779,7 @@ public sealed partial class MainWindow : Window
             aerosolSource = next == "geos-fp" ? "geos-fp" : "cams";
             AerosolSourcePicker.SelectedIndex = aerosolSource == "geos-fp" ? 1 : 0;
             ProbeEcNote.Text = ProbeSourceNote();
+            UpdateSyncCamsLabel();
             SaveSettings();
             _ = SyncDownloadSourcesToDataSyncAsync();
         }) { XamlRoot = Root.XamlRoot };
@@ -1821,8 +2012,48 @@ public sealed partial class MainWindow : Window
         }
         RefreshSegmentedControlThemes();
         ApplyTitleBarTheme();
+        UpdateTopbarThemeIcon();
         ApplyMapThemeBackground();
         if (save && initialized && !restoringSession) SaveSettings();
+    }
+
+    private void OnCycleTheme(object sender, RoutedEventArgs args)
+    {
+        var next = appearancePref switch
+        {
+            "system" => "light",
+            "light" => "dark",
+            _ => "system",
+        };
+        SetAppearancePreference(next);
+    }
+
+    private void UpdateTopbarThemeIcon()
+    {
+        if (TopbarThemeIcon == null) return;
+        TopbarThemeIcon.Glyph = appearancePref switch
+        {
+            "light" => "\uE706",
+            "dark" => "\uE708",
+            _ => "\uE793",
+        };
+        if (TopbarThemeButton != null)
+        {
+            var modeLabel = appearancePref switch
+            {
+                "light" => L10n.T("浅色"),
+                "dark" => L10n.T("深色"),
+                _ => L10n.T("跟随系统"),
+            };
+            ToolTipService.SetToolTip(TopbarThemeButton,
+                $"{L10n.T("切换主题（跟随系统 / 浅色 / 深色）")} · {modeLabel}");
+        }
+    }
+
+    private void OnTopbarUpdateClick(object sender, RoutedEventArgs args)
+    {
+        NavigateTo("settings");
+        SelectSettingsCategory("general", save: false);
     }
 
     private void OnEcmwfSourceChanged(object sender, SelectionChangedEventArgs args)
@@ -1852,6 +2083,7 @@ public sealed partial class MainWindow : Window
         probeDate = null;
         ResetProbeRows();
         ProbeEcNote.Text = ProbeSourceNote();
+        UpdateSyncCamsLabel();
         UpdateRuntimeSummary();
         RenderSyncStatusRows();
         SaveSettings();
@@ -1906,6 +2138,9 @@ public sealed partial class MainWindow : Window
         {
             RebuildLocalizedPills();
             ApplyLocalization();
+            UpdateTopbarThemeIcon();
+            UpdateSyncCamsLabel();
+            ApplyRegionalInspectorVisibility();
             BuildMetrics();
             RenderResult();
         }

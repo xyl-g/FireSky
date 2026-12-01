@@ -73,6 +73,7 @@ async function fixture(page) {
         regions: [{ code: "east-asia", label: "东亚" }, { code: "china", label: "中国" }],
       };
       if (method === "cams_credentials") return { configured: false, can_save: true };
+      if (method === "data_sync_settings") return { settings: { enabled: false }, state: { sources: {} } };
       if (method === "dismiss") return { dismissed: true };
       if (method === "publications") return { session: "regional-session", report: report(true) };
       if (method === "retention_settings") return { settings: { prune_on_prepare: false } };

@@ -122,16 +122,34 @@ struct PreflightView: View {
             }
             VStack(alignment: .leading, spacing: 8) {
                 if store.checking {
-                    ProgressView(value: store.percent, total: 100)
-                    Text(store.status).font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ProgressView(value: store.percent, total: 100)
+                            Text(store.status).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Button {
+                            store.cancel()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.cancel)
+                    }
                 } else if !store.error.isEmpty {
                     HStack(alignment: .top, spacing: 8) {
-                        Text(store.error).font(.callout).foregroundStyle(.red)
+                        Text(store.error).font(.callout).foregroundStyle(fsDanger)
                             .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         Spacer(minLength: 4)
                         Button { store.clearError() } label: {
                             Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }.buttonStyle(.borderless)
+                            .accessibilityLabel(L10n.close)
                     }
                 } else {
                     HStack {
@@ -146,6 +164,10 @@ struct PreflightView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private var hasUpdatableDatasets: Bool {
+        !store.rows.isEmpty && store.rows.contains { $0.old || !$0.verified || !$0.latest }
+    }
+
     private var actionBar: some View {
         VStack(spacing: 12) {
             if actions.primary == .download {
@@ -157,15 +179,16 @@ struct PreflightView: View {
             }
             if typeSize.isAccessibilitySize {
                 VStack(spacing: 8) {
-                    if actions.primary != .download { updateButton }
+                    if actions.primary != .download && hasUpdatableDatasets { updateButton }
                     cancelButton
+                }
+            } else if actions.primary != .download && hasUpdatableDatasets {
+                HStack(spacing: 12) {
+                    cancelButton
+                    updateButton
                 }
             } else {
-                HStack {
-                    cancelButton
-                    Spacer()
-                    if actions.primary != .download { updateButton }
-                }
+                cancelButton
             }
         }
         .padding(.top, 14)
@@ -223,7 +246,8 @@ struct PreflightView: View {
 
     private var cancelButton: some View {
         Button(L10n.cancel) { store.closePreflight() }
-            .frame(maxWidth: typeSize.isAccessibilitySize ? .infinity : nil, minHeight: 44)
+            .frame(maxWidth: (typeSize.isAccessibilitySize || (actions.primary != .download && hasUpdatableDatasets)) ? .infinity : nil,
+                   minHeight: 44)
     }
 
     private var updateButton: some View {
@@ -249,7 +273,7 @@ struct CycleAgeConfirmSheet: View {
                         .fill(warm.opacity(scheme == .dark ? 0.18 : 0.12))
                         .frame(width: 44, height: 44)
                     Image(systemName: "clock.badge.exclamationmark")
-                        .font(.system(size: 20, weight: .semibold))
+                        .fireSkyFont(size: 20, weight: .semibold, relativeTo: .title3)
                         .foregroundStyle(warm)
                 }
                 VStack(alignment: .leading, spacing: 4) {
@@ -339,25 +363,27 @@ struct InventoryView: View {
                         let source = dataset["source"] as? String ?? ""
                         let title = source == "ecmwf" ? "EC" : source.uppercased()
                         let cycles = dataset["cycles"] as? JSONObject ?? [:]
+                        let totalFiles = dataset["total_file_count"] as? Int ?? 0
                         VStack(alignment: .leading, spacing: 12) {
                             HStack {
                                 Image(systemName: "externaldrive").font(.title3).foregroundStyle(.secondary)
                                 Text(title).font(.headline)
                                 Spacer()
-                                Text("\(dataset["total_file_count"] as? Int ?? 0) 个文件").font(.callout)
+                                Text(L10n.text("\(totalFiles) 个文件", "\(totalFiles) files")).font(.callout)
                                 Text(String(format: "%.2f GB", (dataset["total_storage_mb"] as? Double ?? 0) / 1024))
                                     .font(.callout).foregroundStyle(.secondary).monospacedDigit()
                             }
-                            DisclosureGroup("\(cycles.count) 个周期", isExpanded: Binding(
+                            DisclosureGroup(L10n.text("\(cycles.count) 个周期", "\(cycles.count) cycles"), isExpanded: Binding(
                                 get: { store.expandedInventory.contains(source) },
                                 set: { if $0 { store.expandedInventory.insert(source) } else { store.expandedInventory.remove(source) } }
                             )) {
                                 ForEach(cycles.keys.sorted().reversed(), id: \.self) { key in
                                     let item = cycles[key] as? JSONObject ?? [:]
+                                    let cycleFiles = item["files"] as? Int ?? 0
                                     HStack {
                                         Text(key).monospaced()
                                         Spacer()
-                                        Text("\(item["files"] as? Int ?? 0) 个文件").foregroundStyle(.secondary)
+                                        Text(L10n.text("\(cycleFiles) 个文件", "\(cycleFiles) files")).foregroundStyle(.secondary)
                                     }.font(.callout).padding(.vertical, 4)
                                 }
                             }
@@ -368,10 +394,34 @@ struct InventoryView: View {
                     if store.inventory.isEmpty && store.errorText(for: .data).isEmpty {
                         VStack(spacing: 10) {
                             FireSkyMarkScene(size: 64)
-                            Text(L10n.t("本地缓存为空")).font(.subheadline.weight(.medium))
-                            Text(L10n.t("完成一次预测或在设置中配置数据源后，这里会显示库存。"))
+                            if !store.online {
+                                Text(L10n.text("服务器未连接", "Server offline"))
+                                    .font(.subheadline.weight(.medium))
+                                Text(L10n.text(
+                                    "连接 FireSky 服务器后可查看远程工作区数据库存。",
+                                    "Connect to your FireSky server to view workspace inventory."
+                                ))
                                 .font(.caption).foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
+                                .padding(.horizontal, 16)
+                                Button {
+                                    store.settingsCategory = "通用"
+                                    store.page = .settings
+                                } label: {
+                                    Text(L10n.text("前往设置", "Go to Settings"))
+                                        .font(.subheadline.weight(.semibold))
+                                        .padding(.horizontal, 18)
+                                        .frame(minHeight: 44)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(warm)
+                                .padding(.top, 4)
+                            } else {
+                                Text(L10n.t("本地缓存为空")).font(.subheadline.weight(.medium))
+                                Text(L10n.t("完成一次预测或在设置中配置数据源后，这里会显示库存。"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 24)
@@ -381,17 +431,19 @@ struct InventoryView: View {
                     let dataError = store.errorText(for: .data)
                     if !dataError.isEmpty {
                         HStack(alignment: .top, spacing: 8) {
-                            Text(dataError).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                            Text(dataError).font(.callout).foregroundStyle(fsDanger).textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 4)
                             Button { store.clearError() } label: {
                                 Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
                             .accessibilityLabel(L10n.close)
                         }
                         .padding(12)
-                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                        .background(fsDanger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                     }
                 }.padding(16)
             }
@@ -507,7 +559,7 @@ struct TerrainPanelView: View {
             }
             if !store.terrainMessage.isEmpty {
                 Text(store.terrainMessage).font(.caption)
-                    .foregroundStyle(store.terrainMessageFailed ? Color.red : Color.secondary)
+                    .foregroundStyle(store.terrainMessageFailed ? fsDanger : Color.secondary)
             }
             localTilesLine
         }
@@ -562,15 +614,23 @@ struct DownloadProbeView: View {
                 Spacer()
                 if store.probingDownloads {
                     Button(L10n.cancel, systemImage: "stop.fill") { store.cancelDownloadProbe() }
+                        .frame(minHeight: 44)
                         .disabled(store.cancellingDownloadProbe)
                 } else {
                     Button(L10n.text("探测下载", "Probe"), systemImage: "network") { store.probeDownloads() }
+                        .frame(minHeight: 44)
                         .disabled(!store.online || store.busy || store.savingCAMS)
                 }
             }
             Text(store.usesGeosFP
-                 ? "当前使用 EC \(store.ecmwfSourceLabel)，AOD 使用 NASA GEOS-FP（免密钥）。GFS 使用 NOAA NOMADS。"
-                 : "当前使用 EC \(store.ecmwfSourceLabel)。GFS 与 CAMS 使用各自官方入口。")
+                 ? L10n.text(
+                    "当前使用 EC \(store.ecmwfSourceLabel)，AOD 使用 NASA GEOS-FP（免密钥）。GFS 使用 NOAA NOMADS。",
+                    "Using EC \(store.ecmwfSourceLabel), NASA GEOS-FP (no key), and NOAA NOMADS for GFS."
+                 )
+                 : L10n.text(
+                    "当前使用 EC \(store.ecmwfSourceLabel)。GFS 与 CAMS 使用各自官方入口。",
+                    "Using EC \(store.ecmwfSourceLabel); GFS and CAMS use their official endpoints."
+                 ))
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(store.downloadProbeRows) { row in
@@ -579,8 +639,8 @@ struct DownloadProbeView: View {
                         if row.active { ProgressView() }
                         else {
                             Image(systemName: row.symbol)
-                                .foregroundStyle(row.passed ? Color.green :
-                                    row.state == "waiting" || row.state == "cancelled" ? Color.secondary : Color.orange)
+                                .foregroundStyle(row.passed ? fsSuccess :
+                                    row.state == "waiting" || row.state == "cancelled" ? Color.secondary : fsWarning)
                         }
                     }.frame(width: 20, height: 20)
                     VStack(alignment: .leading, spacing: 4) {
@@ -588,7 +648,7 @@ struct DownloadProbeView: View {
                             Text(row.title).font(.callout.weight(.medium))
                             Spacer(minLength: 8)
                             Text(row.label).font(.caption)
-                                .foregroundStyle(row.passed ? Color.green : Color.secondary)
+                                .foregroundStyle(row.passed ? fsSuccess : Color.secondary)
                         }
                         if !row.host.isEmpty {
                             Text(row.host).font(.caption).foregroundStyle(.secondary)
@@ -605,22 +665,32 @@ struct DownloadProbeView: View {
             HStack {
                 if store.probingDownloads {
                     Text(store.cancellingDownloadProbe
-                         ? "正在停止探测"
-                         : (store.usesGeosFP ? "正在验证真实数据下载 · GEOS-FP HTTPS" : "正在验证真实数据下载 · CAMS 等待上限约 90 秒"))
+                         ? L10n.text("正在停止探测", "Stopping probe")
+                         : (store.usesGeosFP
+                            ? L10n.text("正在验证真实数据下载 · GEOS-FP HTTPS", "Verifying real downloads · GEOS-FP HTTPS")
+                            : L10n.text("正在验证真实数据下载 · CAMS 等待上限约 90 秒", "Verifying real downloads · CAMS up to ~90s")))
                 } else if let checked = store.downloadProbeDate {
                     Text(checked, format: .dateTime.hour().minute().second())
-                    Text("· \(store.downloadProbeRows.filter(\.passed).count)/3 项下载验证通过")
+                    Text(L10n.text(
+                        "· \(store.downloadProbeRows.filter(\.passed).count)/3 项下载验证通过",
+                        "· \(store.downloadProbeRows.filter(\.passed).count)/3 passed"
+                    ))
                 } else {
-                    Text("尚无本次网络的下载验证结果")
+                    Text(L10n.text("尚无本次网络的下载验证结果", "No download probe results yet"))
                 }
                 Spacer()
                 if store.downloadProbeDate != nil && !store.probingDownloads {
-                    Button { store.copyDownloadProbeReport() } label: { Image(systemName: "doc.on.doc") }
-                        .buttonStyle(.borderless)
+                    Button { store.copyDownloadProbeReport() } label: {
+                        Image(systemName: "doc.on.doc")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(L10n.text("复制探测报告", "Copy probe report"))
                 }
             }.font(.caption).foregroundStyle(.secondary)
             if !store.downloadProbeError.isEmpty {
-                Text(store.downloadProbeError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                Text(store.downloadProbeError).font(.caption).foregroundStyle(fsDanger).textSelection(.enabled)
             }
         }
         .padding(16)

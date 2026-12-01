@@ -360,6 +360,8 @@ enum PreparationActionsChecks {
             precondition(presentation.value("far_cloud_ratio") == "—")
             precondition(presentation.value("calibrated_sample_coverage_ratio") == "—")
             precondition(!NowcastPresentation.metrics.contains { $0.0 == "disagreement" })
+            precondition(NowcastPresentation.metrics.first { $0.0 == "geometric_path_blocking_risk" }?.1 == "光路阻塞风险")
+            precondition(NowcastPresentation.metrics.first { $0.0 == "effective_path_blocking_risk" }?.1 == "雷达有效光路风险")
             precondition(NowcastPresentation(report: ["confidence_score": 0.99]).value("confidence") == "—")
         case "nowcast-profile":
             let presentation = NowcastPresentation(report: ["nowcast": ["satellite_vertical_profile": [

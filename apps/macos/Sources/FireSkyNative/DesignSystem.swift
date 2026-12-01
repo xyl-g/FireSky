@@ -161,18 +161,19 @@ struct StatusChip: View {
 
     private var stateLabel: String {
         switch status {
-        case "done": "完成"
-        case "failed": "失败"
-        case "interrupted": "已中断"
-        case "running": "运行中"
-        default: "待处理"
+        case "done": return L10n.text("完成", "Done")
+        case "failed": return L10n.text("失败", "Failed")
+        case "interrupted": return L10n.text("已中断", "Interrupted")
+        case "running": return L10n.text("运行中", "Running")
+        default: return L10n.text("待处理", "Pending")
         }
     }
 
     var body: some View {
-        HStack(spacing: 5) {
+        let displayTitle = L10n.status(title)
+        return HStack(spacing: 5) {
             Image(systemName: icon).font(.system(size: 11, weight: .semibold))
-            Text(title).font(.system(size: 11, weight: .medium))
+            Text(displayTitle).font(.system(size: 11, weight: .medium))
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
@@ -188,7 +189,8 @@ struct StatusChip: View {
         }
         .foregroundStyle(FSDesign.chipForeground(status, dark: dark))
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title)，状态：\(stateLabel)")
+        .accessibilityLabel(L10n.text("\(displayTitle)，状态：\(stateLabel)",
+                                      "\(displayTitle), status: \(stateLabel)"))
     }
 }
 

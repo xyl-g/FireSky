@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -429,16 +431,26 @@ private fun MapZoomPill(
         border = BorderStroke(0.75.dp, border),
     ) {
         Column {
-            IconButton(onClick = onZoomIn, modifier = Modifier.size(30.dp)) {
-                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(15.dp), tint = fg)
+            IconButton(onClick = onZoomIn, modifier = Modifier.size(48.dp)) {
+                Icon(
+                    Icons.Filled.Add,
+                    contentDescription = stringResource(R.string.cd_map_zoom_in),
+                    modifier = Modifier.size(18.dp),
+                    tint = fg,
+                )
             }
             HorizontalDivider(
-                Modifier.width(30.dp),
+                Modifier.width(48.dp),
                 thickness = 0.5.dp,
                 color = border.copy(alpha = 0.6f),
             )
-            IconButton(onClick = onZoomOut, modifier = Modifier.size(30.dp)) {
-                Icon(Icons.Filled.Remove, contentDescription = null, modifier = Modifier.size(15.dp), tint = fg)
+            IconButton(onClick = onZoomOut, modifier = Modifier.size(48.dp)) {
+                Icon(
+                    Icons.Filled.Remove,
+                    contentDescription = stringResource(R.string.cd_map_zoom_out),
+                    modifier = Modifier.size(18.dp),
+                    tint = fg,
+                )
             }
         }
     }
@@ -453,6 +465,7 @@ fun MapPickerDialog(
 ) {
     val dark = LocalFireSkyDark.current
     val loc = state.location
+    val requestLocation = rememberLocationRequester(store)
     val headerBg = if (dark) Color(0xFF111826).copy(alpha = 0.96f) else Color(0xFFF6F7FA).copy(alpha = 0.96f)
     val dividerColor = if (dark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.07f)
 
@@ -485,14 +498,16 @@ fun MapPickerDialog(
                                 onClick = onDismiss,
                                 shape = CircleShape,
                                 color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.heightIn(min = 48.dp),
                             ) {
-                                Text(
-                                    stringResource(R.string.map_picker_done),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = actionForeground(),
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                                )
+                                Box(Modifier.padding(horizontal = 18.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        stringResource(R.string.map_picker_done),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = actionForeground(),
+                                    )
+                                }
                             }
                         }
                         HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
@@ -510,23 +525,31 @@ fun MapPickerDialog(
                     )
 
                     Surface(
-                        onClick = { store.locate() },
-                        enabled = !state.busy,
+                        onClick = requestLocation,
+                        enabled = !state.busy && !state.locating,
                         shape = CircleShape,
                         color = if (dark) Color(0xFF161E2E).copy(alpha = 0.90f) else Color(0xFFFCFDFF).copy(alpha = 0.92f),
                         border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             .padding(end = 16.dp, bottom = 106.dp)
-                            .size(44.dp),
+                            .size(48.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Filled.LocationOn,
-                                contentDescription = stringResource(R.string.cd_locate),
-                                tint = coolAccentColor(),
-                                modifier = Modifier.size(20.dp),
-                            )
+                            if (state.locating) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = coolAccentColor(),
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Filled.LocationOn,
+                                    contentDescription = stringResource(R.string.cd_locate),
+                                    tint = coolAccentColor(),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                         }
                     }
 
@@ -569,9 +592,10 @@ fun MapPickerDialog(
                                 onClick = { store.starLocation() },
                                 shape = CircleShape,
                                 color = MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.16f else 0.10f),
+                                modifier = Modifier.heightIn(min = 48.dp),
                             ) {
                                 Row(
-                                    Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {

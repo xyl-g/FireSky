@@ -3,11 +3,13 @@
   import { Network, RefreshCw, Square, CircleCheck, CircleAlert } from "@lucide/svelte";
   import { onEngineProgress, rpcStart, RpcError, type RpcRequestHandle } from "../ipc";
   import { formatMB, initialProbes, probeLabel, sourceTitle, type ProbeRow } from "../data-display";
+  import { displayTime } from "../web-report-display";
+  const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   let { online, generation, ecSource, aerosolSource, visible = true, onBusy = () => {} }: {
     online: boolean; generation: number; ecSource: string; aerosolSource: string; visible?: boolean; onBusy?: (busy: boolean) => void;
   } = $props();
   let rows = $state<ProbeRow[]>([]);
-  let busy = $state(false), cancelling = $state(false), error = $state(""), checkedAt = $state("");
+  let busy = $state(false), cancelling = $state(false), error = $state(""), checkedAt = $state(""), checkedAtUtc = $state("");
   let handle: RpcRequestHandle<{ datasets: ProbeRow[]; checked_at: string }> | null = null;
   let revision = 0, previousGeneration = -1, previousOnline = false, alive = true;
   let previousSource: string | undefined, previousAerosol: string | undefined;
@@ -24,7 +26,8 @@
       const result = await handle.result;
       if (!alive || current !== revision || cancelling || source !== ecSource || aerosol !== aerosolSource) return;
       rows = result.datasets;
-      checkedAt = new Date(result.checked_at).toLocaleString();
+      checkedAtUtc = result.checked_at;
+      checkedAt = displayTime(result.checked_at, browserZone, true);
     } catch (cause) {
       if (!alive || current !== revision || source !== ecSource || aerosol !== aerosolSource) return;
       error = cancelling || (cause instanceof RpcError && cause.code === "cancelled")
@@ -94,12 +97,12 @@
       </div>
     {/each}
   </div>
-  <p class="probe-footer" aria-live="polite">{busy ? cancelling ? "正在停止探测" : "正在验证真实数据下载" : checkedAt ? `核验时间：${checkedAt} · ${rows.filter((row) => row.state === "passed").length}/${rows.length} 项下载验证通过` : "尚无本次网络的下载验证结果"}</p>
+  <p class="probe-footer" aria-live="polite" title={checkedAtUtc ? `UTC ${checkedAtUtc}` : undefined}>{busy ? cancelling ? "正在停止探测" : "正在验证真实数据下载" : checkedAt ? `核验时间：${checkedAt} · ${rows.filter((row) => row.state === "passed").length}/${rows.length} 项下载验证通过` : "尚无本次网络的下载验证结果"}</p>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 </section>
 
 <style>
-  section { padding: 16px 18px; border: 1px solid var(--fs-border); border-radius: 14px; background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: var(--fs-panel-shadow); }
+  section { padding: 16px 18px; border: 1px solid var(--fs-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: var(--fs-panel-shadow); }
   header, h2, button { display: flex; align-items: center; gap: 8px; }
   header { justify-content: space-between; flex-wrap: wrap; }
   h2 { font-size: 13px; margin: 0; } h2 :global(svg) { color: var(--fs-accent); }
@@ -111,7 +114,7 @@
   .probe-content { flex: 1; min-width: 0; }
   .probe-name { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; font-size: 12px; }
   .probe-state { padding: 2px 7px; border-radius: 6px; font-size: 10px; background: var(--fs-hover); color: var(--fs-ink2); }
-  .ready { color: var(--fs-teal); } .error { color: var(--fs-error); }
+  .ready { color: var(--fs-success); } .error { color: var(--fs-error); }
   .probe-detail { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; color: var(--fs-ink2); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
   .measurement { margin: 4px 0; font-variant-numeric: tabular-nums; } .probe-footer { margin: 10px 0 0; }
   button { padding: 6px 10px; min-height: 32px; background: var(--fs-control); border: 1px solid var(--fs-control-border); border-radius: 8px; color: var(--fs-ink); font: inherit; font-size: 11px; cursor: pointer; }

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -29,6 +30,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -42,18 +44,22 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.SatelliteAlt
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material.icons.filled.WbTwilight
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -107,6 +113,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -187,15 +194,28 @@ fun ResultSection(store: WorkbenchStore, state: WorkbenchState) {
             if (state.resultParametersStale) {
                 StaleResultBanner(store, state)
             }
-            Row(verticalAlignment = Alignment.Top) {
-                HeroSummary(activeResult, MODEL_GFS, Modifier.weight(1f))
-                Box(
-                    Modifier
-                        .width(0.5.dp)
-                        .height(164.dp)
-                        .background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f)),
-                )
-                HeroSummary(activeResult, MODEL_EC, Modifier.weight(1f))
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                if (maxWidth < 420.dp) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        HeroSummary(activeResult, MODEL_GFS, Modifier.fillMaxWidth())
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f),
+                        )
+                        HeroSummary(activeResult, MODEL_EC, Modifier.fillMaxWidth())
+                    }
+                } else {
+                    Row(verticalAlignment = Alignment.Top) {
+                        HeroSummary(activeResult, MODEL_GFS, Modifier.weight(1f))
+                        Box(
+                            Modifier
+                                .width(0.5.dp)
+                                .height(174.dp)
+                                .background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f)),
+                        )
+                        HeroSummary(activeResult, MODEL_EC, Modifier.weight(1f))
+                    }
+                }
             }
         }
     }
@@ -225,9 +245,21 @@ fun ResultSection(store: WorkbenchStore, state: WorkbenchState) {
                 }
             }
             when (state.resultTab) {
-                "大气剖面" -> ProfileSection(activeResult, state.selectedModel)
-                "逐时台账" -> LedgerContent(activeResult, state.selectedModel)
-                else -> OverviewContent(activeResult, state.selectedModel)
+                "大气剖面" -> ProfileSection(store, state, activeResult, state.selectedModel)
+                "逐时台账" -> LedgerContent(
+                    result = activeResult,
+                    model = state.selectedModel,
+                    selectedStepTime = state.selectedStepTime,
+                    onSelectStep = { store.selectStepTime(it) },
+                )
+                else -> OverviewContent(
+                    store = store,
+                    state = state,
+                    result = activeResult,
+                    selectedModel = state.selectedModel,
+                    showNowcastSwitchChip = showNowcastSwitchChip,
+                    bestTimeForWindow = bestTimeForWindow,
+                )
             }
         }
     }
@@ -344,7 +376,7 @@ private fun EmptyFeatureCard(icon: ImageVector, title: String, detail: String) {
 
 @Composable
 private fun StaleResultBanner(store: WorkbenchStore, state: WorkbenchState) {
-    val warnColor = if (LocalFireSkyDark.current) Color(0xFFFFC273) else Color(0xFF8A6321)
+    val warnColor = warningColor()
     Surface(
         Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
@@ -395,13 +427,15 @@ private fun HeroSummary(result: JSONObject, model: String, modifier: Modifier = 
                 else MaterialTheme.colorScheme.error,
             )
         }
+        val scoreNum = report.optNum("peak_quality_index") ?: report.optNum("quality_index")
         Row(verticalAlignment = Alignment.Bottom) {
             Text(
-                fmt(report.optNum("peak_quality_index") ?: report.optNum("quality_index")),
+                fmt(scoreNum),
                 fontSize = 34.sp,
                 fontWeight = FontWeight.Bold,
                 style = tnumStyle,
-                color = if (report == null) MaterialTheme.colorScheme.onBackground.copy(alpha = 0.4f) else color,
+                color = if (report == null) MaterialTheme.colorScheme.onBackground.copy(alpha = 0.4f)
+                else MaterialTheme.colorScheme.onBackground,
                 maxLines = 1,
             )
             Spacer(Modifier.width(4.dp))
@@ -411,6 +445,23 @@ private fun HeroSummary(result: JSONObject, model: String, modifier: Modifier = 
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
                 modifier = Modifier.padding(bottom = 5.dp),
             )
+        }
+        val meterFraction = ((scoreNum ?: 0.0) / 2.5).toFloat().coerceIn(0f, 1f)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.12f)),
+        ) {
+            if (report != null && meterFraction > 0f) {
+                Box(
+                    Modifier
+                        .fillMaxWidth(meterFraction)
+                        .fillMaxHeight()
+                        .background(color, RoundedCornerShape(2.dp)),
+                )
+            }
         }
         Text(
             report?.optString("quality_level", "")?.ifEmpty { stringResource(R.string.quality_index_fallback) }
@@ -469,7 +520,9 @@ private fun HeroSummary(result: JSONObject, model: String, modifier: Modifier = 
             lineHeight = 14.sp,
         )
         if (error != null) {
-            Text(error, fontSize = 11.sp, color = MaterialTheme.colorScheme.error, maxLines = 2)
+            SelectionContainer {
+                Text(error, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+            }
         }
     }
 }
@@ -603,12 +656,43 @@ internal fun StreamlinedAnalysisTabs(
     }
 }
 
-/** 概览：光谱色彩预览 + 16 方位雷达 + 三组指标卡 + 评分组成（GFS vs EC）+ 质量曲线。 */
+/** 概览：行动摘要 + 天空光影时间轴 + 光谱色彩与 16 方位雷达（内置 GFS/EC 切换）+ 三组指标卡 + 评分组成 + 多维趋势曲线。 */
 @Composable
-private fun OverviewContent(result: JSONObject, selectedModel: String = MODEL_GFS) {
+private fun OverviewContent(
+    store: WorkbenchStore,
+    state: WorkbenchState,
+    result: JSONObject,
+    selectedModel: String = MODEL_GFS,
+    showNowcastSwitchChip: Boolean = false,
+    bestTimeForWindow: String? = null,
+) {
     val spectral = findReportObject(result, selectedModel, "spectral_color")
     val radar = findReportObject(result, selectedModel, "azimuth_radar")
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        ActionSummaryCard(
+            store = store,
+            result = result,
+            selectedModel = selectedModel,
+            showNowcastSwitchChip = showNowcastSwitchChip,
+            bestTimeForWindow = bestTimeForWindow,
+        )
+        if (spectral != null || radar != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Segmented(
+                    options = COMPARISON_MODELS,
+                    titles = listOf("GFS", "EC"),
+                    selection = selectedModel,
+                    onSelect = { store.selectModel(it) },
+                    modifier = Modifier.width(150.dp),
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    comparisonStatus(result, selectedModel),
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+                )
+            }
+        }
         spectral?.let { SpectralColorCard(it) }
         radar?.let { AzimuthRadarCard(it) }
         for ((groupTitleRes, specs) in METRIC_GROUPS) {
@@ -632,7 +716,170 @@ private fun OverviewContent(result: JSONObject, selectedModel: String = MODEL_GF
             }
         }
         QualityBreakdownCard(result)
-        CurveCard(result)
+        CurveCard(
+            result = result,
+            selectedModel = selectedModel,
+            selectedStepTime = state.selectedStepTime,
+            onSelectStepTime = { store.selectStepTime(it) },
+        )
+    }
+}
+
+@Composable
+private fun ActionSummaryCard(
+    store: WorkbenchStore,
+    result: JSONObject,
+    selectedModel: String,
+    showNowcastSwitchChip: Boolean,
+    bestTimeForWindow: String?,
+) {
+    val gfsReport = modelReport(result, MODEL_GFS)
+    val ecReport = modelReport(result, MODEL_EC)
+    val gfsLevel = gfsReport?.optString("peak_quality_level", "")?.ifEmpty { gfsReport.optString("quality_level", "") }
+    val ecLevel = ecReport?.optString("peak_quality_level", "")?.ifEmpty { ecReport.optString("quality_level", "") }
+    val headline = when {
+        gfsReport == null && ecReport == null -> stringResource(R.string.action_both_failed)
+        gfsReport != null && ecReport == null -> stringResource(R.string.action_single_model_fmt, "GFS", gfsLevel.orEmpty().ifEmpty { "—" })
+        gfsReport == null && ecReport != null -> stringResource(R.string.action_single_model_fmt, "EC", ecLevel.orEmpty().ifEmpty { "—" })
+        !gfsLevel.isNullOrEmpty() && gfsLevel == ecLevel -> stringResource(R.string.action_models_agree_fmt, gfsLevel)
+        else -> stringResource(R.string.action_models_differ_fmt, gfsLevel.orEmpty().ifEmpty { "—" }, ecLevel.orEmpty().ifEmpty { "—" })
+    }
+    val preferred = modelReport(result, selectedModel) ?: gfsReport ?: ecReport
+    val gfsBest = timeLabel(gfsReport?.optString("best_time_local"))
+    val ecBest = timeLabel(ecReport?.optString("best_time_local"))
+    val timingLine = when {
+        gfsReport != null && ecReport != null && gfsBest == ecBest ->
+            stringResource(R.string.action_timing_agree_fmt, gfsBest, windowLabel(gfsReport))
+        gfsReport != null && ecReport != null ->
+            "${stringResource(R.string.action_timing_model_fmt, "GFS", gfsBest, windowLabel(gfsReport))} · ${stringResource(R.string.action_timing_model_fmt, "EC", ecBest, windowLabel(ecReport))}"
+        preferred != null ->
+            stringResource(
+                R.string.action_timing_model_fmt,
+                if (gfsReport != null) "GFS" else "EC",
+                timeLabel(preferred.optString("best_time_local")),
+                windowLabel(preferred),
+            )
+        else -> null
+    }
+    val limit = preferred?.optJSONObject("quality_components")?.optString("quality_limiting_factor")?.ifEmpty { null }
+    val warm = MaterialTheme.colorScheme.primary
+    val cool = coolAccentColor()
+    val tnum = TextStyle(fontFeatureSettings = "tnum")
+
+    WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 14.dp) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    stringResource(R.string.action_summary_title),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f),
+                    modifier = Modifier.weight(1f),
+                )
+                if (showNowcastSwitchChip && bestTimeForWindow != null) {
+                    Surface(
+                        onClick = { store.setWorkbenchMode("nowcast") },
+                        shape = CircleShape,
+                        color = cool.copy(alpha = 0.14f),
+                        border = BorderStroke(0.75.dp, cool.copy(alpha = 0.36f)),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Filled.SatelliteAlt, contentDescription = null, modifier = Modifier.size(11.dp), tint = cool)
+                            Text(
+                                stringResource(R.string.action_near_nowcast_fmt, timeLabel(bestTimeForWindow)),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = cool,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+            Text(headline, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, style = tnum)
+            if (timingLine != null) {
+                Text(
+                    timingLine,
+                    fontSize = 11.sp,
+                    style = tnum,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
+                )
+            }
+            if (preferred != null) {
+                SkyTimeline(preferred)
+            }
+            if (limit != null) {
+                val modelTag = if (preferred == ecReport && gfsReport == null) "EC" else selectedModel.uppercase()
+                Text(
+                    stringResource(R.string.action_model_limit_fmt, modelTag, limit),
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SkyTimeline(report: JSONObject) {
+    val goldenRange = lightWindowRange(report, "golden_hour")
+    val blueRange = lightWindowRange(report, "blue_hour")
+    val window = windowLabel(report)
+    val best = timeLabel(report.optString("best_time_local"))
+    if (goldenRange == null && blueRange == null && window == "—") return
+
+    val warm = MaterialTheme.colorScheme.primary
+    val cool = coolAccentColor()
+    val goldColor = chartIlluminationColor()
+    val tnum = TextStyle(fontFeatureSettings = "tnum")
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(8.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.10f)),
+        ) {
+            Row(Modifier.fillMaxWidth().fillMaxHeight()) {
+                Box(Modifier.weight(1f).fillMaxHeight().background(goldColor.copy(alpha = if (goldenRange != null) 0.72f else 0.18f)))
+                Box(Modifier.weight(0.55f).fillMaxHeight().background(warm))
+                Box(Modifier.weight(1f).fillMaxHeight().background(cool.copy(alpha = if (blueRange != null) 0.75f else 0.18f)))
+            }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (goldenRange != null) {
+                Text(
+                    "${stringResource(R.string.golden_hour_short)} $goldenRange",
+                    fontSize = 10.sp,
+                    style = tnum,
+                    color = goldColor,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            if (best != "—") {
+                Text(
+                    "★ $best",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = tnum,
+                    color = warm,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            if (blueRange != null) {
+                Text(
+                    "${stringResource(R.string.blue_hour_short)} $blueRange",
+                    fontSize = 10.sp,
+                    style = tnum,
+                    color = cool,
+                )
+            }
+        }
     }
 }
 
@@ -657,7 +904,7 @@ private fun QualityBreakdownCard(result: JSONObject) {
     val warm = MaterialTheme.colorScheme.primary
     val cool = coolAccentColor()
     val secondary = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.60f)
-    val positiveColor = if (dark) Color(0xFF63D6AB) else Color(0xFF1F6E5A)
+    val positiveColor = successColor()
     val negativeColor = MaterialTheme.colorScheme.error
     val tnumStyle = TextStyle(fontFeatureSettings = "tnum")
 
@@ -893,7 +1140,7 @@ private fun QualityBreakdownCard(result: JSONObject) {
                                 )
                                 Text(
                                     cell.detail,
-                                    fontSize = 9.5.sp,
+                                    fontSize = 10.sp,
                                     color = secondary,
                                     style = tnumStyle,
                                     maxLines = 1,
@@ -967,9 +1214,9 @@ private fun QualityBreakdownCard(result: JSONObject) {
                     }
                     Text(
                         stringResource(R.string.breakdown_footnote),
-                        fontSize = 9.5.sp,
+                        fontSize = 10.sp,
                         color = secondary,
-                        lineHeight = 13.sp,
+                        lineHeight = 14.sp,
                     )
                 }
             }
@@ -1364,51 +1611,254 @@ private fun MetricCard(spec: MetricSpec, result: JSONObject, modifier: Modifier 
     }
 }
 
-/** 霞光质量变化（WorkComparisonCurveView 同构：gfs 实线 / ec 虚线，y 0…2.5）。 */
+internal data class CurvePoint(
+    val epochMinutes: Long,
+    val validTimeLocal: String,
+    val label: String,
+    val value: Double,
+)
+
+internal fun stepMetricSeries(report: JSONObject?, key: String): List<CurvePoint> {
+    val points = mutableListOf<CurvePoint>()
+    for (step in stepsOf(report)) {
+        if (!isStepValid(step)) continue
+        val v = step.optNum(key) ?: continue
+        val raw = step.optString("valid_time_local")
+        val t = parseLocalTime(raw) ?: continue
+        points.add(CurvePoint(t.toEpochSecond(java.time.ZoneOffset.UTC) / 60, raw, timeLabel(raw), v))
+    }
+    return points.sortedBy { it.epochMinutes }
+}
+
+/** 霞光质量与大气趋势（GFS 实线 / EC 虚线 + 点击选点 + 可烧比例三线子图 + AOD 子图）。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CurveCard(result: JSONObject) {
-    val gfsPoints = curvePoints(result, MODEL_GFS)
-    val ecPoints = curvePoints(result, MODEL_EC)
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+private fun CurveCard(
+    result: JSONObject,
+    selectedModel: String = MODEL_GFS,
+    selectedStepTime: String? = null,
+    onSelectStepTime: (String?) -> Unit = {},
+) {
+    val gfsPoints = remember(result) { stepMetricSeries(modelReport(result, MODEL_GFS), "instant_quality_index") }
+    val ecPoints = remember(result) { stepMetricSeries(modelReport(result, MODEL_EC), "instant_quality_index") }
+    val ratioReport = remember(result, selectedModel) {
+        modelReport(result, selectedModel) ?: modelReport(result, MODEL_GFS) ?: modelReport(result, MODEL_EC)
+    }
+    val coverageSeries = remember(ratioReport) { stepMetricSeries(ratioReport, "burnable_cloud_coverage") }
+    val burnRatioSeries = remember(ratioReport) { stepMetricSeries(ratioReport, "forward_burnable_cloud_ratio") }
+    val transmissionSeries = remember(ratioReport) { stepMetricSeries(ratioReport, "observer_return_transmission") }
+    val gfsAodSeries = remember(result) { stepMetricSeries(modelReport(result, MODEL_GFS), "quality_aod550") }
+    val ecAodSeries = remember(result) { stepMetricSeries(modelReport(result, MODEL_EC), "quality_aod550") }
+
+    val warm = MaterialTheme.colorScheme.primary
+    val cool = coolAccentColor()
+    val covColor = chartCoverageColor()
+    val illColor = chartIlluminationColor()
+    val trColor = chartTransmissionColor()
+    val secondary = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f)
+    val faint = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.16f)
+    val tnum = TextStyle(fontFeatureSettings = "tnum")
+    val textMeasurer = rememberTextMeasurer()
+
+    val allTimes = remember(gfsPoints, ecPoints) {
+        (gfsPoints + ecPoints).map { it.epochMinutes to it.validTimeLocal }.distinctBy { it.first }.sortedBy { it.first }
+    }
+    val selectedMin = remember(selectedStepTime, allTimes) {
+        selectedStepTime?.let { sel ->
+            allTimes.firstOrNull { it.second == sel }?.first
+                ?: parseLocalTime(sel)?.let { it.toEpochSecond(java.time.ZoneOffset.UTC) / 60 }
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.curve_title), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(stringResource(R.string.curve_trends_title), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.weight(1f))
             for (model in COMPARISON_MODELS) {
-                val color = if (model == MODEL_EC) coolAccentColor() else MaterialTheme.colorScheme.primary
+                val color = if (model == MODEL_EC) cool else warm
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Box(Modifier.size(width = 14.dp, height = 2.dp).background(color))
-                    Text(model.uppercase(), fontSize = 10.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+                    Text(model.uppercase(), fontSize = 10.sp, color = secondary)
                     Spacer(Modifier.width(8.dp))
                 }
             }
         }
-        Box(Modifier.fillMaxWidth().height(164.dp)) {
-            val warm = MaterialTheme.colorScheme.primary
-            val cool = coolAccentColor()
-            val faint = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.18f)
-            Canvas(Modifier.fillMaxWidth().height(164.dp)) {
-                val allTimes = (gfsPoints + ecPoints).map { it.first }
-                if (allTimes.isEmpty()) return@Canvas
-                val minTime = allTimes.min()
-                val maxTime = allTimes.max()
-                val span = (maxTime - minTime).coerceAtLeast(1)
-                fun y(value: Double): Float = size.height * (1f - (value / 2.5).toFloat())
-                fun x(time: Long): Float = size.width * ((time - minTime).toFloat() / span)
-                for (level in listOf(0.0, 1.25, 2.5)) {
-                    drawLine(faint, Offset(0f, y(level)), Offset(size.width, y(level)), strokeWidth = 1f)
+
+        if (selectedMin != null) {
+            val gVal = gfsPoints.minByOrNull { abs(it.epochMinutes - selectedMin) }?.takeIf { abs(it.epochMinutes - selectedMin) <= 10 }
+            val eVal = ecPoints.minByOrNull { abs(it.epochMinutes - selectedMin) }?.takeIf { abs(it.epochMinutes - selectedMin) <= 10 }
+            val labelText = gVal?.label ?: eVal?.label ?: timeLabel(selectedStepTime)
+            Surface(
+                onClick = { onSelectStepTime(null) },
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.06f),
+                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.onBackground.copy(alpha = 0.16f)),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(stringResource(R.string.selected_step_fmt, labelText), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, style = tnum)
+                    gVal?.let { Text("GFS ${fmt(it.value, 3)}", fontSize = 10.sp, color = warm, style = tnum) }
+                    eVal?.let { Text("EC ${fmt(it.value, 3)}", fontSize = 10.sp, color = cool, style = tnum) }
+                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.dismiss), modifier = Modifier.size(12.dp), tint = secondary)
                 }
-                drawSeries(gfsPoints, warm, dashed = false, ::x, ::y)
-                drawSeries(ecPoints, cool, dashed = true, ::x, ::y)
+            }
+        }
+
+        Box(Modifier.fillMaxWidth().height(176.dp)) {
+            Canvas(
+                Modifier
+                    .fillMaxWidth()
+                    .height(176.dp)
+                    .pointerInput(allTimes) {
+                        if (allTimes.isEmpty()) return@pointerInput
+                        val leftPx = 32.dp.toPx()
+                        val rightPx = size.width - 8.dp.toPx()
+                        val minT = allTimes.first().first
+                        val maxT = allTimes.last().first
+                        val spanT = (maxT - minT).coerceAtLeast(1L)
+                        detectTapGestures { offset ->
+                            if (rightPx <= leftPx) return@detectTapGestures
+                            val frac = ((offset.x - leftPx) / (rightPx - leftPx)).coerceIn(0f, 1f)
+                            val targetMin = minT + (frac * spanT).roundToInt()
+                            val nearest = allTimes.minByOrNull { abs(it.first - targetMin) }
+                            if (nearest != null) {
+                                onSelectStepTime(if (selectedStepTime == nearest.second) null else nearest.second)
+                            }
+                        }
+                    },
+            ) {
+                if (allTimes.isEmpty()) return@Canvas
+                val left = 32.dp.toPx()
+                val right = size.width - 8.dp.toPx()
+                val top = 8.dp.toPx()
+                val bottom = size.height - 22.dp.toPx()
+                val minTime = allTimes.first().first
+                val maxTime = allTimes.last().first
+                val span = (maxTime - minTime).coerceAtLeast(1L)
+                fun y(value: Double): Float = bottom - ((value / 2.5).toFloat().coerceIn(0f, 1f) * (bottom - top))
+                fun x(time: Long): Float = left + ((time - minTime).toFloat() / span) * (right - left)
+                val axisStyle = TextStyle(fontSize = 10.sp, color = secondary, fontFeatureSettings = "tnum")
+
+                for (level in listOf(0.0, 1.25, 2.5)) {
+                    val ly = y(level)
+                    drawLine(faint, Offset(left, ly), Offset(right, ly), strokeWidth = 1f)
+                    val label = if (level == 1.25) "1.25" else "%.1f".format(level)
+                    val m = textMeasurer.measure(label, axisStyle)
+                    drawText(m, topLeft = Offset((left - m.size.width - 4.dp.toPx()).coerceAtLeast(0f), ly - m.size.height / 2f))
+                }
+                val tickIndices = if (allTimes.size >= 3) listOf(0, allTimes.size / 2, allTimes.lastIndex) else listOf(0, allTimes.lastIndex).distinct()
+                val combinedPoints = gfsPoints + ecPoints
+                for (idx in tickIndices) {
+                    val tMin = allTimes[idx].first
+                    val lbl = combinedPoints.firstOrNull { it.epochMinutes == tMin }?.label ?: timeLabel(allTimes[idx].second)
+                    val m = textMeasurer.measure(lbl, axisStyle)
+                    val tx = (x(tMin) - m.size.width / 2f).coerceIn(left, right - m.size.width)
+                    drawText(m, topLeft = Offset(tx, bottom + 4.dp.toPx()))
+                }
+                if (selectedMin != null) {
+                    val sx = x(selectedMin)
+                    drawLine(
+                        secondary.copy(alpha = 0.55f),
+                        Offset(sx, top),
+                        Offset(sx, bottom),
+                        strokeWidth = 1.2.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
+                    )
+                }
+                drawSeries(gfsPoints.map { it.epochMinutes to it.value }, warm, dashed = false, ::x, ::y)
+                drawSeries(ecPoints.map { it.epochMinutes to it.value }, cool, dashed = true, ::x, ::y)
             }
             if (gfsPoints.isEmpty() && ecPoints.isEmpty()) {
                 Text(
                     stringResource(R.string.no_curve),
                     fontSize = 10.sp,
-                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f),
+                    color = secondary,
                     modifier = Modifier.align(Alignment.Center),
                 )
             }
         }
+
+        // Sub-chart 1: Ratio 3-series (Coverage / Burnable Ratio / Return Transmission)
+        if (coverageSeries.isNotEmpty() || burnRatioSeries.isNotEmpty() || transmissionSeries.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    RatioLegendDot(stringResource(R.string.ratio_coverage), covColor)
+                    RatioLegendDot(stringResource(R.string.ratio_burnable), illColor)
+                    RatioLegendDot(stringResource(R.string.ratio_transmission), trColor)
+                }
+                Canvas(Modifier.fillMaxWidth().height(112.dp)) {
+                    val ratioTimes = (coverageSeries + burnRatioSeries + transmissionSeries).map { it.epochMinutes }
+                    if (ratioTimes.isEmpty()) return@Canvas
+                    val left = 32.dp.toPx()
+                    val right = size.width - 8.dp.toPx()
+                    val top = 6.dp.toPx()
+                    val bottom = size.height - 6.dp.toPx()
+                    val minT = ratioTimes.min()
+                    val maxT = ratioTimes.max()
+                    val span = (maxT - minT).coerceAtLeast(1L)
+                    fun x(t: Long): Float = left + ((t - minT).toFloat() / span) * (right - left)
+                    fun y(v: Double): Float = bottom - (v.toFloat().coerceIn(0f, 1f) * (bottom - top))
+                    val axisStyle = TextStyle(fontSize = 10.sp, color = secondary, fontFeatureSettings = "tnum")
+                    for ((lvl, lbl) in listOf(0.0 to "0%", 0.5 to "50%", 1.0 to "100%")) {
+                        val ly = y(lvl)
+                        drawLine(faint, Offset(left, ly), Offset(right, ly), strokeWidth = 0.8f)
+                        val m = textMeasurer.measure(lbl, axisStyle)
+                        drawText(m, topLeft = Offset((left - m.size.width - 4.dp.toPx()).coerceAtLeast(0f), ly - m.size.height / 2f))
+                    }
+                    drawSeries(coverageSeries.map { it.epochMinutes to it.value }, covColor, dashed = false, ::x, ::y)
+                    drawSeries(burnRatioSeries.map { it.epochMinutes to it.value }, illColor, dashed = false, ::x, ::y)
+                    drawSeries(transmissionSeries.map { it.epochMinutes to it.value }, trColor, dashed = true, ::x, ::y)
+                }
+            }
+        }
+
+        // Sub-chart 2: AOD 550
+        if (gfsAodSeries.isNotEmpty() || ecAodSeries.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("AOD 550", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                    if (gfsAodSeries.isNotEmpty()) RatioLegendDot("GFS", warm)
+                    if (ecAodSeries.isNotEmpty()) RatioLegendDot("EC", cool)
+                }
+                Canvas(Modifier.fillMaxWidth().height(92.dp)) {
+                    val allAod = gfsAodSeries + ecAodSeries
+                    if (allAod.isEmpty()) return@Canvas
+                    val left = 32.dp.toPx()
+                    val right = size.width - 8.dp.toPx()
+                    val top = 6.dp.toPx()
+                    val bottom = size.height - 6.dp.toPx()
+                    val minT = allAod.minOf { it.epochMinutes }
+                    val maxT = allAod.maxOf { it.epochMinutes }
+                    val span = (maxT - minT).coerceAtLeast(1L)
+                    val maxAod = max(0.5, ceil(allAod.maxOf { it.value } * 4.0) / 4.0)
+                    fun x(t: Long): Float = left + ((t - minT).toFloat() / span) * (right - left)
+                    fun y(v: Double): Float = bottom - ((v / maxAod).toFloat().coerceIn(0f, 1f) * (bottom - top))
+                    val axisStyle = TextStyle(fontSize = 10.sp, color = secondary, fontFeatureSettings = "tnum")
+                    for (lvl in listOf(0.0, maxAod * 0.5, maxAod)) {
+                        val ly = y(lvl)
+                        drawLine(faint, Offset(left, ly), Offset(right, ly), strokeWidth = 0.8f)
+                        val m = textMeasurer.measure("%.2f".format(lvl), axisStyle)
+                        drawText(m, topLeft = Offset((left - m.size.width - 4.dp.toPx()).coerceAtLeast(0f), ly - m.size.height / 2f))
+                    }
+                    drawSeries(gfsAodSeries.map { it.epochMinutes to it.value }, warm, dashed = false, ::x, ::y)
+                    drawSeries(ecAodSeries.map { it.epochMinutes to it.value }, cool, dashed = true, ::x, ::y)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RatioLegendDot(label: String, color: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(Modifier.size(8.dp).background(color, CircleShape))
+        Text(label, fontSize = 10.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f))
     }
 }
 
@@ -1442,17 +1892,24 @@ private fun DrawScope.drawSeries(
     }
 }
 
-/** 逐时台账（WorkLedgerView 同构：默认隐藏 isStepValid == false 未判断时次，支持行内切换）。 */
+/** 逐时台账（WorkLedgerView 同构：默认隐藏 isStepValid == false 未判断时次，支持行内切换、最佳时刻高亮与点击联动）。 */
 @Composable
-private fun LedgerContent(result: JSONObject, model: String) {
+private fun LedgerContent(
+    result: JSONObject,
+    model: String,
+    selectedStepTime: String? = null,
+    onSelectStep: (String?) -> Unit = {},
+) {
     val report = modelReport(result, model)
     val err = modelError(result, model)
     if (err != null) {
-        Text(
-            stringResource(R.string.model_incomplete, model.uppercase(), err),
-            fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.error,
-        )
+        SelectionContainer {
+            Text(
+                stringResource(R.string.model_incomplete, model.uppercase(), err),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         return
     }
     if (report == null) {
@@ -1465,6 +1922,7 @@ private fun LedgerContent(result: JSONObject, model: String) {
     }
     var showInvalid by remember(result, model) { mutableStateOf(false) }
     val allSteps = stepsOf(report)
+    val bestTimeLocal = report.optString("best_time_local", "").ifEmpty { null }
     val hiddenInvalidCount = allSteps.count { !isStepValid(it) }
     val visibleSteps = if (showInvalid) allSteps else allSteps.filter { isStepValid(it) }
     val secondary = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
@@ -1474,19 +1932,33 @@ private fun LedgerContent(result: JSONObject, model: String) {
 
     Column {
         Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-            Column(Modifier.width(500.dp)) {
+            Column(Modifier.width(920.dp)) {
                 Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Text(stringResource(R.string.col_time), Modifier.width(64.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                    Text(stringResource(R.string.col_time), Modifier.width(74.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
                     Text(stringResource(R.string.col_quality), Modifier.width(64.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
-                    Text(stringResource(R.string.col_level), Modifier.width(104.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                    Text(stringResource(R.string.col_level), Modifier.width(96.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
                     Text(stringResource(R.string.col_burnable), Modifier.width(44.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
                     Text(stringResource(R.string.col_coverage), Modifier.width(72.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
-                    Text(stringResource(R.string.col_family), Modifier.width(86.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                    Text(stringResource(R.string.col_family), Modifier.width(82.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                    Text(stringResource(R.string.col_asl), Modifier.width(90.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                    Text(stringResource(R.string.col_brightness), Modifier.width(68.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                    Text(stringResource(R.string.col_burn_ratio), Modifier.width(68.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                    Text(stringResource(R.string.col_transmission), Modifier.width(72.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                    Text(stringResource(R.string.col_incoming_block), Modifier.width(66.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+                    Text(stringResource(R.string.col_aod), Modifier.width(58.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
                     Text(stringResource(R.string.col_solar), Modifier.width(66.dp), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = secondary)
                 }
                 HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.12f))
                 visibleSteps.forEach { step ->
+                    val rawTime = step.optString("valid_time_local")
                     val isValid = isStepValid(step)
+                    val isBest = isValid && bestTimeLocal != null && rawTime == bestTimeLocal
+                    val isSelected = selectedStepTime != null && rawTime == selectedStepTime
+                    val rowBg = when {
+                        isSelected -> cool.copy(alpha = 0.10f)
+                        isBest -> warm.copy(alpha = 0.08f)
+                        else -> Color.Transparent
+                    }
                     val rowAlpha = if (isValid) 1f else 0.55f
                     val burnable = if (step.has("physically_burnable") && !step.isNull("physically_burnable")) {
                         step.optBoolean("physically_burnable")
@@ -1496,27 +1968,47 @@ private fun LedgerContent(result: JSONObject, model: String) {
                     } else {
                         stringResource(R.string.ledger_unevaluated)
                     }
+                    val baseAsl = step.optNum("dominant_burnable_cloud_base_asl_mean_m")
+                    val topAsl = step.optNum("dominant_burnable_cloud_top_asl_mean_m")
+                    val aslText = if (isValid && (baseAsl != null || topAsl != null)) {
+                        val b = baseAsl?.let { "%.1f".format(it / 1000.0) } ?: "—"
+                        val t = topAsl?.let { "%.1f".format(it / 1000.0) } ?: "—"
+                        "$b–$t"
+                    } else "—"
                     Row(
-                        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(rowBg)
+                            .clickable(enabled = rawTime.isNotEmpty()) {
+                                onSelectStep(if (isSelected) null else rawTime)
+                            }
+                            .padding(vertical = 8.dp, horizontal = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            timeLabel(step.optString("valid_time_local")),
-                            Modifier.width(64.dp),
-                            fontSize = 11.sp,
-                            style = tnum,
-                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = rowAlpha),
-                        )
+                        Row(Modifier.width(74.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            if (isBest) {
+                                Icon(Icons.Filled.Star, contentDescription = null, modifier = Modifier.size(11.dp), tint = warm)
+                            }
+                            Text(
+                                timeLabel(rawTime),
+                                fontSize = 11.sp,
+                                fontWeight = if (isBest || isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                style = tnum,
+                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = rowAlpha),
+                            )
+                        }
                         Text(
                             if (isValid) fmt(step.optNum("instant_quality_index"), 3) else "—",
                             Modifier.width(64.dp),
                             fontSize = 11.sp,
+                            fontWeight = if (isBest) FontWeight.SemiBold else FontWeight.Normal,
                             style = tnum,
                             color = MaterialTheme.colorScheme.onBackground.copy(alpha = rowAlpha),
                         )
                         Text(
                             levelText,
-                            Modifier.width(104.dp),
+                            Modifier.width(96.dp),
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -1538,10 +2030,52 @@ private fun LedgerContent(result: JSONObject, model: String) {
                         )
                         Text(
                             if (isValid) familyDisplayName(step.optString("dominant_burnable_pressure_family", "").ifEmpty { null }) else "—",
-                            Modifier.width(86.dp),
+                            Modifier.width(82.dp),
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = rowAlpha),
+                        )
+                        Text(
+                            aslText,
+                            Modifier.width(90.dp),
+                            fontSize = 11.sp,
+                            style = tnum,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = rowAlpha),
+                        )
+                        Text(
+                            if (isValid) percent(step.optNum("brightness_color")) else "—",
+                            Modifier.width(68.dp),
+                            fontSize = 11.sp,
+                            style = tnum,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = rowAlpha),
+                        )
+                        Text(
+                            if (isValid) percent(step.optNum("forward_burnable_cloud_ratio")) else "—",
+                            Modifier.width(68.dp),
+                            fontSize = 11.sp,
+                            style = tnum,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = rowAlpha),
+                        )
+                        Text(
+                            if (isValid) percent(step.optNum("observer_return_transmission")) else "—",
+                            Modifier.width(72.dp),
+                            fontSize = 11.sp,
+                            style = tnum,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = rowAlpha),
+                        )
+                        Text(
+                            if (isValid) percent(step.optNum("solar_incoming_block_risk")) else "—",
+                            Modifier.width(66.dp),
+                            fontSize = 11.sp,
+                            style = tnum,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = rowAlpha),
+                        )
+                        Text(
+                            if (isValid) fmt(step.optNum("quality_aod550"), 2) else "—",
+                            Modifier.width(58.dp),
+                            fontSize = 11.sp,
+                            style = tnum,
                             color = MaterialTheme.colorScheme.onBackground.copy(alpha = rowAlpha),
                         )
                         Text(
@@ -1577,8 +2111,8 @@ private fun LedgerContent(result: JSONObject, model: String) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                stringResource(R.string.ledger_footer_note),
-                fontSize = 9.sp,
+                stringResource(R.string.ledger_asl_footer_note),
+                fontSize = 10.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f),
                 modifier = Modifier.weight(1f),
             )
@@ -1754,32 +2288,68 @@ private fun JSONArray.toDoubleList(): List<Double> =
     }
 
 @Composable
-private fun ProfileSection(result: JSONObject, model: String) {
+private fun ProfileSection(store: WorkbenchStore, state: WorkbenchState, result: JSONObject, model: String) {
     val report = modelReport(result, model)
     val err = modelError(result, model)
+    val profileSourceAvailable = report?.optJSONObject("profile_source")?.optBoolean("available", false) == true
+    val secondary = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f)
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(stringResource(R.string.profile_title), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(stringResource(R.string.profile_title), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            if (profileSourceAvailable) {
+                TextButton(
+                    onClick = { store.queryPointProfile() },
+                    enabled = !state.busy && state.frozenProfileState != "loading",
+                ) {
+                    if (state.frozenProfileState == "loading") {
+                        CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.6.dp)
+                        Spacer(Modifier.width(5.dp))
+                    } else {
+                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(stringResource(R.string.reload_frozen_profile), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
         when {
-            err != null -> Text(
-                stringResource(R.string.model_incomplete, model.uppercase(), err),
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.error,
-            )
+            err != null -> SelectionContainer {
+                Text(
+                    stringResource(R.string.model_incomplete, model.uppercase(), err),
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             report == null -> Text(
                 stringResource(R.string.model_no_result, model.uppercase()),
                 fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+                color = secondary,
             )
             else -> {
-                val section = report.optJSONObject("cross_section")
+                val activeFrozenSection = if (state.frozenProfileState == "ready" &&
+                    state.frozenProfileModel == model &&
+                    state.frozenProfile != null
+                ) state.frozenProfile else null
+                val section = activeFrozenSection ?: report.optJSONObject("cross_section")
                 if (section == null) {
                     Text(
                         stringResource(R.string.profile_note),
                         fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+                        color = secondary,
                     )
                 } else {
                     CrossSectionFigure(section, report.optJSONObject("cloud_genus_proxy"))
+                }
+                if (state.frozenProfileState == "error" && state.frozenProfileError.isNotEmpty()) {
+                    SelectionContainer {
+                        Text(state.frozenProfileError, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                    }
+                } else if (state.frozenProfileState == "idle" && profileSourceAvailable) {
+                    Text(stringResource(R.string.frozen_profile_idle), fontSize = 10.sp, color = secondary)
                 }
             }
         }
@@ -2026,8 +2596,8 @@ private fun CrossSectionFigure(section: JSONObject, genusProxy: JSONObject?) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // 1. 1-line 一图看懂 takeaway banner
         val bannerAccent = when (takeaway.status) {
-            3 -> Color(0xFFF56B2E)
-            2 -> Color(0xFFDB8F33)
+            3 -> MaterialTheme.colorScheme.primary
+            2 -> warningColor()
             else -> secondaryText
         }
         val bannerIcon = when (takeaway.status) {
@@ -2248,7 +2818,7 @@ private fun TelemetryPill(label: String, value: String) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(label, fontSize = 9.5.sp, color = secondary)
+            Text(label, fontSize = 10.sp, color = secondary)
             Text(
                 value,
                 fontSize = 10.sp,
@@ -2287,14 +2857,14 @@ private fun CrossSectionScrubCard(
                 Text("%.0f km".format(sampleDist), fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, style = tnum)
                 Text(
                     stringResource(R.string.profile_scrub_terrain_fmt, terrainText),
-                    fontSize = 9.5.sp,
+                    fontSize = 10.sp,
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f),
                     style = tnum,
                 )
                 Text(
                     stringResource(R.string.profile_scrub_req_fmt, reqText),
-                    fontSize = 9.5.sp,
-                    color = Color(0xFFE69433),
+                    fontSize = 10.sp,
+                    color = warningColor(),
                     style = tnum,
                 )
                 Icon(
@@ -2307,7 +2877,7 @@ private fun CrossSectionScrubCard(
             if (presentStrata.isEmpty()) {
                 Text(
                     stringResource(R.string.profile_scrub_empty),
-                    fontSize = 9.5.sp,
+                    fontSize = 10.sp,
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.60f),
                 )
             } else {
@@ -2331,19 +2901,19 @@ private fun CrossSectionScrubCard(
                         else -> stringResource(R.string.profile_status_shadow)
                     }
                     val statusColor = when (stratum.status) {
-                        3 -> Color(0xFFF56B2E)
-                        2 -> Color(0xFFE09433)
+                        3 -> MaterialTheme.colorScheme.primary
+                        2 -> warningColor()
                         else -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         Box(Modifier.size(5.5.dp).background(statusColor, CircleShape))
                         Text(
                             "$famName %.1f–%.1f km".format(stratum.baseASL / 1000.0, stratum.topASL / 1000.0),
-                            fontSize = 9.5.sp,
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.Medium,
                             style = tnum,
                         )
-                        Text("· $statusText", fontSize = 9.5.sp, color = statusColor)
+                        Text("· $statusText", fontSize = 10.sp, color = statusColor)
                     }
                 }
             }
@@ -2373,7 +2943,7 @@ private fun DrawScope.drawCrossSectionV3(
 
     val maxHeight = 18_000.0
     val strokeScale = scale.coerceIn(1f, 1.35f)
-    val labelSp = min(12f, max(9f, 9.2f * scale)).sp
+    val labelSp = min(12f, max(10f, 10f * scale)).sp
     val labelStyle = TextStyle(fontSize = labelSp, color = secondaryText, fontFamily = FontFamily.Monospace)
     val maxDistance = max(1.0, data.distances.last())
     fun x(distance: Double): Float = (left + (distance.coerceIn(0.0, maxDistance) / maxDistance) * (right - left)).toFloat()
@@ -2675,7 +3245,7 @@ private fun DrawScope.drawCrossSectionV3(
             val anchorPt = reqPoints[pillIdx]
             val pillMeasured = textMeasurer.measure(
                 sunlitLineLabel,
-                TextStyle(fontSize = 8.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFF5B857)),
+                TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFF5B857)),
             )
             val pillW = pillMeasured.size.width + 10.dp.toPx()
             val pillH = pillMeasured.size.height + 4.dp.toPx()
@@ -2730,7 +3300,7 @@ private fun DrawScope.drawCrossSectionV3(
             val baseLabel = litBaseFormatter(focus.baseASL / 1000.0)
             val tMeasured = textMeasurer.measure(
                 baseLabel,
-                TextStyle(fontSize = 8.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White),
+                TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White),
             )
             val tW = tMeasured.size.width + 10.dp.toPx()
             val tH = tMeasured.size.height + 4.dp.toPx()
@@ -2765,7 +3335,7 @@ private fun DrawScope.drawCrossSectionV3(
 
         val sunMeasured = textMeasurer.measure(
             sunCueText,
-            TextStyle(fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFFAB857)),
+            TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFFAB857)),
         )
         drawText(
             sunMeasured,
@@ -2825,7 +3395,7 @@ private fun DrawScope.drawCrossSectionV3(
 
     // Outside axis labels: Isobars (right margin when ON)
     if (showIsobars) {
-        val isoStyle = labelStyle.copy(fontSize = max(8.5f, labelSp.value - 0.5f).sp)
+        val isoStyle = labelStyle.copy(fontSize = max(10f, labelSp.value - 0.5f).sp)
         var lastLabelY = Float.NEGATIVE_INFINITY
         val minSpacing = 13.dp.toPx()
         for (l in data.levels.indices) {
@@ -2858,13 +3428,13 @@ private fun CrossSectionLegendV3() {
                     .clip(RoundedCornerShape(2.dp))
                     .background(Brush.verticalGradient(listOf(Color(0xFFB8D6F0), Color(0xFFF55D28)))),
             )
-            Text(stringResource(R.string.legend_v3_fire_base), fontSize = 9.5.sp, color = secondary)
+            Text(stringResource(R.string.legend_v3_fire_base), fontSize = 10.sp, color = secondary)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
             Box(Modifier.size(width = 6.dp, height = 7.dp).background(Color(0xFFB8D9F5), CircleShape))
             Box(Modifier.size(width = 6.dp, height = 7.dp).background(Color(0xFF7ABDC7), CircleShape))
             Box(Modifier.size(width = 6.dp, height = 7.dp).background(Color(0xFF758291), CircleShape))
-            Text(stringResource(R.string.legend_v3_cloud_strata), fontSize = 9.5.sp, color = secondary)
+            Text(stringResource(R.string.legend_v3_cloud_strata), fontSize = 10.sp, color = secondary)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Box(
@@ -2873,19 +3443,19 @@ private fun CrossSectionLegendV3() {
                     .clip(RoundedCornerShape(2.dp))
                     .background(Brush.verticalGradient(listOf(Color(0xFFFAA642).copy(alpha = 0.40f), Color(0xFF1F2E4D).copy(alpha = 0.48f)))),
             )
-            Text(stringResource(R.string.legend_v3_corridor), fontSize = 9.5.sp, color = secondary)
+            Text(stringResource(R.string.legend_v3_corridor), fontSize = 10.sp, color = secondary)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Box(Modifier.size(width = 13.dp, height = 2.dp).background(Color(0xFFEB9630)))
-            Text(stringResource(R.string.legend_v3_sunlit_line), fontSize = 9.5.sp, color = secondary)
+            Text(stringResource(R.string.legend_v3_sunlit_line), fontSize = 10.sp, color = secondary)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Box(Modifier.size(width = 13.dp, height = 2.dp).background(Color(0xFFE09433).copy(alpha = 0.85f)))
-            Text(stringResource(R.string.legend_v3_occluded), fontSize = 9.5.sp, color = secondary)
+            Text(stringResource(R.string.legend_v3_occluded), fontSize = 10.sp, color = secondary)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Box(Modifier.size(width = 13.dp, height = 5.dp).background(Color(0xFF697573).copy(alpha = 0.72f)))
-            Text(stringResource(R.string.legend_v3_terrain_sight), fontSize = 9.5.sp, color = secondary)
+            Text(stringResource(R.string.legend_v3_terrain_sight), fontSize = 10.sp, color = secondary)
         }
     }
 }
@@ -2934,7 +3504,7 @@ private fun CompactGenusSummaryStrip(proxy: JSONObject) {
             if (candidatesText.isNotEmpty()) {
                 Text(
                     "· ${stringResource(R.string.cloud_genus_candidates_fmt, candidatesText)}",
-                    fontSize = 9.5.sp,
+                    fontSize = 10.sp,
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

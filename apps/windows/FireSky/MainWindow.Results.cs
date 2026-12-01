@@ -20,6 +20,7 @@ public sealed partial class MainWindow
     private sealed class HeroCard
     {
         internal required StackPanel Panel { get; init; }
+        internal required TextBlock TitleText { get; init; }
         internal required TextBlock Status { get; init; }
         internal required TextBlock Score { get; init; }
         internal required TextBlock Level { get; init; }
@@ -94,7 +95,7 @@ public sealed partial class MainWindow
         ("calibrated_sample_coverage_ratio", "calibrated_sample_coverage_ratio", L10n.T("采样覆盖率"), L10n.T("卫星有效采样比例")),
         ("confidence", "confidence", L10n.T("实况支持度"), L10n.T("卫星反演支持 · 非命中概率")),
         ("effective_convective_risk", "effective_convective_risk", L10n.T("区域对流风险"), L10n.T("雷达有效值 · 非事件概率")),
-        ("effective_path_blocking_risk", "effective_path_blocking_risk", L10n.T("光路阻塞风险"), L10n.T("雷达有效值 · 光路约束风险")),
+        ("effective_path_blocking_risk", "effective_path_blocking_risk", L10n.T("雷达有效光路风险"), L10n.T("雷达有效值 · 光路约束风险")),
         ("convective_score_ceiling", "convective_score_ceiling", L10n.T("对流顶棚"), L10n.T("评分顶棚 · 约束封顶上限")),
         ("aod", "aod", "AOD 550", L10n.T("气溶胶光学厚度")),
     ];
@@ -119,13 +120,11 @@ public sealed partial class MainWindow
     private static string ModelStatus(string? error, JsonObject? report, bool hasResult) =>
         error != null ? L10n.T("未完成") : report != null ? L10n.T("预测完成") : hasResult ? L10n.T("暂无结果") : L10n.T("等待预测");
 
-    private static Brush ModelBrush(string model) => new SolidColorBrush(
-        model == "ec" ? ColorFrom(0x14, 0x8A, 0x9C) : ColorFrom(0xE3, 0x66, 0x4A));
+    private Brush ModelBrush(string model) =>
+        ThemeBrush(model == "ec" ? "FireSkyCoolBrush" : "FireSkyAccentBrush");
 
     private static Windows.UI.Color ColorFrom(byte r, byte g, byte b) =>
         Windows.UI.Color.FromArgb(255, r, g, b);
-
-    private static string ModelColorHex(string model) => model == "ec" ? "#148A9C" : "#E3664A";
 
     // ---------- 顶部紧凑双模型指数条（对齐 macOS Hero 顶栏 + 概览摘要详情卡） ----------
 
@@ -156,7 +155,7 @@ public sealed partial class MainWindow
         HeroHost.Children.Add(grid);
     }
 
-    private static HeroCard BuildHeroCard(string model)
+    private HeroCard BuildHeroCard(string model)
     {
         var panel = new StackPanel { Spacing = 2 };
         var row = new Grid { ColumnSpacing = 10 };
@@ -170,22 +169,24 @@ public sealed partial class MainWindow
             Width = 6, Height = 6, Fill = ModelBrush(model),
             VerticalAlignment = VerticalAlignment.Center,
         });
-        headline.Children.Add(new TextBlock
+        var titleText = new TextBlock
         {
             Text = model.ToUpperInvariant(), FontSize = 11.5,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
-        });
+        };
+        headline.Children.Add(titleText);
         var score = new TextBlock
         {
             Text = "--", FontSize = 18, FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+            FontFamily = new FontFamily("Consolas"),
             Foreground = ModelBrush(model), VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(2, -1, 0, 0),
         };
         headline.Children.Add(score);
         headline.Children.Add(new TextBlock
         {
-            Text = "/ 2.5", FontSize = 11, Opacity = .62,
+            Text = "/ 2.5", FontSize = 11, Opacity = .62, FontFamily = new FontFamily("Consolas"),
             VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 1),
         });
         left.Children.Add(headline);
@@ -195,6 +196,7 @@ public sealed partial class MainWindow
         var best = new TextBlock
         {
             Text = "--", FontSize = 14, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            FontFamily = new FontFamily("Consolas"),
             VerticalAlignment = VerticalAlignment.Center,
         };
         Grid.SetColumn(left, 0);
@@ -212,13 +214,13 @@ public sealed partial class MainWindow
         var source = new TextBlock { Text = "", Visibility = Visibility.Collapsed };
         var error = new TextBlock
         {
-            Text = "", FontSize = 10, Foreground = new SolidColorBrush(Colors.Red),
+            Text = "", FontSize = 10, Foreground = ThemeBrush("FireSkyDangerBrush"),
             TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Visibility = Visibility.Collapsed,
         };
         panel.Children.Add(error);
         return new HeroCard
         {
-            Panel = panel, Status = status, Score = score, Level = level,
+            Panel = panel, TitleText = titleText, Status = status, Score = score, Level = level,
             Best = best, Window = window, Chips = chips,
             GenusBadge = genusBadge, GenusText = genusText,
             Source = source, Error = error,
@@ -467,6 +469,7 @@ public sealed partial class MainWindow
         var muted = SecondaryBrush();
         foreach (var (model, card) in heroCards)
         {
+            card.TitleText.Text = model.ToUpperInvariant();
             card.Status.Text = L10n.T("等待预测");
             card.Status.Foreground = muted;
             card.Score.Text = "--";
@@ -492,9 +495,10 @@ public sealed partial class MainWindow
             var card = heroCards[model];
             var error = ModelError(model);
             var report = ModelReport(model);
+            card.TitleText.Text = model.ToUpperInvariant();
             card.Status.Text = ModelStatus(error, report, result != null);
             card.Status.Foreground = error != null
-                ? new SolidColorBrush(Colors.Red)
+                ? ThemeBrush("FireSkyDangerBrush")
                 : muted;
             var quality = report != null && DoubleValue(report["peak_quality_index"] ?? report["quality_index"]) is { } q
                 ? q : (double?)null;
@@ -551,6 +555,22 @@ public sealed partial class MainWindow
     {
         if (OverviewSummaryCard == null || OverviewSummaryHost == null) return;
         OverviewSummaryHost.Children.Clear();
+
+        if (!nowcastMode)
+        {
+            var actionCard = BuildPointActionSummarySection();
+            if (actionCard != null)
+            {
+                OverviewSummaryHost.Children.Add(actionCard);
+                OverviewSummaryHost.Children.Add(new Border
+                {
+                    Height = 1,
+                    Opacity = .45,
+                    Background = (Brush)Application.Current.Resources["DividerStrokeColorDefaultBrush"],
+                });
+            }
+        }
+
         var models = nowcastMode ? new[] { "gfs" } : new[] { "gfs", "ec" };
         var grid = new Grid { ColumnSpacing = 14 };
         for (var i = 0; i < models.Length; i++)
@@ -576,7 +596,10 @@ public sealed partial class MainWindow
             head.Children.Add(tagRow);
             head.Children.Add(lvl);
             col.Children.Add(head);
-            col.Children.Add(new TextBlock { Text = card.Window.Text, FontSize = 11, Opacity = .8 });
+            col.Children.Add(new TextBlock
+            {
+                Text = card.Window.Text, FontSize = 11, FontFamily = new FontFamily("Consolas"), Opacity = .8,
+            });
             var rep = nowcastMode ? SelectedReport() : ModelReport(m);
             var golden = LightWindowRange(rep, "golden_hour");
             var blue = LightWindowRange(rep, "blue_hour");
@@ -585,10 +608,22 @@ public sealed partial class MainWindow
                 var parts = new List<string>();
                 if (golden != null) parts.Add(L10n.IsEnglish ? $"Golden {golden}" : $"金色 {golden}");
                 if (blue != null) parts.Add(L10n.IsEnglish ? $"Blue {blue}" : $"蓝调 {blue}");
-                col.Children.Add(new TextBlock { Text = string.Join(" · ", parts), FontSize = 10.5, Opacity = .75 });
+                col.Children.Add(new TextBlock
+                {
+                    Text = string.Join(" · ", parts), FontSize = 10.5, FontFamily = new FontFamily("Consolas"), Opacity = .75,
+                });
             }
             if (card.Chips.Text.Length > 0)
-                col.Children.Add(new TextBlock { Text = card.Chips.Text, FontSize = 10.5, Opacity = .68, TextWrapping = TextWrapping.Wrap });
+            {
+                var chipsBlock = new TextBlock
+                {
+                    Text = card.Chips.Text, FontSize = 10.5, FontFamily = new FontFamily("Consolas"),
+                    Opacity = .68, TextWrapping = TextWrapping.Wrap,
+                };
+                if (ToolTipService.GetToolTip(card.Chips) is object chipsTip)
+                    ToolTipService.SetToolTip(chipsBlock, chipsTip);
+                col.Children.Add(chipsBlock);
+            }
             if (card.GenusBadge.Visibility == Visibility.Visible && card.GenusText.Text.Length > 0)
             {
                 col.Children.Add(new Border
@@ -609,6 +644,209 @@ public sealed partial class MainWindow
         }
         OverviewSummaryHost.Children.Add(grid);
         OverviewSummaryCard.Visibility = Visibility.Visible;
+    }
+
+    private FrameworkElement? BuildPointActionSummarySection()
+    {
+        var gfsReport = ModelReport("gfs");
+        var ecReport = ModelReport("ec");
+        var gfsErr = ModelError("gfs");
+        var ecErr = ModelError("ec");
+        if (gfsReport == null && ecReport == null && gfsErr == null && ecErr == null) return null;
+
+        string ReportLevel(JsonObject rep) =>
+            Text(rep, "peak_quality_level") is { Length: > 0 } p ? p
+            : Text(rep, "quality_level") is { Length: > 0 } q ? q : "—";
+
+        var available = new List<(string Model, JsonObject Report, string Level, double? Peak, string Best, string Window)>();
+        foreach (var m in new[] { "gfs", "ec" })
+        {
+            if (ModelReport(m) is not { } rep) continue;
+            var best = TimeLabel(Text(rep, "best_time_local"));
+            var start = TimeLabel(Text(rep["timing_window"], "start_time_local"));
+            var end = TimeLabel(Text(rep["timing_window"], "end_time_local"));
+            var win = $"{start}–{end}";
+            available.Add((m, rep, ReportLevel(rep), DoubleValue(rep["peak_quality_index"] ?? rep["quality_index"]), best, win));
+        }
+
+        var levelsAgree = available.Count == 2 && available[0].Level == available[1].Level;
+        string headline;
+        if (available.Count == 0)
+            headline = L10n.T("两个模式都未完成，暂不能给出观测建议。");
+        else if (available.Count == 1)
+            headline = L10n.IsEnglish
+                ? $"Only {available[0].Model.ToUpperInvariant()} available: {available[0].Level}"
+                : $"仅 {available[0].Model.ToUpperInvariant()} 可用：{available[0].Level}";
+        else if (levelsAgree)
+            headline = L10n.IsEnglish
+                ? $"Both models agree: {available[0].Level}"
+                : $"两个模式结论一致：{available[0].Level}";
+        else
+            headline = L10n.IsEnglish
+                ? $"Models differ: GFS {available[0].Level} · EC {available[1].Level}"
+                : $"两个模式结论不同：GFS {available[0].Level} · EC {available[1].Level}";
+
+        var timingText = available.Count == 0 ? ""
+            : levelsAgree && available[0].Best == available[1].Best && available[0].Window == available[1].Window
+                ? (L10n.IsEnglish
+                    ? $"Best {available[0].Best} · Window {available[0].Window}"
+                    : $"最佳 {available[0].Best} · 推荐窗口 {available[0].Window}")
+                : string.Join("   ·   ", available.Select(a => L10n.IsEnglish
+                    ? $"{a.Model.ToUpperInvariant()} Best {a.Best} · {a.Window}"
+                    : $"{a.Model.ToUpperInvariant()} 最佳 {a.Best} · 窗口 {a.Window}"));
+
+        var stack = new StackPanel { Spacing = 6 };
+        var topRow = new Grid { ColumnSpacing = 8 };
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var leftHead = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var badge = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(7, 2, 7, 2),
+            Background = ThemeBrush("FireSkyAccentTintBrush"),
+            BorderBrush = ThemeBrush("FireSkyAccentBrush"),
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = L10n.T("行动摘要"),
+                FontSize = 10,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = ThemeBrush("FireSkyAccentBrush"),
+            },
+        };
+        leftHead.Children.Add(badge);
+        leftHead.Children.Add(new TextBlock
+        {
+            Text = headline,
+            FontSize = 13.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        topRow.Children.Add(leftHead);
+
+        if (available.Count > 0)
+        {
+            var btnBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            var copyBtn = new Button { Content = L10n.T("复制摘要"), Padding = new Thickness(9, 3, 9, 3), FontSize = 11 };
+            copyBtn.Click += (_, _) => CopySummaryToClipboard();
+            var exportBtn = new Button { Content = L10n.T("导出文本"), Padding = new Thickness(9, 3, 9, 3), FontSize = 11 };
+            exportBtn.Click += async (_, _) => await ExportSummaryAsync();
+            btnBar.Children.Add(copyBtn);
+            btnBar.Children.Add(exportBtn);
+            Grid.SetColumn(btnBar, 1);
+            topRow.Children.Add(btnBar);
+        }
+        stack.Children.Add(topRow);
+
+        if (timingText.Length > 0)
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = timingText,
+                FontSize = 11.5,
+                FontFamily = new FontFamily("Consolas"),
+                Opacity = .8,
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
+
+        if (available.Count == 2 && available[0].Peak is { } p0 && available[1].Peak is { } p1 && Math.Abs(p0 - p1) >= 0.45)
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = L10n.IsEnglish
+                    ? $"Model divergence: GFS ({p0:0.00}) and EC ({p1:0.00}) differ noticeably; check Satellite Nowcast close to the event."
+                    : $"模式分歧提示：GFS ({p0:0.00}) 与 EC ({p1:0.00}) 差值较大，临近时建议切「卫星实况」核对云区动向。",
+                FontSize = 11,
+                Foreground = ThemeBrush("FireSkyWarningBrush"),
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
+        return stack;
+    }
+
+    private string BuildPointSummaryText()
+    {
+        var lines = new List<string>
+        {
+            L10n.IsEnglish ? "FireSky Observation Summary" : "FireSky 观测摘要",
+            $"{(L10n.IsEnglish ? "Exported" : "导出时间")}：{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}",
+            $"{(L10n.IsEnglish ? "Location" : "地点")}：{LocationName.Text} · {LatLonLabel(Latitude.Value, Longitude.Value)}",
+            $"{(L10n.IsEnglish ? "Target" : "目标日期与现象")}：{ResultTitle()} · {ResultPhenomenonLabel()}",
+            $"{(L10n.IsEnglish ? "Timezone" : "时区")}：{Timezone.Text}",
+            "",
+        };
+        if (resultKind == "nowcast" && SelectedReport() is { } nowcastReport)
+        {
+            var q = DoubleValue(nowcastReport["peak_quality_index"] ?? nowcastReport["quality_index"]);
+            var level = Text(nowcastReport, "peak_quality_level") is { Length: > 0 } pl ? pl : Text(nowcastReport, "quality_level");
+            var best = TimeLabel(Text(nowcastReport, "best_time_local"));
+            var win = $"{TimeLabel(Text(nowcastReport["timing_window"], "start_time_local"))}–{TimeLabel(Text(nowcastReport["timing_window"], "end_time_local"))}";
+            lines.Add($"{L10n.T("卫星实况")}：{(q is { } qv ? qv.ToString("0.00") : "--")} / 2.5 · {level} · {L10n.T("最佳时刻")} {best} · {win}");
+            if (SummaryText(nowcastReport["summary"]) is { Length: > 0 } ns)
+                lines.Add(ns);
+        }
+        else
+        {
+            foreach (var m in new[] { "gfs", "ec" })
+            {
+                var rep = ModelReport(m);
+                var err = ModelError(m);
+                if (rep != null)
+                {
+                    var q = DoubleValue(rep["peak_quality_index"] ?? rep["quality_index"]);
+                    var level = Text(rep, "peak_quality_level") is { Length: > 0 } pl ? pl : Text(rep, "quality_level");
+                    var best = TimeLabel(Text(rep, "best_time_local"));
+                    var win = $"{TimeLabel(Text(rep["timing_window"], "start_time_local"))}–{TimeLabel(Text(rep["timing_window"], "end_time_local"))}";
+                    lines.Add($"{m.ToUpperInvariant()}：{(q is { } qv ? qv.ToString("0.00") : "--")} / 2.5 · {level} · {L10n.T("最佳时刻")} {best} · {win}");
+                    var limit = StringOf((rep["quality_components"] as JsonObject)?["quality_limiting_factor"]);
+                    if (limit.Length > 0)
+                        lines.Add($"  - {L10n.T("限制因素")}：{limit}");
+                }
+                else if (err != null)
+                {
+                    lines.Add($"{m.ToUpperInvariant()}：{L10n.T("未完成")} · {err}");
+                }
+            }
+        }
+        return string.Join("\n", lines);
+    }
+
+    private void CopySummaryToClipboard()
+    {
+        var package = new Windows.ApplicationModel.DataTransfer.DataPackage
+        {
+            RequestedOperation = Windows.ApplicationModel.DataTransfer.DataPackageOperation.Copy,
+        };
+        package.SetText(BuildPointSummaryText());
+        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+        Status.Text = L10n.T("观测摘要已复制");
+    }
+
+    private async Task ExportSummaryAsync()
+    {
+        try
+        {
+            var picker = new Windows.Storage.Pickers.FileSavePicker
+            {
+                SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary,
+                SuggestedFileName = $"FireSky_{ResultTitle().Replace(" · ", "_").Replace(":", "-")}_摘要",
+            };
+            picker.FileTypeChoices.Add("Text", [".txt"]);
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+            var file = await picker.PickSaveFileAsync();
+            if (file == null) return;
+            await File.WriteAllTextAsync(file.Path, BuildPointSummaryText());
+            Status.Text = L10n.T("摘要文本已导出");
+        }
+        catch (Exception error)
+        {
+            Fail(error, page);
+        }
     }
 
     // ---------- 点预测光谱色彩 & 拍摄方位雷达（v2.0.0） ----------
@@ -709,7 +947,7 @@ public sealed partial class MainWindow
         summaryRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         var swatchColor = hasPeakColor ? peakColor
-            : (gradientColors.Count > 0 ? gradientColors[gradientColors.Count / 2] : ColorFrom(0xE3, 0x66, 0x4A));
+            : (gradientColors.Count > 0 ? gradientColors[gradientColors.Count / 2] : ColorFrom(0xD2, 0x5A, 0x36));
         var swatch = new Border
         {
             Width = 36,
@@ -790,7 +1028,7 @@ public sealed partial class MainWindow
         {
             Child = panel,
             Padding = new Thickness(16),
-            CornerRadius = new CornerRadius(14),
+            CornerRadius = new CornerRadius(16),
             Background = ThemeBrush("FireSkyCardBrush"),
             BorderBrush = ThemeBrush("FireSkyCardBorderBrush"),
             BorderThickness = new Thickness(1),
@@ -992,7 +1230,7 @@ public sealed partial class MainWindow
         {
             Child = panel,
             Padding = new Thickness(16),
-            CornerRadius = new CornerRadius(14),
+            CornerRadius = new CornerRadius(16),
             Background = ThemeBrush("FireSkyCardBrush"),
             BorderBrush = ThemeBrush("FireSkyCardBorderBrush"),
             BorderThickness = new Thickness(1),
@@ -1025,8 +1263,8 @@ public sealed partial class MainWindow
         {
             "burnable" => DoubleValue(components?["burnable_cloud_coverage_effective"]
                 ?? report["burnable_cloud_coverage_effective"]) is { } v ? $"{v * 100:0}%" : "—",
-            "material" => DoubleValue(components?["cloud_material"]) is { } v ? v.ToString("0.00") : "—",
-            "brightness" => DoubleValue(components?["brightness_color"]) is { } v ? v.ToString("0.00") : "—",
+            "material" => RatioText(components?["cloud_material"]),
+            "brightness" => RatioText(components?["brightness_color"]),
             "cloud_layer" => CloudLayerLabel(report),
             "incoming" => DoubleValue(components?["incoming_aod_illumination_factor"]) is { } v
                 ? $"×{v:0.000}" : "—",
@@ -1092,6 +1330,7 @@ public sealed partial class MainWindow
                     gfs = ec = new TextBlock
                     {
                         Text = "--", FontSize = 19,
+                        FontFamily = new FontFamily("Consolas"),
                         FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                     };
                     aodBlock.Children.Add(gfs);
@@ -1105,11 +1344,13 @@ public sealed partial class MainWindow
                     gfs = new TextBlock
                     {
                         Text = "--", FontSize = 17, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        FontFamily = new FontFamily("Consolas"),
                         Foreground = ModelBrush("gfs"),
                     };
                     ec = new TextBlock
                     {
                         Text = "--", FontSize = 17, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        FontFamily = new FontFamily("Consolas"),
                         Foreground = ModelBrush("ec"),
                     };
                     var gfsStack = new StackPanel { Spacing = 2 };
@@ -1149,7 +1390,7 @@ public sealed partial class MainWindow
                 var border = new Border
                 {
                     Child = card, Padding = new Thickness(2),
-                    CornerRadius = new CornerRadius(14),
+                    CornerRadius = new CornerRadius(16),
                     Background = ThemeBrush("FireSkyCardBrush"),
                     BorderBrush = ThemeBrush("FireSkyCardBorderBrush"),
                     BorderThickness = new Thickness(1),
@@ -1273,6 +1514,7 @@ public sealed partial class MainWindow
                 {
                     Text = $"{QualityText(report["quality_index"], 3)} / 2.5",
                     FontSize = 11,
+                    FontFamily = new FontFamily("Consolas"),
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                     Foreground = ModelBrush(model),
                 });
@@ -1282,12 +1524,12 @@ public sealed partial class MainWindow
             }
             else if (err != null)
             {
-                badge.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = new SolidColorBrush(Colors.Red), VerticalAlignment = VerticalAlignment.Center });
+                badge.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = ThemeBrush("FireSkyDangerBrush"), VerticalAlignment = VerticalAlignment.Center });
                 badge.Children.Add(new TextBlock
                 {
                     Text = $"{model.ToUpperInvariant()} {L10n.T("未完成")}",
                     FontSize = 10,
-                    Foreground = new SolidColorBrush(Colors.Red),
+                    Foreground = ThemeBrush("FireSkyDangerBrush"),
                 });
             }
             else
@@ -1317,7 +1559,7 @@ public sealed partial class MainWindow
                 {
                     Text = $"{model.ToUpperInvariant()} {L10n.T("未完成")}：{err}",
                     FontSize = 10,
-                    Foreground = new SolidColorBrush(Colors.Red),
+                    Foreground = ThemeBrush("FireSkyDangerBrush"),
                     TextWrapping = TextWrapping.Wrap,
                     IsTextSelectionEnabled = true,
                 });
@@ -1438,6 +1680,7 @@ public sealed partial class MainWindow
                     cellStack.Children.Add(new TextBlock
                     {
                         Text = primary, FontSize = 11.5,
+                        FontFamily = new FontFamily("Consolas"),
                         FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                         Foreground = brush, MinWidth = 48,
                         VerticalAlignment = VerticalAlignment.Center,
@@ -1445,6 +1688,7 @@ public sealed partial class MainWindow
                     cellStack.Children.Add(new TextBlock
                     {
                         Text = detail, FontSize = 10, Opacity = .68,
+                        FontFamily = new FontFamily("Consolas"),
                         TextTrimming = TextTrimming.CharacterEllipsis,
                         VerticalAlignment = VerticalAlignment.Center,
                     });
@@ -1550,12 +1794,12 @@ public sealed partial class MainWindow
         return number.ToString("+0.000;-0.000", CultureInfo.InvariantCulture);
     }
 
-    private static Brush DeltaBrush(string delta) =>
+    private Brush DeltaBrush(string delta) =>
         delta is not ("—" or "0.000") && delta.StartsWith('-')
-            ? new SolidColorBrush(Colors.Red)
+            ? ThemeBrush("FireSkyDangerBrush")
             : delta == "—" || delta == "0.000"
                 ? (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]
-                : new SolidColorBrush(Colors.Green);
+                : ThemeBrush("FireSkySuccessBrush");
 
     private static string NumText(JsonNode? node, int digits, string suffix = "", string sign = "")
     {
@@ -1671,6 +1915,15 @@ public sealed partial class MainWindow
 
     private void OnChartSizeChanged(object sender, SizeChangedEventArgs args) => RenderChart();
 
+    private static (double Left, double Right, double Top, double Bottom) ChartPlotBounds(double width, double height)
+    {
+        var left = 36.0;
+        var right = Math.Max(left + 40.0, width - 10.0);
+        var top = 8.0;
+        var bottom = Math.Max(top + 40.0, height - 22.0);
+        return (left, right, top, bottom);
+    }
+
     private void RenderChart()
     {
         if (QualityChart == null || !initialized) return;
@@ -1682,20 +1935,69 @@ public sealed partial class MainWindow
             ? L10n.T("质量轴固定 0–2.5 · 缺测断线不补零    — 实况")
             : L10n.T("质量轴固定 0–2.5 · 缺测断线不补零    — GFS  - - EC");
         if (points.Count == 0) return;
-        var width = Math.Max(1, ((FrameworkElement)QualityChart.Parent).ActualWidth);
-        var height = 200.0;
-        var start = points.Min(point => point.Time).Ticks;
-        var endTicks = points.Max(point => point.Time).Ticks;
-        var span = Math.Max(1, endTicks - start);
-        double X(DateTimeOffset time) => span == 1 && points.Count == 1
-            ? width * 0.5 : (time.Ticks - start) / (double)span * width;
-        double Y(double quality) => height * (1 - Math.Clamp(quality / 2.5, 0, 1));
-        foreach (var y in new[] { 0.0, height / 2, height })
+        var parent = (FrameworkElement)QualityChart.Parent;
+        var width = Math.Max(120, parent.ActualWidth);
+        var height = Math.Max(160, parent.ActualHeight > 0 ? parent.ActualHeight : 212.0);
+        var bounds = ChartPlotBounds(width, height);
+        var plotW = bounds.Right - bounds.Left;
+        var plotH = bounds.Bottom - bounds.Top;
+        var minTime = points.Min(point => point.Time);
+        var maxTime = points.Max(point => point.Time);
+        var totalTicks = Math.Max(1L, (maxTime - minTime).Ticks);
+        double X(DateTimeOffset time) => totalTicks == 1 && points.Count == 1
+            ? bounds.Left + plotW * 0.5
+            : bounds.Left + (time - minTime).Ticks / (double)totalTicks * plotW;
+        double Y(double quality) => bounds.Top + plotH * (1 - Math.Clamp(quality / 2.5, 0, 1));
+
+        foreach (var (val, label) in new[] { (2.5, "2.5"), (1.25, "1.25"), (0.0, "0.0") })
+        {
+            var y = Y(val);
             QualityChart.Children.Add(new Line
             {
-                X1 = 0, X2 = width, Y1 = y, Y2 = y, StrokeThickness = .5,
+                X1 = bounds.Left, X2 = bounds.Right, Y1 = y, Y2 = y, StrokeThickness = .5,
                 Stroke = new SolidColorBrush(Colors.Gray), Opacity = .25,
             });
+            var yLabel = new TextBlock
+            {
+                Text = label,
+                FontSize = 9.5,
+                FontFamily = new FontFamily("Consolas"),
+                Opacity = .65,
+                Width = bounds.Left - 6,
+                TextAlignment = TextAlignment.Right,
+            };
+            Canvas.SetLeft(yLabel, 0);
+            Canvas.SetTop(yLabel, y - 7);
+            QualityChart.Children.Add(yLabel);
+        }
+
+        // X 轴时间刻度
+        var distinctTimes = points
+            .GroupBy(p => p.Time.ToUniversalTime())
+            .Select(g => g.First())
+            .OrderBy(p => p.Time)
+            .ToList();
+        var lastTickX = double.NegativeInfinity;
+        for (var i = 0; i < distinctTimes.Count; i++)
+        {
+            var pt = distinctTimes[i];
+            var tx = X(pt.Time);
+            var isEdge = i == 0 || i == distinctTimes.Count - 1;
+            if (!isEdge && tx - lastTickX < 54) continue;
+            if (isEdge && i == distinctTimes.Count - 1 && tx - lastTickX < 40 && distinctTimes.Count > 1) continue;
+            lastTickX = tx;
+            var tickLabel = new TextBlock
+            {
+                Text = TimeLabel(pt.Local),
+                FontSize = 9.5,
+                FontFamily = new FontFamily("Consolas"),
+                Opacity = .65,
+            };
+            Canvas.SetLeft(tickLabel, Math.Clamp(tx - 15, bounds.Left, bounds.Right - 34));
+            Canvas.SetTop(tickLabel, bounds.Bottom + 4);
+            QualityChart.Children.Add(tickLabel);
+        }
+
         // 按模型与时间间隙分段：缺测时次断线，不跨缺口连接。
         foreach (var model in new[] { "gfs", "ec" })
         {
@@ -1744,9 +2046,9 @@ public sealed partial class MainWindow
             if (selected != null)
                 QualityChart.Children.Add(new Line
                 {
-                    X1 = X(selected.Time), X2 = X(selected.Time), Y1 = 0, Y2 = height,
-                    Stroke = (Brush)Application.Current.Resources["AccentFillColorDefaultBrush"],
-                    StrokeThickness = 1, Opacity = .5,
+                    X1 = X(selected.Time), X2 = X(selected.Time), Y1 = bounds.Top, Y2 = bounds.Bottom,
+                    Stroke = ThemeBrush("FireSkyAccentBrush"),
+                    StrokeThickness = 1.2, Opacity = .6,
                 });
         }
     }
@@ -1772,24 +2074,42 @@ public sealed partial class MainWindow
         }
         var grid = (FrameworkElement)sender;
         var position = args.GetCurrentPoint(grid).Position;
-        var width = Math.Max(1, grid.ActualWidth);
-        var start = points.Min(point => point.Time).Ticks;
-        var span = Math.Max(1, points.Max(point => point.Time).Ticks - start);
-        var targetTicks = start + position.X / width * span;
-        var target = new DateTimeOffset((long)targetTicks, TimeSpan.Zero);
+        var width = Math.Max(120, grid.ActualWidth);
+        var height = Math.Max(160, grid.ActualHeight > 0 ? grid.ActualHeight : 212.0);
+        var bounds = ChartPlotBounds(width, height);
+        var plotW = Math.Max(1.0, bounds.Right - bounds.Left);
+        var minTime = points.Min(point => point.Time);
+        var maxTime = points.Max(point => point.Time);
+        var totalTicks = Math.Max(1L, (maxTime - minTime).Ticks);
+        var ratio = Math.Clamp((position.X - bounds.Left) / plotW, 0.0, 1.0);
+        var target = minTime + TimeSpan.FromTicks((long)(ratio * totalTicks));
         var nearest = points.MinBy(point => Math.Abs((point.Time - target).Ticks));
         if (nearest == null)
         {
             ChartToolTip.Visibility = Visibility.Collapsed;
             return;
         }
-        ChartToolTipText.Text =
-            $"{nearest.Model.ToUpperInvariant()} · {TimeLabel(nearest.Local)} · {nearest.Quality:0.000} / 2.5";
+        if (resultKind == "nowcast")
+        {
+            ChartToolTipText.Text =
+                $"{L10n.T("实况")} · {TimeLabel(nearest.Local)} · {nearest.Quality:0.000} / 2.5";
+        }
+        else
+        {
+            var gfsPt = points.FirstOrDefault(p => p.Model == "gfs" && Math.Abs((p.Time - nearest.Time).TotalMinutes) <= 1.0);
+            var ecPt = points.FirstOrDefault(p => p.Model == "ec" && Math.Abs((p.Time - nearest.Time).TotalMinutes) <= 1.0);
+            var lines = new List<string> { TimeLabel(nearest.Local) };
+            if (gfsPt != null) lines.Add($"GFS  {gfsPt.Quality:0.000} / 2.5");
+            if (ecPt != null) lines.Add($"EC   {ecPt.Quality:0.000} / 2.5");
+            if (lines.Count == 1)
+                lines.Add($"{nearest.Model.ToUpperInvariant()}  {nearest.Quality:0.000} / 2.5");
+            ChartToolTipText.Text = string.Join("\n", lines);
+        }
         ChartToolTip.Visibility = Visibility.Visible;
         ChartToolTip.RenderTransform = new TranslateTransform
         {
-            X = Math.Max(0, Math.Min(width - 160, position.X + 12)),
-            Y = Math.Max(0, position.Y - 36),
+            X = Math.Max(0, Math.Min(width - 170, position.X + 12)),
+            Y = Math.Max(0, position.Y - 46),
         };
     }
 

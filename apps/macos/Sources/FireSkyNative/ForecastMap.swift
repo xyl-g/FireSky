@@ -12,6 +12,7 @@ struct ForecastMap: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WheelZoomMapView {
         let map = WheelZoomMapView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+        map.isMiniMap = mini
         map.isZoomEnabled = true
         map.isScrollEnabled = true
         map.isRotateEnabled = false
@@ -71,6 +72,7 @@ struct ForecastMap: NSViewRepresentable {
     }
 
     func updateNSView(_ map: WheelZoomMapView, context: Context) {
+        map.isMiniMap = mini
         let coordinator = context.coordinator
         coordinator.model = model ?? store.selectedModel
         let wasHidden = map.drawing.isHidden
@@ -338,6 +340,7 @@ final class WheelZoomMapView: MKMapView {
     private var wheelMonitor: Any?
     let drawing = RegionDrawingView()
     var onLayoutReady: (() -> Void)?
+    var isMiniMap = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -348,6 +351,14 @@ final class WheelZoomMapView: MKMapView {
         addSubview(drawing)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func scrollWheel(with event: NSEvent) {
+        if isMiniMap && !event.modifierFlags.contains(.option) {
+            enclosingScrollView?.scrollWheel(with: event)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -368,6 +379,13 @@ final class WheelZoomMapView: MKMapView {
                   let hit = content.hitTest(content.superview?.convert(event.locationInWindow, from: nil)
                                             ?? event.locationInWindow),
                   hit === self || hit.isDescendant(of: self) else { return event }
+            if self.isMiniMap && !event.modifierFlags.contains(.option) {
+                if let scrollView = self.enclosingScrollView {
+                    scrollView.scrollWheel(with: event)
+                    return nil
+                }
+                return event
+            }
             if event.scrollingDeltaY != 0 { self.zoom(event, at: location) }
             // Consume vertical and horizontal deltas here so the containing rail stays put.
             return nil

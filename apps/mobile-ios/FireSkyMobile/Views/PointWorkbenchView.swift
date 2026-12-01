@@ -57,7 +57,7 @@ struct PointWorkbenchView: View {
                     }.padding(.horizontal, 16).padding(.vertical, 12)
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if store.activeWorkbenchMode == .point && !store.needsRemoteOnboarding {
+                    if !store.needsRemoteOnboarding {
                         VStack(spacing: 0) {
                             Divider().opacity(0.45)
                             runControls.padding(.horizontal, 16).padding(.vertical, 10)
@@ -96,13 +96,13 @@ struct PointWorkbenchView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: mode.symbol)
-                            .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                            .fireSkyFont(size: 12, weight: selected ? .semibold : .regular, relativeTo: .subheadline)
                         Text(mode.title)
                             .font(.subheadline.weight(selected ? .semibold : .regular))
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(selected ? Color.primary : Color.secondary)
                     .background {
                         if selected {
@@ -143,7 +143,7 @@ struct PointWorkbenchView: View {
         } label: {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(store.online ? Color.green : Color.orange)
+                    .fill(store.online ? fsSuccess : fsWarning)
                     .frame(width: 7, height: 7)
                 Label(store.remoteServerHostLabel, systemImage: "network")
                     .font(.caption.weight(.semibold))
@@ -157,7 +157,8 @@ struct PointWorkbenchView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.vertical, 8)
+            .frame(minHeight: 44)
             .background(FSDesign.surfaceFill(role: .grouped, dark: dark), in: Capsule())
             .overlay {
                 Capsule().strokeBorder(FSDesign.surfaceBorder(role: .grouped, dark: dark, emphasized: store.online), lineWidth: 1)
@@ -173,15 +174,31 @@ struct PointWorkbenchView: View {
         }
     }
 
+    private var runButtonTitle: String {
+        switch store.activeWorkbenchMode {
+        case .point: return L10n.start
+        case .regional: return L10n.text("开始区域预测", "Start Regional Forecast")
+        case .nowcast: return L10n.text("开始实况分析", "Start Nowcast")
+        }
+    }
+
+    private var runButtonSymbol: String {
+        switch store.activeWorkbenchMode {
+        case .point: return "sparkles"
+        case .regional: return "map.fill"
+        case .nowcast: return "antenna.radiowaves.left.and.right"
+        }
+    }
+
     private var runControls: some View {
         VStack(spacing: 8) {
             AccentButton(
-                title: L10n.start,
-                systemImage: "sparkles",
+                title: runButtonTitle,
+                systemImage: runButtonSymbol,
                 staleIndicator: store.resultParametersStale,
                 disabled: store.busy || !store.online
             ) {
-                store.beginCheck()
+                store.beginCheck(for: store.activeWorkbenchMode)
             }
             if store.busy {
                 VStack(spacing: 6) {
@@ -190,7 +207,9 @@ struct PointWorkbenchView: View {
                         Text(store.status).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                         Spacer()
                         Button { store.cancel() } label: {
-                            Image(systemName: "xmark").frame(minWidth: 32, minHeight: 32)
+                            Image(systemName: "xmark")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel(L10n.cancel)
                     }
@@ -200,9 +219,10 @@ struct PointWorkbenchView: View {
                 HStack(alignment: .top, spacing: 8) {
                     VStack(alignment: .leading, spacing: 4) {
                         Label(L10n.text("引擎未连接", "Engine offline"), systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(.red)
+                            .font(.caption).foregroundStyle(fsDanger)
                         Button(L10n.reconnect) { Task { await store.connect() } }
                             .buttonStyle(.borderless).font(.caption)
+                            .frame(minHeight: 44)
                     }
                     Spacer()
                 }
@@ -248,13 +268,16 @@ struct WorkLocationView: View {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .frame(width: 28, height: 44)
                         .accessibilityLabel(L10n.text("清除搜索", "Clear search"))
                     }
                 }
                 .padding(.horizontal, 11)
-                .frame(minHeight: 42)
+                .frame(minHeight: 44)
                 .background(
                     FSDesign.surfaceFill(role: .grouped, dark: dark),
                     in: RoundedRectangle(cornerRadius: 10)
@@ -267,9 +290,9 @@ struct WorkLocationView: View {
                 Button { store.search() } label: {
                     Group {
                         if store.searching { ProgressView().controlSize(.small) }
-                        else { Image(systemName: "arrow.forward").font(.system(size: 15, weight: .semibold)) }
+                        else { Image(systemName: "arrow.forward").fireSkyFont(size: 15, weight: .semibold, relativeTo: .body) }
                     }
-                    .frame(width: 42, height: 42)
+                    .frame(width: 44, height: 44)
                     .background(
                         FSDesign.surfaceFill(role: .grouped, dark: dark),
                         in: RoundedRectangle(cornerRadius: 10)
@@ -288,9 +311,9 @@ struct WorkLocationView: View {
                 Button { store.locate() } label: {
                     Group {
                         if store.locating { ProgressView().controlSize(.small) }
-                        else { Image(systemName: "location").font(.system(size: 15, weight: .medium)) }
+                        else { Image(systemName: "location").fireSkyFont(size: 15, weight: .medium, relativeTo: .body) }
                     }
-                    .frame(width: 42, height: 42)
+                    .frame(width: 44, height: 44)
                     .background(
                         FSDesign.surfaceFill(role: .grouped, dark: dark),
                         in: RoundedRectangle(cornerRadius: 10)
@@ -334,14 +357,16 @@ struct WorkLocationView: View {
                                         store.applyLocation(item)
                                     }
                                     .buttonStyle(.borderless)
-                                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                     Button(role: .destructive) {
                                         store.removeFavorite(item)
                                     } label: {
                                         Image(systemName: "trash").font(.caption).foregroundStyle(.secondary)
-                                            .frame(minWidth: 32, minHeight: 32)
+                                            .frame(minWidth: 44, minHeight: 44)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.borderless)
+                                    .accessibilityLabel(L10n.delete)
                                 }
                                 .padding(.horizontal, 10)
                                 if index < store.favorites.count - 1 {
@@ -362,7 +387,7 @@ struct WorkLocationView: View {
                 }
             }
             HStack(spacing: 9) {
-                Circle().fill(store.metadataReady ? warm : Color.orange).frame(width: 8, height: 8)
+                Circle().fill(store.metadataReady ? warm : fsWarning).frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(store.name).font(.subheadline.weight(.semibold))
                     Text(formatLatLon(store.lat, store.lon))
@@ -380,8 +405,10 @@ struct WorkLocationView: View {
             .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button(L10n.t("收藏当前点"), systemImage: "star") { store.starLocation() }
+                    .frame(minHeight: 44)
                 Spacer()
                 Button(L10n.t("大地图"), systemImage: "arrow.up.left.and.arrow.down.right") { store.showMapPicker = true }
+                    .frame(minHeight: 44)
             }.buttonStyle(.borderless).font(.caption)
         }.padding(15).workSurface().disabled(store.busy)
     }
@@ -407,6 +434,7 @@ struct WorkParametersView: View {
                 Spacer()
                 Button(L10n.reset) { store.chooseDate("今天"); store.phenomenon = "dusk" }
                     .buttonStyle(.borderless).font(.caption)
+                    .frame(minHeight: 44)
             }
             Text(L10n.t("目标日期")).font(.caption2).foregroundStyle(.secondary)
             WorkSegments(options: ["今天", "明天", "自定义"],
@@ -419,7 +447,7 @@ struct WorkParametersView: View {
             WorkSegments(options: ["dawn", "dusk"], titles: [L10n.t("朝霞"), L10n.t("晚霞")],
                          selection: $store.phenomenon, accented: true)
             Button(L10n.t("编辑坐标"), systemImage: "slider.horizontal.3") { store.editingCoordinates.toggle() }
-                .buttonStyle(.borderless).font(.caption).frame(maxWidth: .infinity)
+                .buttonStyle(.borderless).font(.caption).frame(maxWidth: .infinity, minHeight: 44)
             if store.editingCoordinates {
                 VStack(spacing: 8) {
                     TextField(L10n.t("名称"), text: $store.name)
@@ -429,24 +457,28 @@ struct WorkParametersView: View {
                     number(L10n.text("海拔 (m)", "Elevation (m)"), $store.elevation)
                     TextField(L10n.t("时区"), text: $store.timezone)
                         .workInputField(cornerRadius: 8)
-                    Button(L10n.t("获取海拔与时区")) { store.lookupMetadata() }.buttonStyle(.borderless)
+                    Button(L10n.t("获取海拔与时区")) { store.lookupMetadata() }
+                        .buttonStyle(.borderless)
+                        .frame(minHeight: 44)
                     Toggle(L10n.text("已确认位置数据", "Location data confirmed"), isOn: $store.metadataReady).font(.caption)
                 }
             }
             let pageError = store.errorText(for: .point)
             if !pageError.isEmpty {
                 HStack(alignment: .top, spacing: 8) {
-                    Text(pageError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                    Text(pageError).font(.caption).foregroundStyle(fsDanger).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     Button { store.clearError() } label: {
                         Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel(L10n.close)
                 }
                 .padding(10)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .background(fsDanger.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
         }.padding(15).workSurface().disabled(store.busy)
     }
@@ -465,6 +497,22 @@ struct WorkParametersView: View {
 
 struct WorkDateButton: View {
     @EnvironmentObject private var store: Store
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    private var showCompactSheet: Binding<Bool> {
+        Binding(
+            get: { sizeClass == .compact && store.showDatePicker },
+            set: { if !$0 { store.showDatePicker = false } }
+        )
+    }
+
+    private var showRegularPopover: Binding<Bool> {
+        Binding(
+            get: { sizeClass != .compact && store.showDatePicker },
+            set: { if !$0 { store.showDatePicker = false } }
+        )
+    }
+
     var body: some View {
         Button {
             store.calendarMonth = store.date
@@ -474,36 +522,61 @@ struct WorkDateButton: View {
                 Image(systemName: "calendar").foregroundStyle(warm)
                 Text(store.targetDateLabel).monospacedDigit()
                 Spacer(minLength: 4)
-                Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
-            }.font(.caption).padding(.horizontal, 11).frame(minHeight: 38)
+                Image(systemName: "chevron.down")
+                    .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
+                    .foregroundStyle(.secondary)
+            }.font(.caption).padding(.horizontal, 11).frame(minHeight: 44)
                 .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain)
             .accessibilityLabel("\(L10n.t("目标日期")) \(store.targetDateLabel)")
-            .popover(isPresented: $store.showDatePicker, arrowEdge: .bottom) { WorkCalendarView() }
+            .sheet(isPresented: showCompactSheet) {
+                WorkCalendarView(isSheet: true)
+                    .presentationDetents([.medium])
+                    .presentationDragIndicator(.visible)
+            }
+            .popover(isPresented: showRegularPopover, arrowEdge: .bottom) {
+                WorkCalendarView(isSheet: false)
+            }
     }
 }
 
 private struct WorkCalendarView: View {
     @EnvironmentObject private var store: Store
     @Environment(\.colorScheme) private var scheme
+    var isSheet = false
     private var month: ObservationMonth { ObservationMonth(containing: store.calendarMonth, timezone: store.timezone) }
-    private let columns = Array(repeating: GridItem(.fixed(32), spacing: 4), count: 7)
+    private let columns = Array(repeating: GridItem(.flexible(minimum: 40), spacing: 2), count: 7)
+
+    private var weekdayHeaders: [String] {
+        [
+            L10n.text("一", "Mon"),
+            L10n.text("二", "Tue"),
+            L10n.text("三", "Wed"),
+            L10n.text("四", "Thu"),
+            L10n.text("五", "Fri"),
+            L10n.text("六", "Sat"),
+            L10n.text("日", "Sun"),
+        ]
+    }
+
     var body: some View {
         VStack(spacing: 12) {
             HStack {
                 Text(month.title).font(.subheadline.weight(.semibold))
                 Spacer()
                 Button { store.calendarMonth = month.moved(-1) } label: {
-                    Image(systemName: "chevron.left").frame(width: 30, height: 30)
+                    Image(systemName: "chevron.left").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }
+                .accessibilityLabel(L10n.text("上个月", "Previous month"))
                 Button { store.calendarMonth = month.moved(1) } label: {
-                    Image(systemName: "chevron.right").frame(width: 30, height: 30)
+                    Image(systemName: "chevron.right").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }
+                .accessibilityLabel(L10n.text("下个月", "Next month"))
             }.buttonStyle(.plain)
-            LazyVGrid(columns: columns, spacing: 4) {
-                ForEach(["一", "二", "三", "四", "五", "六", "日"], id: \.self) { day in
-                    Text(day).font(.caption2).foregroundStyle(.secondary).frame(width: 32, height: 22)
+            LazyVGrid(columns: columns, spacing: 2) {
+                ForEach(weekdayHeaders, id: \.self) { day in
+                    Text(day).font(.caption2).foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 24)
                 }
                 ForEach(month.days, id: \.self) { day in
                     let selected = month.calendar.isDate(day, inSameDayAs: store.date)
@@ -512,26 +585,43 @@ private struct WorkCalendarView: View {
                     Button { select(day) } label: {
                         Text("\(month.calendar.component(.day, from: day))")
                             .font(.caption.weight(selected ? .semibold : .regular)).monospacedDigit()
-                            .foregroundStyle(selected ? (scheme == .dark ? Color.black : Color.white)
+                            .foregroundStyle(selected ? FSDesign.actionForeground(dark: scheme == .dark)
                                              : current ? Color.primary : Color.secondary.opacity(0.55))
-                            .frame(width: 32, height: 32)
-                            .background(selected ? warm : .clear, in: Circle())
-                            .overlay { Circle().stroke(today && !selected ? warm.opacity(0.7) : .clear, lineWidth: 1) }
-                            .contentShape(Circle())
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background {
+                                if selected {
+                                    Circle().fill(warm).frame(width: 36, height: 36)
+                                }
+                            }
+                            .overlay {
+                                if today && !selected {
+                                    Circle().stroke(warm.opacity(0.7), lineWidth: 1).frame(width: 36, height: 36)
+                                }
+                            }
+                            .contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel(ObservationDate.label(day, timezone: store.timezone))
                         .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
             Divider()
             HStack {
-                Button(L10n.t("今天")) { select(.now) }.buttonStyle(.plain).foregroundStyle(warm)
+                Button(L10n.t("今天")) { select(.now) }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(warm)
+                    .frame(minWidth: 44, minHeight: 44)
                 Spacer()
                 Button { store.showDatePicker = false } label: {
-                    Image(systemName: "xmark").frame(width: 30, height: 30)
+                    Image(systemName: "xmark").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }.buttonStyle(.plain)
+                    .accessibilityLabel(L10n.close)
             }.font(.caption)
-        }.padding(14).frame(width: 274)
-            .tint(warm).background(.regularMaterial)
+        }
+        .padding(16)
+        .frame(maxWidth: isSheet ? .infinity : 340)
+        .tint(warm)
+        .background {
+            if !isSheet { Color.clear.background(.regularMaterial) }
+        }
     }
 
     private func select(_ day: Date) {
@@ -647,8 +737,8 @@ private struct WorkActionSummaryView: View {
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(coolAccent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
                         .background(coolAccent.opacity(scheme == .dark ? 0.16 : 0.12), in: Capsule())
                         .overlay {
                             Capsule().strokeBorder(coolAccent.opacity(0.35), lineWidth: 1)
@@ -659,17 +749,13 @@ private struct WorkActionSummaryView: View {
                 }
                 ForEach(failedModels, id: \.self) { model in
                     Text(L10n.tf("%@ 未完成：%@", model.uppercased(), comparison.error(model) ?? L10n.t("未知原因")))
-                        .font(.caption).foregroundStyle(.orange)
+                        .font(.caption).foregroundStyle(fsWarning)
                 }
                 ForEach(snapshots, id: \.model) { snapshot in
                     if let limit = snapshot.limit {
                         Text(L10n.tf("%@ 主要限制：%@", snapshot.model.uppercased(), L10n.qualityLimit(limit)))
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.caption).foregroundStyle(fsWarning)
                     }
-                }
-                if store.resultParametersStale {
-                    Text(L10n.t("当前结果对应旧参数，可点「按新参数重算」更新。"))
-                        .font(.caption).foregroundStyle(.orange)
                 }
             }
             .padding(14)
@@ -842,12 +928,13 @@ struct WorkHeroView: View {
                 Text(model.uppercased()).font(.caption.weight(.semibold))
                 Spacer(minLength: 4)
                 Text(L10n.status(comparison.status(model))).font(.caption2)
-                    .foregroundStyle(comparison.error(model) == nil ? Color.secondary : Color.red)
+                    .foregroundStyle(comparison.error(model) == nil ? Color.secondary : fsDanger)
             }
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(format(quality, digits: 2)).font(.system(size: 28, weight: .semibold))
+                        Text(format(quality, digits: 2))
+                            .fireSkyFont(size: 28, weight: .semibold, relativeTo: .title)
                             .monospacedDigit().foregroundStyle(quality == nil ? Color.secondary : modelColor(model))
                             .lineLimit(1).minimumScaleFactor(0.75)
                         Text("/ 2.5").font(.caption2).foregroundStyle(.secondary)
@@ -882,7 +969,9 @@ struct WorkHeroView: View {
             }
             .font(.caption2).foregroundStyle(.secondary)
             if let message = comparison.error(model) {
-                Text(message).font(.caption2).foregroundStyle(.red).lineLimit(2).textSelection(.enabled)
+                Text(message).font(.caption2).foregroundStyle(fsDanger)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }.frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
             .accessibilityElement(children: .contain).accessibilityLabel(model.uppercased())
@@ -951,8 +1040,8 @@ struct WorkResultsView: View {
                         Label(L10n.t("诊断"), systemImage: "info.circle")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
                             .background(Color.primary.opacity(scheme == .dark ? 0.07 : 0.05), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -982,7 +1071,7 @@ struct WorkResultsView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             if let message = comparison.error(store.selectedModel) {
                                 Text(L10n.tf("%@ 未完成：%@", store.selectedModel.uppercased(), message))
-                                    .font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                                    .font(.callout).foregroundStyle(fsDanger).textSelection(.enabled)
                                     .padding(16).frame(maxWidth: .infinity, alignment: .leading).workSurface()
                             } else {
                                 WorkDiagnosticView(report: report, profile: false, showHeader: false)
@@ -1029,7 +1118,7 @@ struct WorkResultsView: View {
                 }
             } else if let message = comparison.error(store.selectedModel) {
                 Text(L10n.tf("%@ 未完成：%@", store.selectedModel.uppercased(), message))
-                    .font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                    .font(.callout).foregroundStyle(fsDanger).textSelection(.enabled)
                     .padding(18).frame(maxWidth: .infinity, alignment: .leading).workSurface()
             } else if report == nil, comparison.result != nil {
                 Text(L10n.tf("%@ 暂无结果", store.selectedModel.uppercased()))
@@ -1199,7 +1288,7 @@ private struct WorkAnalysisTabs: View {
                             .font(.caption.weight(selected ? .semibold : .regular))
                             .foregroundStyle(selected ? Color.primary : Color.secondary)
                             .padding(.horizontal, 12).padding(.vertical, 8)
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 44)
                             .background {
                                 if selected {
                                     Capsule()
@@ -1253,6 +1342,7 @@ private struct WorkProfileTabView: View {
                         } label: {
                             Label(L10n.t("刷新冻结剖面"), systemImage: "waveform.path.ecg")
                                 .font(.caption.weight(.medium))
+                                .frame(minHeight: 44)
                         }
                         .buttonStyle(.borderless)
                         .disabled(store.busy)
@@ -1357,9 +1447,9 @@ private struct WorkQualityBreakdownView: View {
             }
         } else if comparison.error(model) != nil {
             HStack(spacing: 4) {
-                Circle().fill(Color.red.opacity(0.8)).frame(width: 6, height: 6)
+                Circle().fill(fsDanger.opacity(0.8)).frame(width: 6, height: 6)
                 Text(L10n.tf("%@ 未完成", model.uppercased()))
-                    .font(.caption2).foregroundStyle(.red)
+                    .font(.caption2).foregroundStyle(fsDanger)
             }
         } else {
             HStack(spacing: 4) {
@@ -1444,7 +1534,7 @@ private struct WorkQualityBreakdownView: View {
                         .monospacedDigit()
                         .foregroundStyle(content.primaryColor)
                     Text(content.detail)
-                        .font(.system(size: 10))
+                        .fireSkyFont(size: 11, relativeTo: .caption2)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1466,13 +1556,19 @@ private struct WorkQualityBreakdownView: View {
             let load = format(c["forward_burnable_cloud_load_effective"] ?? c["forward_burnable_cloud_load_peak"], digits: 2)
             return CellContent(
                 primary: delta ?? "—",
-                detail: "有效 \(ratioText(c["burnable_cloud_coverage_effective"])) · 载荷 \(load)",
+                detail: L10n.text(
+                    "有效 \(ratioText(c["burnable_cloud_coverage_effective"])) · 载荷 \(load)",
+                    "Eff \(ratioText(c["burnable_cloud_coverage_effective"])) · Load \(load)"
+                ),
                 primaryColor: deltaColor(delta)
             )
         case 1:
             return CellContent(
                 primary: ratioText(c["forward_burnable_cloud_ratio_peak"]),
-                detail: "前方 \(ratioText(c["forward_burnable_cloud_field_amount_peak"])) / 总 \(ratioText(c["forward_view_cloud_field_amount_peak"]))",
+                detail: L10n.text(
+                    "前方 \(ratioText(c["forward_burnable_cloud_field_amount_peak"])) / 总 \(ratioText(c["forward_view_cloud_field_amount_peak"]))",
+                    "Fwd \(ratioText(c["forward_burnable_cloud_field_amount_peak"])) / Tot \(ratioText(c["forward_view_cloud_field_amount_peak"]))"
+                ),
                 primaryColor: .primary
             )
         case 2:
@@ -1486,7 +1582,10 @@ private struct WorkQualityBreakdownView: View {
             let mins = format(report["duration_minutes"] ?? c["duration_minutes"], digits: 0)
             return CellContent(
                 primary: delta ?? "—",
-                detail: "\(mins) 分 · ×\(format(c["duration_factor"], digits: 3))",
+                detail: L10n.text(
+                    "\(mins) 分 · ×\(format(c["duration_factor"], digits: 3))",
+                    "\(mins) min · ×\(format(c["duration_factor"], digits: 3))"
+                ),
                 primaryColor: deltaColor(delta)
             )
         case 4:
@@ -1500,7 +1599,10 @@ private struct WorkQualityBreakdownView: View {
             let delta = signedDelta(c["observer_aod_adjustment"])
             return CellContent(
                 primary: delta ?? "—",
-                detail: "对比 ×\(format(c["observer_aod_contrast_factor"], digits: 3))",
+                detail: L10n.text(
+                    "对比 ×\(format(c["observer_aod_contrast_factor"], digits: 3))",
+                    "Contrast ×\(format(c["observer_aod_contrast_factor"], digits: 3))"
+                ),
                 primaryColor: deltaColor(delta)
             )
         }
@@ -1513,10 +1615,10 @@ private struct WorkQualityBreakdownView: View {
             .flatMap { $0.isEmpty ? nil : L10n.qualityLimit($0) }
         switch (gfs, ec) {
         case (nil, nil): return nil
-        case let (g?, e?) where g == e: return "当前限制因素：\(g)"
-        case let (g?, e?): return "限制因素 · GFS：\(g) · EC：\(e)"
-        case let (g?, nil): return "GFS 限制因素：\(g)"
-        case let (nil, e?): return "EC 限制因素：\(e)"
+        case let (g?, e?) where g == e: return L10n.tf("当前限制因素：%@", g)
+        case let (g?, e?): return L10n.tf("限制因素 · GFS：%@ · EC：%@", g, e)
+        case let (g?, nil): return L10n.tf("GFS 限制因素：%@", g)
+        case let (nil, e?): return L10n.tf("EC 限制因素：%@", e)
         }
     }
 
@@ -1526,25 +1628,33 @@ private struct WorkQualityBreakdownView: View {
         let radius = valueSuffix(sampleComp["forward_field_radius_km"] ?? sample?["analysis_radius_km"], " km", digits: 0)
         let sector = valueSuffix(sampleComp["forward_sector_half_angle_deg"], "°", digits: 0, sign: "±")
         return VStack(alignment: .leading, spacing: 6) {
-            Text("分析范围 \(radius) · 太阳方向扇区 \(sector)")
+            Text(L10n.text("分析范围 \(radius) · 太阳方向扇区 \(sector)", "Analysis range \(radius) · Solar sector \(sector)"))
                 .font(.caption2.weight(.medium)).foregroundStyle(.secondary).monospacedDigit()
             ForEach(ForecastComparison.models, id: \.self) { model in
                 if let r = comparison.report(model) {
                     let c = r["quality_components"] as? JSONObject ?? [:]
-                    let src = (r["model_source"] as? String ?? model) == "ec" ? "EC TCC + PL-RH 代理" : "GFS 全量云场"
+                    let src = (r["model_source"] as? String ?? model) == "ec"
+                        ? L10n.text("EC TCC + PL-RH 代理", "EC TCC + PL-RH proxy")
+                        : L10n.text("GFS 全量云场", "GFS full cloud field")
                     HStack(spacing: 6) {
                         Text(model.uppercased())
                             .font(.caption2.weight(.semibold)).foregroundStyle(modelColor(model))
                             .frame(width: 28, alignment: .leading)
-                        Text("原始分 \(format(c["raw_quality_index"], digits: 3)) · \(src) · 观测回程 τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))")
-                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-                            .fixedSize(horizontal: false, vertical: true)
+                        Text(L10n.text(
+                            "原始分 \(format(c["raw_quality_index"], digits: 3)) · \(src) · 观测回程 τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))",
+                            "Raw \(format(c["raw_quality_index"], digits: 3)) · \(src) · Return τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))"
+                        ))
+                        .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
-            Text("几何遮挡已包含在可烧云量中，不再重复扣分；同一视线由近及远合成（低云遮挡其后中高云）。摄影焦段、Top-K、代表云与云边界不进入主评分。")
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Text(L10n.text(
+                "几何遮挡已包含在可烧云量中，不再重复扣分；同一视线由近及远合成（低云遮挡其后中高云）。摄影焦段、Top-K、代表云与云边界不进入主评分。",
+                "Geometric occlusion is already included in burnable cloud coverage; sightlines compose near-to-far."
+            ))
+            .font(.caption2).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -1556,7 +1666,7 @@ private struct WorkQualityBreakdownView: View {
 
     private func deltaColor(_ delta: String?) -> Color {
         guard let delta, delta != "0.000" else { return Color.secondary }
-        return delta.hasPrefix("-") ? Color.red : Color.green
+        return delta.hasPrefix("-") ? fsDanger : fsSuccess
     }
 
     private func valueSuffix(_ value: Any?, _ suffix: String, digits: Int, sign: String = "") -> String {
@@ -1832,8 +1942,8 @@ struct WorkLedgerView: View {
                             systemImage: filter.showInvalid ? "eye.slash" : "eye"
                         )
                         .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
                         .background(Color.secondary.opacity(0.10), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -1884,7 +1994,7 @@ struct WorkLedgerView: View {
                 HStack(spacing: 4) {
                     Text(timeLabel(local))
                     if isBest {
-                        Image(systemName: "star.fill").font(.system(size: 9)).foregroundStyle(warm)
+                        Image(systemName: "star.fill").font(.system(size: 10)).foregroundStyle(warm)
                     }
                 }
                 .frame(width: 82, alignment: .leading)
@@ -1894,7 +2004,7 @@ struct WorkLedgerView: View {
                     .frame(width: 96, alignment: .leading)
                 Image(systemName: !valid || burnable == nil ? "minus"
                       : burnable == true ? "checkmark" : "xmark")
-                    .foregroundStyle(!valid || burnable == nil ? Color.secondary : burnable == true ? coolAccent : Color.orange)
+                    .foregroundStyle(!valid || burnable == nil ? Color.secondary : burnable == true ? coolAccent : fsWarning)
                     .frame(width: 48, alignment: .leading)
                 Text(valid ? percent(item["burnable_cloud_coverage"]) : "—").frame(width: 78, alignment: .leading)
                 Text(valid ? familyLabel(item["dominant_burnable_pressure_family"]) : "—").frame(width: 92, alignment: .leading)

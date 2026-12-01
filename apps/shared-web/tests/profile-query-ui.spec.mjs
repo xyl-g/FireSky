@@ -32,6 +32,8 @@ async function fixture(page, mode, { satellite = false, delayed = false } = {}) 
   const calls = [];
   const response = (method, params) => {
     if (method === "hello") return { protocol: 1, engine: "firesky-rust", workspace: "/fixture", regions: [] };
+    if (method === "cams_credentials") return { configured: false, can_save: true };
+    if (method === "data_sync_settings") return { settings: { enabled: false }, state: { sources: {} } };
     if (method === "check") return { session: "profile-query-fixture", report: { ready: true, datasets: [] } };
     if (method === "forecast") return result;
     if (method === "dismiss") return { dismissed: true };

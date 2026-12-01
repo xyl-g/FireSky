@@ -564,12 +564,12 @@ struct SettingsView: View {
 
     // MARK: - 数据
 
-    /// 数据分类锚点（方案 D7）：6 大块快速定位。
+    /// 数据分类锚点（方案 D7）：快速定位各区块。
     private let dataAnchors: [(String, String)] = [
         ("下载源", "anchor-sources"), ("CAMS", "anchor-cams"),
         ("连通性", "anchor-probe"), ("同步", "anchor-sync"),
-        ("存储与保留", "anchor-retention"), ("目录", "anchor-directory"),
-        ("海拔", "anchor-elevation"),
+        ("预警", "anchor-alerts"), ("存储与保留", "anchor-retention"),
+        ("目录", "anchor-directory"), ("海拔", "anchor-elevation"),
     ]
 
     private var dataSection: some View {
@@ -578,26 +578,28 @@ struct SettingsView: View {
                 settingsHeader(L10n.text("数据与同步", "Data & Sync"),
                                subtitle: L10n.text("下载源、Copernicus ADS 凭据、连通性探测、后台同步与保留策略",
                                                    "Sources, ADS credentials, connectivity probes, background sync and retention"))
-                HStack(spacing: 6) {
-                    ForEach(dataAnchors, id: \.1) { anchor in
-                        Button {
-                            if reduceMotion {
-                                proxy.scrollTo(anchor.1, anchor: .top)
-                            } else {
-                                withAnimation { proxy.scrollTo(anchor.1, anchor: .top) }
-                            }
-                        } label: {
-                            Text(L10n.t(anchor.0))
-                                .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption)
-                                .padding(.horizontal, 11).padding(.vertical, 5)
-                                .background(Color.primary.opacity(scheme == .dark ? 0.06 : 0.045),
-                                            in: Capsule())
-                                .overlay {
-                                    Capsule().strokeBorder(Color.secondary.opacity(0.16), lineWidth: 1)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(dataAnchors, id: \.1) { anchor in
+                            Button {
+                                if reduceMotion {
+                                    proxy.scrollTo(anchor.1, anchor: .top)
+                                } else {
+                                    withAnimation { proxy.scrollTo(anchor.1, anchor: .top) }
                                 }
+                            } label: {
+                                Text(L10n.t(anchor.0))
+                                    .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption)
+                                    .padding(.horizontal, 11).padding(.vertical, 5)
+                                    .background(Color.primary.opacity(scheme == .dark ? 0.06 : 0.045),
+                                                in: Capsule())
+                                    .overlay {
+                                        Capsule().strokeBorder(Color.secondary.opacity(0.16), lineWidth: 1)
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
                     }
                 }
                 dataSourcesBlock
@@ -618,6 +620,11 @@ struct SettingsView: View {
                     .padding(18)
                     .glassCard()
                     .id("anchor-sync")
+                alertRulesBlock
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(18)
+                    .glassCard()
+                    .id("anchor-alerts")
                 retentionBlock
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(18)
@@ -751,9 +758,23 @@ struct SettingsView: View {
         }
     }
 
+    private var unsavedChangesBadge: some View {
+        Label(L10n.text("未保存修改", "Unsaved changes"), systemImage: "pencil.circle.fill")
+            .fireSkyFont(size: 10.5, weight: .medium, relativeTo: .caption)
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Color.orange.opacity(0.12), in: Capsule())
+    }
+
     private var dataSyncBlock: some View {
         VStack(alignment: .leading, spacing: 12) {
-            settingsBlockTitle(L10n.t("后台同步"))
+            HStack {
+                settingsBlockTitle(L10n.t("后台同步"))
+                Spacer()
+                if store.dataSyncHasUnsavedChanges {
+                    unsavedChangesBadge
+                }
+            }
             Toggle(L10n.t("启用后台同步"), isOn: $store.dataSyncEnabled)
             if store.dataSyncEnabled && !store.dataSyncRetentionConfigured {
                 Label(L10n.t("未配置缓存保留策略，缓存将随同步增长；可在下方「存储与保留」中设置。"), systemImage: "exclamationmark.triangle.fill")
@@ -873,15 +894,19 @@ struct SettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Divider().opacity(0.5)
-            alertRulesBlock
         }
     }
 
     private var alertRulesBlock: some View {
         VStack(alignment: .leading, spacing: 10) {
-            settingsBlockTitle(L10n.text("高分火烧云预警（桌面通知 / Bark / Webhook）",
-                                         "High-Score Glow Alerts (Notifications / Bark / Webhook)"))
+            HStack {
+                settingsBlockTitle(L10n.text("高分火烧云预警（桌面通知 / Bark / Webhook）",
+                                             "High-Score Glow Alerts (Notifications / Bark / Webhook)"))
+                Spacer()
+                if store.alertHasUnsavedChanges {
+                    unsavedChangesBadge
+                }
+            }
             Text(L10n.text("后台同步拉齐最新 GFS / EC 周期后，仅使用本地缓存自动评估关注地点；达标时弹系统通知或推送到手机。",
                            "Evaluates watched spots from local cache after background sync and delivers macOS notifications or mobile webhooks."))
                 .font(.caption).foregroundStyle(.secondary)
@@ -1021,6 +1046,9 @@ struct SettingsView: View {
             HStack {
                 settingsBlockTitle(L10n.t("存储与保留"))
                 Spacer()
+                if store.retentionHasUnsavedChanges {
+                    unsavedChangesBadge
+                }
                 if activeRulesCount > 0 {
                     Text(L10n.text("已设 \(activeRulesCount) 项规则", "\(activeRulesCount) rules active"))
                         .fireSkyFont(size: 10.5, weight: .medium, relativeTo: .caption)

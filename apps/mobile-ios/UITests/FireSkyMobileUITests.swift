@@ -39,7 +39,7 @@ final class FireSkyMobileUITests: XCTestCase {
         app.launchArguments = ["-UITestMockMode", "-appLanguage", "en",
                                "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch()
-        let later = app.buttons["稍后"]
+        let later = app.buttons["Later"]
         if later.waitForExistence(timeout: 10) { later.tap() }
         let start = app.buttons["Start Forecast"]
         XCTAssertTrue(start.waitForExistence(timeout: 10))

@@ -412,7 +412,7 @@ private fun RegionalLegendRow() {
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 for (label in listOf("0", "0.5", "1.0", "1.5", "2.0", "2.5")) {
-                    Text(label, fontSize = 9.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f))
+                    Text(label, fontSize = 10.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f))
                 }
             }
         }

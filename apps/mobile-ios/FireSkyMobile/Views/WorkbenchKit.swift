@@ -17,20 +17,20 @@ let teal = Color(red: 0.26, green: 0.56, blue: 0.54)
 
 let coverageColor = Color(uiColor: UIColor { trait in
     trait.userInterfaceStyle == .dark
-        ? UIColor(red: 0.28, green: 0.84, blue: 0.68, alpha: 1)
-        : UIColor(red: 0.04, green: 0.44, blue: 0.34, alpha: 1)
+        ? UIColor(red: 0x33 / 255.0, green: 0xD4 / 255.0, blue: 0x99 / 255.0, alpha: 1)
+        : UIColor(red: 0x05 / 255.0, green: 0x66 / 255.0, blue: 0x4A / 255.0, alpha: 1)
 })
 
 let illuminationColor = Color(uiColor: UIColor { trait in
     trait.userInterfaceStyle == .dark
-        ? UIColor(red: 1.00, green: 0.76, blue: 0.45, alpha: 1)
-        : UIColor(red: 0.62, green: 0.40, blue: 0.12, alpha: 1)
+        ? UIColor(red: 0xFA / 255.0, green: 0xBF / 255.0, blue: 0x24 / 255.0, alpha: 1)
+        : UIColor(red: 0x8F / 255.0, green: 0x54 / 255.0, blue: 0x05 / 255.0, alpha: 1)
 })
 
 let transmissionColor = Color(uiColor: UIColor { trait in
     trait.userInterfaceStyle == .dark
-        ? UIColor(red: 0.25, green: 0.74, blue: 0.97, alpha: 1)
-        : UIColor(red: 0.04, green: 0.36, blue: 0.56, alpha: 1)
+        ? UIColor(red: 0x38 / 255.0, green: 0xBD / 255.0, blue: 0xF7 / 255.0, alpha: 1)
+        : UIColor(red: 0x0A / 255.0, green: 0x5B / 255.0, blue: 0x8F / 255.0, alpha: 1)
 })
 
 struct WorkBackground: View {
@@ -214,10 +214,10 @@ func metricValue(_ key: String, _ report: JSONObject?) -> String {
 
 func familyLabel(_ value: Any?) -> String {
     switch value as? String {
-    case "high": return "高云压力族"
-    case "middle": return "中云压力族"
-    case "low": return "低云压力族"
-    default: return "无可烧目标云"
+    case "high": return L10n.t("高云压力族")
+    case "middle": return L10n.t("中云压力族")
+    case "low": return L10n.t("低云压力族")
+    default: return L10n.t("无可烧目标云")
     }
 }
 
@@ -265,31 +265,31 @@ func phaseLabel(_ value: String) -> String {
 func sceneLabel(_ value: Any?) -> String {
     guard let value = value as? String, !value.isEmpty else { return "—" }
     switch value {
-    case "clear": return "晴空"
-    case "forward_cloud_field": return "前向云场"
-    case "burnable_cloud_field": return "可烧云场"
-    case "solar_incoming_blocked_field": return "入射受阻"
-    case "local_deck": return "近场云层"
-    case "distant_target": return "远场目标"
-    case "remote_boundary": return "远端边界"
-    case "cloud_hole": return "云隙"
-    case "convective_risk": return "对流风险"
-    case "invalid": return "缺测"
-    case "unknown": return "未知"
-    case "forming": return "形成中"
-    case "strengthening": return "增强"
-    case "dissipating": return "消散中"
-    case "weakening": return "减弱"
-    case "steady": return "稳定"
-    case "golden": return "金黄"
-    case "orange_red": return "橙红"
-    case "deep_red": return "深红"
-    case "muted_glow": return "暗淡霞光"
-    case "water": return "水云"
-    case "ice": return "冰云"
-    case "mixed": return "混合相"
-    case "numerical_model": return "数值模式"
-    case "satellite_observation": return "卫星观测"
+    case "clear": return L10n.t("晴空")
+    case "forward_cloud_field": return L10n.t("前向云场")
+    case "burnable_cloud_field": return L10n.t("可烧云场")
+    case "solar_incoming_blocked_field": return L10n.t("入射受阻")
+    case "local_deck": return L10n.t("近场云层")
+    case "distant_target": return L10n.t("远场目标")
+    case "remote_boundary": return L10n.t("远端边界")
+    case "cloud_hole": return L10n.t("云隙")
+    case "convective_risk": return L10n.t("对流风险")
+    case "invalid": return L10n.t("缺测")
+    case "unknown": return L10n.t("未知")
+    case "forming": return L10n.t("形成中")
+    case "strengthening": return L10n.t("增强")
+    case "dissipating": return L10n.t("消散中")
+    case "weakening": return L10n.t("减弱")
+    case "steady": return L10n.t("稳定")
+    case "golden": return L10n.t("金黄")
+    case "orange_red": return L10n.t("橙红")
+    case "deep_red": return L10n.t("深红")
+    case "muted_glow": return L10n.t("暗淡霞光")
+    case "water": return L10n.t("水云")
+    case "ice": return L10n.t("冰云")
+    case "mixed": return L10n.t("混合相")
+    case "numerical_model": return L10n.t("数值模式")
+    case "satellite_observation": return L10n.t("卫星观测")
     default: return value.replacingOccurrences(of: "_", with: " ")
     }
 }
@@ -355,8 +355,12 @@ struct WorkAODValue: View {
     let summary: AODSummary
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(summary.source).font(.system(size: 10, weight: .medium)).foregroundStyle(coolAccent)
-            Text(summary.value).font(.system(size: 19, weight: .semibold)).monospacedDigit()
+            Text(summary.source)
+                .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
+                .foregroundStyle(coolAccent)
+            Text(summary.value)
+                .fireSkyFont(size: 19, weight: .semibold, relativeTo: .title3)
+                .monospacedDigit()
                 .foregroundStyle(summary.available ? Color.primary : Color.secondary)
                 .lineLimit(1).minimumScaleFactor(0.8)
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -463,17 +467,18 @@ struct WorkStaleResultBanner: View {
         if store.resultParametersStale {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.arrow.triangle.2.circlepath")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(fsWarning)
                 Text(L10n.t("参数已变更 · 当前结果对应旧参数"))
-                    .font(.caption.weight(.medium)).foregroundStyle(.orange)
+                    .font(.caption.weight(.medium)).foregroundStyle(fsWarning)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 Button(L10n.t("按新参数重算")) { store.beginCheck() }
                     .buttonStyle(.borderless).font(.caption.weight(.medium))
+                    .frame(minHeight: 44)
                     .disabled(store.busy || !store.online)
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 12).padding(.vertical, 4)
+            .background(fsWarning.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
         }
     }
 }
@@ -618,8 +623,8 @@ struct CrossSectionFigureView: View {
                         if zoomScale <= 1.01 {
                             plotCanvas(data: data, width: plotWidth, height: plotHeight)
                                 .gesture(
-                                    DragGesture(minimumDistance: 0)
-                                        .onChanged { value in
+                                    SpatialTapGesture()
+                                        .onEnded { value in
                                             updateScrub(at: value.location, data: data, width: Double(plotWidth), height: Double(plotHeight))
                                         }
                                 )
@@ -630,15 +635,6 @@ struct CrossSectionFigureView: View {
                                         SpatialTapGesture()
                                             .onEnded { value in
                                                 updateScrub(at: value.location, data: data, width: Double(plotWidth), height: Double(plotHeight))
-                                            }
-                                    )
-                                    .simultaneousGesture(
-                                        LongPressGesture(minimumDuration: 0.15)
-                                            .sequenced(before: DragGesture(minimumDistance: 0))
-                                            .onChanged { phase in
-                                                if case .second(true, let drag?) = phase {
-                                                    updateScrub(at: drag.location, data: data, width: Double(plotWidth), height: Double(plotHeight))
-                                                }
                                             }
                                     )
                             }
@@ -655,8 +651,8 @@ struct CrossSectionFigureView: View {
                 }
                 .aspectRatio(plotAspectRatio / CGFloat(zoomScale), contentMode: .fit)
                 .accessibilityLabel(canvasAccessibilityLabel)
-                .accessibilityHint(L10n.text("点击或拖动查看沿程云层读数，使用缩放按钮查看细节。",
-                                             "Tap or drag to inspect clouds along the path; use zoom buttons for detail."))
+                .accessibilityHint(L10n.text("点击查看沿程云层读数，使用缩放按钮查看细节。",
+                                             "Tap to inspect clouds along the path; use zoom buttons for detail."))
                 .accessibilityAdjustableAction { direction in
                     switch direction {
                     case .increment: zoomScale = min(2.5, zoomScale + 0.25)
@@ -718,15 +714,15 @@ struct CrossSectionFigureView: View {
             : summary.status == 2 ? "cloud.sun" : "sun.min"
         return HStack(spacing: 6) {
             Image(systemName: iconName)
-                .font(.system(size: 11, weight: .semibold))
+                .fireSkyFont(size: 11, weight: .semibold, relativeTo: .caption2)
                 .foregroundStyle(accent)
             Text(L10n.t("一图看懂"))
-                .font(.system(size: 10, weight: .bold))
+                .fireSkyFont(size: 11, weight: .bold, relativeTo: .caption2)
                 .foregroundStyle(accent)
             Text("·")
                 .foregroundStyle(.tertiary)
             Text(summary.text)
-                .font(.system(size: 11, weight: .medium))
+                .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -839,12 +835,12 @@ struct CrossSectionFigureView: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "waveform.path")
-                    .font(.system(size: 10, weight: .medium))
+                    .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
                 Text(L10n.t("等压线"))
-                    .font(.system(size: 10.5, weight: .medium))
+                    .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
             .foregroundStyle(showIsobars ? coolAccent : Color.secondary)
             .background(
                 showIsobars ? coolAccent.opacity(scheme == .dark ? 0.22 : 0.14) : Color.secondary.opacity(0.08),
@@ -856,6 +852,8 @@ struct CrossSectionFigureView: View {
                     lineWidth: 0.9
                 )
             }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(L10n.t("等压线"))
@@ -863,17 +861,18 @@ struct CrossSectionFigureView: View {
     }
 
     private var zoomControlButtons: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 0) {
             Text("\(Int((zoomScale * 100).rounded()))%")
-                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
+                .monospacedDigit()
                 .foregroundStyle(.secondary)
-                .frame(width: 36, alignment: .trailing)
+                .frame(minWidth: 36, alignment: .trailing)
                 .accessibilityLabel(L10n.text("剖面缩放", "Cross-section zoom"))
                 .accessibilityValue("\(Int((zoomScale * 100).rounded()))%")
             Button {
                 zoomScale = Swift.max(1, zoomScale - 0.25)
             } label: {
-                Image(systemName: "minus.magnifyingglass").frame(width: 28, height: 28)
+                Image(systemName: "minus.magnifyingglass").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .accessibilityLabel(L10n.text("缩小剖面", "Zoom out cross-section"))
@@ -881,7 +880,7 @@ struct CrossSectionFigureView: View {
             Button {
                 zoomScale = Swift.min(2.5, zoomScale + 0.25)
             } label: {
-                Image(systemName: "plus.magnifyingglass").frame(width: 28, height: 28)
+                Image(systemName: "plus.magnifyingglass").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .accessibilityLabel(L10n.text("放大剖面", "Zoom in cross-section"))
@@ -889,7 +888,7 @@ struct CrossSectionFigureView: View {
             Button {
                 zoomScale = 1
             } label: {
-                Image(systemName: "arrow.counterclockwise").frame(width: 28, height: 28)
+                Image(systemName: "arrow.counterclockwise").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .accessibilityLabel(L10n.text("适配窗口", "Reset zoom"))
@@ -900,15 +899,15 @@ struct CrossSectionFigureView: View {
     private func telemetryPill(_ label: String, _ value: String) -> some View {
         HStack(spacing: 3) {
             Text(label)
-                .font(.system(size: 9.5))
+                .fireSkyFont(size: 11, relativeTo: .caption2)
                 .foregroundStyle(.secondary)
             Text(value)
-                .font(.system(size: 10, weight: .medium))
+                .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
                 .monospacedDigit()
                 .foregroundStyle(.primary)
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3.5)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
         .background(.quaternary.opacity(0.40), in: Capsule())
         .overlay { Capsule().stroke(.secondary.opacity(0.18), lineWidth: 0.7) }
         .lineLimit(1)
@@ -931,28 +930,32 @@ struct CrossSectionFigureView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(String(format: "%.0f km", sampleDist))
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .fireSkyFont(size: 11, weight: .semibold, relativeTo: .caption2)
                         .monospacedDigit()
                     Text("\(L10n.t("地形")) \(terrainText)")
-                        .font(.system(size: 9.5))
+                        .fireSkyFont(size: 10.5, relativeTo: .caption2)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                     Text("\(L10n.t("受光基准")) \(reqText)")
-                        .font(.system(size: 9.5))
+                        .fireSkyFont(size: 10.5, relativeTo: .caption2)
                         .foregroundStyle(Color(red: 0.90, green: 0.58, blue: 0.20))
                         .monospacedDigit()
                     Button {
                         scrubDistanceKM = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
+                            .fireSkyFont(size: 13, relativeTo: .caption)
                             .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .frame(width: 26, height: 26)
+                    .accessibilityLabel(L10n.close)
                 }
                 if presentStrata.isEmpty {
                     Text(L10n.text("该列无显著模式云层（缺测或低于阈值）", "No significant clouds (missing or below threshold)"))
-                        .font(.system(size: 9.5))
+                        .fireSkyFont(size: 10.5, relativeTo: .caption2)
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(presentStrata, id: \.0) { fam, stratum in
@@ -969,10 +972,10 @@ struct CrossSectionFigureView: View {
                         HStack(spacing: 5) {
                             Circle().fill(statusColor).frame(width: 5.5, height: 5.5)
                             Text("\(L10n.effective == .english ? familyShortEn(fam) : familyShortZh(fam)) \(String(format: "%.1f–%.1f km", stratum.baseASL / 1000, stratum.topASL / 1000))")
-                                .font(.system(size: 9.5, weight: .medium))
+                                .fireSkyFont(size: 10.5, weight: .medium, relativeTo: .caption2)
                                 .monospacedDigit()
                             Text("· \(statusText)")
-                                .font(.system(size: 9.5))
+                                .fireSkyFont(size: 10.5, relativeTo: .caption2)
                                 .foregroundStyle(statusColor)
                         }
                     }
@@ -997,17 +1000,17 @@ struct CrossSectionFigureView: View {
                 return " \(Int((confidence.doubleValue * 100).rounded()))%"
             }()
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Image(systemName: "cloud").foregroundStyle(coolAccent).font(.system(size: 10.5))
-                Text(L10n.t("云属代理")).font(.system(size: 10, weight: .semibold))
+                Image(systemName: "cloud").foregroundStyle(coolAccent).fireSkyFont(size: 11, relativeTo: .caption2)
+                Text(L10n.t("云属代理")).fireSkyFont(size: 11, weight: .semibold, relativeTo: .caption2)
                 if label != "unknown" {
-                    Text("\(genusLabel(label))\(confText)").font(.system(size: 10, weight: .semibold))
+                    Text("\(genusLabel(label))\(confText)").fireSkyFont(size: 11, weight: .semibold, relativeTo: .caption2)
                 } else {
                     Text(compatible.isEmpty ? L10n.text("未定", "Undetermined") : L10n.text("兼容：\(compatible)", "Compatible: \(compatible)"))
-                        .font(.system(size: 10, weight: .medium))
+                        .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
                 }
                 if let candidates {
                     Text("· \(L10n.text("候选", "Candidates"))：\(candidates)")
-                        .font(.system(size: 9.5))
+                        .fireSkyFont(size: 10.5, relativeTo: .caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -1162,7 +1165,7 @@ struct CrossSectionFigureView: View {
 
         let maxHeight = 18_000.0
         let strokeScale = CGFloat(scale)
-        let labelSize = CGFloat(Swift.min(13, Swift.max(9.5, 9.5 * scale)))
+        let labelSize = CGFloat(Swift.min(13, Swift.max(10.5, 10.5 * scale)))
         let maxDistance = Swift.max(1, data.distances.last ?? 1)
         let x = { (distance: Double) in left + Swift.min(Swift.max(distance, 0), maxDistance) / maxDistance * (right - left) }
         let y = { (height: Double) in top + (1 - Swift.min(Swift.max(height, 0), maxHeight) / maxHeight) * (bottom - top) }
@@ -1440,7 +1443,7 @@ struct CrossSectionFigureView: View {
                 let pillIdx = Swift.min(reqPoints.count - 1, Swift.max(0, Int(Double(reqPoints.count) * 0.72)))
                 let anchorPt = reqPoints[pillIdx]
                 let pillText = Text(L10n.t("受光高度线"))
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(Color(red: 0.96, green: 0.72, blue: 0.34))
                 let pillResolved = layer.resolve(pillText)
                 let pillTextSize = pillResolved.measure(in: size)
@@ -1508,7 +1511,7 @@ struct CrossSectionFigureView: View {
                 let baseKM = targetFocus.baseASL / 1000
                 let targetText = Text(L10n.text(String(format: "可烧云底 %.1fkm", baseKM),
                                                 String(format: "Lit base %.1fkm", baseKM)))
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(.white)
                 let resolvedTarget = layer.resolve(targetText)
                 let tSize = resolvedTarget.measure(in: size)
@@ -1545,7 +1548,7 @@ struct CrossSectionFigureView: View {
             }()
             layer.draw(
                 Text(sunCueText)
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(Color(red: 0.98, green: 0.72, blue: 0.34)),
                 at: CGPoint(x: right - 10, y: top + 12),
                 anchor: .trailing
@@ -1598,7 +1601,7 @@ struct CrossSectionFigureView: View {
                 lastLabelY = lineY
                 context.draw(
                     Text("\(data.levels[l])hPa")
-                        .font(.system(size: Swift.max(8.5, labelSize - 0.5)))
+                        .font(.system(size: Swift.max(10.0, labelSize)))
                         .foregroundColor(.secondary),
                     at: CGPoint(x: right + 5, y: lineY),
                     anchor: .leading
@@ -1642,7 +1645,7 @@ struct CrossSectionFigureView: View {
                            Color(red: 0.88, green: 0.58, blue: 0.20), dashed: true)
                 legendTerrainSight(L10n.text("地形与视线", "Terrain & sightline"))
             }
-            .font(.system(size: 9.5))
+            .fireSkyFont(size: 11, relativeTo: .caption2)
             .foregroundStyle(.secondary)
             .padding(.vertical, 2)
         }
@@ -1720,9 +1723,13 @@ struct CrossSectionFigureView: View {
                             }
                         }
                     } else if let diagnostic = targets.first(where: { $0["status"] as? String != "burnable" }) {
-                        Text("当前太阳方向没有可烧目标云：\(targetFamily(diagnostic))，\(diagnostic["status_reason"] as? String ?? "状态原因未提供")")
-                            .font(.caption2).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        let reason = diagnostic["status_reason"] as? String ?? L10n.text("状态原因未提供", "Reason not provided")
+                        Text(L10n.text(
+                            "当前太阳方向没有可烧目标云：\(targetFamily(diagnostic))，\(reason)",
+                            "No burnable target along sun ray: \(targetFamily(diagnostic)), \(reason)"
+                        ))
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -1792,9 +1799,12 @@ struct FrozenProfileView: View {
                 } else {
                     Button(action: reload) {
                         Image(systemName: "arrow.clockwise")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .disabled(store.busy)
+                    .accessibilityLabel(L10n.refresh)
                 }
             }
             switch state {
@@ -1808,7 +1818,8 @@ struct FrozenProfileView: View {
                     .font(.caption2).foregroundStyle(.secondary)
             default:
                 Text(store.frozenProfileError.isEmpty ? L10n.text("该结果没有可用剖面。", "No profile available.") : store.frozenProfileError)
-                    .font(.caption2).foregroundStyle(.red)
+                    .font(.caption2).foregroundStyle(fsDanger)
+                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1866,7 +1877,7 @@ struct FrozenProfileView: View {
 
     private func metric(_ title: String, _ value: Any?, suffix: String) -> some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(title).font(.system(size: 9)).foregroundStyle(.secondary)
+            Text(title).fireSkyFont(size: 11, relativeTo: .caption2).foregroundStyle(.secondary)
             Text(formatMetric(value) + suffix).font(.caption2.weight(.medium)).monospacedDigit()
         }
     }

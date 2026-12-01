@@ -175,9 +175,10 @@
   section {
     padding: 16px 18px;
     border: 1px solid var(--fs-border);
-    border-radius: 14px;
+    border-radius: var(--fs-radius-card, 16px);
     background: var(--fs-surface);
     backdrop-filter: blur(18px) saturate(125%);
+    -webkit-backdrop-filter: blur(18px) saturate(125%);
     box-shadow: var(--fs-panel-shadow);
   }
   h2 { margin: 0 0 12px; font-size: 13px; font-weight: 650; }
@@ -208,10 +209,10 @@
   .radar-axis { stroke: var(--fs-border); stroke-width: 1; }
   .radar-cardinal { font-size: 10px; fill: var(--fs-ink2); font-weight: 600; }
   .radar-polygon { fill: var(--fs-accent-soft); stroke: var(--fs-accent); stroke-width: 1.75; stroke-linejoin: round; }
-  .radar-sun-ray { stroke: #d48c38; stroke-width: 1.25; stroke-dasharray: 3 2; }
-  .radar-sun-dot { fill: #d48c38; }
-  .radar-best-ray { stroke: var(--fs-teal); stroke-width: 2; }
-  .radar-best-dot { fill: var(--fs-teal); }
+  .radar-sun-ray { stroke: var(--fs-chart-illumination); stroke-width: 1.25; stroke-dasharray: 3 2; }
+  .radar-sun-dot { fill: var(--fs-chart-illumination); }
+  .radar-best-ray { stroke: var(--fs-success); stroke-width: 2; }
+  .radar-best-dot { fill: var(--fs-success); }
   .radar-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 6px; }
   .radar-info strong { font-size: 14px; font-weight: 600; }
   .radar-rec { margin: 2px 0 0; font-size: 12px; line-height: 1.65; color: var(--fs-ink); overflow-wrap: anywhere; }

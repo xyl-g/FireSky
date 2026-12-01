@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -34,6 +35,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -42,7 +44,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.OpenInFull
@@ -83,6 +87,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -100,6 +105,7 @@ import androidx.core.content.ContextCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -147,7 +153,13 @@ fun WorkbenchApp(store: WorkbenchStore) {
                     Column(Modifier.background(navBg).navigationBarsPadding()) {
                         HorizontalDivider(thickness = 0.5.dp, color = navDivider)
                         if (state.page == "workbench" && !state.showPreflight && (state.serverConfigured || state.online)) {
-                            Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                            Column(
+                                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (state.busy && !state.showPreflight) {
+                                    ProgressRow(store, state)
+                                }
                                 RunButton(store, state)
                             }
                         }
@@ -308,8 +320,6 @@ fun WorkbenchScreen(store: WorkbenchStore, state: WorkbenchState) {
 
             ParametersCard(store, state, showCoordinatesEditor = state.workbenchMode != "regional")
 
-            if (state.busy && !state.showPreflight) ProgressRow(store, state)
-
             when (state.workbenchMode) {
                 "regional" -> RegionalResultSection(store, state)
                 "nowcast" -> NowcastResultSection(store, state)
@@ -357,7 +367,7 @@ private fun FirstRunCapabilitiesStrip() {
             )
             OnboardingFeatureRow(
                 icon = Icons.Filled.SatelliteAlt,
-                tint = Teal,
+                tint = successColor(),
                 title = stringResource(R.string.mode_nowcast),
                 detail = stringResource(R.string.nowcast_empty_body),
             )
@@ -570,6 +580,15 @@ fun RemoteServerConnectionForm(store: WorkbenchStore, state: WorkbenchState) {
                 store.saveAndConnectRemoteServer()
             }
         }
+        if (state.serverConfigured || state.online || state.remoteTokenSaved) {
+            SecondaryButton(
+                title = stringResource(R.string.remote_disconnect_clear),
+                enabled = !state.remoteTesting && !state.busy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                store.clearRemoteServerConfiguration()
+            }
+        }
     }
 }
 
@@ -584,11 +603,13 @@ internal fun RemoteConnectionStatusText(state: WorkbenchState) {
         else -> stringResource(R.string.remote_connection_succeeded)
     }
     if (message.isNotEmpty()) {
-        Text(
-            message,
-            fontSize = 12.sp,
-            color = if (state.remoteTestOk) Color(0xFF2E8B72) else MaterialTheme.colorScheme.error,
-        )
+        SelectionContainer {
+            Text(
+                message,
+                fontSize = 12.sp,
+                color = if (state.remoteTestOk) successColor() else MaterialTheme.colorScheme.error,
+            )
+        }
     }
 }
 
@@ -627,8 +648,8 @@ private fun HeaderLine(store: WorkbenchStore, state: WorkbenchState) {
             )
         }
         val statusColor = when {
-            state.online -> Color(0xFF2E8B72)
-            state.serverConfigured -> Color(0xFFD98F24)
+            state.online -> successColor()
+            state.serverConfigured -> warningColor()
             dark -> Color(0xFF94A3B8)
             else -> Color(0xFF5A6B82)
         }
@@ -685,14 +706,14 @@ private fun OfflineBanner(
                         color = errorColor,
                     )
                     if (state.error.isNotEmpty()) {
-                        Text(
-                            state.error,
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.70f),
-                        )
+                        SelectionContainer {
+                            Text(
+                                state.error,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
+                            )
+                        }
                     }
                 }
             }
@@ -706,14 +727,16 @@ private fun OfflineBanner(
                     shape = CircleShape,
                     color = pillBg,
                     border = BorderStroke(0.75.dp, pillBorder),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text(
-                        stringResource(R.string.nav_settings),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
+                    Box(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            stringResource(R.string.nav_settings),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                 }
                 Spacer(Modifier.width(8.dp))
                 Surface(
@@ -721,14 +744,16 @@ private fun OfflineBanner(
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.22f else 0.13f),
                     border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text(
-                        stringResource(R.string.reconnect),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
+                    Box(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            stringResource(R.string.reconnect),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
             }
         }
@@ -736,6 +761,43 @@ private fun OfflineBanner(
 }
 
 // ---------------------------------------------------------------- 参数表单
+
+@Composable
+internal fun rememberLocationRequester(store: WorkbenchStore): () -> Unit {
+    val context = LocalContext.current
+    val deniedMessage = stringResource(R.string.loc_permission_denied)
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            store.locate()
+        } else {
+            store.reportLocationError(deniedMessage)
+        }
+    }
+    return {
+        val hasFine = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasFine || hasCoarse) {
+            store.locate()
+        } else {
+            launcher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                ),
+            )
+        }
+    }
+}
 
 /** 地图优先观测点卡（搜索 + GPS + 内嵌交互地图 + 全屏选点 + 收藏快捷切换）。 */
 @Composable
@@ -745,6 +807,7 @@ private fun LocationCard(
     onOpenMapPicker: () -> Unit,
 ) {
     val loc = state.location
+    val requestLocation = rememberLocationRequester(store)
     val dark = LocalFireSkyDark.current
     val groupedFill = if (dark) Color(0xFF202A3D) else Color(0xFFF3F6FA)
     val groupedBorder = if (dark) Color.White.copy(alpha = 0.09f) else Color(0xFFD8E1EA).copy(alpha = 0.85f)
@@ -770,16 +833,17 @@ private fun LocationCard(
                     shape = CircleShape,
                     color = groupedFill,
                     border = BorderStroke(0.75.dp, groupedBorder),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Row(
-                        Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Icon(
                             Icons.Filled.OpenInFull,
                             contentDescription = null,
-                            modifier = Modifier.size(13.dp),
+                            modifier = Modifier.size(14.dp),
                             tint = coolAccentColor(),
                         )
                         Text(
@@ -798,7 +862,7 @@ private fun LocationCard(
                     onValueChange = store::setQuery,
                     modifier = Modifier.weight(1f),
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = SoftInputShape,
                     colors = softInputColors(),
                     leadingIcon = {
                         Icon(
@@ -809,20 +873,27 @@ private fun LocationCard(
                         )
                     },
                     trailingIcon = {
-                        if (state.query.isNotEmpty()) {
-                            IconButton(onClick = { store.setQuery("") }) {
-                                Icon(
-                                    Icons.Filled.Close,
-                                    contentDescription = stringResource(R.string.dismiss),
-                                    modifier = Modifier.size(16.dp),
-                                )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (state.query.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { store.setQuery("") },
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Close,
+                                        contentDescription = stringResource(R.string.dismiss),
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
                             }
-                        } else {
-                            IconButton(onClick = { store.search() }) {
+                            IconButton(
+                                onClick = { store.search() },
+                                modifier = Modifier.size(48.dp),
+                            ) {
                                 Icon(
                                     Icons.Filled.Search,
                                     contentDescription = stringResource(R.string.cd_search),
-                                    modifier = Modifier.size(17.dp),
+                                    modifier = Modifier.size(18.dp),
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
                             }
@@ -841,20 +912,28 @@ private fun LocationCard(
                     keyboardActions = KeyboardActions(onSearch = { store.search() }),
                 )
                 Surface(
-                    onClick = { store.locate() },
-                    enabled = !state.busy,
-                    shape = RoundedCornerShape(14.dp),
+                    onClick = requestLocation,
+                    enabled = !state.busy && !state.locating,
+                    shape = SoftInputShape,
                     color = groupedFill,
                     border = BorderStroke(0.75.dp, groupedBorder),
                     modifier = Modifier.size(48.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            Icons.Filled.LocationOn,
-                            contentDescription = stringResource(R.string.cd_locate),
-                            tint = coolAccentColor(),
-                            modifier = Modifier.size(20.dp),
-                        )
+                        if (state.locating) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = coolAccentColor(),
+                            )
+                        } else {
+                            Icon(
+                                Icons.Filled.LocationOn,
+                                contentDescription = stringResource(R.string.cd_locate),
+                                tint = coolAccentColor(),
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -905,6 +984,7 @@ private fun LocationCard(
                                     else stringResource(R.string.elevation_unconfirmed),
                                 ),
                                 fontSize = 10.sp,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
                                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -914,13 +994,13 @@ private fun LocationCard(
                             onClick = { store.starLocation() },
                             shape = CircleShape,
                             color = MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.20f else 0.12f),
-                            modifier = Modifier.size(32.dp),
+                            modifier = Modifier.size(48.dp),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     Icons.Filled.Star,
                                     contentDescription = stringResource(R.string.star_location),
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(18.dp),
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
                             }
@@ -940,7 +1020,6 @@ private fun LocationCard(
                         val favName = favorite.optString("name", stringResource(R.string.favorite_name))
                         val isCurrent = favName == loc.name
                         Surface(
-                            onClick = { store.applyFavorite(index) },
                             shape = CircleShape,
                             color = if (isCurrent) MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.20f else 0.12f)
                             else groupedFill,
@@ -948,26 +1027,46 @@ private fun LocationCard(
                                 0.75.dp,
                                 if (isCurrent) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f) else groupedBorder,
                             ),
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Row(
-                                Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
-                                Icon(
-                                    Icons.Filled.Place,
-                                    contentDescription = null,
-                                    Modifier.size(12.dp),
-                                    tint = if (isCurrent) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Text(
-                                    favName,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Row(
+                                    Modifier
+                                        .clip(CircleShape)
+                                        .clickable { store.applyFavorite(index) }
+                                        .heightIn(min = 48.dp)
+                                        .padding(start = 12.dp, end = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Place,
+                                        contentDescription = null,
+                                        Modifier.size(13.dp),
+                                        tint = if (isCurrent) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        favName,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { store.removeFavorite(index) },
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Close,
+                                        contentDescription = stringResource(R.string.cd_remove_favorite, favName),
+                                        modifier = Modifier.size(14.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1133,14 +1232,32 @@ private fun ParametersCard(
 
 @Composable
 private fun NumberField(label: String, value: Double, onChange: (Double) -> Unit) {
+    fun formatNumber(v: Double): String = if (v == 0.0) "0" else v.toString()
+    var text by remember { mutableStateOf(formatNumber(value)) }
+    LaunchedEffect(value) {
+        val parsed = text.toDoubleOrNull()
+        if (parsed == null || kotlin.math.abs(parsed - value) > 1e-6) {
+            // Preserve partial edits like "", "-", "30." while external state stays at previous value
+            if (text.isNotEmpty() && text != "-" && !text.endsWith('.')) {
+                text = formatNumber(value)
+            } else if (parsed != null) {
+                text = formatNumber(value)
+            }
+        }
+    }
     OutlinedTextField(
-        value = if (value == 0.0) "0" else value.toString(),
-        onValueChange = { text -> text.toDoubleOrNull()?.let(onChange) },
+        value = text,
+        onValueChange = { next ->
+            if (next.isEmpty() || next == "-" || next.matches(Regex("""^-?\d*\.?\d*$"""))) {
+                text = next
+                next.toDoubleOrNull()?.let(onChange)
+            }
+        },
         label = { Text(label) },
         singleLine = true,
         shape = SoftInputShape,
         colors = softInputColors(),
-        textStyle = MaterialTheme.typography.bodySmall,
+        textStyle = MaterialTheme.typography.bodySmall.merge(TextStyle(fontFeatureSettings = "tnum")),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         modifier = Modifier.fillMaxWidth(),
     )
@@ -1165,7 +1282,7 @@ private fun RunButton(store: WorkbenchStore, state: WorkbenchState) {
 
 @Composable
 private fun ProgressRow(store: WorkbenchStore, state: WorkbenchState) {
-    WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 12.dp) {
+    WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 8.dp) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             LinearProgressIndicator(
                 progress = { (state.percent / 100).toFloat() },
@@ -1175,13 +1292,14 @@ private fun ProgressRow(store: WorkbenchStore, state: WorkbenchState) {
                 Text(
                     state.status,
                     fontSize = 11.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f),
                     modifier = Modifier.weight(1f),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                IconButton(onClick = { store.cancel() }, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.cd_cancel_task), Modifier.size(14.dp))
+                IconButton(onClick = { store.cancel() }, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.cd_cancel_task), Modifier.size(16.dp))
                 }
             }
         }
@@ -1190,7 +1308,7 @@ private fun ProgressRow(store: WorkbenchStore, state: WorkbenchState) {
 
 // ---------------------------------------------------------------- 通用小件
 
-/** WorkSegments 同构：紧凑流线型分段选择器（40dp 高，圆角 12dp 滑轨 + 9dp 悬浮胶囊）。 */
+/** WorkSegments 同构：紧凑流线型分段选择器（48dp 可触达高度，圆角 8dp 滑轨 + 6dp 悬浮胶囊）。 */
 @Composable
 fun Segmented(
     options: List<String>,
@@ -1203,15 +1321,15 @@ fun Segmented(
     val dark = LocalFireSkyDark.current
     val trackFill = if (dark) Color(0xFF161E2E) else Color(0xFFEAF0F6)
     val trackBorder = if (dark) Color(0xFF50617B).copy(alpha = 0.42f) else Color(0xFFD8E1EA).copy(alpha = 0.80f)
-    val pillShape = RoundedCornerShape(9.dp)
+    val pillShape = RoundedCornerShape(6.dp)
 
     Row(
         modifier
             .fillMaxWidth()
-            .heightIn(min = 40.dp)
+            .heightIn(min = 48.dp)
             .selectableGroup()
-            .background(trackFill, RoundedCornerShape(12.dp))
-            .border(0.75.dp, trackBorder, RoundedCornerShape(12.dp))
+            .background(trackFill, RoundedCornerShape(8.dp))
+            .border(0.75.dp, trackBorder, RoundedCornerShape(8.dp))
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
@@ -1237,12 +1355,12 @@ fun Segmented(
             Box(
                 Modifier
                     .weight(1f)
-                    .heightIn(min = 34.dp)
+                    .heightIn(min = 42.dp)
                     .then(pillShadow)
                     .clip(pillShape)
                     .background(pillFill, pillShape)
                     .selectable(selected = selected, role = Role.Tab, onClick = { onSelect(option) })
-                    .padding(horizontal = 6.dp, vertical = 7.dp),
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -1282,18 +1400,21 @@ fun comparisonStatus(result: JSONObject?, model: String): String {
 @Composable
 fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
     val maxHeight = LocalConfiguration.current.screenHeightDp.dp * 0.85f
+    val subtitleText = if (state.workbenchMode == "regional") state.regionalTitle else state.location.name
+    val hasUpdatableRows = state.rows.any { it.old || !it.verified || !it.latest }
+    val showCamsGuidance = state.rows.any { it.id == "cams" }
     Column(Modifier.fillMaxWidth().heightIn(max = maxHeight).padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.preflight_title), fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    state.location.name,
+                    subtitleText,
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
                 )
             }
             if (!state.busy) {
-                IconButton(onClick = { store.refreshCheck() }) {
+                IconButton(onClick = { store.refreshCheck() }, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.cd_recheck))
                 }
             }
@@ -1311,7 +1432,7 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
                     Text(stringResource(R.string.checking_data), fontSize = 13.sp)
                 }
             } else {
-                WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 14.dp) {
+                WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 8.dp) {
                     Column(Modifier.padding(horizontal = 12.dp)) {
                         state.rows.forEachIndexed { index, row ->
                             Row(
@@ -1336,8 +1457,9 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
                                 Column(Modifier.weight(1f)) {
                                     Text(row.title, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                                     Text(
-                                        row.detail,
+                                        statusText(row.detail),
                                         fontSize = 11.sp,
+                                        style = TextStyle(fontFeatureSettings = "tnum"),
                                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
                                     )
                                 }
@@ -1356,6 +1478,43 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
                         }
                     }
                 }
+                Spacer(Modifier.height(10.dp))
+                WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 8.dp) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Icon(
+                            Icons.Filled.Info,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp).padding(top = 2.dp),
+                            tint = coolAccentColor(),
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                stringResource(R.string.preflight_before_download_title),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                stringResource(R.string.preflight_before_download_body),
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.68f),
+                            )
+                            if (showCamsGuidance) {
+                                Text(
+                                    stringResource(R.string.preflight_before_download_cams_note),
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp,
+                                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.60f),
+                                )
+                            }
+                        }
+                    }
+                }
             }
             Spacer(Modifier.height(12.dp))
             Column {
@@ -1368,6 +1527,7 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
                         Text(
                             state.status,
                             fontSize = 11.sp,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
                             color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
                             modifier = Modifier.padding(top = 6.dp),
                         )
@@ -1396,16 +1556,19 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
             enabled = state.session != null && !state.busy,
             icon = if (state.ready) Icons.Filled.AutoAwesome else Icons.Filled.CloudDownload,
         ) { if (state.ready) store.confirm() else store.prepare() }
-        if (state.ready) {
+        if (state.ready && hasUpdatableRows) {
             TextButton(
                 onClick = { store.prepare() },
                 enabled = state.session != null && !state.busy,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             ) {
                 Text(stringResource(R.string.update_data))
             }
         }
-        TextButton(onClick = { store.closePreflight() }, modifier = Modifier.fillMaxWidth()) {
+        TextButton(
+            onClick = { store.closePreflight() },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        ) {
             Text(stringResource(R.string.cancel))
         }
     }
@@ -1415,8 +1578,11 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
 private fun preflightSummary(state: WorkbenchState, status: String): String {
     // map（inline）内调用 @Composable statusText 合法；joinToString 非内联不行。
     val missing = state.rows.filter { !it.ready }.map { statusText(it.title) }.joinToString("、")
+    val updatable = state.rows.filter { it.old || !it.latest }.map { statusText(it.title) }.joinToString("、")
     return if (!state.ready) {
         if (missing.isEmpty()) status else stringResource(R.string.preflight_need_download, missing)
+    } else if (updatable.isNotEmpty()) {
+        stringResource(R.string.preflight_ready_updatable, updatable)
     } else {
         stringResource(R.string.preflight_ready)
     }

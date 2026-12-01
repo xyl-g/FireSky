@@ -54,6 +54,7 @@
     return () => stopPolling();
   });
   onDestroy(() => { alive = false; ++revision; stopPolling(); });
+  const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const text = (value: unknown) => typeof value === "string" && value ? value : "--";
   function sourceState(row: RecordValue) {
     if (row.in_progress === true) {
@@ -77,41 +78,49 @@
   {#if !online}<p role="status">连接服务后查看同步、预警和地形状态。</p>{/if}
   <section aria-label="后台数据同步">
     <h3><RefreshCcw size={15} />后台数据同步 <span class:enabled={settings.enabled === true}>{sync.value ? settings.enabled === true ? "已启用" : "未启用" : loading ? "读取中" : "未读取"}</span></h3>
-    {#if sync.error}<p role="status" class="error">{sync.error}</p>{/if}
+    {#if sync.error}<p role="alert" class="error">{sync.error}</p>{/if}
     {#if sync.value}
       <dl><div><dt>检查间隔</dt><dd>{numeric(settings.interval_minutes) ?? "--"} 分钟</dd></div><div><dt>锚定区域</dt><dd>{text(settings.anchor_region)}</dd></div><div><dt>预报时效</dt><dd>{numeric(settings.lead_horizon_hours) ?? "--"} 小时</dd></div></dl>
       <div class="source-list">{#each ["gfs", "ec", "cams"] as id}
         {@const row = record(sources[id])}
         {@const live = liveMessage(row)}
-        <div><strong>{id === "cams" && settings.aerosol_source === "geos-fp" ? "GEOS-FP" : id.toUpperCase()}</strong><span>{sourceState(row)}</span><time>{text(row.last_cycle)}</time>{#if live}<small class="live-msg">{live}</small>{/if}{#if row.suspended}<small>下次重试 {displayTime(row.next_retry_at_utc, "UTC", true)} UTC</small>{/if}</div>
+        <div><strong>{id === "cams" && settings.aerosol_source === "geos-fp" ? "GEOS-FP" : id.toUpperCase()}</strong><span>{sourceState(row)}</span><time>{text(row.last_cycle)}</time>{#if live}<small class="live-msg">{live}</small>{/if}{#if row.suspended}<small title={`UTC ${String(row.next_retry_at_utc ?? "")}`}>下次重试 {displayTime(row.next_retry_at_utc, browserZone, true)}</small>{/if}</div>
       {/each}</div>
     {/if}
   </section>
   <section aria-label="火烧云预警">
     <h3><Bell size={15} />火烧云预警 <span class:enabled={alerts.value?.enabled === true}>{alerts.value ? alerts.value.enabled === true ? "已启用" : "未启用" : loading ? "读取中" : "未读取"}</span></h3>
-    {#if alerts.error}<p role="status" class="error">{alerts.error}</p>{/if}
+    {#if alerts.error}<p role="alert" class="error">{alerts.error}</p>{/if}
     {#if alerts.value}
       <dl><div><dt>质量阈值</dt><dd>{numeric(alerts.value.threshold)?.toFixed(2) ?? "--"} / 2.5</dd></div><div><dt>监测地点</dt><dd>{spots.length}</dd></div><div><dt>推送通道</dt><dd>{alerts.value.webhook_configured === true ? "已配置" : "未配置"}</dd></div></dl>
       {#if spots.length}<p>{spots.map((spot) => text(spot.name)).join("、")}</p>{/if}
-      {#each recent.slice(0, 5) as alert}<article><strong>{text(alert.title)}</strong><p>{text(alert.body)}</p><time>{displayTime(alert.triggered_at_utc, "UTC", true)} UTC</time></article>{:else}<p>暂无预警记录</p>{/each}
+      {#each recent.slice(0, 5) as alert}<article><strong>{text(alert.title)}</strong><p>{text(alert.body)}</p><time title={`UTC ${String(alert.triggered_at_utc ?? "")}`}>{displayTime(alert.triggered_at_utc, browserZone, true)}</time></article>{:else}<p>暂无预警记录</p>{/each}
     {/if}
   </section>
   <section aria-label="地形库存">
     <h3><Mountain size={15} />地形库存</h3>
-    {#if terrain.error}<p role="status" class="error">{terrain.error}</p>{/if}
+    {#if terrain.error}<p role="alert" class="error">{terrain.error}</p>{/if}
     {#if terrain.value}<dl><div><dt>已缓存瓦片</dt><dd>{numeric(terrain.value.tile_count) ?? (Array.isArray(terrain.value.tiles) ? terrain.value.tiles.length : "--")}</dd></div><div><dt>来源</dt><dd>SRTM</dd></div></dl>{/if}
   </section>
   <p class="footnote">服务端同步、预警及地形配置在桌面端管理；此处显示当前状态。</p>
 </div>
 
 <style>
-  .service-activity { padding: 20px 0; border-top: 1px solid var(--fs-border); }
+  .service-activity {
+    padding: 16px 18px;
+    border: 1px solid var(--fs-border);
+    border-radius: var(--fs-radius-card, 16px);
+    background: var(--fs-glass);
+    backdrop-filter: var(--fs-glass-filter);
+    -webkit-backdrop-filter: var(--fs-glass-filter);
+    box-shadow: var(--fs-panel-shadow);
+  }
   header, h3 { display: flex; align-items: center; gap: 8px; }
   header { justify-content: space-between; }
   h2 { font-size: 14px; margin: 0; } h3 { font-size: 12px; margin: 0 0 12px; }
   h3 span { margin-left: auto; font-size: 10px; font-weight: 500; color: var(--fs-ink2); }
-  h3 span.enabled { color: var(--fs-teal); }
-  section { padding: 20px 0; border-bottom: 1px solid var(--fs-border); }
+  h3 span.enabled { color: var(--fs-success); }
+  section { padding: 16px 0; border-bottom: 1px solid var(--fs-border); }
   dl { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; margin: 0; }
   dl div { min-width: 0; } dt, p, time, small { font-size: 11px; color: var(--fs-ink2); line-height: 1.65; overflow-wrap: anywhere; }
   dd { margin: 4px 0 0; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }

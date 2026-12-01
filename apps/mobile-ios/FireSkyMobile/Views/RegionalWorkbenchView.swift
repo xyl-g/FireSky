@@ -1,6 +1,7 @@
+import MapKit
 import SwiftUI
 
-/// 区域预测工作台（中国 / 东亚等区域 preset + Canvas 墨卡托热力图 + 城市排行 + 网格详情）。
+/// 区域预测工作台（中国 / 东亚等区域 preset + MKMapView 区域热力图 + 城市排行 + 网格详情）。
 struct RegionalWorkbenchView: View {
     @EnvironmentObject private var store: Store
     @Environment(\.colorScheme) private var scheme
@@ -51,8 +52,8 @@ struct RegionalWorkbenchView: View {
                         Image(systemName: "chevron.down").font(.caption2)
                     }
                     .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
                     .background(FSDesign.surfaceFill(role: .grouped, dark: dark), in: Capsule())
                     .overlay {
                         Capsule().strokeBorder(FSDesign.surfaceBorder(role: .grouped, dark: dark, emphasized: false), lineWidth: 1)
@@ -83,42 +84,22 @@ struct RegionalWorkbenchView: View {
                 }
             }
 
-            AccentButton(
-                title: L10n.text("开始区域预测", "Start Regional Forecast"),
-                systemImage: "map.fill",
-                disabled: store.busy || !store.online
-            ) {
-                store.beginCheck(for: .regional)
-            }
-
-            if store.busy {
-                VStack(spacing: 6) {
-                    ProgressView(value: store.percent, total: 100)
-                    HStack {
-                        Text(store.status).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                        Spacer()
-                        Button { store.cancel() } label: {
-                            Image(systemName: "xmark").frame(minWidth: 32, minHeight: 32)
-                        }
-                        .accessibilityLabel(L10n.cancel)
-                    }
-                }
-            }
-
             let pageError = store.errorText(for: .point)
             if !pageError.isEmpty {
                 HStack(alignment: .top, spacing: 8) {
-                    Text(pageError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                    Text(pageError).font(.caption).foregroundStyle(fsDanger).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     Button { store.clearError() } label: {
                         Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel(L10n.close)
                 }
                 .padding(10)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .background(fsDanger.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
         }
         .padding(15)
@@ -137,14 +118,14 @@ struct RegionalWorkbenchView: View {
                 Spacer()
                 Text(L10n.status(model.status))
                     .font(.caption2)
-                    .foregroundStyle(model.error == nil ? Color.secondary : Color.red)
+                    .foregroundStyle(model.error == nil ? Color.secondary : fsDanger)
             }
 
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(model.peak?.quality.map { String(format: "%.2f", $0) } ?? "—")
-                            .font(.system(size: 30, weight: .semibold))
+                            .fireSkyFont(size: 30, weight: .semibold, relativeTo: .largeTitle)
                             .monospacedDigit()
                             .foregroundStyle(model.peak?.quality == nil ? Color.secondary : modelColor(store.regionalModel))
                         Text("/ 2.5").font(.caption2).foregroundStyle(.secondary)
@@ -182,7 +163,9 @@ struct RegionalWorkbenchView: View {
             }
 
             if let error = model.error {
-                Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                Text(error).font(.caption).foregroundStyle(fsDanger)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(16)
@@ -196,7 +179,8 @@ struct RegionalWorkbenchView: View {
             Text(precision).lineLimit(1).workChip()
         }
         if model.pointCount > 0 {
-            Text("\(model.successCount)/\(model.pointCount) 点").lineLimit(1).monospacedDigit().workChip()
+            Text(L10n.text("\(model.successCount)/\(model.pointCount) 点", "\(model.successCount)/\(model.pointCount) pts"))
+                .lineLimit(1).monospacedDigit().workChip()
         }
         if let cycle = model.cycle {
             Text(cycle.prefix(16).replacingOccurrences(of: "T", with: " ") + "Z")
@@ -343,12 +327,16 @@ struct RegionalWorkbenchView: View {
                     if !store.regionalQuery.isEmpty {
                         Button { store.regionalQuery = "" } label: {
                             Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .frame(width: 30, height: 28)
+                        .accessibilityLabel(L10n.text("清除搜索", "Clear search"))
                     }
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 7)
+                .frame(minHeight: 44)
                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
 
@@ -390,6 +378,7 @@ struct RegionalWorkbenchView: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 9)
+                            .frame(minHeight: 44)
                             .background(isSelected ? coolAccent.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                             .contentShape(Rectangle())
                         }
@@ -407,177 +396,325 @@ struct RegionalWorkbenchView: View {
     }
 }
 
-/// Web Mercator 投影交互式 Canvas 热力图。
+/// 基于 Apple Maps (MKMapView + 自定义 MKOverlay/MKOverlayRenderer) 的区域热力图。
 private struct RegionalMercatorHeatmap: View {
-    @Environment(\.colorScheme) private var scheme
     let cells: [RegionalCell]
     let cities: [RegionalCell]
     let bounds: [Double]?
     let selected: GridCoordinate?
     let onTapCoordinate: (Double, Double) -> Void
+    @StateObject private var proxy = MapProxy()
 
-    private struct Viewport {
-        let minX: Double
-        let maxX: Double
-        let minY: Double
-        let maxY: Double
-        let stepLon: Double
-        let stepLat: Double
+    var body: some View {
+        RegionalMKMapView(
+            cells: cells,
+            cities: cities,
+            bounds: bounds,
+            selected: selected,
+            onTapCoordinate: onTapCoordinate,
+            proxy: proxy
+        )
+        .overlay(alignment: .bottomTrailing) {
+            VStack(spacing: 8) {
+                Button {
+                    fitRegion()
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .fireSkyFont(size: 13, weight: .semibold, relativeTo: .callout)
+                        .frame(width: 44, height: 44)
+                        .background(.regularMaterial, in: Circle())
+                        .overlay { Circle().stroke(.secondary.opacity(0.3), lineWidth: 0.8) }
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text("重置区域视野", "Reset region view"))
 
-        let west: Double
-        let south: Double
-        let east: Double
-        let north: Double
-
-        init(cells: [RegionalCell], bounds: [Double]?) {
-            let lats = cells.map(\.coordinate.lat)
-            let lons = cells.map(\.coordinate.lon)
-            let w = bounds?[0] ?? lons.min() ?? 73.0
-            let s = bounds?[1] ?? lats.min() ?? 18.0
-            let e = bounds?[2] ?? lons.max() ?? 136.0
-            let n = bounds?[3] ?? lats.max() ?? 54.0
-            self.west = w
-            self.south = s
-            self.east = e
-            self.north = n
-
-            let sortedLons = Array(Set(lons)).sorted()
-            let sortedLats = Array(Set(lats)).sorted()
-            let dLon = zip(sortedLons, sortedLons.dropFirst()).map { $1 - $0 }.filter { $0 > 0.05 }.min() ?? 0.25
-            let dLat = zip(sortedLats, sortedLats.dropFirst()).map { $1 - $0 }.filter { $0 > 0.05 }.min() ?? 0.25
-            self.stepLon = min(5.0, max(0.25, dLon))
-            self.stepLat = min(5.0, max(0.25, dLat))
-
-            self.minX = Self.mercX(w - stepLon * 0.5)
-            self.maxX = Self.mercX(e + stepLon * 0.5)
-            self.minY = Self.mercY(s - stepLat * 0.5)
-            self.maxY = Self.mercY(n + stepLat * 0.5)
-        }
-
-        static func mercX(_ lon: Double) -> Double {
-            lon * .pi / 180.0
-        }
-
-        static func mercY(_ lat: Double) -> Double {
-            let clamped = min(85.0, max(-85.0, lat))
-            let rad = clamped * .pi / 180.0
-            return log(tan(.pi / 4.0 + rad / 2.0))
-        }
-
-        static func lon(fromMercX x: Double) -> Double {
-            x * 180.0 / .pi
-        }
-
-        static func lat(fromMercY y: Double) -> Double {
-            (2.0 * atan(exp(y)) - .pi / 2.0) * 180.0 / .pi
-        }
-
-        func rect(for coordinate: GridCoordinate, in size: CGSize) -> CGRect {
-            let x0 = Self.mercX(coordinate.lon - stepLon * 0.5)
-            let x1 = Self.mercX(coordinate.lon + stepLon * 0.5)
-            let y0 = Self.mercY(coordinate.lat + stepLat * 0.5)
-            let y1 = Self.mercY(coordinate.lat - stepLat * 0.5)
-
-            let spanX = max(1e-6, maxX - minX)
-            let spanY = max(1e-6, maxY - minY)
-
-            let left = (x0 - minX) / spanX * size.width
-            let right = (x1 - minX) / spanX * size.width
-            let top = (maxY - y0) / spanY * size.height
-            let bottom = (maxY - y1) / spanY * size.height
-            return CGRect(x: left, y: top, width: max(2, right - left), height: max(2, bottom - top))
-        }
-
-        func point(for coordinate: GridCoordinate, in size: CGSize) -> CGPoint {
-            let spanX = max(1e-6, maxX - minX)
-            let spanY = max(1e-6, maxY - minY)
-            let px = (Self.mercX(coordinate.lon) - minX) / spanX * size.width
-            let py = (maxY - Self.mercY(coordinate.lat)) / spanY * size.height
-            return CGPoint(x: px, y: py)
-        }
-
-        func coordinate(at point: CGPoint, in size: CGSize) -> (lat: Double, lon: Double) {
-            let spanX = max(1e-6, maxX - minX)
-            let spanY = max(1e-6, maxY - minY)
-            let mx = minX + (point.x / max(1, size.width)) * spanX
-            let my = maxY - (point.y / max(1, size.height)) * spanY
-            return (Self.lat(fromMercY: my), Self.lon(fromMercX: mx))
+                MapZoomControls(proxy: proxy)
+            }
+            .padding(10)
         }
     }
 
-    var body: some View {
-        let viewport = Viewport(cells: cells, bounds: bounds)
-        GeometryReader { geo in
-            Canvas { context, size in
-                let bg = scheme == .dark
-                    ? Color(red: 0.08, green: 0.11, blue: 0.18)
-                    : Color(red: 0.93, green: 0.95, blue: 0.98)
-                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(bg))
+    private func fitRegion() {
+        guard let map = proxy.map else { return }
+        let region = RegionalHeatmapOverlay.region(cells: cells, bounds: bounds)
+        map.setRegion(region, animated: true)
+    }
+}
 
-                // 经纬参考线
-                let startLon = ceil(viewport.west / 10.0) * 10.0
-                let endLon = floor(viewport.east / 10.0) * 10.0
-                if startLon <= endLon {
-                    for lon in stride(from: startLon, through: endLon, by: 10.0) {
-                        if let coord = GridCoordinate(lat: (viewport.south + viewport.north) * 0.5, lon: lon) {
-                            let pt = viewport.point(for: coord, in: size)
-                            var path = Path()
-                            path.move(to: CGPoint(x: pt.x, y: 0))
-                            path.addLine(to: CGPoint(x: pt.x, y: size.height))
-                            context.stroke(path, with: .color(Color.secondary.opacity(0.14)), lineWidth: 0.6)
-                        }
-                    }
-                }
-                let startLat = ceil(viewport.south / 10.0) * 10.0
-                let endLat = floor(viewport.north / 10.0) * 10.0
-                if startLat <= endLat {
-                    for lat in stride(from: startLat, through: endLat, by: 10.0) {
-                        if let coord = GridCoordinate(lat: lat, lon: (viewport.west + viewport.east) * 0.5) {
-                            let pt = viewport.point(for: coord, in: size)
-                            var path = Path()
-                            path.move(to: CGPoint(x: 0, y: pt.y))
-                            path.addLine(to: CGPoint(x: size.width, y: pt.y))
-                            context.stroke(path, with: .color(Color.secondary.opacity(0.14)), lineWidth: 0.6)
-                        }
-                    }
-                }
+private final class RegionalHeatmapOverlay: NSObject, MKOverlay {
+    let cells: [RegionalCell]
+    let stepLat: Double
+    let stepLon: Double
+    let boundingMapRect: MKMapRect
+    let coordinate: CLLocationCoordinate2D
 
-                // 格点热力块
-                for cell in cells {
-                    let rect = viewport.rect(for: cell.coordinate, in: size)
-                    let path = Path(rect.insetBy(dx: -0.3, dy: -0.3))
-                    if let quality = cell.quality {
-                        context.fill(path, with: .color(RegionalPalette.fill(quality).swiftUIColor))
-                    } else {
-                        context.stroke(path, with: .color(Color.secondary.opacity(0.28)),
-                                       style: StrokeStyle(lineWidth: 0.6, dash: [2, 2]))
-                    }
-                }
+    init(cells: [RegionalCell], bounds: [Double]?) {
+        self.cells = cells
+        let (stepLat, stepLon) = Self.spacing(for: cells)
+        self.stepLat = stepLat
+        self.stepLon = stepLon
 
-                // 城市锚点
-                for city in cities {
-                    let pt = viewport.point(for: city.coordinate, in: size)
-                    let dot = CGRect(x: pt.x - 3, y: pt.y - 3, width: 6, height: 6)
-                    context.fill(Path(ellipseIn: dot), with: .color(.white.opacity(0.9)))
-                    context.stroke(Path(ellipseIn: dot), with: .color(Color.black.opacity(0.5)), lineWidth: 0.8)
-                }
+        let region = Self.region(cells: cells, bounds: bounds)
+        self.coordinate = region.center
 
-                // 选中高亮环
-                if let selected {
-                    let pt = viewport.point(for: selected, in: size)
-                    let ring = CGRect(x: pt.x - 7, y: pt.y - 7, width: 14, height: 14)
-                    context.stroke(Path(ellipseIn: ring), with: .color(.white), lineWidth: 2.2)
-                    context.stroke(Path(ellipseIn: ring.insetBy(dx: -1.5, dy: -1.5)), with: .color(warm), lineWidth: 1.5)
-                }
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                SpatialTapGesture()
-                    .onEnded { value in
-                        let coord = viewport.coordinate(at: value.location, in: geo.size)
-                        onTapCoordinate(coord.lat, coord.lon)
-                    }
+        let west = region.center.longitude - region.span.longitudeDelta * 0.5
+        let east = region.center.longitude + region.span.longitudeDelta * 0.5
+        let south = max(-85.0, region.center.latitude - region.span.latitudeDelta * 0.5)
+        let north = min(85.0, region.center.latitude + region.span.latitudeDelta * 0.5)
+
+        let topLeft = MKMapPoint(CLLocationCoordinate2D(latitude: north, longitude: west))
+        let bottomRight = MKMapPoint(CLLocationCoordinate2D(latitude: south, longitude: east))
+        let minX = min(topLeft.x, bottomRight.x)
+        let minY = min(topLeft.y, bottomRight.y)
+        let width = max(1000.0, abs(bottomRight.x - topLeft.x))
+        let height = max(1000.0, abs(bottomRight.y - topLeft.y))
+        self.boundingMapRect = MKMapRect(x: minX, y: minY, width: width, height: height)
+        super.init()
+    }
+
+    static func spacing(for cells: [RegionalCell]) -> (lat: Double, lon: Double) {
+        let lats = Array(Set(cells.map(\.coordinate.lat))).sorted()
+        let lons = Array(Set(cells.map(\.coordinate.lon))).sorted()
+        let dLon = zip(lons, lons.dropFirst()).map { $1 - $0 }.filter { $0 > 0.05 }.min() ?? 0.25
+        let dLat = zip(lats, lats.dropFirst()).map { $1 - $0 }.filter { $0 > 0.05 }.min() ?? 0.25
+        return (min(5.0, max(0.25, dLat)), min(5.0, max(0.25, dLon)))
+    }
+
+    static func region(cells: [RegionalCell], bounds: [Double]?) -> MKCoordinateRegion {
+        let lats = cells.map(\.coordinate.lat)
+        let lons = cells.map(\.coordinate.lon)
+        let west = bounds?[0] ?? lons.min() ?? 73.0
+        let south = bounds?[1] ?? lats.min() ?? 18.0
+        let east = bounds?[2] ?? lons.max() ?? 136.0
+        let north = bounds?[3] ?? lats.max() ?? 54.0
+
+        let (stepLat, stepLon) = spacing(for: cells)
+        let latSpan = min(140.0, max(2.0, (north - south) + stepLat))
+        let lonSpan = min(350.0, max(2.0, (east >= west ? east - west : east + 360 - west) + stepLon))
+        let centerLat = min(80.0, max(-80.0, (south + north) * 0.5))
+        let centerLon: Double = east >= west
+            ? (west + east) * 0.5
+            : (((west + (east + 360.0)) * 0.5 + 180.0).truncatingRemainder(dividingBy: 360.0) - 180.0)
+
+        return MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
+            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan)
+        )
+    }
+}
+
+private final class RegionalHeatmapOverlayRenderer: MKOverlayRenderer {
+    override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
+        guard let heatmap = overlay as? RegionalHeatmapOverlay else { return }
+        let halfLat = heatmap.stepLat * 0.5
+        let halfLon = heatmap.stepLon * 0.5
+        let seamOverlap = 0.6 / max(zoomScale, 0.0001)
+
+        for cell in heatmap.cells {
+            let minLat = max(-85.0, cell.coordinate.lat - halfLat)
+            let maxLat = min(85.0, cell.coordinate.lat + halfLat)
+            let minLon = max(-180.0, cell.coordinate.lon - halfLon)
+            let maxLon = min(180.0, cell.coordinate.lon + halfLon)
+            guard maxLat > minLat, maxLon > minLon else { continue }
+
+            let tl = MKMapPoint(CLLocationCoordinate2D(latitude: maxLat, longitude: minLon))
+            let br = MKMapPoint(CLLocationCoordinate2D(latitude: minLat, longitude: maxLon))
+            let cellMapRect = MKMapRect(
+                x: min(tl.x, br.x),
+                y: min(tl.y, br.y),
+                width: abs(br.x - tl.x),
+                height: abs(br.y - tl.y)
             )
+            guard cellMapRect.intersects(mapRect) else { continue }
+
+            let cgRect = rect(for: cellMapRect)
+            if let quality = cell.quality {
+                let fill = RegionalPalette.fill(quality)
+                let alpha = min(0.84, max(0.24, CGFloat(fill.alpha) / 255.0 * 0.82))
+                context.setFillColor(fill.uiColor.withAlphaComponent(alpha).cgColor)
+                context.fill(cgRect.insetBy(dx: -seamOverlap, dy: -seamOverlap))
+            } else {
+                context.setStrokeColor(UIColor.secondaryLabel.withAlphaComponent(0.32).cgColor)
+                context.setLineWidth(max(0.75 / max(zoomScale, 0.0001), 0.5))
+                let dash = 3.0 / max(zoomScale, 0.0001)
+                context.setLineDash(phase: 0, lengths: [dash, dash])
+                context.stroke(cgRect)
+            }
+        }
+    }
+}
+
+private final class RegionalCityAnnotation: NSObject, MKAnnotation {
+    let coordinate: CLLocationCoordinate2D
+    let title: String?
+
+    init(cell: RegionalCell) {
+        self.coordinate = CLLocationCoordinate2D(latitude: cell.coordinate.lat, longitude: cell.coordinate.lon)
+        self.title = cell.label
+        super.init()
+    }
+}
+
+private final class RegionalSelectedAnnotation: NSObject, MKAnnotation {
+    let coordinate: CLLocationCoordinate2D
+
+    init(selected: GridCoordinate) {
+        self.coordinate = CLLocationCoordinate2D(latitude: selected.lat, longitude: selected.lon)
+        super.init()
+    }
+}
+
+private struct RegionalMKMapView: UIViewRepresentable {
+    let cells: [RegionalCell]
+    let cities: [RegionalCell]
+    let bounds: [Double]?
+    let selected: GridCoordinate?
+    let onTapCoordinate: (Double, Double) -> Void
+    let proxy: MapProxy
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onTapCoordinate: onTapCoordinate)
+    }
+
+    func makeUIView(context: Context) -> EmbeddedMKMapView {
+        let map = EmbeddedMKMapView(frame: .zero)
+        map.delegate = context.coordinator
+        map.isZoomEnabled = true
+        map.isScrollEnabled = true
+        map.isRotateEnabled = false
+        map.isPitchEnabled = false
+        map.showsCompass = false
+        map.showsScale = true
+        map.pointOfInterestFilter = .excludingAll
+
+        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
+        config.pointOfInterestFilter = .excludingAll
+        map.preferredConfiguration = config
+
+        let region = RegionalHeatmapOverlay.region(cells: cells, bounds: bounds)
+        map.setRegion(region, animated: false)
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        map.addGestureRecognizer(tap)
+
+        proxy.map = map
+        return map
+    }
+
+    func updateUIView(_ map: EmbeddedMKMapView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onTapCoordinate = onTapCoordinate
+
+        let boundsKey = bounds?.map { String(format: "%.2f", $0) }.joined(separator: ",") ?? "auto"
+        let firstKey = cells.first.map { "\($0.coordinate.lat),\($0.coordinate.lon),\($0.quality ?? -1)" } ?? "empty"
+        let lastKey = cells.last.map { "\($0.coordinate.lat),\($0.coordinate.lon),\($0.quality ?? -1)" } ?? "empty"
+        let dataSignature = "\(boundsKey)|\(cells.count)|\(cities.count)|\(firstKey)|\(lastKey)"
+
+        if dataSignature != coordinator.dataSignature {
+            let boundsChanged = boundsKey != coordinator.boundsKey || (coordinator.hadCells != !cells.isEmpty)
+            coordinator.dataSignature = dataSignature
+            coordinator.boundsKey = boundsKey
+            coordinator.hadCells = !cells.isEmpty
+
+            map.removeOverlays(map.overlays)
+            if !cells.isEmpty {
+                let overlay = RegionalHeatmapOverlay(cells: cells, bounds: bounds)
+                map.addOverlay(overlay, level: .aboveLabels)
+            }
+
+            let cityAnnotations = map.annotations.filter { $0 is RegionalCityAnnotation }
+            map.removeAnnotations(cityAnnotations)
+            map.addAnnotations(cities.map(RegionalCityAnnotation.init))
+
+            if boundsChanged {
+                let region = RegionalHeatmapOverlay.region(cells: cells, bounds: bounds)
+                map.setRegion(region, animated: false)
+            }
+        }
+
+        let selectedKey = selected.map { "\($0.lat)-\($0.lon)" } ?? ""
+        if selectedKey != coordinator.selectedSignature {
+            coordinator.selectedSignature = selectedKey
+            let existing = map.annotations.filter { $0 is RegionalSelectedAnnotation }
+            map.removeAnnotations(existing)
+            if let selected {
+                map.addAnnotation(RegionalSelectedAnnotation(selected: selected))
+            }
+        }
+    }
+
+    @MainActor final class Coordinator: NSObject, MKMapViewDelegate {
+        var onTapCoordinate: (Double, Double) -> Void
+        var dataSignature = ""
+        var boundsKey = ""
+        var hadCells = false
+        var selectedSignature = ""
+
+        init(onTapCoordinate: @escaping (Double, Double) -> Void) {
+            self.onTapCoordinate = onTapCoordinate
+        }
+
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard let map = gesture.view as? MKMapView else { return }
+            let pt = gesture.location(in: map)
+            let coord = map.convert(pt, toCoordinateFrom: map)
+            onTapCoordinate(coord.latitude, coord.longitude)
+        }
+
+        func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if overlay is RegionalHeatmapOverlay {
+                return RegionalHeatmapOverlayRenderer(overlay: overlay)
+            }
+            return MKOverlayRenderer(overlay: overlay)
+        }
+
+        func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            if annotation is RegionalSelectedAnnotation {
+                let id = "regional-selected-ring"
+                let view = mapView.dequeueReusableAnnotationView(withIdentifier: id)
+                    ?? MKAnnotationView(annotation: annotation, reuseIdentifier: id)
+                view.annotation = annotation
+                view.canShowCallout = false
+                view.isUserInteractionEnabled = false
+                view.displayPriority = .required
+                view.frame = CGRect(x: 0, y: 0, width: 18, height: 18)
+                view.layer.sublayers?.forEach { $0.removeFromSuperlayer() }
+
+                let outer = CAShapeLayer()
+                outer.path = UIBezierPath(ovalIn: CGRect(x: 1, y: 1, width: 16, height: 16)).cgPath
+                outer.fillColor = UIColor.clear.cgColor
+                outer.strokeColor = UIColor(red: 210 / 255.0, green: 90 / 255.0, blue: 54 / 255.0, alpha: 1).cgColor
+                outer.lineWidth = 2.5
+
+                let inner = CAShapeLayer()
+                inner.path = UIBezierPath(ovalIn: CGRect(x: 3, y: 3, width: 12, height: 12)).cgPath
+                inner.fillColor = UIColor.clear.cgColor
+                inner.strokeColor = UIColor.white.cgColor
+                inner.lineWidth = 2.0
+
+                view.layer.addSublayer(outer)
+                view.layer.addSublayer(inner)
+                return view
+            }
+
+            if annotation is RegionalCityAnnotation {
+                let id = "regional-city-dot"
+                let view = mapView.dequeueReusableAnnotationView(withIdentifier: id)
+                    ?? MKAnnotationView(annotation: annotation, reuseIdentifier: id)
+                view.annotation = annotation
+                view.canShowCallout = false
+                view.isUserInteractionEnabled = false
+                view.displayPriority = .defaultLow
+                view.frame = CGRect(x: 0, y: 0, width: 8, height: 8)
+                view.layer.cornerRadius = 4
+                view.layer.backgroundColor = UIColor.white.withAlphaComponent(0.92).cgColor
+                view.layer.borderWidth = 1.0
+                view.layer.borderColor = UIColor.black.withAlphaComponent(0.55).cgColor
+                return view
+            }
+
+            return nil
         }
     }
 }
@@ -602,8 +739,11 @@ private struct RegionalCellDetailCard: View {
                 Spacer()
                 Button { store.selectedRegionalCoordinate = nil } label: {
                     Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.close)
             }
 
             HStack(spacing: 10) {
@@ -615,7 +755,9 @@ private struct RegionalCellDetailCard: View {
                 detailRow(L10n.t("坐标"), cell.coordinate.label)
                 detailRow(L10n.t("主导压力族"), cell.pressureFamily.map { familyLabel($0) } ?? L10n.text("未提供", "N/A"))
                 detailRow(L10n.t("有效可烧云量"), cell.cloudCoverageEffective.map { String(format: "%.1f%%", $0 * 100) } ?? L10n.text("未计算", "N/A"))
-                detailRow(L10n.t("持续时长"), cell.durationMinutes.map { String(format: "%.0f 分钟", $0) } ?? L10n.text("未计算", "N/A"))
+                detailRow(L10n.t("持续时长"), cell.durationMinutes.map {
+                    L10n.text(String(format: "%.0f 分钟", $0), String(format: "%.0f min", $0))
+                } ?? L10n.text("未计算", "N/A"))
                 detailRow("AOD 550", cell.qualityAod.map { String(format: "%.3f", $0) } ?? L10n.text("未计算", "N/A"))
                 detailRow(L10n.t("最佳时刻"), cell.bestTime.map { timeLabel($0) } ?? L10n.text("无明显峰值", "N/A"))
                 detailRow(L10n.text("置信度", "Confidence"), cell.confidenceScore.map { "\(Int(($0 * 100).rounded()))%" } ?? L10n.text("未提供", "N/A"))
@@ -626,7 +768,7 @@ private struct RegionalCellDetailCard: View {
             } label: {
                 Label(L10n.text("在单点模式打开", "Open in Point Forecast"), systemImage: "arrow.up.forward.app")
                     .font(.caption.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: 34)
+                    .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.bordered)
             .tint(warm)

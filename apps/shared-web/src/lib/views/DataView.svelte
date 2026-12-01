@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { HardDrive, RefreshCw, Folder, Trash2, Mountain, Archive, MapPin, Map, FileText, Satellite, Layers, Globe } from "@lucide/svelte";
+  import { HardDrive, RefreshCw, Folder, Trash2, Mountain, Archive, MapPin, Map, FileText, Satellite, Layers, Globe, Copy, Check } from "@lucide/svelte";
   import { rpcRequest } from "../ipc";
   import { formatMB, sourceTitle, type InventoryDataset } from "../data-display";
   import { record, numeric } from "../forecast-display";
@@ -14,10 +14,19 @@
   let terrain = $state<Record<string, unknown> | null>(null);
   let loading = $state(false), terrainLoading = $state(false), loaded = $state(false);
   let error = $state(""), terrainError = $state(""), terrainRegion = $state("中国");
+  let copiedPath = $state(false);
   let revision = 0, terrainRevision = 0;
   let alive = false, identity = "";
   let terrainLocation = "";
   const fileActionsUnavailable = "远程服务未开放文件管理；请在 macOS 服务端操作";
+  async function copyWorkspace() {
+    if (!workspace) return;
+    try {
+      await navigator.clipboard.writeText(workspace);
+      copiedPath = true;
+      setTimeout(() => { if (alive) copiedPath = false; }, 2200);
+    } catch { /* Optional clipboard permission. */ }
+  }
   const categoryTitles: Record<string, [string, string]> = {
     "point-forecasts": ["单点预测结果缓存", "按地点与起报周期复用单点计算结果"],
     "regional-forecasts": ["区域预测结果缓存", "按区域范围、模式与周期复用计算结果"],
@@ -71,9 +80,16 @@
 </script>
 <div class="data-view">
   <header class="data-header">
-    <div class="directory"><p title={workspace}>{workspace || "数据目录未设置"}</p><small>已统计占用仅覆盖模式数据（GFS / EC / CAMS）；地形与卫星以目录为准。</small></div>
+    <div class="directory">
+      <div class="dir-row">
+        <p class="dir-path" title={workspace}>{workspace || "数据目录未设置"}</p>
+        {#if workspace}<button type="button" class="icon-button" title="复制工作区路径" aria-label="复制工作区路径" onclick={copyWorkspace}>{#if copiedPath}<Check size={13} />{:else}<Copy size={13} />{/if}</button>{/if}
+      </div>
+      <small>已统计占用仅覆盖模式数据（GFS / EC / CAMS）；地形与卫星以目录为准。</small>
+    </div>
     <div class="header-actions"><button onclick={onSettings}><RefreshCw size={13} />同步设置</button><button class="icon-button" title="刷新本地清单" aria-label="刷新本地清单" disabled={!online || loading} onclick={refresh}><RefreshCw size={15} class={loading ? "spinning" : ""} /></button><button class="icon-button" title="浏览器无法打开服务端目录" aria-label="打开数据目录" disabled><Folder size={15} /></button></div>
   </header>
+  <p class="readonly-banner" role="note">远程只读模式：当前浏览器仅展示服务端库存；目录打开、地形下载与清理操作请在桌面端执行。</p>
   {#if !online}<p class="notice" role="status">引擎未连接，连接后可读取清单。</p>{/if}
   <section class="terrain native-glass" aria-label="地形 SRTM">
     <div class="section-header"><Mountain size={23} /><div class="section-title"><h2>地形 SRTM</h2><p>{terrainSubtitle}</p></div>
@@ -86,10 +102,10 @@
   <div class="inventory-list" aria-label="本地资料库">
     {#each inventory as dataset (dataset.source)}
       <section class="dataset native-glass" aria-label={sourceTitle(dataset.source) + " 库存"}>
-        <div class="section-header"><HardDrive size={23} /><h2>{sourceTitle(dataset.source)}</h2><span class="spacer"></span><span>{dataset.total_file_count} 个文件</span><span class="muted number">{formatMB(dataset.total_storage_mb)}</span><button class="icon-button" title="浏览器无法打开服务端目录" aria-label={"打开 " + sourceTitle(dataset.source) + " 目录"} disabled><Folder size={14} /></button><button class="icon-button" title={fileActionsUnavailable} aria-label={"清空该数据源：" + sourceTitle(dataset.source)} disabled><Trash2 size={14} /></button></div>
+        <div class="section-header"><HardDrive size={23} /><h2>{sourceTitle(dataset.source)}</h2><span class="spacer"></span><span class="number">{dataset.total_file_count} 个文件</span><span class="muted number">{formatMB(dataset.total_storage_mb)}</span><button class="icon-button" title="浏览器无法打开服务端目录" aria-label={"打开 " + sourceTitle(dataset.source) + " 目录"} disabled><Folder size={14} /></button><button class="icon-button" title={fileActionsUnavailable} aria-label={"清空该数据源：" + sourceTitle(dataset.source)} disabled><Trash2 size={14} /></button></div>
         <details><summary>{Object.keys(dataset.cycles).length} 个周期</summary>
           {#each Object.entries(dataset.cycles).sort(([a], [b]) => b.localeCompare(a)) as [key, cycle] (key)}
-            <div class="cycle-row"><span class="number" title={cycle.label ?? key}>{key}</span><span class="spacer"></span><span class="muted">{cycle.files} 个文件</span><button class="icon-button" title={fileActionsUnavailable} aria-label={"删除该周期：" + sourceTitle(dataset.source) + " " + key} disabled><Trash2 size={13} /></button></div>
+            <div class="cycle-row"><span class="number" title={cycle.label ?? key}>{key}</span><span class="spacer"></span><span class="muted number">{cycle.files} 个文件</span><button class="icon-button" title={fileActionsUnavailable} aria-label={"删除该周期：" + sourceTitle(dataset.source) + " " + key} disabled><Trash2 size={13} /></button></div>
           {:else}<p class="muted">暂无已索引周期</p>{/each}
         </details>
       </section>
@@ -103,22 +119,23 @@
       {#each categories as item}
         {@const key = String(item.category ?? "")}
         {@const Icon = categoryIcons[key as keyof typeof categoryIcons] ?? Folder}
-        <div class="category-row"><Icon size={17} /><div><strong>{categoryTitles[key]?.[0] ?? key}</strong><small>{categoryTitles[key]?.[1] ?? ""}</small></div><span class="spacer"></span><span class="muted">{numeric(item.file_count) ?? 0} 个文件</span><span class="number">{formatMB((numeric(item.bytes) ?? 0) / 1048576)}</span><button class="icon-button" disabled title="浏览器无法打开服务端目录" aria-label={"打开" + (categoryTitles[key]?.[0] ?? key) + "目录"}><Folder size={14} /></button></div>
+        <div class="category-row"><Icon size={17} /><div><strong>{categoryTitles[key]?.[0] ?? key}</strong><small>{categoryTitles[key]?.[1] ?? ""}</small></div><span class="spacer"></span><span class="muted number">{numeric(item.file_count) ?? 0} 个文件</span><span class="number">{formatMB((numeric(item.bytes) ?? 0) / 1048576)}</span><button class="icon-button" disabled title="浏览器无法打开服务端目录" aria-label={"打开" + (categoryTitles[key]?.[0] ?? key) + "目录"}><Folder size={14} /></button></div>
       {/each}
     </section>
   {/if}
 </div>
 <style>
   .data-view { padding: 30px; display: flex; flex-direction: column; gap: 24px; min-width: 0; }
-  .data-header, .header-actions, .section-header, .terrain-actions, .cycle-row, .category-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .data-header, .header-actions, .section-header, .terrain-actions, .cycle-row, .category-row, .dir-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .directory { flex: 1; min-width: 0; }
-  .directory p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dir-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
   .directory small { font-size: 10px; }
+  .readonly-banner { padding: 9px 12px; border-radius: 10px; border: 1px solid var(--fs-border); background: var(--fs-grouped, var(--fs-hover)); color: var(--fs-ink2); font-size: 11px; }
   p, small { margin: 0; color: var(--fs-ink2); line-height: 1.6; overflow-wrap: anywhere; }
   h2 { font-size: 13px; font-weight: 600; margin: 0; }
   .section-header > :global(svg) { color: var(--fs-ink2); flex-shrink: 0; }
   .section-title { margin-right: auto; }
-  .native-glass { padding: 16px; border: 1px solid var(--fs-border); border-radius: 8px; background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: inset 0 1px 0 var(--fs-edge), var(--fs-panel-shadow); }
+  .native-glass { padding: 16px; border: 1px solid var(--fs-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: inset 0 1px 0 var(--fs-edge), var(--fs-panel-shadow); }
   .terrain { padding: 18px; }
   .terrain-actions { flex-wrap: wrap; justify-content: flex-end; }
   .inventory-list { display: flex; flex-direction: column; gap: 24px; }
@@ -147,4 +164,5 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (max-width: 1100px) { .terrain .section-header { flex-wrap: wrap; } .terrain-actions { width: 100%; justify-content: flex-start; } }
   @media (max-width: 700px) { .data-view { padding: 16px; gap: 16px; } .data-header { flex-wrap: wrap; } .directory { flex-basis: 100%; } .category-row { flex-wrap: wrap; } .section-header { gap: 7px; } }
+  @media (pointer: coarse) { button, select { min-height: 44px; } .icon-button { width: 44px; flex-basis: 44px; } }
 </style>

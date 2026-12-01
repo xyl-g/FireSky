@@ -23,11 +23,18 @@ final class ObservationDateTests: XCTestCase {
     }
 
     func testObservationMonthGrid() throws {
+        let saved = L10n.language
+        defer { L10n.language = saved }
+
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
         let date = try XCTUnwrap(formatter.date(from: "2026-11-12T00:00:00Z"))
         let month = ObservationMonth(containing: date, timezone: "Asia/Shanghai")
+
+        L10n.language = .chinese
         XCTAssertEqual(month.title, "2026年11月")
+        L10n.language = .english
+        XCTAssertEqual(month.title, "November 2026")
         XCTAssertEqual(month.days.count, 42)
     }
 

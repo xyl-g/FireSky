@@ -40,18 +40,42 @@ enum FSDesign {
     }
 
     static func surface(dark: Bool) -> Color {
-        dark ? Color(0x18, 0x21, 0x32) : Color(0xFC, 0xFD, 0xFF)
+        dark ? Color(0x1B, 0x24, 0x35) : Color(0xFB, 0xFC, 0xFE)
     }
 
     static func surfaceFill(role: FireSkySurfaceRole, dark: Bool) -> Color {
         switch role {
         case .content:
-            return dark ? Color(0x18, 0x21, 0x32) : Color(0xFC, 0xFD, 0xFF)
+            return dark ? Color(0x1B, 0x24, 0x35) : Color(0xFB, 0xFC, 0xFE)
         case .grouped, .overlay:
-            return dark ? Color(0x20, 0x2A, 0x3D) : Color(0xF3, 0xF6, 0xFA)
+            return dark ? Color(0x23, 0x2E, 0x40) : Color(0xF2, 0xF6, 0xFA)
         case .navigation:
             return dark ? Color(0x11, 0x18, 0x26) : Color(0xF5, 0xF7, 0xFA)
         }
+    }
+
+    static func success(dark: Bool) -> Color {
+        dark ? Color(0x63, 0xD6, 0xAB) : Color(0x1F, 0x6E, 0x5A)
+    }
+
+    static func warning(dark: Bool) -> Color {
+        dark ? Color(0xFF, 0xC2, 0x73) : Color(0x8A, 0x63, 0x21)
+    }
+
+    static func danger(dark: Bool) -> Color {
+        dark ? Color(0xFF, 0x8A, 0x7A) : Color(0xB8, 0x3E, 0x38)
+    }
+
+    static func chartCoverage(dark: Bool) -> Color {
+        dark ? Color(0x33, 0xD4, 0x99) : Color(0x05, 0x66, 0x4A)
+    }
+
+    static func chartIllumination(dark: Bool) -> Color {
+        dark ? Color(0xFA, 0xBF, 0x24) : Color(0x8F, 0x54, 0x05)
+    }
+
+    static func chartTransmission(dark: Bool) -> Color {
+        dark ? Color(0x38, 0xBD, 0xF7) : Color(0x0A, 0x5B, 0x8F)
     }
 
     static func border(dark: Bool) -> Color {
@@ -105,13 +129,31 @@ enum FSDesign {
 
     static func chipForeground(_ status: String, dark: Bool) -> Color {
         switch status {
-        case "done": dark ? Color(0x63, 0xD6, 0xAB) : Color(0x1F, 0x6E, 0x5A)
-        case "failed": dark ? Color(0xFF, 0x8A, 0x7A) : Color(0xB8, 0x3E, 0x38)
-        case "interrupted": dark ? Color(0xFF, 0xC2, 0x73) : Color(0x8A, 0x63, 0x21)
-        default: dark ? Color(0xD5, 0xDE, 0xEB) : Color(0x45, 0x53, 0x64)
+        case "done": return success(dark: dark)
+        case "failed": return danger(dark: dark)
+        case "interrupted": return warning(dark: dark)
+        default: return dark ? Color(0xD5, 0xDE, 0xEB) : Color(0x45, 0x53, 0x64)
         }
     }
 }
+
+let fsSuccess = Color(uiColor: UIColor { trait in
+    trait.userInterfaceStyle == .dark
+        ? UIColor(red: 0x63 / 255.0, green: 0xD6 / 255.0, blue: 0xAB / 255.0, alpha: 1)
+        : UIColor(red: 0x1F / 255.0, green: 0x6E / 255.0, blue: 0x5A / 255.0, alpha: 1)
+})
+
+let fsWarning = Color(uiColor: UIColor { trait in
+    trait.userInterfaceStyle == .dark
+        ? UIColor(red: 0xFF / 255.0, green: 0xC2 / 255.0, blue: 0x73 / 255.0, alpha: 1)
+        : UIColor(red: 0x8A / 255.0, green: 0x63 / 255.0, blue: 0x21 / 255.0, alpha: 1)
+})
+
+let fsDanger = Color(uiColor: UIColor { trait in
+    trait.userInterfaceStyle == .dark
+        ? UIColor(red: 0xFF / 255.0, green: 0x8A / 255.0, blue: 0x7A / 255.0, alpha: 1)
+        : UIColor(red: 0xB8 / 255.0, green: 0x3E / 255.0, blue: 0x38 / 255.0, alpha: 1)
+})
 
 extension Color {
     init(_ red: Int, _ green: Int, _ blue: Int, _ alpha: Double = 1) {
@@ -315,7 +357,7 @@ struct AccentButton: View {
             .overlay {
                 if staleIndicator && !disabled {
                     RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.orange.opacity(0.9), lineWidth: 1.5)
+                        .strokeBorder(fsWarning.opacity(0.9), lineWidth: 1.5)
                 }
             }
         }
@@ -346,7 +388,7 @@ struct StatusChip: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: icon).font(.system(size: 11, weight: .semibold))
+            Image(systemName: icon).fireSkyFont(size: 11, weight: .semibold, relativeTo: .caption2)
             Text(title).font(.caption.weight(.medium))
         }
         .padding(.horizontal, 8)

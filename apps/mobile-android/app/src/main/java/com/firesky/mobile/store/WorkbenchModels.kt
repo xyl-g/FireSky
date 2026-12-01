@@ -349,6 +349,7 @@ data class WorkbenchState(
     val regionalQuery: String = "",
     // 会话与进度
     val busy: Boolean = false,
+    val locating: Boolean = false,
     val checking: Boolean = false,
     val status: String = "未配置服务器",
     val error: String = "",
@@ -368,6 +369,7 @@ data class WorkbenchState(
     val selectedModel: String = "gfs",
     val resultTab: String = "概览",
     val openDiagnostics: Boolean = false,
+    val selectedStepTime: String? = null,
     // 卫星实况冻结剖面按时次查询
     val nowcastProfileStep: String = "",
     val frozenProfileModel: String = "",
@@ -501,6 +503,9 @@ data class WorkbenchState(
         get() = availableRegions.firstOrNull { it.code == selectedRegionCode }
             ?: availableRegions.firstOrNull()
             ?: DEFAULT_REGIONAL_PRESETS.first()
+
+    val regionalTitle: String
+        get() = selectedRegionPreset.label
 
     /** 当前表单是否与最近一次归属于当前工作台模式的结果参数不一致。 */
     val resultParametersStale: Boolean

@@ -129,6 +129,14 @@ struct NativeTaskHistoryItem: Identifiable {
         return snapshot["contract"] as? String == "firesky-result-snapshot-v1"
             && snapshot["sha256"] is String
     }
+
+    static func filter(_ items: [NativeTaskHistoryItem], kindFilter: String) -> [NativeTaskHistoryItem] {
+        switch kindFilter {
+        case "active": return items.filter { !$0.isBackgroundSync }
+        case "sync": return items.filter(\.isBackgroundSync)
+        default: return items
+        }
+    }
 }
 
 struct NativeTaskEvent: Identifiable {
@@ -168,7 +176,6 @@ struct NativeTaskEvent: Identifiable {
 
 /// 历史页筛选状态。CommandLineTools 环境无 SwiftUIMacros，使用普通 ObservableObject。
 private final class HistoryFilterState: ObservableObject {
-    @Published var showSyncRounds = false
     @Published var kindFilter = "all"
 }
 
@@ -183,11 +190,7 @@ struct NativeTaskHistoryView: View {
     @StateObject private var restoreConfirmation = HistoryRestoreConfirmation()
 
     private var visibleHistory: [NativeTaskHistoryItem] {
-        switch filters.kindFilter {
-        case "active": store.taskHistory.filter { !$0.isBackgroundSync }
-        case "sync": store.taskHistory.filter(\.isBackgroundSync)
-        default: filters.showSyncRounds ? store.taskHistory : store.taskHistory.filter { !$0.isBackgroundSync }
-        }
+        NativeTaskHistoryItem.filter(store.taskHistory, kindFilter: filters.kindFilter)
     }
 
     var body: some View {
@@ -234,7 +237,7 @@ struct NativeTaskHistoryView: View {
             .disabled(store.busy || store.restoringTaskHistoryID != nil)
             Button(L10n.text("取消", "Cancel"), role: .cancel) { restoreConfirmation.taskID = nil }
         } message: {
-            Text(L10n.text("工作台会切到该次已发布结果并回填其原始参数；当前未保存的输入会被替换。恢复结果不会重新检查数据。", "The workbench switches to this published result and restores its original parameters; unsaved inputs will be replaced. No data check is re-run."))
+            Text(L10n.text("工作台会切到该次冻结的已发布结果并回填其原始参数；当前未保存的输入会被替换，不会重新检查数据。", "The workbench switches to this frozen published result and restores its original parameters; unsaved inputs will be replaced without re-checking data."))
         }
     }
 
@@ -380,7 +383,7 @@ struct NativeTaskHistoryView: View {
                                         .buttonStyle(.borderedProminent)
                                         .controlSize(.small)
                                         .disabled(store.busy || store.restoringTaskHistoryID != nil)
-                                        .help(L10n.text("从已发布快照恢复结果，不修改当前参数、不重新检查数据。", "Restore the published result without changing current parameters or re-checking data."))
+                                        .help(L10n.text("恢复该次冻结结果并回填其原始参数，不会重新检查数据。", "Restore this frozen result and its original parameters without re-checking data."))
                                     }
                                     if let path = fullReportPath(for: selected) {
                                         Button {
@@ -393,7 +396,7 @@ struct NativeTaskHistoryView: View {
                                         .help(L10n.text("打开该次预测的 HTML 报告。", "Open this forecast's HTML report."))
                                     }
                                 }
-                                Text(L10n.text("恢复结果只回到已发布快照；「恢复参数并重新检查数据」仍在任务动作菜单中。", "Restoring returns to the published snapshot; restore-and-re-check stays in task actions."))
+                                Text(L10n.text("恢复结果会同时回填当时参数但不重新检查数据；如需「恢复参数并重新检查数据」，请使用任务动作菜单。", "Restoring loads the frozen snapshot and its original parameters without re-checking data; restore-and-re-check stays in task actions."))
                                     .font(.caption2).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
@@ -690,7 +693,7 @@ struct NativeTaskHistoryView: View {
                             restoreConfirmation.taskID = item.taskID
                         }
                         .disabled(store.busy || store.restoringTaskHistoryID != nil)
-                        .help(L10n.text("从已发布快照恢复结果，不修改当前参数、不重新检查数据。", "Restore the published result without changing current parameters or re-checking data."))
+                        .help(L10n.text("恢复该次冻结结果并回填其原始参数，不会重新检查数据。", "Restore this frozen result and its original parameters without re-checking data."))
                     }
                     if item.retryRequest != nil {
                         Button(L10n.text("恢复参数并重新检查数据", "Restore parameters & re-check")) { store.restoreTaskParameters(item) }

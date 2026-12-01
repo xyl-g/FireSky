@@ -1,12 +1,19 @@
 import Charts
 import SwiftUI
 
+private final class NowcastCurveHoverState: ObservableObject {
+    @Published var qualityDate: Date?
+    @Published var ratioDate: Date?
+    @Published var aodDate: Date?
+}
+
 /// Nowcast trend view (plan items nowcast-5/6): the fixed 0–2.5 quality line plus
 /// a 0–100% ratio sub-plot (burnable cloud coverage / forward burnable ratio) and an
 /// independent AOD 550 sub-plot. Missing values break lines; nothing is joined to 0.
 struct WorkCurveView: View {
     let report: JSONObject?
     let timezone: String
+    @StateObject private var hover = NowcastCurveHoverState()
     var body: some View {
         let points = ForecastComparison.curve(report: report, model: "nowcast", timezone: timezone)
         let ratios = ForecastComparison.ratioCurve(report: report, model: "nowcast", timezone: timezone)
@@ -25,6 +32,37 @@ struct WorkCurveView: View {
         }.padding(11).workSurface()
     }
 
+    private static func nearestPoints(_ points: [ForecastCurvePoint], near date: Date) -> [ForecastCurvePoint] {
+        var nearestTime: Date?
+        var bestDelta = Double.infinity
+        for point in points {
+            let delta = abs(point.time.timeIntervalSince(date))
+            if delta < bestDelta {
+                bestDelta = delta
+                nearestTime = point.time
+            }
+        }
+        guard let anchor = nearestTime else { return [] }
+        return points.filter { abs($0.time.timeIntervalSince(anchor)) <= 1.0 }
+    }
+
+    private static func nearestRatios(_ ratios: [ForecastRatioPoint], near date: Date) -> [ForecastRatioPoint] {
+        var nearestTime: Date?
+        var bestDelta = Double.infinity
+        for point in ratios {
+            let delta = abs(point.time.timeIntervalSince(date))
+            if delta < bestDelta {
+                bestDelta = delta
+                nearestTime = point.time
+            }
+        }
+        guard let anchor = nearestTime else { return [] }
+        let order = ["coverage": 0, "ratio": 1, "transmission": 2]
+        return ratios
+            .filter { abs($0.time.timeIntervalSince(anchor)) <= 1.0 }
+            .sorted { (order[$0.kind] ?? 3) < (order[$1.kind] ?? 3) }
+    }
+
     private func qualityChart(_ points: [ForecastCurvePoint]) -> some View {
         Chart {
             ForEach(points) { point in
@@ -41,6 +79,27 @@ struct WorkCurveView: View {
                     .symbol(.diamond).symbolSize(46)
                     .foregroundStyle(warm)
                     .accessibilityLabel("最佳时刻 \(ObservationDate.timeLabel(best.time, timezone: timezone))，质量 \(String(format: "%.3f", best.quality))")
+            }
+            if let hoverDate = hover.qualityDate,
+               let hovered = Self.nearestPoints(points, near: hoverDate).first {
+                RuleMark(x: .value("悬停时刻", hovered.time))
+                    .foregroundStyle(Color.secondary.opacity(0.35))
+                    .lineStyle(StrokeStyle(lineWidth: 1))
+                PointMark(x: .value("时间", hovered.time), y: .value("质量指数", hovered.quality))
+                    .symbol(.circle).symbolSize(30)
+                    .foregroundStyle(warm)
+                    .annotation(position: .top, spacing: 5) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ObservationDate.timeLabel(hovered.time, timezone: timezone))
+                                .font(.system(size: 9.5, weight: .semibold)).monospacedDigit()
+                            Text(L10n.text("质量 \(String(format: "%.3f", hovered.quality))",
+                                           "Quality \(String(format: "%.3f", hovered.quality))"))
+                                .font(.system(size: 9.5)).monospacedDigit()
+                        }
+                        .padding(.horizontal, 6).padding(.vertical, 4)
+                        .fireSkySurface(role: .overlay, cornerRadius: 5)
+                        .accessibilityHidden(true)
+                    }
             }
         }
         .chartYScale(domain: 0...2.5)
@@ -69,6 +128,19 @@ struct WorkCurveView: View {
                 Text(report == nil ? "等待实况分析" : "暂无质量曲线")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
+        }
+        .chartOverlay { proxy in
+            Rectangle().fill(Color.clear).contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let location):
+                        hover.qualityDate = proxy.value(atX: location.x, as: Date.self)
+                    case .ended:
+                        hover.qualityDate = nil
+                    @unknown default:
+                        hover.qualityDate = nil
+                    }
+                }
         }
         .accessibilityLabel("实况逐时质量趋势，质量轴固定 0 到 2.5，缺测时段断线")
     }
@@ -101,6 +173,38 @@ struct WorkCurveView: View {
                         .foregroundStyle(ratioSeriesColor(point.kind))
                         .lineStyle(StrokeStyle(lineWidth: 1.8))
                 }
+                if let hoverDate = hover.ratioDate {
+                    let hovered = Self.nearestRatios(ratios, near: hoverDate)
+                    if let anchor = hovered.first {
+                        let topPoint = hovered.max { $0.value < $1.value } ?? anchor
+                        RuleMark(x: .value("悬停时刻", anchor.time))
+                            .foregroundStyle(Color.secondary.opacity(0.35))
+                            .lineStyle(StrokeStyle(lineWidth: 1))
+                        ForEach(hovered) { point in
+                            PointMark(x: .value("时间", point.time), y: .value("条件占比", point.value))
+                                .symbol(.circle).symbolSize(24)
+                                .foregroundStyle(ratioSeriesColor(point.kind))
+                        }
+                        PointMark(x: .value("时间", topPoint.time), y: .value("条件占比", topPoint.value))
+                            .symbolSize(0)
+                            .annotation(position: .top, spacing: 5) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(ObservationDate.timeLabel(anchor.time, timezone: timezone))
+                                        .font(.system(size: 9.5, weight: .semibold)).monospacedDigit()
+                                    ForEach(hovered) { point in
+                                        HStack(spacing: 4) {
+                                            Circle().fill(ratioSeriesColor(point.kind)).frame(width: 5, height: 5)
+                                            Text("\(L10n.t(ratioSeriesLabel(point.kind))) \(Int((point.value * 100).rounded()))%")
+                                                .font(.system(size: 9)).monospacedDigit()
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 6).padding(.vertical, 4)
+                                .fireSkySurface(role: .overlay, cornerRadius: 5)
+                                .accessibilityHidden(true)
+                            }
+                    }
+                }
             }
             .accessibilityLabel("卫星实况比率趋势，共 \(ratios.count) 个采样点；缺测序列不会补零。")
             .chartYScale(domain: 0...1)
@@ -129,6 +233,19 @@ struct WorkCurveView: View {
                     Text(report == nil ? "等待实况分析" : "暂无 0–100% 比例序列")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
+            }
+            .chartOverlay { proxy in
+                Rectangle().fill(Color.clear).contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            hover.ratioDate = proxy.value(atX: location.x, as: Date.self)
+                        case .ended:
+                            hover.ratioDate = nil
+                        @unknown default:
+                            hover.ratioDate = nil
+                        }
+                    }
             }
             .accessibilityLabel("可烧云占比与可烧比例趋势，占比轴固定 0 到 100%，缺测时段断线")
         }
@@ -163,6 +280,26 @@ struct WorkCurveView: View {
                     PointMark(x: .value("时间", point.time), y: .value("AOD 550", point.quality))
                         .foregroundStyle(warm).symbolSize(6)
                 }
+                if let hoverDate = hover.aodDate,
+                   let hovered = Self.nearestPoints(aod, near: hoverDate).first {
+                    RuleMark(x: .value("悬停时刻", hovered.time))
+                        .foregroundStyle(Color.secondary.opacity(0.35))
+                        .lineStyle(StrokeStyle(lineWidth: 1))
+                    PointMark(x: .value("时间", hovered.time), y: .value("AOD 550", hovered.quality))
+                        .symbol(.circle).symbolSize(24)
+                        .foregroundStyle(warm)
+                        .annotation(position: .top, spacing: 5) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ObservationDate.timeLabel(hovered.time, timezone: timezone))
+                                    .font(.system(size: 9.5, weight: .semibold)).monospacedDigit()
+                                Text("AOD \(String(format: "%.3f", hovered.quality))")
+                                    .font(.system(size: 9.5)).monospacedDigit()
+                            }
+                            .padding(.horizontal, 6).padding(.vertical, 4)
+                            .fireSkySurface(role: .overlay, cornerRadius: 5)
+                            .accessibilityHidden(true)
+                        }
+                }
             }
             .chartYScale(domain: domain)
             .chartXAxis {
@@ -180,6 +317,19 @@ struct WorkCurveView: View {
                     Text(report == nil ? "等待实况分析" : "暂无可用 AOD550 时序")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
+            }
+            .chartOverlay { proxy in
+                Rectangle().fill(Color.clear).contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            hover.aodDate = proxy.value(atX: location.x, as: Date.self)
+                        case .ended:
+                            hover.aodDate = nil
+                        @unknown default:
+                            hover.aodDate = nil
+                        }
+                    }
             }
             .accessibilityLabel("实况 AOD 550 逐时趋势，独立量程，缺测时段断线，不与质量轴混用")
         }
@@ -301,6 +451,7 @@ struct WorkNowcastHeroView: View {
 
 private final class NowcastOverlayState: ObservableObject {
     @Published var showDiagnostics = false
+    @Published var showUncomputedClouds = false
 }
 
 struct WorkNowcastResultsView: View {
@@ -311,12 +462,35 @@ struct WorkNowcastResultsView: View {
     private var presentation: NowcastPresentation { NowcastPresentation(report: report) }
     private var nowcast: JSONObject { presentation.observation }
 
+    private static let optionalCloudIndices = [2, 3, 4, 6]
+
+    private func isUncomputed(_ key: String) -> Bool {
+        let v = presentation.value(key)
+        return v == "—" || v == "未计算"
+    }
+
+    private var allOptionalCloudsUncomputed: Bool {
+        Self.optionalCloudIndices.allSatisfy { isUncomputed(NowcastPresentation.metrics[$0].0) }
+    }
+
     private var cloudMetrics: [(String, String, String)] {
+        if allOptionalCloudsUncomputed {
+            return [
+                NowcastPresentation.metrics[0],
+                NowcastPresentation.metrics[1],
+                NowcastPresentation.metrics[5],
+            ]
+        }
         var specs = Array(NowcastPresentation.metrics[0..<6])
-        if let label = nowcast["cloud_type_label"] as? String, !label.isEmpty {
+        if !isUncomputed("cloud_type_label") {
             specs.append(NowcastPresentation.metrics[6])
         }
         return specs
+    }
+
+    private var collapsedCloudMetrics: [(String, String, String)] {
+        guard allOptionalCloudsUncomputed else { return [] }
+        return Self.optionalCloudIndices.map { NowcastPresentation.metrics[$0] }
     }
 
     var body: some View {
@@ -427,6 +601,7 @@ struct WorkNowcastResultsView: View {
 
     private var panelSatelliteClouds: some View {
         let specs = cloudMetrics
+        let collapsed = collapsedCloudMetrics
         return VStack(alignment: .leading, spacing: 8) {
             Text(L10n.t("卫星云况"))
                 .fireSkyFont(size: 10.5, weight: .semibold, relativeTo: .caption)
@@ -435,6 +610,19 @@ struct WorkNowcastResultsView: View {
                 structuredGrid(specs: specs, columns: 3)
                     .frame(minWidth: 640)
                 structuredGrid(specs: specs, columns: 2)
+            }
+            if !collapsed.isEmpty {
+                Divider().opacity(0.42)
+                DisclosureGroup(
+                    L10n.text("未计算云况字段（云幕 · 纹理 · 地平线通透 · 多光谱云类）",
+                              "Uncomputed cloud fields (blanket · texture · horizon · multispectral type)"),
+                    isExpanded: $overlay.showUncomputedClouds
+                ) {
+                    structuredGrid(specs: collapsed, columns: 2)
+                        .padding(.top, 6)
+                }
+                .fireSkyFont(size: 10.5, relativeTo: .caption)
+                .foregroundStyle(.secondary)
             }
         }
         .padding(11)

@@ -1,12 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { History, RefreshCw, RotateCcw, Trash2, List, X, ExternalLink, Ellipsis, Eye, CircleCheck, CircleX, CirclePause, Clock } from "@lucide/svelte";
+  import { History, RefreshCw, RotateCcw, Trash2, List, X, ExternalLink, Ellipsis, Eye, CircleCheck, CircleX, CirclePause, Clock, LoaderCircle } from "@lucide/svelte";
   import FireSkyMark from "./FireSkyMark.svelte";
   import { openReport, rpcRequest } from "../ipc";
   import { TaskHistoryController, canRestoreResult, taskMethod, taskStatus, type HistoryState, type HistoryTask, type RetryRequest } from "../task-history";
   import type { PublishedForecast } from "../forecast-session";
   import { resultSummary } from "../result-summary";
-  import { reportPaths } from "../web-report-display";
+  import { displayTime, reportPaths } from "../web-report-display";
   import { selectionKeydown } from "../selection-keyboard";
 
   let { online, generation, visible, retryDisabled = false, onRestore, onRestoreResult }: {
@@ -37,7 +37,14 @@
   const selected = $derived(historyState.tasks.find((item) => item.task_id === historyState.selectedId));
   const resultSummaryRows = $derived(resultSummary(historyState.result, selected?.retry_request?.kind === "nowcast", String(selected?.retry_request?.payload.timezone_name ?? "UTC")).models);
   const reports = $derived(reportPaths(historyState.result, true));
-  const localTime = (value: string) => new Date(value).toLocaleString("zh-CN", { hour12: false });
+  const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const localTime = (value: string) => displayTime(value, browserZone, true);
+  function closeOpenTaskMenus(except?: EventTarget | null) {
+    if (typeof document === "undefined") return;
+    for (const el of document.querySelectorAll<HTMLDetailsElement>("details.task-menu[open]")) {
+      if (!except || !(except instanceof Node) || !el.contains(except)) el.open = false;
+    }
+  }
   const kindTitle = (item: HistoryTask) => item.retry_request?.kind === "regional" ? "区域 · "
     : item.retry_request?.kind === "nowcast" ? "实况 · " : item.retry_request?.kind === "point" ? "单点 · " : "";
   const context = (item: HistoryTask) => {
@@ -140,6 +147,11 @@
   });
 </script>
 
+<svelte:window
+  onkeydown={(event) => { if (event.key === "Escape") closeOpenTaskMenus(); }}
+  onclick={(event) => { closeOpenTaskMenus(event.target); }}
+/>
+
 <section class="history-section" aria-labelledby="history-title">
   <header class="history-bar">
     <div>
@@ -169,22 +181,22 @@
               {#if item.status === "done"}<CircleCheck size={19} />{:else if item.status === "failed"}<CircleX size={19} />{:else if item.status === "interrupted" || item.status === "cancelled"}<CirclePause size={19} />{:else}<Clock size={19} />{/if}
             </span>
             <span class="task-copy">
-            <div class="task-heading">
-              <span class="task-title">{kindTitle(item)}{taskMethod(item.method)}</span>
-              <span
-                class="status-chip"
-                class:done={item.status === "done"}
-                class:failed={item.status === "failed"}
-                class:attention={item.status === "interrupted" || item.status === "running"}
-              >{taskStatus(item.status, item.cancel_requested)}</span>
-              {#if item.retry_request}<span class="model-chip">{item.retry_request.kind === "nowcast" ? "卫星" : String(item.retry_request.payload.model_source ?? "both") === "both" ? "GFS + EC" : String(item.retry_request.payload.model_source).toUpperCase()}</span>{/if}
-            </div>
-            {#if context(item)}<p class="context">{context(item)}</p>{/if}
-            <p class="muted task-meta"><time datetime={item.created_at_utc}>{localTime(item.created_at_utc)}</time>
-              {#if item.status === "running" && item.progress.stage}<span>{item.progress.stage}</span>{/if}
-              {#if item.status === "running" && item.progress.percent != null}<span>{item.progress.percent}%</span>{/if}
-              {#if item.status === "interrupted"}<span>不会自动重跑</span>{/if}
-            </p>
+              <span class="task-heading">
+                <span class="task-title">{kindTitle(item)}{taskMethod(item.method)}</span>
+                <span
+                  class="status-chip"
+                  class:done={item.status === "done"}
+                  class:failed={item.status === "failed"}
+                  class:attention={item.status === "interrupted" || item.status === "running"}
+                >{taskStatus(item.status, item.cancel_requested)}</span>
+                {#if item.retry_request}<span class="model-chip">{item.retry_request.kind === "nowcast" ? "卫星" : String(item.retry_request.payload.model_source ?? "both") === "both" ? "GFS + EC" : String(item.retry_request.payload.model_source).toUpperCase()}</span>{/if}
+              </span>
+              {#if context(item)}<span class="context">{context(item)}</span>{/if}
+              <span class="muted task-meta"><time datetime={item.created_at_utc} title={`UTC ${item.created_at_utc}`}>{localTime(item.created_at_utc)}</time>
+                {#if item.status === "running" && item.progress.stage}<span>{item.progress.stage}</span>{/if}
+                {#if item.status === "running" && item.progress.percent != null}<span>{item.progress.percent}%</span>{/if}
+                {#if item.status === "interrupted"}<span>不会自动重跑</span>{/if}
+              </span>
             </span>
           </button>
           <div class="actions">
@@ -221,7 +233,7 @@
           <button class="icon-button" title="关闭任务事件" aria-label="关闭任务事件" onclick={() => controller.closeEvents()}><X size={15} /></button>
         </header>
         {#if selected}
-          <dl class="detail-facts"><div><dt>状态</dt><dd>{taskStatus(selected.status, selected.cancel_requested)}</dd></div><div><dt>创建时间</dt><dd>{localTime(selected.created_at_utc)}</dd></div><div><dt>更新时间</dt><dd>{localTime(selected.updated_at_utc)}</dd></div></dl>
+          <dl class="detail-facts"><div><dt>状态</dt><dd>{taskStatus(selected.status, selected.cancel_requested)}</dd></div><div><dt>创建时间</dt><dd title={`UTC ${selected.created_at_utc}`}>{localTime(selected.created_at_utc)}</dd></div><div><dt>更新时间</dt><dd title={`UTC ${selected.updated_at_utc}`}>{localTime(selected.updated_at_utc)}</dd></div></dl>
           {#if selected.status === "running" && selected.progress.percent != null}<progress max="100" value={selected.progress.percent} aria-label="历史任务进度"></progress>{/if}
           {#if selected.cancel_requested}<p class="muted">已请求取消，等待任务停止</p>{/if}
           {#if canRestoreResult(selected)}<div class="result-actions"><button class="primary" disabled={!online || retryDisabled || !!restoring || historyState.resultLoading || !historyState.result} onclick={() => { restoreTarget = selected!.task_id; }}><Eye size={14} />{restoring ? "恢复中…" : "查看该次结果"}</button>{#each reports as report}<button disabled={!online} onclick={() => showReport(report.path)}><ExternalLink size={14} />完整{report.label}</button>{/each}</div>{/if}
@@ -261,7 +273,12 @@
 <dialog bind:this={restoreDialog} class="confirm-dialog" aria-labelledby="restore-title" oncancel={(event) => { event.preventDefault(); restoreTarget = null; }}>
   <h2 id="restore-title">查看该次结果？</h2>
   <p>工作台会切到该次已发布结果并回填其原始参数；当前未保存的输入会被替换。恢复结果不会重新检查数据。</p>
-  <footer><button onclick={() => { restoreTarget = null; }}>取消</button><button class="primary" disabled={!online || retryDisabled || !!restoring || historyState.resultLoading || !historyState.result || restoreTarget !== historyState.selectedId} onclick={restoreResult}><Eye size={15} />恢复并查看</button></footer>
+  {#if historyState.resultLoading}
+    <p class="muted loading-inline" role="status"><LoaderCircle size={14} class="spinning" />正在加载结果快照…</p>
+  {:else if historyState.resultError}
+    <p class="error" role="alert">{historyState.resultError}</p>
+  {/if}
+  <footer><button onclick={() => { restoreTarget = null; }}>取消</button><button class="primary" disabled={!online || retryDisabled || !!restoring || historyState.resultLoading || !historyState.result || restoreTarget !== historyState.selectedId} onclick={restoreResult}><Eye size={15} />{historyState.resultLoading ? "读取中…" : "恢复并查看"}</button></footer>
 </dialog>
 
 <style>
@@ -269,12 +286,12 @@
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .history-bar { padding: 10px 20px; border-bottom: 1px solid var(--fs-border); background: var(--fs-toolbar); backdrop-filter: var(--fs-glass-filter); }
   .task-symbol { width: 22px; flex: 0 0 22px; color: var(--fs-warning); align-self: flex-start; padding-top: 1px; }
-  .task-symbol.done { color: var(--fs-teal); }
+  .task-symbol.done { color: var(--fs-success); }
   .task-symbol.failed { color: var(--fs-error); }
-  .task-copy { min-width: 0; flex: 1; display: block; }
-  .model-chip { padding: 2px 6px; font-size: 10px; background: var(--fs-hover); border-radius: 20px; color: var(--fs-ink2); }
+  .task-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+  .model-chip { padding: 2px 6px; font-size: 10px; background: var(--fs-hover); border-radius: 6px; color: var(--fs-ink2); }
   .load-older { margin: 12px auto; }
-  button.primary { background: var(--fs-accent); color: var(--fs-on-accent); }
+  button.primary { background: var(--fs-accent-gradient); color: var(--fs-on-accent); border-color: transparent; }
   .history-bar, h2, .task-heading, .task-meta, .actions, button, footer, .bar-controls { display: flex; align-items: center; gap: 8px; }
   .history-bar { justify-content: space-between; flex-wrap: wrap; gap: 12px 16px; }
   h2 { font-size: 18px; margin: 0; font-weight: 700; }
@@ -319,11 +336,13 @@
   .result-actions { display: flex; flex-wrap: wrap; gap: 6px; }
   .context { font-size: 11.5px; color: var(--fs-ink2); }
   .task-meta { gap: 6px 12px; }
-  .status-chip { padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 600; background: var(--fs-hover); color: var(--fs-ink2); }
-  .status-chip.done { background: var(--fs-chip-done-bg); color: var(--fs-teal); }
-  .status-chip.failed { background: var(--fs-chip-failed-bg); color: var(--fs-error); }
-  .status-chip.attention { background: var(--fs-chip-warn-bg); color: var(--fs-warning); }
+  .status-chip { padding: 2px 8px; border-radius: 6px; font-size: 10.5px; font-weight: 600; border: 1px solid var(--fs-border); background: var(--fs-hover); color: var(--fs-ink2); }
+  .status-chip.done { background: var(--fs-chip-done-bg); color: var(--fs-success); border-color: color-mix(in srgb, var(--fs-success) 30%, transparent); }
+  .status-chip.failed { background: var(--fs-chip-failed-bg); color: var(--fs-error); border-color: color-mix(in srgb, var(--fs-error) 30%, transparent); }
+  .status-chip.attention { background: var(--fs-chip-warn-bg); color: var(--fs-warning); border-color: color-mix(in srgb, var(--fs-warning) 30%, transparent); }
   .failed, .error, .destructive { color: var(--fs-error); }
+  .confirm-dialog .destructive { background: var(--fs-error); color: #ffffff; border-color: transparent; }
+  .loading-inline { display: flex; align-items: center; gap: 6px; font-size: 11px; }
   .actions { flex-shrink: 0; flex-wrap: wrap; }
   button { justify-content: center; min-height: 32px; padding: 5px 10px; color: var(--fs-ink); background: var(--fs-control); border: 1px solid var(--fs-control-border); border-radius: 8px; font: inherit; font-size: 11.5px; cursor: pointer; transition: background 0.15s; }
   button:hover:enabled { background: var(--fs-hover); }
@@ -342,5 +361,5 @@
   .confirm-dialog h2 { margin-bottom: 12px; font-size: 17px; }
   footer { justify-content: end; flex-wrap: wrap; margin-top: 18px; }
   @media (max-width: 960px) { .master-detail.has-detail { grid-template-columns: minmax(0, 1fr); overflow-y: auto; } .events { border-left: 0; border-top: 1px solid var(--fs-border); overflow: visible; } .task-list { overflow: visible; } }
-  @media (pointer: coarse) { button { min-height: 42px; } .icon-button { width: 42px; flex-basis: 42px; } }
+  @media (pointer: coarse) { button { min-height: 44px; } .icon-button { width: 44px; flex-basis: 44px; } .task-menu summary { width: 44px; height: 44px; } }
 </style>

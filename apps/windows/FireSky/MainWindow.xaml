@@ -11,11 +11,46 @@
             <RowDefinition Height="*"/>
             <RowDefinition Height="34"/>
         </Grid.RowDefinitions>
-        <Grid x:Name="TitleBar" Padding="20,0,140,0" Background="Transparent">
-            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                <local:FireSkyMark Width="28" Height="28"/>
-                <TextBlock Text="FireSky" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                <TextBlock Text="朝晚霞观测台" FontSize="11" Opacity=".65" VerticalAlignment="Center"/>
+        <Grid Grid.Row="0" Padding="20,0,140,0" Background="Transparent">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <Grid x:Name="TitleBar" Grid.Column="0" Background="Transparent">
+                <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <local:FireSkyMark Width="28" Height="28"/>
+                    <TextBlock Text="FireSky" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    <TextBlock Text="朝晚霞观测台" FontSize="11" Opacity=".65" VerticalAlignment="Center"/>
+                </StackPanel>
+            </Grid>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Button x:Name="TopbarUpdatePill" Visibility="Collapsed"
+                        Click="OnTopbarUpdateClick" Padding="9,3" CornerRadius="11"
+                        Background="{ThemeResource FireSkySuccessTintBrush}"
+                        BorderBrush="{ThemeResource FireSkySuccessBrush}" BorderThickness="1">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                        <FontIcon Glyph="&#xE896;" FontSize="11" Foreground="{ThemeResource FireSkySuccessBrush}"/>
+                        <TextBlock x:Name="TopbarUpdateText" Text="可更新" FontSize="11" FontWeight="SemiBold"
+                                   Foreground="{ThemeResource FireSkySuccessBrush}"/>
+                    </StackPanel>
+                </Button>
+                <Button x:Name="TopbarReconnectButton" Visibility="Collapsed"
+                        Click="OnReconnect" Padding="9,3" CornerRadius="11"
+                        Background="{ThemeResource FireSkyWarningTintBrush}"
+                        BorderBrush="{ThemeResource FireSkyWarningBrush}" BorderThickness="1"
+                        ToolTipService.ToolTip="引擎未连接，点击重新连接">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                        <FontIcon Glyph="&#xE72C;" FontSize="11" Foreground="{ThemeResource FireSkyWarningBrush}"/>
+                        <TextBlock Text="重新连接" FontSize="11" FontWeight="SemiBold"
+                                   Foreground="{ThemeResource FireSkyWarningBrush}"/>
+                    </StackPanel>
+                </Button>
+                <Button x:Name="TopbarThemeButton" Click="OnCycleTheme"
+                        Width="30" Height="28" Padding="0" CornerRadius="8"
+                        Background="Transparent" BorderThickness="0"
+                        ToolTipService.ToolTip="切换主题（跟随系统 / 浅色 / 深色）">
+                    <FontIcon x:Name="TopbarThemeIcon" Glyph="&#xE793;" FontSize="13"/>
+                </Button>
             </StackPanel>
         </Grid>
         <NavigationView x:Name="Navigation" Grid.Row="1" PaneDisplayMode="Left"
@@ -48,7 +83,7 @@
                 <!-- ============ 预测页（单点 / 区域 / 实况共用骨架，v2.2.0 对齐 macOS） ============ -->
                 <Grid x:Name="ForecastPage">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="286"/>
+                        <ColumnDefinition Width="310"/>
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
                     <Grid Grid.Column="1" Margin="14,10,18,14" RowSpacing="10">
@@ -73,7 +108,7 @@
                                          Title="实况地图提示"/>
                             </StackPanel>
                             <Border x:Name="EmptyStatePanel" Grid.Row="1" Grid.RowSpan="2" Visibility="Collapsed"
-                                    Padding="24" CornerRadius="14" VerticalAlignment="Top"
+                                    Padding="24" CornerRadius="16" VerticalAlignment="Top"
                                     Background="{ThemeResource FireSkyCardBrush}"
                                     BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                 <StackPanel Spacing="18">
@@ -93,7 +128,7 @@
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
-                                        <Border Padding="14" CornerRadius="10"
+                                        <Border Padding="14" CornerRadius="12"
                                                 Background="{ThemeResource FireSkyGroupedCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyGroupedBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="4">
@@ -102,7 +137,7 @@
                                                            FontSize="11" Opacity=".7" TextWrapping="Wrap"/>
                                             </StackPanel>
                                         </Border>
-                                        <Border Grid.Column="1" Padding="14" CornerRadius="10"
+                                        <Border Grid.Column="1" Padding="14" CornerRadius="12"
                                                 Background="{ThemeResource FireSkyGroupedCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyGroupedBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="4">
@@ -111,7 +146,7 @@
                                                            FontSize="11" Opacity=".7" TextWrapping="Wrap"/>
                                             </StackPanel>
                                         </Border>
-                                        <Border Grid.Column="2" Padding="14" CornerRadius="10"
+                                        <Border Grid.Column="2" Padding="14" CornerRadius="12"
                                                 Background="{ThemeResource FireSkyGroupedCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyGroupedBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="4">
@@ -123,7 +158,7 @@
                                     </Grid>
                                 </StackPanel>
                             </Border>
-                            <Border x:Name="ResultPanel" Grid.Row="1" Padding="14,10" CornerRadius="14"
+                            <Border x:Name="ResultPanel" Grid.Row="1" Padding="14,10" CornerRadius="16"
                                     Background="{ThemeResource FireSkyCardBrush}"
                                     BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                 <StackPanel Spacing="6">
@@ -147,13 +182,27 @@
                             <Grid Grid.Row="2" x:Name="ResultBody" ColumnSpacing="12">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="1.45*"/>
-                                    <ColumnDefinition Width="360"/>
+                                    <ColumnDefinition x:Name="RegionalInspectorColumn" Width="360"/>
                                 </Grid.ColumnDefinitions>
-                                <Border x:Name="RegionalMapHost" Grid.Column="0" MinHeight="420" Visibility="Collapsed"
-                                        CornerRadius="14" BorderBrush="{ThemeResource FireSkyCardBorderBrush}"
-                                        BorderThickness="1" VerticalAlignment="Stretch"/>
+                                <Grid x:Name="RegionalMapContainer" Grid.Column="0" Visibility="Collapsed">
+                                    <Border x:Name="RegionalMapHost" MinHeight="420"
+                                            CornerRadius="16" BorderBrush="{ThemeResource FireSkyCardBorderBrush}"
+                                            BorderThickness="1" VerticalAlignment="Stretch"/>
+                                    <Button x:Name="ToggleRegionalInspectorButton"
+                                            HorizontalAlignment="Right" VerticalAlignment="Top"
+                                            Margin="0,10,10,0" Padding="8,5" CornerRadius="8"
+                                            Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}"
+                                            BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1"
+                                            Click="OnToggleRegionalInspector"
+                                            ToolTipService.ToolTip="收起或展开区域结果面板">
+                                        <StackPanel Orientation="Horizontal" Spacing="5">
+                                            <FontIcon x:Name="RegionalInspectorToggleIcon" Glyph="&#xE761;" FontSize="12"/>
+                                            <TextBlock x:Name="RegionalInspectorToggleText" Text="收起列表" FontSize="11"/>
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
                                 <Border x:Name="RegionalInspector" Grid.Column="1"
-                                        Visibility="Collapsed" Padding="14" CornerRadius="14"
+                                        Visibility="Collapsed" Padding="14" CornerRadius="16"
                                         VerticalAlignment="Stretch"
                                         Background="{ThemeResource FireSkyCardBrush}"
                                         BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
@@ -177,11 +226,15 @@
                                             <TextBlock x:Name="RegionalGridSummary" Text="等待预测"
                                                        FontSize="11" Opacity=".7"
                                                        TextWrapping="Wrap"/>
+                                            <TextBox x:Name="RegionalSearchBox"
+                                                     PlaceholderText="筛选城市或坐标…"
+                                                     FontSize="11.5"
+                                                     TextChanged="OnRegionalSearchChanged"/>
                                             <ListView x:Name="RegionalGridRows" SelectionMode="None"
                                                       MaxHeight="220"/>
                                             <ListView x:Name="CityRankingRows" SelectionMode="None"
                                                       MaxHeight="220" Visibility="Collapsed"/>
-                                            <Border Padding="12" CornerRadius="10"
+                                            <Border Padding="12" CornerRadius="12"
                                                     Background="{ThemeResource FireSkyGroupedCardBrush}"
                                                     BorderBrush="{ThemeResource FireSkyGroupedBorderBrush}" BorderThickness="1">
                                                 <StackPanel Spacing="6">
@@ -241,6 +294,7 @@
                                                                 HorizontalAlignment="Left"
                                                                 Background="Transparent"/>
                                                     </ScrollViewer>
+                                                    <StackPanel x:Name="RegionalCellDetailPanel" Spacing="5" Visibility="Collapsed"/>
                                                     <ListView x:Name="RegionalProfileRows"
                                                               SelectionMode="None" MaxHeight="180"/>
                                                 </StackPanel>
@@ -289,7 +343,7 @@
                                     <Grid Grid.Row="1">
                                         <ScrollViewer x:Name="OverviewTabPanel">
                                             <StackPanel Spacing="12" Padding="0,0,0,4">
-                                                <Border x:Name="OverviewSummaryCard" Padding="14,12" CornerRadius="14"
+                                                <Border x:Name="OverviewSummaryCard" Padding="14,12" CornerRadius="16"
                                                         Visibility="Collapsed"
                                                         Background="{ThemeResource FireSkyCardBrush}"
                                                         BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
@@ -297,7 +351,7 @@
                                                 </Border>
                                                 <StackPanel x:Name="PointVisualHost" Spacing="10" Visibility="Collapsed"/>
                                                 <StackPanel x:Name="MetricHost" Spacing="10"/>
-                                                <Border Padding="16" CornerRadius="14"
+                                                <Border Padding="16" CornerRadius="16"
                                                         Background="{ThemeResource FireSkyCardBrush}"
                                                         BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                                     <StackPanel Spacing="10">
@@ -306,7 +360,7 @@
                                                             <TextBlock x:Name="ChartLegend" HorizontalAlignment="Right"
                                                                        FontSize="10" Opacity=".7"/>
                                                         </Grid>
-                                                        <Grid Height="196" SizeChanged="OnChartSizeChanged"
+                                                        <Grid Height="212" SizeChanged="OnChartSizeChanged"
                                                               PointerMoved="OnChartPointerMoved"
                                                               PointerExited="OnChartPointerExited">
                                                             <Canvas x:Name="QualityChart"/>
@@ -318,12 +372,13 @@
                                                                     BorderBrush="{ThemeResource FireSkyCardBorderBrush}"
                                                                     BorderThickness="1" HorizontalAlignment="Left"
                                                                     VerticalAlignment="Top" IsHitTestVisible="False">
-                                                                <TextBlock x:Name="ChartToolTipText" FontSize="10" IsTextSelectionEnabled="True"/>
+                                                                <TextBlock x:Name="ChartToolTipText" FontSize="10.5" FontFamily="Consolas"
+                                                                           IsTextSelectionEnabled="True"/>
                                                             </Border>
                                                         </Grid>
                                                     </StackPanel>
                                                 </Border>
-                                                <Border x:Name="BreakdownCard" Padding="16" CornerRadius="14"
+                                                <Border x:Name="BreakdownCard" Padding="16" CornerRadius="16"
                                                         Background="{ThemeResource FireSkyCardBrush}"
                                                         BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1"
                                                         Visibility="Collapsed">
@@ -332,7 +387,7 @@
                                             </StackPanel>
                                         </ScrollViewer>
                                         <ScrollViewer x:Name="ProfileTabPanel" Visibility="Collapsed">
-                                            <Border Padding="14" CornerRadius="14"
+                                            <Border Padding="14" CornerRadius="16"
                                                     Background="{ThemeResource FireSkyCardBrush}"
                                                     BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                                 <StackPanel Spacing="8">
@@ -480,7 +535,7 @@
                             <ScrollViewer x:Name="ControlsScrollViewer" VerticalScrollBarVisibility="Auto">
                                 <StackPanel x:Name="Inputs" Spacing="8" Padding="0,0,4,0">
                                     <!-- Card 1: 观测点 -->
-                                    <Border Padding="11" CornerRadius="14"
+                                    <Border Padding="11" CornerRadius="16"
                                             Background="{ThemeResource FireSkyCardBrush}"
                                             BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                         <StackPanel Spacing="7">
@@ -519,8 +574,8 @@
                                                     <FontIcon Glyph="&#xE81D;" FontSize="13"/>
                                                 </Button>
                                             </Grid>
-                                            <Grid Height="114">
-                                                <Border x:Name="MiniMapHost" Height="114" CornerRadius="10"
+                                            <Grid Height="160">
+                                                <Border x:Name="MiniMapHost" Height="160" CornerRadius="12"
                                                         BorderBrush="{ThemeResource FireSkyGroupedBorderBrush}" BorderThickness="1">
                                                     <controls:WebView2 x:Name="Map"/>
                                                 </Border>
@@ -533,7 +588,7 @@
                                                     <FontIcon Glyph="&#xE740;" FontSize="13"/>
                                                 </Button>
                                             </Grid>
-                                            <Border x:Name="FavoritesPanel" Visibility="Collapsed" Padding="8" CornerRadius="10"
+                                            <Border x:Name="FavoritesPanel" Visibility="Collapsed" Padding="8" CornerRadius="12"
                                                     Background="{ThemeResource FireSkyGroupedCardBrush}"
                                                     BorderBrush="{ThemeResource FireSkyGroupedBorderBrush}" BorderThickness="1">
                                                 <StackPanel Spacing="6">
@@ -552,11 +607,15 @@
                                                                    TextTrimming="CharacterEllipsis" MaxLines="1"/>
                                                     </StackPanel>
                                                     <TextBlock x:Name="LocationSummaryCoords" Text="30.2500° N, 120.2500° E"
-                                                               FontSize="11" Opacity=".72" Margin="12,0,0,0"/>
+                                                               FontSize="11" FontFamily="Consolas" Opacity=".72" Margin="12,0,0,0"/>
                                                     <TextBlock x:Name="LocationSummaryMeta" Text="海拔 20 m · Asia/Shanghai"
                                                                FontSize="10.5" Opacity=".62" Margin="12,0,0,0"
                                                                TextTrimming="CharacterEllipsis" MaxLines="1"/>
                                                 </StackPanel>
+                                                <TextBox x:Name="SpotNoteBox"
+                                                         PlaceholderText="机位备注（可选，如：屋顶西南视角）"
+                                                         FontSize="11.5"
+                                                         TextChanged="OnSpotNoteChanged"/>
                                                 <Grid ColumnSpacing="8">
                                                     <Grid.ColumnDefinitions>
                                                         <ColumnDefinition Width="Auto"/>
@@ -658,7 +717,7 @@
                                         </StackPanel>
                                     </Border>
                                     <!-- Card 2: 观测参数 -->
-                                    <Border Padding="11" CornerRadius="14"
+                                    <Border Padding="11" CornerRadius="16"
                                             Background="{ThemeResource FireSkyCardBrush}"
                                             BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                         <StackPanel Spacing="7">
@@ -742,7 +801,7 @@
                         <TextBlock x:Name="DataDeleteMessage" FontSize="11" TextWrapping="Wrap"
                                    IsTextSelectionEnabled="True" Visibility="Collapsed"/>
                         <!-- v1.3.0：SRTM 地形面板（区域预设估算确认 + 全球/点下载 + 批量进度）。 -->
-                        <Border x:Name="TerrainDataSection" Padding="18" CornerRadius="14"
+                        <Border x:Name="TerrainDataSection" Padding="18" CornerRadius="16"
                                 Background="{ThemeResource FireSkyCardBrush}"
                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                             <StackPanel Spacing="10">
@@ -801,7 +860,7 @@
                         </Border>
                         <StackPanel x:Name="InventorySection" Spacing="12">
                             <StackPanel x:Name="InventoryRows" Spacing="16"/>
-                            <Border x:Name="InventoryEmptyCard" Visibility="Collapsed" Padding="24" CornerRadius="14"
+                            <Border x:Name="InventoryEmptyCard" Visibility="Collapsed" Padding="24" CornerRadius="16"
                                     Background="{ThemeResource FireSkyCardBrush}"
                                     BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                 <StackPanel Spacing="8" HorizontalAlignment="Center">
@@ -812,7 +871,7 @@
                                 </StackPanel>
                             </Border>
                             <StackPanel x:Name="InventoryCategoriesHost" Spacing="12"/>
-                            <TextBlock x:Name="InventoryError" Foreground="Red" Visibility="Collapsed"
+                            <TextBlock x:Name="InventoryError" Foreground="{ThemeResource FireSkyDangerBrush}" Visibility="Collapsed"
                                        IsTextSelectionEnabled="True" TextWrapping="Wrap"/>
                         </StackPanel>
                     </StackPanel>
@@ -837,7 +896,7 @@
                             <StackPanel Orientation="Horizontal" Spacing="10">
                                 <TextBlock x:Name="HistoryCaption" FontSize="11" Opacity=".65" VerticalAlignment="Center"
                                            Text="记录数据检查、准备、预测和下载探测任务"/>
-                                <TextBlock x:Name="HistoryIssues" FontSize="11" Foreground="Orange"
+                                <TextBlock x:Name="HistoryIssues" FontSize="11" Foreground="{ThemeResource FireSkyWarningBrush}"
                                            Visibility="Collapsed" VerticalAlignment="Center"/>
                             </StackPanel>
                         </StackPanel>
@@ -903,11 +962,12 @@
                                             <SymbolIcon Symbol="Clear"/>
                                         </Button>
                                     </Grid>
-                                    <Border Padding="12" CornerRadius="10"
+                                    <Border Padding="12" CornerRadius="12"
                                             Background="{ThemeResource FireSkyGroupedCardBrush}"
                                             BorderBrush="{ThemeResource FireSkyGroupedBorderBrush}" BorderThickness="1">
                                         <StackPanel x:Name="HistorySummaryPanel" Spacing="6"/>
                                     </Border>
+                                    <StackPanel x:Name="HistoryDetailActionsPanel" Spacing="6" Visibility="Collapsed"/>
                                     <TextBlock Text="事件" FontSize="11" FontWeight="SemiBold" Opacity=".7"/>
                                     <TextBlock x:Name="HistoryEventsTruncated" Text="较早事件已超出保留上限。"
                                                FontSize="10" Opacity=".65" Visibility="Collapsed"/>
@@ -921,6 +981,7 @@
                 <Grid x:Name="SettingsPage" Visibility="Collapsed">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
                     <Border Grid.Row="0" HorizontalAlignment="Center" Margin="24,18,24,8"
@@ -929,18 +990,18 @@
                             BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                         <StackPanel x:Name="SettingsCategoryPills" Orientation="Horizontal" Spacing="2"/>
                     </Border>
-                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                    <InfoBar x:Name="SettingsErrorBar" Grid.Row="1" IsOpen="False" Severity="Error" IsClosable="True"
+                             Closed="OnPageErrorBarClosed" Margin="32,0,32,8" MaxWidth="860"/>
+                    <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled" HorizontalScrollMode="Disabled">
                         <Grid HorizontalAlignment="Stretch" Padding="32,12,32,32">
                             <StackPanel MaxWidth="860" HorizontalAlignment="Stretch" Spacing="16">
-                                <InfoBar x:Name="SettingsErrorBar" IsOpen="False" Severity="Error" IsClosable="True"
-                                         Closed="OnPageErrorBarClosed"/>
                                 <Grid>
                                     <!-- 通用 -->
                                     <StackPanel x:Name="GeneralSettings" Spacing="16">
                                         <TextBlock Text="通用" Style="{ThemeResource TitleTextBlockStyle}"/>
                                         <!-- 运行状态摘要 -->
-                                        <Border Padding="18" CornerRadius="14"
+                                        <Border Padding="18" CornerRadius="16"
                                                 Background="{ThemeResource FireSkyCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="14">
@@ -965,7 +1026,7 @@
                                                         <ColumnDefinition Width="*"/>
                                                         <ColumnDefinition Width="*"/>
                                                     </Grid.ColumnDefinitions>
-                                                    <Border Grid.Column="0" Padding="12,10" CornerRadius="10"
+                                                    <Border Grid.Column="0" Padding="12,10" CornerRadius="12"
                                                             Background="{ThemeResource FireSkyGroupedCardBrush}"
                                                             BorderBrush="{ThemeResource FireSkyGroupedBorderBrush}" BorderThickness="1">
                                                         <StackPanel Spacing="5">
@@ -978,7 +1039,7 @@
                                                             </StackPanel>
                                                         </StackPanel>
                                                     </Border>
-                                                    <Border Grid.Column="1" Padding="12,10" CornerRadius="10"
+                                                    <Border Grid.Column="1" Padding="12,10" CornerRadius="12"
                                                             Background="{ThemeResource FireSkyGroupedCardBrush}"
                                                             BorderBrush="{ThemeResource FireSkyGroupedBorderBrush}" BorderThickness="1">
                                                         <StackPanel Spacing="5">
@@ -991,7 +1052,7 @@
                                                             </StackPanel>
                                                         </StackPanel>
                                                     </Border>
-                                                    <Border Grid.Column="2" Padding="12,10" CornerRadius="10"
+                                                    <Border Grid.Column="2" Padding="12,10" CornerRadius="12"
                                                             Background="{ThemeResource FireSkyGroupedCardBrush}"
                                                             BorderBrush="{ThemeResource FireSkyGroupedBorderBrush}" BorderThickness="1">
                                                         <StackPanel Spacing="5">
@@ -1004,7 +1065,7 @@
                                                             </StackPanel>
                                                         </StackPanel>
                                                     </Border>
-                                                    <Border Grid.Column="3" Padding="12,10" CornerRadius="10"
+                                                    <Border Grid.Column="3" Padding="12,10" CornerRadius="12"
                                                             Background="{ThemeResource FireSkyGroupedCardBrush}"
                                                             BorderBrush="{ThemeResource FireSkyGroupedBorderBrush}" BorderThickness="1">
                                                         <StackPanel Spacing="5">
@@ -1021,7 +1082,7 @@
                                             </StackPanel>
                                         </Border>
                                         <!-- 外观与语言 -->
-                                        <Border Padding="18" CornerRadius="14"
+                                        <Border Padding="18" CornerRadius="16"
                                                 Background="{ThemeResource FireSkyCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="14">
@@ -1056,7 +1117,7 @@
                                             </StackPanel>
                                         </Border>
                                         <!-- 软件更新 -->
-                                        <Border Padding="18" CornerRadius="14"
+                                        <Border Padding="18" CornerRadius="16"
                                                 Background="{ThemeResource FireSkyCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="12">
@@ -1088,7 +1149,7 @@
                                                            IsTextSelectionEnabled="True" Visibility="Collapsed"/>
                                                 <StackPanel x:Name="UpdaterAvailablePanel" Visibility="Collapsed" Spacing="10">
                                                     <TextBlock x:Name="UpdaterAvailableText" FontSize="12" FontWeight="SemiBold"
-                                                               Foreground="Green"/>
+                                                               Foreground="{ThemeResource FireSkySuccessBrush}"/>
                                                     <Expander x:Name="UpdaterNotes" Header="发布说明" Visibility="Collapsed"
                                                               HorizontalAlignment="Stretch">
                                                         <TextBlock x:Name="UpdaterNotesText" FontSize="11" Opacity=".75"
@@ -1146,7 +1207,7 @@
                                             </StackPanel>
                                         </ScrollViewer>
                                         <!-- 下载源 -->
-                                        <Border x:Name="DataSourcesSection" Padding="18" CornerRadius="14"
+                                        <Border x:Name="DataSourcesSection" Padding="18" CornerRadius="16"
                                                 Background="{ThemeResource FireSkyCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="10">
@@ -1176,7 +1237,7 @@
                                             </StackPanel>
                                         </Border>
                                         <!-- CAMS · Copernicus ADS -->
-                                        <Border x:Name="DataCamsSection" Padding="18" CornerRadius="14"
+                                        <Border x:Name="DataCamsSection" Padding="18" CornerRadius="16"
                                                 Background="{ThemeResource FireSkyCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="10">
@@ -1252,7 +1313,7 @@
                                             </StackPanel>
                                         </Border>
                                         <!-- 下载连通性 -->
-                                        <Border x:Name="DataProbeSection" Padding="18" CornerRadius="14"
+                                        <Border x:Name="DataProbeSection" Padding="18" CornerRadius="16"
                                                 Background="{ThemeResource FireSkyCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="10">
@@ -1294,13 +1355,13 @@
                                                         <SymbolIcon Symbol="Copy"/>
                                                     </Button>
                                                 </Grid>
-                                                <TextBlock x:Name="ProbeErrorText" FontSize="11" Foreground="Red"
+                                                <TextBlock x:Name="ProbeErrorText" FontSize="11" Foreground="{ThemeResource FireSkyDangerBrush}"
                                                            TextWrapping="Wrap" IsTextSelectionEnabled="True"
                                                            Visibility="Collapsed"/>
                                             </StackPanel>
                                         </Border>
                                         <!-- 后台同步 -->
-                                        <Border x:Name="DataSyncSection" Padding="18" CornerRadius="14"
+                                        <Border x:Name="DataSyncSection" Padding="18" CornerRadius="16"
                                                 Background="{ThemeResource FireSkyCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="10">
@@ -1313,6 +1374,13 @@
                                                     </Border>
                                                     <TextBlock Text="后台同步" FontSize="14" FontWeight="SemiBold"
                                                                VerticalAlignment="Center"/>
+                                                    <Border x:Name="SyncUnsavedBadge" Visibility="Collapsed"
+                                                            CornerRadius="6" Padding="8,3" VerticalAlignment="Center"
+                                                            Background="{ThemeResource FireSkyWarningTintBrush}"
+                                                            BorderBrush="{ThemeResource FireSkyWarningBrush}" BorderThickness="1">
+                                                        <TextBlock Text="未保存修改" FontSize="11" FontWeight="Medium"
+                                                                   Foreground="{ThemeResource FireSkyWarningBrush}"/>
+                                                    </Border>
                                                 </StackPanel>
                                                 <ToggleSwitch x:Name="SyncEnabledToggle" OnContent="" OffContent=""
                                                               Header="启用后台同步" Toggled="OnSyncToggled"/>
@@ -1324,8 +1392,8 @@
                                                     <CheckBox x:Name="SyncEcToggle" Content="EC" Checked="OnSyncSourceToggled" Unchecked="OnSyncSourceToggled"/>
                                                 </StackPanel>
                                                 <StackPanel Orientation="Horizontal" Spacing="16">
-                                                    <TextBox x:Name="SyncIntervalBox" Header="同步间隔（分钟）" Width="180" PlaceholderText="未设置"/>
-                                                    <TextBox x:Name="SyncLeadBox" Header="GFS/EC 时效上限（小时）" Width="200" PlaceholderText="未设置"/>
+                                                    <TextBox x:Name="SyncIntervalBox" Header="同步间隔（分钟）" Width="180" PlaceholderText="未设置" TextChanged="OnSyncFieldChanged"/>
+                                                    <TextBox x:Name="SyncLeadBox" Header="GFS/EC 时效上限（小时）" Width="200" PlaceholderText="未设置" TextChanged="OnSyncFieldChanged"/>
                                                 </StackPanel>
                                                 <ComboBox x:Name="SyncAnchorPicker" Header="锚定区域" Width="260"
                                                           SelectionChanged="OnSyncAnchorChanged"/>
@@ -1344,7 +1412,7 @@
                                             </StackPanel>
                                         </Border>
                                         <!-- 存储与保留 -->
-                                        <Border x:Name="DataRetentionSection" Padding="18" CornerRadius="14"
+                                        <Border x:Name="DataRetentionSection" Padding="18" CornerRadius="16"
                                                 Background="{ThemeResource FireSkyCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="10">
@@ -1357,6 +1425,13 @@
                                                     </Border>
                                                     <TextBlock Text="存储与保留" FontSize="14" FontWeight="SemiBold"
                                                                VerticalAlignment="Center"/>
+                                                    <Border x:Name="RetentionUnsavedBadge" Visibility="Collapsed"
+                                                            CornerRadius="6" Padding="8,3" VerticalAlignment="Center"
+                                                            Background="{ThemeResource FireSkyWarningTintBrush}"
+                                                            BorderBrush="{ThemeResource FireSkyWarningBrush}" BorderThickness="1">
+                                                        <TextBlock Text="未保存修改" FontSize="11" FontWeight="Medium"
+                                                                   Foreground="{ThemeResource FireSkyWarningBrush}"/>
+                                                    </Border>
                                                 </StackPanel>
                                                 <TextBlock Text="自动清理按周期、扫描或生成时间滚动保留；保存策略后可点击「立即按策略清理」立刻释放空间，后续也会在新数据校验成功后自动清理旧文件。占用中的文件会自动跳过。"
                                                            FontSize="11" Opacity=".65" TextWrapping="Wrap"/>
@@ -1365,12 +1440,12 @@
                                                         <ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/>
                                                     </Grid.ColumnDefinitions>
                                                     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                                                    <TextBox x:Name="RetentionGfs" Header="GFS 周期（个）" PlaceholderText="不限制"/>
-                                                    <TextBox x:Name="RetentionEcmwf" Grid.Column="1" Header="EC 周期（个）" PlaceholderText="不限制"/>
-                                                    <TextBox x:Name="RetentionCams" Grid.Column="2" Header="CAMS 周期（个）" PlaceholderText="不限制"/>
-                                                    <TextBox x:Name="RetentionSatelliteDays" Grid.Row="1" Header="卫星数据（天）" PlaceholderText="不限制"/>
-                                                    <TextBox x:Name="RetentionReportDays" Grid.Row="1" Grid.Column="1" Header="历史报告（天）" PlaceholderText="不限制"/>
-                                                    <TextBox x:Name="RetentionMapDays" Grid.Row="1" Grid.Column="2" Header="报告地图（天）" PlaceholderText="不限制"/>
+                                                    <TextBox x:Name="RetentionGfs" Header="GFS 周期（个）" PlaceholderText="不限制" TextChanged="OnRetentionFieldChanged"/>
+                                                    <TextBox x:Name="RetentionEcmwf" Grid.Column="1" Header="EC 周期（个）" PlaceholderText="不限制" TextChanged="OnRetentionFieldChanged"/>
+                                                    <TextBox x:Name="RetentionCams" Grid.Column="2" Header="CAMS 周期（个）" PlaceholderText="不限制" TextChanged="OnRetentionFieldChanged"/>
+                                                    <TextBox x:Name="RetentionSatelliteDays" Grid.Row="1" Header="卫星数据（天）" PlaceholderText="不限制" TextChanged="OnRetentionFieldChanged"/>
+                                                    <TextBox x:Name="RetentionReportDays" Grid.Row="1" Grid.Column="1" Header="历史报告（天）" PlaceholderText="不限制" TextChanged="OnRetentionFieldChanged"/>
+                                                    <TextBox x:Name="RetentionMapDays" Grid.Row="1" Grid.Column="2" Header="报告地图（天）" PlaceholderText="不限制" TextChanged="OnRetentionFieldChanged"/>
                                                 </Grid>
                                                 <Grid ColumnSpacing="8">
                                                     <Grid.ColumnDefinitions>
@@ -1393,7 +1468,7 @@
                                             </StackPanel>
                                         </Border>
                                         <!-- 数据目录 -->
-                                        <Border x:Name="DataDirectorySection" Padding="18" CornerRadius="14"
+                                        <Border x:Name="DataDirectorySection" Padding="18" CornerRadius="16"
                                                 Background="{ThemeResource FireSkyCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="10">
@@ -1416,7 +1491,7 @@
                                             </StackPanel>
                                         </Border>
                                         <!-- 海拔与时区来源 -->
-                                        <Border x:Name="ElevationSettingsSection" Padding="18" CornerRadius="14"
+                                        <Border x:Name="ElevationSettingsSection" Padding="18" CornerRadius="16"
                                                 Background="{ThemeResource FireSkyCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="10">
@@ -1444,7 +1519,7 @@
                                     <!-- 高级 -->
                                     <StackPanel x:Name="AdvancedSettings" Spacing="16" Visibility="Collapsed">
                                         <TextBlock Text="高级" Style="{ThemeResource TitleTextBlockStyle}"/>
-                                        <Border Padding="18" CornerRadius="14"
+                                        <Border Padding="18" CornerRadius="16"
                                                 Background="{ThemeResource FireSkyCardBrush}"
                                                 BorderBrush="{ThemeResource FireSkyCardBorderBrush}" BorderThickness="1">
                                             <StackPanel Spacing="10">

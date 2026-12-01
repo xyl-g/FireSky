@@ -19,7 +19,7 @@
     : `color-mix(in srgb, var(--profile-color) ${8 + cell.probability * .85}%, var(--fs-surface-strong))`;
   const cloudAttenuated = (cell: ProfileCell) => cell.sunlitFraction !== null && cell.sunlitFraction > 0
     && cell.pathTransmission !== null && cell.pathTransmission < .995;
-  const temperatureColor = (value: number | null) => value === null ? "var(--fs-ink2)" : value < -30 ? "#9b7299" : value < 0 ? "#ba7468" : "#c45142";
+  const temperatureColor = (value: number | null) => value === null ? "var(--fs-ink2)" : value < -30 ? "var(--fs-cool)" : value < 0 ? "var(--fs-chart-illumination)" : "var(--fs-accent)";
   const kilometers = (value: number | null) => value === null ? "--" : (value / 1000).toFixed(1);
   function inspectKey(event: KeyboardEvent, index: number) {
     if (event.key === "Enter" || event.key === " ") { event.preventDefault(); focused = data.cells[index]; return; }
@@ -123,7 +123,7 @@
 </section>
 
 <style>
-  .profile { --profile-color: var(--fs-teal); min-width: 0; padding: 18px 0; }
+  .profile { --profile-color: var(--fs-cool); min-width: 0; }
   .profile.satellite { --profile-color: var(--fs-accent); }
   header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
   h2 { margin: 0; font-size: 13px; font-weight: 600; }
@@ -143,7 +143,7 @@
   .pressure-line { fill: none; stroke-width: .9; opacity: .6; pointer-events: none; }
   .pressure-label { font-size: 10px; pointer-events: none; }
   .readout { min-height: 30px; padding-top: 5px; color: var(--fs-ink2); font-size: 10px; line-height: 1.5; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-  footer { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 9px; color: var(--fs-ink2); }
+  footer { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 10px; color: var(--fs-ink2); }
   footer span { display: inline-flex; align-items: center; gap: 5px; }
   footer i { display: inline-block; width: 12px; height: 8px; flex-shrink: 0; }
   .missing-key { border: 1px solid var(--fs-border); background: repeating-linear-gradient(135deg, var(--fs-hover), var(--fs-hover) 2px, var(--fs-ink2) 2px, var(--fs-ink2) 3px); }
@@ -151,7 +151,7 @@
   .illumination-key { border-top: 2px dashed var(--fs-accent); height: 0; margin-left: 8px; }
   .attenuation-key { border: 1px solid color-mix(in srgb, var(--fs-accent) 55%, var(--fs-border)); background: repeating-linear-gradient(135deg, transparent, transparent 3px, color-mix(in srgb, var(--fs-accent) 45%, transparent) 3px, color-mix(in srgb, var(--fs-accent) 45%, transparent) 4px); }
   .terrain-key { border-top: 2px solid var(--fs-ink2); height: 0; margin-left: 8px; }
-  .temperature-key { border-top: 2px solid #ba7468; height: 0; margin-left: 8px; }
+  .temperature-key { border-top: 2px solid var(--fs-chart-illumination); height: 0; margin-left: 8px; }
   .candidate-key { border: 1.5px solid var(--fs-accent); margin-left: 8px; }
   .candidate-key.hidden-target { border-style: dashed; }
   .targets { margin-top: 14px; border-top: 1px solid var(--fs-border); padding-top: 12px; }

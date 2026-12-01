@@ -37,7 +37,6 @@ struct SettingsView: View {
             }
             .workPageBackground()
             .navigationTitle(L10n.navSettings)
-            .disabled(store.busy)
         }
     }
 
@@ -54,11 +53,11 @@ struct SettingsView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: categorySymbol(item))
-                            .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                            .fireSkyFont(size: 13, weight: selected ? .semibold : .regular, relativeTo: .subheadline)
                         Text(categoryTitle(item))
                             .font(.subheadline.weight(selected ? .semibold : .regular))
                     }
-                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(selected ? Color.primary : Color.secondary)
                     .background {
                         if selected {
@@ -160,6 +159,7 @@ struct SettingsView: View {
                     Label(L10n.text("查看服务端状态", "View server status"),
                           systemImage: "arrow.right.circle")
                         .font(.caption.weight(.medium))
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderless)
             }
@@ -207,12 +207,12 @@ struct SettingsView: View {
                 if showChevron {
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .fireSkyFont(size: 11, weight: .semibold, relativeTo: .caption2)
                         .foregroundStyle(.tertiary)
                 }
             }
             HStack(spacing: 6) {
-                Circle().fill(healthy ? Color.green : Color.orange).frame(width: 6, height: 6)
+                Circle().fill(healthy ? fsSuccess : fsWarning).frame(width: 6, height: 6)
                 Text(value).font(.caption.weight(.semibold)).lineLimit(1)
             }
         }
@@ -261,7 +261,8 @@ struct SettingsView: View {
                         } label: {
                             Text(L10n.t(anchor.0))
                                 .font(.caption.weight(.medium))
-                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .padding(.horizontal, 12).padding(.vertical, 8)
+                                .frame(minHeight: 44)
                                 .background(Color.primary.opacity(scheme == .dark ? 0.06 : 0.045),
                                             in: Capsule())
                                 .overlay {
@@ -308,13 +309,16 @@ struct SettingsView: View {
             Text("CAMS · Copernicus ADS").font(.headline)
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: store.camsConfigured ? "checkmark.circle.fill" : "key")
-                    .foregroundStyle(store.camsConfigured ? Color.green : Color.secondary)
+                    .foregroundStyle(store.camsConfigured ? fsSuccess : Color.secondary)
                 Text(store.camsConfigurationDescription).font(.callout).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button { Task { await store.refreshCAMSConfiguration() } } label: {
-                    Image(systemName: "arrow.clockwise").frame(minWidth: 32, minHeight: 32)
+                    Image(systemName: "arrow.clockwise")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }.buttonStyle(.borderless)
                     .disabled(!store.online)
+                    .accessibilityLabel(L10n.refresh)
             }
             Text(L10n.text(
                 "服务端状态只读；如需配置或更换 ADS Personal Access Token，请在桌面端修改。",
@@ -323,6 +327,18 @@ struct SettingsView: View {
             .font(.caption).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private var anySyncInProgress: Bool {
+        if store.dataSyncRunning { return true }
+        for name in ["cams", "gfs", "ec"] {
+            let state = store.dataSyncState[name] as? JSONObject ?? [:]
+            let result = state["last_result"] as? JSONObject ?? [:]
+            if (state["in_progress"] as? Bool ?? false) || (result["status"] as? String) == "in_progress" {
+                return true
+            }
+        }
+        return false
     }
 
     private var dataSyncBlock: some View {
@@ -336,16 +352,26 @@ struct SettingsView: View {
         ].compactMap { $0 }
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 Text(L10n.t("后台同步")).font(.headline)
                 Spacer()
                 Text(store.dataSyncEnabled
                      ? L10n.text("已启用", "Enabled")
                      : L10n.text("未启用", "Disabled"))
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(store.dataSyncEnabled ? Color.green : Color.secondary)
+                    .foregroundStyle(store.dataSyncEnabled ? fsSuccess : Color.secondary)
                     .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background((store.dataSyncEnabled ? Color.green : Color.secondary).opacity(0.12), in: Capsule())
+                    .background((store.dataSyncEnabled ? fsSuccess : Color.secondary).opacity(0.12), in: Capsule())
+                Button {
+                    Task { await store.loadDataSyncSettings() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .disabled(!store.online)
+                .accessibilityLabel(L10n.text("刷新同步状态", "Refresh sync status"))
             }
             let summaryColumns = Array(repeating: GridItem(.flexible(), spacing: 10), count: sizeClass == .compact ? 2 : 3)
             LazyVGrid(columns: summaryColumns, spacing: 10) {
@@ -367,6 +393,14 @@ struct SettingsView: View {
                     syncSourceRow("gfs", "GFS")
                     syncSourceRow("ec", "EC")
                 }
+            }
+        }
+        .task(id: anySyncInProgress) {
+            guard anySyncInProgress else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { break }
+                await store.refreshDataSyncState()
             }
         }
     }
@@ -398,9 +432,9 @@ struct SettingsView: View {
             color = FSDesign.coolAccent(dark: scheme == .dark)
         } else {
             switch status {
-            case "synced": badge = L10n.t("已同步"); color = .green
-            case "current": badge = L10n.t("已是最新"); color = .green
-            case "failed": badge = L10n.t("失败"); color = .red
+            case "synced": badge = L10n.t("已同步"); color = fsSuccess
+            case "current": badge = L10n.t("已是最新"); color = fsSuccess
+            case "failed": badge = L10n.t("失败"); color = fsDanger
             case "cancelled": badge = L10n.t("已取消"); color = .secondary
             default: badge = L10n.t("从未同步"); color = .secondary
             }
@@ -516,6 +550,7 @@ struct SettingsView: View {
                     Text(L10n.text("NASA GEOS-FP（免密钥直连）", "NASA GEOS-FP (No key)")).tag("geos-fp")
                 }
                 .pickerStyle(.menu)
+                .disabled(store.busy)
             }
             Text(L10n.text("CAMS 需在服务端配置 ADS Key；NASA GEOS-FP 通过 HTTPS 免密钥直连。",
                            "CAMS requires a server ADS key; NASA GEOS-FP connects via HTTPS without a key."))
@@ -539,6 +574,7 @@ struct SettingsView: View {
                     Text(L10n.text("SRTM 离线（本地时区 + 瓦片）", "SRTM offline (local TZ + tiles)")).tag("srtm")
                 }
                 .pickerStyle(.menu)
+                .disabled(store.busy)
             }
             Text(L10n.text("切换后对下一次位置搜索或海拔查询生效；不会清空已显示的预测结果。",
                            "Takes effect on the next location search or metadata lookup."))
@@ -551,8 +587,6 @@ struct SettingsView: View {
 
     private var advancedSection: some View {
         VStack(alignment: .leading, spacing: 18) {
-            remoteServerCard
-
             VStack(alignment: .leading, spacing: 8) {
                 sectionLabel(L10n.text("连接状态", "Connection Status"))
                 VStack(spacing: 0) {
@@ -567,6 +601,7 @@ struct SettingsView: View {
                         }
                         Spacer()
                         Button(L10n.t("重新连接")) { Task { await store.connect() } }
+                            .frame(minHeight: 44)
                             .disabled(store.busy || store.probingDownloads || store.remoteTesting)
                     }
                     .padding(.vertical, 12)
@@ -595,17 +630,19 @@ struct SettingsView: View {
             let settingsError = store.errorText(for: .settings)
             if !settingsError.isEmpty {
                 HStack(alignment: .top, spacing: 8) {
-                    Text(settingsError).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                    Text(settingsError).font(.callout).foregroundStyle(fsDanger).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     Button { store.clearError() } label: {
                         Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel(L10n.close)
                 }
                 .padding(12)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .background(fsDanger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             }
         }
     }
@@ -669,7 +706,7 @@ struct SettingsView: View {
 
     private func iconBadge(_ symbol: String) -> some View {
         Image(systemName: symbol)
-            .font(.system(size: 14, weight: .medium))
+            .fireSkyFont(size: 14, weight: .medium, relativeTo: .callout)
             .foregroundStyle(Color.primary.opacity(0.82))
             .frame(width: 34, height: 34)
             .background(Color.primary.opacity(scheme == .dark ? 0.07 : 0.05),

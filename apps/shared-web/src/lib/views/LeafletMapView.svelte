@@ -625,7 +625,7 @@
 </div>
 
 <style>
-  .mini-credits { position: absolute; z-index: 800; right: 4px; bottom: 4px; display: flex; align-items: center; gap: 5px; max-width: calc(100% - 8px); height: 22px; padding-left: 6px; border: 1px solid var(--fs-border); border-radius: 5px; background: var(--fs-surface); color: var(--fs-ink2); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); font: 9px/1.2 -apple-system, BlinkMacSystemFont, sans-serif; }
+  .mini-credits { position: absolute; z-index: 800; right: 4px; bottom: 4px; display: flex; align-items: center; gap: 5px; max-width: calc(100% - 8px); height: 24px; padding-left: 6px; border: 1px solid var(--fs-border); border-radius: 5px; background: var(--fs-surface); color: var(--fs-ink2); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); font: 10px/1.2 -apple-system, BlinkMacSystemFont, sans-serif; }
   .mini-credits > a { color: inherit; text-decoration: none; white-space: nowrap; }
   .mini-credits > a:hover { text-decoration: underline; }
   .mini-credits summary { display: grid; place-items: center; width: 22px; height: 20px; padding: 0; cursor: pointer; list-style: none; border-left: 1px solid var(--fs-border); }

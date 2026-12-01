@@ -1,5 +1,8 @@
-<script lang="ts">
+<script module lang="ts">
   let nextId = 0;
+</script>
+
+<script lang="ts">
   let { size = 36, class: className = "" }: { size?: number; class?: string } = $props();
   const uid = `fs-mark-${++nextId}`;
 </script>

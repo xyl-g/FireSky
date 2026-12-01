@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import { KeyRound, Map, Check, Palette, Database, RefreshCw, CircleCheck, Cpu, HardDrive, Save, Link2, Plug, Wrench, ArrowRightCircle, Server } from "@lucide/svelte";
+  import { KeyRound, Map, Check, Palette, Database, RefreshCw, CircleCheck, Cpu, HardDrive, Save, Link2, Plug, Wrench, ArrowRightCircle, Server, Eye, EyeOff } from "@lucide/svelte";
   import type { BaseId, SourceId } from "../map-grid";
   import {
     clearRemoteServerConfig,
@@ -23,7 +23,7 @@
     ecManualOverride = false, aerosolManualOverride = false,
     onManualEcSource, onManualAerosolSource, onAdoptServerSources,
     online = false, engineWorkspace = "", engineBinary = "", onReconnect = () => {},
-    reconnecting = false, generation = 0,
+    reconnecting = false, generation = 0, forecastBusy = false,
     category = $bindable<"general" | "data" | "advanced">("general"), visible = true, onBusy = () => {},
   }: {
     provider?: SourceId; tdtKey?: string; base?: BaseId;
@@ -32,7 +32,7 @@
     ecManualOverride?: boolean; aerosolManualOverride?: boolean;
     onManualEcSource?: (value: EcSource) => void; onManualAerosolSource?: (value: AerosolSource) => void; onAdoptServerSources?: () => void;
     online?: boolean; engineWorkspace?: string; engineBinary?: string;
-    onReconnect?: () => void; reconnecting?: boolean; generation?: number;
+    onReconnect?: () => Promise<void> | void; reconnecting?: boolean; generation?: number; forecastBusy?: boolean;
     category?: "general" | "data" | "advanced"; visible?: boolean; onBusy?: (busy: boolean) => void;
   } = $props();
 
@@ -43,6 +43,7 @@
   let activeRemoteUrl = $state(initialRemote.url);
   let remoteUrlDraft = $state(initialRemote.url);
   let remoteTokenDraft = $state(initialRemote.token);
+  let showToken = $state(false);
   let pairingDraft = $state("");
   let remoteTesting = $state(false);
   let remoteMessage = $state("");
@@ -77,6 +78,67 @@
   let alive = true;
   const appearanceSubtitle = $derived(appearance === "light" ? "浅色" : appearance === "dark" ? "深色" : "跟随系统");
   const ecSourceLabel = $derived(ecSource === "aws" ? "AWS 镜像" : ecSource === "google" ? "Google 镜像" : "ECMWF 官方");
+
+  function submitPairing() {
+    if (!pairingDraft.trim() || remoteTesting) return;
+    try {
+      const parsed = parsePairingUri(pairingDraft);
+      remoteUrlDraft = parsed.url;
+      remoteTokenDraft = parsed.token;
+      pairingDraft = "";
+      remoteFailed = false;
+      remoteMessage = "已识别配对信息，正在测试连接…";
+      remoteTesting = true;
+      void testRemoteServerConnection(parsed)
+        .then(async (res) => {
+          if (!alive) return;
+          const saved = setRemoteServerConfig(parsed);
+          activeRemoteUrl = saved.url;
+          remoteUrlDraft = saved.url;
+          remoteTokenDraft = saved.token;
+          remoteFailed = false;
+          remoteMessage = res.workspace
+            ? `已自动保存并连接：${res.workspace}`
+            : "连接测试通过，已自动保存并连接。";
+          await onReconnect();
+        })
+        .catch((err) => {
+          if (!alive) return;
+          remoteFailed = true;
+          remoteMessage = err instanceof Error ? err.message : String(err);
+        })
+        .finally(() => {
+          if (alive) remoteTesting = false;
+        });
+    } catch (err) {
+      remoteFailed = true;
+      remoteMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function saveAndConnect() {
+    try {
+      const saved = setRemoteServerConfig({ url: remoteUrlDraft, token: remoteTokenDraft });
+      activeRemoteUrl = saved.url;
+      remoteUrlDraft = saved.url;
+      remoteTokenDraft = saved.token;
+      remoteFailed = false;
+      remoteMessage = saved.url ? `已保存远端地址 ${saved.url}，正在连接…` : "已切换为同源服务，正在连接…";
+      await onReconnect();
+      if (!alive) return;
+      if (online) {
+        remoteFailed = false;
+        remoteMessage = saved.url ? `已连接到远端服务 ${saved.url}` : "已连接到同源服务。";
+      } else {
+        remoteFailed = true;
+        remoteMessage = "已保存配置，但连接服务失败，请检查地址或令牌。";
+      }
+    } catch (err) {
+      if (!alive) return;
+      remoteFailed = true;
+      remoteMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   async function refreshCams() {
     if (!online) return;
@@ -164,7 +226,7 @@
   <div class="settings-view" id="settings-panel" role="tabpanel" aria-labelledby={`settings-tab-${category}`} tabindex="0">
     {#if category === "general"}
       <header class="section-intro">
-        <h1>外观与通用</h1>
+        <h2>外观与通用</h2>
         <p>本机显示偏好、地图底图与远端 Rust 服务连接</p>
       </header>
 
@@ -202,7 +264,7 @@
         <div class="remote-box">
           <div class="credential-row">
             <label for="pairing-uri">一键粘贴配对链接<span>验证通过后自动保存并连接</span></label>
-            <div class="inline-field">
+            <form class="inline-field" onsubmit={(event) => { event.preventDefault(); submitPairing(); }}>
               <input
                 id="pairing-uri"
                 type="text"
@@ -212,45 +274,10 @@
                 spellcheck={false}
               />
               <button
-                type="button"
+                type="submit"
                 disabled={!pairingDraft.trim() || remoteTesting}
-                onclick={() => {
-                  try {
-                    const parsed = parsePairingUri(pairingDraft);
-                    remoteUrlDraft = parsed.url;
-                    remoteTokenDraft = parsed.token;
-                    pairingDraft = "";
-                    remoteFailed = false;
-                    remoteMessage = "已识别配对信息，正在测试连接…";
-                    remoteTesting = true;
-                    void testRemoteServerConnection(parsed)
-                      .then((res) => {
-                        if (!alive) return;
-                        const saved = setRemoteServerConfig(parsed);
-                        activeRemoteUrl = saved.url;
-                        remoteUrlDraft = saved.url;
-                        remoteTokenDraft = saved.token;
-                        remoteFailed = false;
-                        remoteMessage = res.workspace
-                          ? `已自动保存并连接：${res.workspace}`
-                          : "连接测试通过，已自动保存并连接。";
-                        onReconnect();
-                      })
-                      .catch((err) => {
-                        if (!alive) return;
-                        remoteFailed = true;
-                        remoteMessage = err instanceof Error ? err.message : String(err);
-                      })
-                      .finally(() => {
-                        if (alive) remoteTesting = false;
-                      });
-                  } catch (err) {
-                    remoteFailed = true;
-                    remoteMessage = err instanceof Error ? err.message : String(err);
-                  }
-                }}
               ><Link2 size={14} />解析并连接</button>
-            </div>
+            </form>
           </div>
           <div class="credential-row">
             <label for="remote-url">远端服务地址<span>留空使用当前同源服务</span></label>
@@ -268,21 +295,31 @@
           {/if}
           <div class="credential-row">
             <label for="remote-token">访问令牌（Bearer）<span>保存在当前浏览器 localStorage</span></label>
-            <input
-              id="remote-token"
-              type="password"
-              bind:value={remoteTokenDraft}
-              placeholder="粘贴 Mac 桌面端生成的访问令牌"
-              autocomplete="off"
-              spellcheck={false}
-            />
+            <div class="inline-field">
+              <input
+                id="remote-token"
+                type={showToken ? "text" : "password"}
+                bind:value={remoteTokenDraft}
+                placeholder="粘贴 Mac 桌面端生成的访问令牌"
+                autocomplete="off"
+                spellcheck={false}
+              />
+              <button
+                type="button"
+                class="icon-button"
+                title={showToken ? "隐藏令牌" : "显示令牌"}
+                aria-label={showToken ? "隐藏令牌" : "显示令牌"}
+                aria-pressed={showToken}
+                onclick={() => { showToken = !showToken; }}
+              >{#if showToken}<EyeOff size={15} />{:else}<Eye size={15} />{/if}</button>
+            </div>
           </div>
           <p class="muted persistence-hint">远端服务地址与访问令牌保存在当前浏览器的本地存储（localStorage）中，刷新页面不会丢失；清除站点数据或点击「恢复默认连接」后，将使用站点的默认服务配置。</p>
           <div class="actions">
             <button
               type="button"
               disabled={remoteTesting || reconnecting}
-              onclick={() => {
+              onclick={async () => {
                 const restored = clearRemoteServerConfig();
                 remoteUrlDraft = restored.url;
                 remoteTokenDraft = restored.token;
@@ -290,7 +327,11 @@
                 activeRemoteUrl = restored.url;
                 remoteFailed = false;
                 remoteMessage = "已恢复默认服务，正在重新连接…";
-                onReconnect();
+                await onReconnect();
+                if (alive) {
+                  remoteFailed = !online;
+                  remoteMessage = online ? "已恢复并连接默认服务。" : "已恢复默认服务，但连接未就绪。";
+                }
               }}
             >恢复默认连接</button>
             <div class="button-group">
@@ -321,20 +362,7 @@
                 type="button"
                 class="primary"
                 disabled={remoteTesting || reconnecting}
-                onclick={() => {
-                  try {
-                    const saved = setRemoteServerConfig({ url: remoteUrlDraft, token: remoteTokenDraft });
-                    activeRemoteUrl = saved.url;
-                    remoteUrlDraft = saved.url;
-                    remoteTokenDraft = saved.token;
-                    remoteFailed = false;
-                    remoteMessage = saved.url ? `已保存远端地址 ${saved.url}，正在连接…` : "已切换为同源服务，正在连接…";
-                    onReconnect();
-                  } catch (err) {
-                    remoteFailed = true;
-                    remoteMessage = err instanceof Error ? err.message : String(err);
-                  }
-                }}
+                onclick={() => { void saveAndConnect(); }}
               ><Check size={14} />保存并连接</button>
             </div>
           </div>
@@ -369,7 +397,7 @@
 
     {:else if category === "data"}
       <header class="section-intro">
-        <h1>数据与保留</h1>
+        <h2>数据与保留</h2>
         <p>下载源、Copernicus ADS 凭据状态与缓存保留策略</p>
       </header>
 
@@ -377,20 +405,23 @@
         <h2 id="source-settings"><Database size={16} />下载源</h2>
         <div class="setting-row">
           <label for="ec-source">EC 下载源</label>
-          <select id="ec-source" value={ecSource} onchange={(e) => { const next = parseEcSource(e.currentTarget.value); if (onManualEcSource) onManualEcSource(next); else ecSource = next; }}>
+          <select id="ec-source" value={ecSource} disabled={forecastBusy} onchange={(e) => { const next = parseEcSource(e.currentTarget.value); if (onManualEcSource) onManualEcSource(next); else ecSource = next; }}>
             <option value="ecmwf">ECMWF 官方</option><option value="aws">AWS 欧洲镜像</option><option value="google">Google Cloud 镜像</option>
           </select>
         </div>
         <div class="setting-row">
           <label for="aerosol-source">AOD 数据来源</label>
-          <select id="aerosol-source" value={aerosolSource} onchange={(e) => { const next = parseAerosolSource(e.currentTarget.value); if (onManualAerosolSource) onManualAerosolSource(next); else aerosolSource = next; }}>
+          <select id="aerosol-source" value={aerosolSource} disabled={forecastBusy} onchange={(e) => { const next = parseAerosolSource(e.currentTarget.value); if (onManualAerosolSource) onManualAerosolSource(next); else aerosolSource = next; }}>
             <option value="cams">CAMS · Copernicus ADS</option><option value="geos-fp">NASA GEOS-FP（免密钥直连）</option>
           </select>
         </div>
+        {#if forecastBusy}
+          <p class="notice" role="status">预测运行中，完成后可切换数据源。</p>
+        {/if}
         {#if ecManualOverride || aerosolManualOverride || (serverAerosolSource && serverAerosolSource !== aerosolSource) || (serverEcSource && serverEcSource !== ecSource)}
           <div class="setting-row">
             <span class="muted">当前使用浏览器数据源选择。服务端默认：AOD {serverAerosolSource === "geos-fp" ? "GEOS-FP" : serverAerosolSource === "cams" ? "CAMS" : "未设"}{serverEcSource ? ` · EC ${serverEcSource.toUpperCase()}` : ""}</span>
-            <button type="button" disabled={!online || (!serverAerosolSource && !serverEcSource)} onclick={() => onAdoptServerSources?.()}><RefreshCw size={13} />跟随服务端配置</button>
+            <button type="button" disabled={forecastBusy || !online || (!serverAerosolSource && !serverEcSource)} onclick={() => onAdoptServerSources?.()}><RefreshCw size={13} />跟随服务端配置</button>
           </div>
         {:else if serverAerosolSource || serverEcSource}
           <p class="muted">当前已跟随服务端默认数据源配置。</p>
@@ -437,7 +468,7 @@
 
     {:else}
       <header class="section-intro">
-        <h1>高级与诊断</h1>
+        <h2>高级与诊断</h2>
         <p>服务工作区与底层连接诊断</p>
       </header>
 
@@ -530,13 +561,13 @@
     margin: 0 auto;
     padding: 12px 24px 36px;
   }
-  .section-intro h1 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: 0; }
+  .section-intro h2 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: 0; }
   .section-intro p { margin: 4px 0 0; font-size: 12px; color: var(--fs-ink2); }
   .group-label { font-size: 11.5px; font-weight: 600; color: var(--fs-ink2); padding: 4px 4px 0; margin-bottom: -6px; }
   .card {
     padding: 16px 18px;
     border: 1px solid var(--fs-border);
-    border-radius: 14px;
+    border-radius: var(--fs-radius-card, 16px);
     background: var(--fs-glass);
     backdrop-filter: var(--fs-glass-filter);
     -webkit-backdrop-filter: var(--fs-glass-filter);
@@ -559,7 +590,7 @@
   .status-tile span { display: block; font-size: 10.5px; color: var(--fs-ink2); margin-bottom: 5px; }
   .status-tile > div { display: flex; align-items: center; gap: 6px; }
   .status-tile i { width: 6px; height: 6px; border-radius: 50%; background: var(--fs-accent); flex-shrink: 0; }
-  .status-tile i.healthy { background: var(--fs-teal); }
+  .status-tile i.healthy { background: var(--fs-success); }
   .status-tile strong { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .icon-row { display: flex; align-items: center; gap: 14px; padding: 12px 0; }
@@ -581,13 +612,14 @@
   .segmented { display: inline-flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--fs-segment); border: 1px solid var(--fs-border); flex-shrink: 0; }
   .segmented button { min-height: 26px; padding: 3px 11px; border: 0; border-radius: 6px; background: transparent; color: var(--fs-ink2); font-size: 11px; box-shadow: none; }
   .segmented button.active { background: var(--fs-control); color: var(--fs-ink); font-weight: 600; box-shadow: var(--fs-segment-shadow); }
-  .chip-pill { padding: 3px 9px; border-radius: 999px; background: var(--fs-chip-done-bg); color: var(--fs-teal); font-size: 10.5px; font-weight: 600; flex-shrink: 0; }
+  .chip-pill { padding: 3px 9px; border-radius: 999px; background: var(--fs-chip-done-bg); color: var(--fs-success); font-size: 10.5px; font-weight: 600; flex-shrink: 0; }
 
   h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; font-size: 13.5px; font-weight: 650; }
   h2 :global(svg) { color: var(--fs-accent); flex-shrink: 0; }
   .setting-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; min-height: 42px; }
   label { font-size: 12px; }
   select, input { height: 34px; min-width: 0; padding: 6px 10px; color: var(--fs-ink); background: var(--fs-surface-strong); border: 1px solid var(--fs-control-border); border-radius: 8px; font: inherit; }
+  input[readonly] { background: var(--fs-grouped, var(--fs-hover)); border-style: dashed; color: var(--fs-ink2); cursor: default; font-variant-numeric: tabular-nums; }
   select { width: 240px; max-width: 60%; }
   input:disabled { opacity: .6; }
   .credential-row { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
@@ -605,7 +637,7 @@
   .error { color: var(--fs-error); }
   .configuration-status { display: flex; align-items: flex-start; gap: 10px; }
   .configuration-status > :global(svg) { margin-top: 9px; flex-shrink: 0; color: var(--fs-ink2); }
-  .configuration-status > :global(svg.success) { color: var(--fs-teal); }
+  .configuration-status > :global(svg.success) { color: var(--fs-success); }
   .configuration-status p { flex: 1; min-width: 0; }
   .icon-button { padding: 8px; flex: 0 0 34px; justify-content: center; }
   .retention-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
@@ -618,7 +650,7 @@
   li strong, li span { display: block; }
   li strong { font-size: 12px; font-weight: 500; }
   li span { color: var(--fs-ink2); }
-  a { color: var(--fs-accent); text-decoration: none; }
+  a { color: var(--fs-accent-link, var(--fs-accent)); text-decoration: none; }
   a:hover { text-decoration: underline; }
   .remote-box { padding: 12px 14px; border: 1px solid var(--fs-border); border-radius: 10px; background: var(--fs-grouped, var(--fs-surface)); }
   .inline-field { display: flex; gap: 8px; align-items: center; }
@@ -636,8 +668,12 @@
     .card { padding: 14px; }
     select { max-width: 65%; }
     .setting-row { gap: 10px; }
-    button, select, input { min-height: 36px; }
+    button, select, input { min-height: 44px; }
     .retention-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (pointer: coarse) {
+    .segmented button, .icon-button, .category-capsule button { min-height: 44px; }
+    .icon-button { flex-basis: 44px; }
   }
   @media (max-width: 420px) { .retention-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

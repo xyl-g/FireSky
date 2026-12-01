@@ -54,42 +54,22 @@ struct NowcastWorkbenchView: View {
                          titles: [L10n.t("朝霞"), L10n.t("晚霞")],
                          selection: $store.phenomenon, accented: true)
 
-            AccentButton(
-                title: L10n.text("开始实况分析", "Start Nowcast"),
-                systemImage: "antenna.radiowaves.left.and.right",
-                disabled: store.busy || !store.online
-            ) {
-                store.beginCheck(for: .nowcast)
-            }
-
-            if store.busy {
-                VStack(spacing: 6) {
-                    ProgressView(value: store.percent, total: 100)
-                    HStack {
-                        Text(store.status).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                        Spacer()
-                        Button { store.cancel() } label: {
-                            Image(systemName: "xmark").frame(minWidth: 32, minHeight: 32)
-                        }
-                        .accessibilityLabel(L10n.cancel)
-                    }
-                }
-            }
-
             let pageError = store.errorText(for: .point)
             if !pageError.isEmpty {
                 HStack(alignment: .top, spacing: 8) {
-                    Text(pageError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                    Text(pageError).font(.caption).foregroundStyle(fsDanger).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     Button { store.clearError() } label: {
                         Image(systemName: "xmark").font(.caption).foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel(L10n.close)
                 }
                 .padding(10)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .background(fsDanger.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
         }
         .padding(15)
@@ -116,7 +96,7 @@ struct NowcastWorkbenchView: View {
                     let message = friendlyEngineMessage(rawReason)
                     if !message.isEmpty {
                         Label(message, systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.caption).foregroundStyle(fsWarning)
                     }
                 }
             }
@@ -125,7 +105,7 @@ struct NowcastWorkbenchView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(format(report?["peak_quality_index"]))
-                            .font(.system(size: 32, weight: .semibold))
+                            .fireSkyFont(size: 32, weight: .semibold, relativeTo: .largeTitle)
                             .monospacedDigit()
                             .foregroundStyle(report == nil ? Color.secondary : warm)
                         Text("/ 2.5").font(.caption2).foregroundStyle(.secondary)
@@ -206,8 +186,8 @@ struct NowcastWorkbenchView: View {
                         Label(L10n.t("诊断"), systemImage: "info.circle")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
                             .background(Color.primary.opacity(scheme == .dark ? 0.07 : 0.05), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -283,7 +263,7 @@ struct NowcastWorkbenchView: View {
                             .font(.caption.weight(selected ? .semibold : .regular))
                             .foregroundStyle(selected ? Color.primary : Color.secondary)
                             .padding(.horizontal, 12).padding(.vertical, 8)
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 44)
                             .background {
                                 if selected {
                                     Capsule()
@@ -402,7 +382,7 @@ struct NowcastWorkbenchView: View {
         let aod = presentation.aod
         let caption = spec.0 == "aod" ? aod.caption : captionText(spec)
         return VStack(alignment: .leading, spacing: 3) {
-            Text(spec.1)
+            Text(L10n.t(spec.1))
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.primary.opacity(0.84))
                 .lineLimit(1)
@@ -414,7 +394,7 @@ struct NowcastWorkbenchView: View {
                     .foregroundStyle(report == nil ? Color.secondary : Color.primary)
                     .lineLimit(1).minimumScaleFactor(0.78)
             }
-            Text(caption)
+            Text(L10n.t(caption))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -725,11 +705,11 @@ private struct WorkSatelliteProfileView: View {
             showIsobars.toggle()
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: "waveform.path").font(.system(size: 10, weight: .medium))
-                Text(L10n.t("等压线")).font(.system(size: 10.5, weight: .medium))
+                Image(systemName: "waveform.path").fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
+                Text(L10n.t("等压线")).fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
             .foregroundStyle(showIsobars ? Self.retrieved : Color.secondary)
             .background(
                 showIsobars ? Self.retrieved.opacity(scheme == .dark ? 0.22 : 0.14) : Color.secondary.opacity(0.08),
@@ -741,34 +721,37 @@ private struct WorkSatelliteProfileView: View {
                     lineWidth: 0.9
                 )
             }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
     private var zoomControls: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 0) {
             Text("\(Int((zoomScale * 100).rounded()))%")
-                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
+                .monospacedDigit()
                 .foregroundStyle(.secondary)
-                .frame(width: 36, alignment: .trailing)
+                .frame(minWidth: 36, alignment: .trailing)
             Button {
                 zoomScale = Swift.max(1, zoomScale - 0.25)
             } label: {
-                Image(systemName: "minus.magnifyingglass").frame(width: 28, height: 28)
+                Image(systemName: "minus.magnifyingglass").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .disabled(zoomScale <= 1)
             Button {
                 zoomScale = Swift.min(2.5, zoomScale + 0.25)
             } label: {
-                Image(systemName: "plus.magnifyingglass").frame(width: 28, height: 28)
+                Image(systemName: "plus.magnifyingglass").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .disabled(zoomScale >= 2.5)
             Button {
                 zoomScale = 1
             } label: {
-                Image(systemName: "arrow.counterclockwise").frame(width: 28, height: 28)
+                Image(systemName: "arrow.counterclockwise").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .disabled(zoomScale == 1)
@@ -777,7 +760,7 @@ private struct WorkSatelliteProfileView: View {
 
     private func statChip(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 1.5) {
-            Text(title).font(.system(size: 9)).foregroundStyle(.secondary)
+            Text(title).fireSkyFont(size: 11, relativeTo: .caption2).foregroundStyle(.secondary)
             Text(value).font(.caption2.weight(.medium)).monospacedDigit().lineLimit(1)
         }
     }
@@ -808,15 +791,15 @@ private struct WorkSatelliteProfileView: View {
         let tint: Color = hasSignal ? Self.retrieved : Self.unknownAmber
         return HStack(spacing: 6) {
             Image(systemName: hasSignal ? "cloud.fill" : "aqi.medium")
-                .font(.system(size: 10.5, weight: .semibold))
+                .fireSkyFont(size: 11, weight: .semibold, relativeTo: .caption2)
                 .foregroundStyle(tint)
             Text(L10n.t("一图看懂"))
-                .font(.system(size: 10, weight: .bold))
+                .fireSkyFont(size: 11, weight: .bold, relativeTo: .caption2)
                 .foregroundStyle(tint)
             Text("·")
                 .foregroundStyle(.tertiary)
             Text(summaryText)
-                .font(.system(size: 10.5, weight: .medium))
+                .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -843,8 +826,8 @@ private struct WorkSatelliteProfileView: View {
                 if zoomScale <= 1.01 {
                     satCanvas(cells: cells, rows: rows, width: plotWidth, height: plotHeight, showRightAxis: showRightAxis)
                         .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
+                            SpatialTapGesture()
+                                .onEnded { value in
                                     updateScrub(at: value.location, width: Double(plotWidth), height: Double(plotHeight),
                                                 showRightAxis: showRightAxis, maxDistanceKM: maxDistanceKM, maxHeightKM: maxHeightKM)
                                 }
@@ -857,16 +840,6 @@ private struct WorkSatelliteProfileView: View {
                                     .onEnded { value in
                                         updateScrub(at: value.location, width: Double(plotWidth), height: Double(plotHeight),
                                                     showRightAxis: showRightAxis, maxDistanceKM: maxDistanceKM, maxHeightKM: maxHeightKM)
-                                    }
-                            )
-                            .simultaneousGesture(
-                                LongPressGesture(minimumDuration: 0.15)
-                                    .sequenced(before: DragGesture(minimumDistance: 0))
-                                    .onChanged { phase in
-                                        if case .second(true, let drag?) = phase {
-                                            updateScrub(at: drag.location, width: Double(plotWidth), height: Double(plotHeight),
-                                                        showRightAxis: showRightAxis, maxDistanceKM: maxDistanceKM, maxHeightKM: maxHeightKM)
-                                        }
                                     }
                             )
                     }
@@ -948,17 +921,21 @@ private struct WorkSatelliteProfileView: View {
                 String(format: "%.0f km · %.1f km · %@", distanceKM, heightKM, statusText),
                 String(format: "%.0f km · %.1f km · %@", distanceKM, heightKM, statusText)
             ))
-            .font(.system(size: 10, weight: .medium))
+            .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption2)
             .monospacedDigit()
             Button {
                 scrubDistanceKM = nil
                 scrubHeightKM = nil
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 11))
+                    .fireSkyFont(size: 13, relativeTo: .caption)
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .frame(width: 26, height: 26)
+            .accessibilityLabel(L10n.close)
         }
         .padding(.horizontal, 8.5)
         .padding(.vertical, 5)
@@ -1007,7 +984,7 @@ private struct WorkSatelliteProfileView: View {
         let maxDataHeight = Swift.max(cells.map(\.topKM).max() ?? 16.0, rows.map(\.heightKM).max() ?? 15.0)
         let maxHeightKM = Swift.max(16.0, ceil(maxDataHeight))
         let maxDistanceKM = Swift.max(1.0, cells.map(\.endKM).max() ?? 100.0)
-        let labelSize = CGFloat(Swift.min(13, Swift.max(9.5, 9.5 * scale)))
+        let labelSize = CGFloat(Swift.min(13, Swift.max(10.5, 10.5 * scale)))
         let left = plotLeftMargin
         let right = showIsobars ? size.width - 46.0 : size.width - 14.0
         guard right > left + 24 else { return }
@@ -1092,7 +1069,7 @@ private struct WorkSatelliteProfileView: View {
 
                     if veilRect.width >= 38 {
                         let badgeText = Text(L10n.t("未知/缺测"))
-                            .font(.system(size: 8.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(Self.unknownAmber)
                         let resolved = layer.resolve(badgeText)
                         let bSize = resolved.measure(in: size)
@@ -1293,7 +1270,7 @@ private struct WorkSatelliteProfileView: View {
                 : Color(red: 0.85, green: 0.45, blue: 0.12)
             let sunResolved = layer.resolve(
                 Text(sunCue)
-                    .font(.system(size: 9.0, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(sunTextColor)
             )
             let sunTextSize = sunResolved.measure(in: size)
@@ -1347,7 +1324,7 @@ private struct WorkSatelliteProfileView: View {
                 let lineY = y(row.heightKM)
                 if abs(lineY - lastLabelY) >= 12 {
                     lastLabelY = lineY
-                    context.draw(Text("\(row.pressure)hPa").font(.system(size: Swift.max(8.5, labelSize - 0.5))).foregroundColor(Self.retrieved),
+                    context.draw(Text("\(row.pressure)hPa").font(.system(size: Swift.max(10.0, labelSize))).foregroundColor(Self.retrieved),
                                  at: CGPoint(x: right + 5, y: lineY), anchor: .leading)
                 }
             }
@@ -1378,14 +1355,14 @@ private struct WorkSatelliteProfileView: View {
                         Text(L10n.text("GFS 压力层先验（hPa）", "GFS prior levels (hPa)"))
                     }
                 }
-                .font(.system(size: 9.5))
+                .fireSkyFont(size: 11, relativeTo: .caption2)
                 .foregroundStyle(.secondary)
             }
             Text(hcai
                  ? L10n.text("HCAI 官方云掩膜/云相/云顶与 COT 产品 · 缺测不解释为晴空。", "HCAI cloud mask/phase/top & COT; missing is not clear sky.")
                  : L10n.text("HSD B07/B13/B15 云概率代理 · 连续高度层来自 GFS 先验（非观测真值），缺测不解释为晴空。",
                              "HSD B07/B13/B15 cloud proxy · continuous levels from GFS prior; missing is not clear sky."))
-                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                .fireSkyFont(size: 11, relativeTo: .caption2).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -1483,7 +1460,7 @@ private struct WorkNowcastLedgerCard: View {
                                 .foregroundStyle(valid ? Color.primary : Color.secondary)
                                 .frame(width: 96, alignment: .leading)
                             Image(systemName: !valid || burnable == nil ? "minus" : burnable == true ? "checkmark" : "xmark")
-                                .foregroundStyle(!valid || burnable == nil ? Color.secondary : burnable == true ? coolAccent : Color.orange)
+                                .foregroundStyle(!valid || burnable == nil ? Color.secondary : burnable == true ? coolAccent : fsWarning)
                                 .frame(width: 48, alignment: .leading)
                             Text(valid ? percent(step["burnable_cloud_coverage"]) : "—").frame(width: 78, alignment: .leading)
                             Text(valid ? ratioText(step["brightness_color"]) : "—").frame(width: 72, alignment: .leading)
@@ -1520,8 +1497,8 @@ private struct WorkNowcastLedgerCard: View {
                             systemImage: showInvalid ? "eye.slash" : "eye"
                         )
                         .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
                         .background(Color.secondary.opacity(0.10), in: Capsule())
                     }
                     .buttonStyle(.plain)

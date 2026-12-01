@@ -33,6 +33,10 @@ struct TaskHistoryChecks {
         precondition(syncItem!.rowTitle == "后台同步")
         precondition(syncItem!.contextTitle == "后台数据同步轮次")
         precondition(!item!.isBackgroundSync)
+        let combined = [item!, syncItem!]
+        precondition(NativeTaskHistoryItem.filter(combined, kindFilter: "all").map(\.taskID) == [item!.taskID, syncItem!.taskID])
+        precondition(NativeTaskHistoryItem.filter(combined, kindFilter: "active").map(\.taskID) == [item!.taskID])
+        precondition(NativeTaskHistoryItem.filter(combined, kindFilter: "sync").map(\.taskID) == [syncItem!.taskID])
         row["created_at_utc"] = "2026-11-12T12:27:33Z"
         row["updated_at_utc"] = "2026-11-12T20:27:42.600123+08:00"
         precondition(NativeTaskHistoryItem(row) != nil)

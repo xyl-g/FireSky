@@ -12,17 +12,26 @@
   --fs-edge: rgba(255, 255, 255, 0.92);
   --fs-highlight: rgba(255, 255, 255, 0.72);
   --fs-ink: #1a2332;
-  --fs-ink2: #5d6c82;
-  --fs-ink3: #8392a8;
+  --fs-ink2: #4c5a70;
+  --fs-ink3: #5c6b80;
   --fs-accent: #d25a36;
+  --fs-accent-link: #b84524;
   --fs-accent-gradient: linear-gradient(135deg, #b84b2e, #9b401f);
   --fs-on-accent: #ffffff;
   --fs-accent-2: #e07855;
   --fs-accent-soft: rgba(210, 90, 54, 0.11);
   --fs-cool: #4f76b8;
-  --fs-teal: #1f6e5a;
+  --fs-success: #1f6e5a;
+  --fs-teal: #428f8a;
   --fs-error: #b83e38;
   --fs-warning: #8a6321;
+  --fs-chart-coverage: #05664a;
+  --fs-chart-illumination: #8f5405;
+  --fs-chart-transmission: #0a5b8f;
+  --fs-radius-card: 16px;
+  --fs-radius-grouped: 12px;
+  --fs-radius-control: 8px;
+  --fs-radius-chip: 6px;
   --fs-chip-done-bg: rgba(31, 110, 90, 0.13);
   --fs-chip-failed-bg: rgba(184, 62, 56, 0.13);
   --fs-chip-warn-bg: rgba(138, 99, 33, 0.14);
@@ -59,17 +68,22 @@
   --fs-edge: rgba(255, 255, 255, 0.08);
   --fs-highlight: rgba(255, 255, 255, 0.06);
   --fs-ink: #eef2f8;
-  --fs-ink2: #9baac0;
-  --fs-ink3: #6f809b;
+  --fs-ink2: #a5b4ca;
+  --fs-ink3: #97a8c2;
   --fs-accent: #ff9b6a;
+  --fs-accent-link: #ff9b6a;
   --fs-accent-gradient: linear-gradient(135deg, #ff9b6a, #ffc273);
   --fs-on-accent: #241810;
   --fs-accent-2: #ffc273;
   --fs-accent-soft: rgba(255, 155, 106, 0.14);
   --fs-cool: #8eb7ff;
-  --fs-teal: #63d6ab;
+  --fs-success: #63d6ab;
+  --fs-teal: #428f8a;
   --fs-error: #ff8a7a;
   --fs-warning: #ffc273;
+  --fs-chart-coverage: #33d499;
+  --fs-chart-illumination: #fabf24;
+  --fs-chart-transmission: #38bdf7;
   --fs-chip-done-bg: rgba(99, 214, 171, 0.15);
   --fs-chip-failed-bg: rgba(255, 138, 122, 0.15);
   --fs-chip-warn-bg: rgba(255, 194, 115, 0.16);
@@ -103,7 +117,12 @@ body {
   background: var(--fs-backdrop);
   -webkit-font-smoothing: antialiased;
 }
-button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid color-mix(in srgb, var(--fs-accent) 55%, transparent); outline-offset: 2px; }
+button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible, [tabindex="0"]:focus-visible { outline: 3px solid color-mix(in srgb, var(--fs-accent) 55%, transparent); outline-offset: 2px; }
+@media (max-width: 700px) {
+  :root, :root[data-theme="dark"] {
+    --fs-radius-card: 8px;
+  }
+}
 [role="tabpanel"]:focus-visible { outline: 2px solid var(--fs-accent); outline-offset: -2px; }
 dialog { overscroll-behavior: contain; }
 [hidden] { display: none !important; }

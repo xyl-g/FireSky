@@ -32,7 +32,7 @@ struct PreflightView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(isNowcast ? "实况准备" : "预测准备").font(.system(size: 16, weight: .semibold))
+                    Text(L10n.t(isNowcast ? "实况准备" : "预测准备")).font(.system(size: 16, weight: .semibold))
                     Text("\(store.name) · \(store.targetDateLabel) · \(L10n.t(store.phenomenon == "dawn" ? "朝霞" : "晚霞"))")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -103,7 +103,23 @@ struct PreflightView: View {
                     }
                     if store.percent > 0 { ProgressView(value: store.percent, total: 100) }
                 } else if !store.error.isEmpty {
-                    Text(store.error).font(.callout).foregroundStyle(.red).lineLimit(3).textSelection(.enabled)
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(store.error)
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(store.error, forType: .string)
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }
+                        .buttonStyle(.borderless)
+                        .help(L10n.text("复制错误信息", "Copy error message"))
+                        .accessibilityLabel(L10n.text("复制错误信息", "Copy error message"))
+                    }
                     if canQuickSwitchAerosol {
                         Button {
                             store.switchAerosolSourceAndRecheck()
@@ -157,8 +173,11 @@ struct PreflightView: View {
                         .foregroundStyle(scheme == .dark ? Color.black : Color.white)
                         .keyboardShortcut(.defaultAction)
                 } else if !store.busy {
-                    Button(L10n.t("更新数据"), systemImage: "arrow.down.to.line") { store.prepare() }
-                        .disabled(!actions.canDownload)
+                    let allVerifiedCurrent = !store.rows.isEmpty && store.rows.allSatisfy { $0.ready && $0.verified && $0.latest }
+                    if !allVerifiedCurrent {
+                        Button(L10n.t("更新数据"), systemImage: "arrow.down.to.line") { store.prepare() }
+                            .disabled(!actions.canDownload)
+                    }
                     Button(confirmTitle) { store.confirm() }
                         .buttonStyle(.borderedProminent).disabled(!actions.canForecast)
                         .foregroundStyle(scheme == .dark ? Color.black : Color.white)
@@ -270,6 +289,7 @@ struct InventoryView: View {
                     }
                     Spacer()
                     Button(L10n.t("同步设置"), systemImage: "arrow.triangle.2.circlepath") {
+                        store.settingsCategory = .data
                         store.page = .settings
                     }
                     .help(L10n.t("后台同步与下载探测已移到「设置 → 数据」"))

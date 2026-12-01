@@ -96,12 +96,44 @@ val CoolAccentLight = Color(0xFF4F76B8)
 val CoolAccentDark = Color(0xFF8EB7FF)
 val Teal = Color(0xFF428F8A)
 
-val SoftInputShape = RoundedCornerShape(12.dp)
+val SuccessLight = Color(0xFF1F6E5A)
+val SuccessDark = Color(0xFF63D6AB)
+val WarningLight = Color(0xFF8A6321)
+val WarningDark = Color(0xFFFFC273)
+val DangerLight = Color(0xFFB83E38)
+val DangerDark = Color(0xFFFF8A7A)
+
+val ChartCoverageLight = Color(0xFF05664A)
+val ChartCoverageDark = Color(0xFF33D499)
+val ChartIlluminationLight = Color(0xFF8F5405)
+val ChartIlluminationDark = Color(0xFFFABF24)
+val ChartTransmissionLight = Color(0xFF0A5B8F)
+val ChartTransmissionDark = Color(0xFF38BDF7)
+
+val SoftInputShape = RoundedCornerShape(8.dp)
 
 internal val LocalFireSkyDark = staticCompositionLocalOf { false }
 
 @Composable
 fun coolAccentColor(): Color = if (LocalFireSkyDark.current) CoolAccentDark else CoolAccentLight
+
+@Composable
+fun successColor(): Color = if (LocalFireSkyDark.current) SuccessDark else SuccessLight
+
+@Composable
+fun warningColor(): Color = if (LocalFireSkyDark.current) WarningDark else WarningLight
+
+@Composable
+fun dangerColor(): Color = if (LocalFireSkyDark.current) DangerDark else DangerLight
+
+@Composable
+fun chartCoverageColor(): Color = if (LocalFireSkyDark.current) ChartCoverageDark else ChartCoverageLight
+
+@Composable
+fun chartIlluminationColor(): Color = if (LocalFireSkyDark.current) ChartIlluminationDark else ChartIlluminationLight
+
+@Composable
+fun chartTransmissionColor(): Color = if (LocalFireSkyDark.current) ChartTransmissionDark else ChartTransmissionLight
 
 @Composable
 fun accentGradient() = Brush.linearGradient(
@@ -126,7 +158,7 @@ fun AccentButton(
     onClick: () -> Unit,
 ) {
     val dark = LocalFireSkyDark.current
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(8.dp)
     val shadowMod = if (enabled && !dark) {
         Modifier.shadow(
             elevation = 6.dp,
@@ -174,8 +206,6 @@ fun AccentButton(
             fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             textAlign = TextAlign.Center,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
         )
         if (indicatorDot && enabled) {
             Spacer(Modifier.width(8.dp))
@@ -200,7 +230,7 @@ fun SecondaryButton(
     onClick: () -> Unit,
 ) {
     val dark = LocalFireSkyDark.current
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(8.dp)
     val bg = when {
         !enabled && dark -> Color(0xFF1D2638)
         !enabled -> Color(0xFFF1F5F9)
@@ -252,8 +282,6 @@ fun SecondaryButton(
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.Center,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -317,10 +345,10 @@ enum class ChipState { Done, Failed, Interrupted, Pending }
 fun chipColors(state: ChipState): Pair<Color, Color> {
     val dark = LocalFireSkyDark.current
     val (fg, bgAlpha) = when (state) {
-        ChipState.Done -> if (dark) Color(0xFF63D6AB) to 0.15f else Color(0xFF1F6E5A) to 0.13f
-        ChipState.Failed -> if (dark) Color(0xFFFF8A7A) to 0.15f else Color(0xFFB83E38) to 0.13f
-        ChipState.Interrupted -> if (dark) Color(0xFFFFC273) to 0.15f else Color(0xFF8A6321) to 0.13f
-        ChipState.Pending -> if (dark) Color(0xFFD5DEEB) to 0.15f else Color(0xFF455364) to 0.13f
+        ChipState.Done -> if (dark) SuccessDark to 0.15f else SuccessLight to 0.14f
+        ChipState.Failed -> if (dark) DangerDark to 0.15f else DangerLight to 0.14f
+        ChipState.Interrupted -> if (dark) WarningDark to 0.15f else WarningLight to 0.14f
+        ChipState.Pending -> if (dark) Color(0xFFD5DEEB) to 0.15f else Color(0xFF455364) to 0.14f
     }
     val bg = fg.copy(alpha = bgAlpha)
     return fg to bg
@@ -331,14 +359,14 @@ private val DarkScheme = darkColorScheme(
     onPrimary = Color(0xFF241810),
     primaryContainer = Color(0xFF50352D),
     onPrimaryContainer = WarmDark,
-    secondary = Teal,
+    secondary = CoolAccentDark,
     background = Color(0xFF0B1222),
     surface = Color(0xFF182132),
     surfaceVariant = Color(0xFF202A3D),
     onSurfaceVariant = Color(0xFFD5DEEB),
     outline = Color(0xFF8292A8),
     outlineVariant = Color(0xFF4B5D78),
-    error = Color(0xFFFF8A7A),
+    error = DangerDark,
     onBackground = Color(0xFFE6EDF0),
     onSurface = Color(0xFFE6EDF0),
 )
@@ -348,14 +376,14 @@ private val LightScheme = lightColorScheme(
     onPrimary = Color.White,
     primaryContainer = Color(0xFFF7E1D8),
     onPrimaryContainer = Color(0xFF9B401F),
-    secondary = Teal,
+    secondary = CoolAccentLight,
     background = Color(0xFFEEF3F8),
     surface = Color(0xFFFCFDFF),
     surfaceVariant = Color(0xFFF3F6FA),
     onSurfaceVariant = Color(0xFF455364),
     outline = Color(0xFF687A90),
     outlineVariant = Color(0xFFC9D5E1),
-    error = Color(0xFFB83E38),
+    error = DangerLight,
     onBackground = Color(0xFF1B2224),
     onSurface = Color(0xFF1B2224),
 )
@@ -415,7 +443,7 @@ fun WorkSurface(
     content: @Composable () -> Unit,
 ) {
     val dark = LocalFireSkyDark.current
-    val radius = cornerRadius ?: if (grouped) 14.dp else 20.dp
+    val radius = cornerRadius ?: if (grouped) 8.dp else 12.dp
     val shape = RoundedCornerShape(radius)
     val fill = if (grouped) {
         if (dark) Color(0xFF202A3D) else Color(0xFFF3F6FA)
@@ -572,7 +600,7 @@ fun CapsuleCategoryBar(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 38.dp)
+                    .heightIn(min = 48.dp)
                     .then(pillShadow)
                     .clip(CircleShape)
                     .background(pillFill, CircleShape)
@@ -651,11 +679,12 @@ fun StatusChip(state: String, title: String) {
         "running" -> Icons.Filled.Schedule
         else -> Icons.Filled.Download
     }
+    val chipShape = RoundedCornerShape(6.dp)
     Row(
         Modifier
-            .background(bg, CircleShape)
-            .border(0.75.dp, fg.copy(alpha = 0.28f), CircleShape)
-            .padding(horizontal = 8.dp, vertical = 3.dp),
+            .background(bg, chipShape)
+            .border(0.75.dp, fg.copy(alpha = 0.28f), chipShape)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -936,7 +965,7 @@ fun DismissibleErrorBanner(
             SelectionContainer(Modifier.weight(1f)) {
                 Text(message, fontSize = 12.sp, color = errorColor)
             }
-            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+            IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
                 Icon(
                     Icons.Filled.Close,
                     contentDescription = stringResource(R.string.dismiss),
