@@ -64,7 +64,7 @@
       {#each definitions as item (item.key)}
         <label>
           <input type="checkbox" value={item.key} bind:group={enabled} />
-          <i style:border-color={item.color} style:border-top-style={item.dash ? "dashed" : "solid"}></i>
+          <i aria-hidden="true" style:border-color={item.color} style:border-top-style={item.dash ? "dashed" : "solid"}></i>
           <span>{item.label}</span>
         </label>
       {/each}
@@ -93,7 +93,7 @@
         <UPlotChart
           ariaLabel={`${aodLabel} 逐时光学厚度曲线`}
           data={aodData}
-          series={[{ label: aodLabel, color: "var(--trend-burnable)", width: 2, pointSize: 5 }]}
+          series={[{ label: aodLabel, color: "var(--fs-chart-illumination)", width: 2, pointSize: 5 }]}
           xRange={[low, high]}
           yRange={[aodMinimum, aodMaximum]}
           yTicks={[aodMinimum, (aodMinimum + aodMaximum) / 2, aodMaximum]}
@@ -124,8 +124,7 @@
 
 <style>
   .transmission-note { color: var(--fs-ink2); font-size: 10px; padding: 6px 0; }
-  .physical-trends { --trend-cloud: #2563a5; --trend-burnable: #ae6a17; --trend-ratio: #8052a4; --trend-transmission: #367c8c; border-top: 1px solid var(--fs-border); padding-top: 18px; min-width: 0; }
-  :global(:root[data-theme="dark"]) .physical-trends { --trend-cloud: #84b7f2; --trend-burnable: #e8be70; --trend-ratio: #c5a0e8; --trend-transmission: #8ec8df; }
+  .physical-trends { min-width: 0; }
   header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
   h2, h3, p { margin: 0; }
   h2 { font-size: 13px; font-weight: 600; }

@@ -12,6 +12,7 @@ async function fixture(page) {
     window.__rpcDirect = (method) => {
       if (method === "hello") return { protocol: 1, engine: "firesky-rust", workspace: "/fixture", regions: [{ code: "east-asia", label: "东亚" }] };
       if (method === "cams_credentials") return { configured: false, can_save: true };
+      if (method === "data_sync_settings") return { settings: { enabled: false }, state: { sources: {} } };
       if (method === "dismiss") return { dismissed: true };
       // 未声明方法返回 undefined：交给 __rpcSubmit 记录完整 params。
       return undefined;
@@ -60,6 +61,7 @@ test("regional rectangle drawing writes snapped custom bounds without starting a
   await drag(page, mapSurface(page));
   await expect(mapRoot(page)).toHaveAttribute("data-drawing", "false");
   await expect(page.locator(".firesky-region-selection")).toHaveCount(1);
+  await page.getByRole("button", { name: "编辑区域坐标", exact: true }).click();
   await expect(page.getByRole("checkbox", { name: "启用自定义范围", exact: true })).toBeChecked();
   const bounds = {};
   for (const [key, label] of Object.entries({ west: "西界", east: "东界", south: "南界", north: "北界" })) {

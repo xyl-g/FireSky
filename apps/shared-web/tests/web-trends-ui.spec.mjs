@@ -46,6 +46,7 @@ async function fixture(page) {
     window.__rpcDirect = (method) => {
       if (method === "hello") return { protocol: 1, engine: "firesky-rust", workspace: "/fixture", regions: [] };
       if (method === "cams_credentials") return { configured: false, can_save: true };
+      if (method === "data_sync_settings") return { settings: { enabled: false }, state: { sources: {} } };
       if (method === "dismiss") return { dismissed: true };
       if (method === "inventory") return { datasets: [] };
       return undefined;

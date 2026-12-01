@@ -42,8 +42,8 @@ extension Store {
             remoteTokenDraft = tokenValue
             remoteTestOK = true
             remoteTestMessage = L10n.text(
-                "已识别配对信息，正在测试连接…",
-                "Pairing link parsed; testing connection…"
+                "已识别配对信息，正在保存并连接…",
+                "Pairing link parsed; saving and connecting…"
             )
             return true
         } catch {

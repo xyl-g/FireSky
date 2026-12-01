@@ -57,12 +57,34 @@ struct HistoryView: View {
                         store.loadTaskHistory()
                     } label: {
                         Image(systemName: "arrow.clockwise")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .disabled(!store.online || store.taskHistoryLoading)
+                    .accessibilityLabel(L10n.refresh)
                 }
             }
         }
         .task(id: store.online) { store.loadTaskHistory() }
+        .alert(
+            L10n.text("删除任务记录？", "Delete task record?"),
+            isPresented: Binding(
+                get: { store.pendingForgetTaskID != nil },
+                set: { if !$0 { store.setPendingForgetTask(nil) } }
+            )
+        ) {
+            Button(L10n.text("删除记录", "Delete Record"), role: .destructive) {
+                store.forgetPendingTask()
+            }
+            Button(L10n.cancel, role: .cancel) {
+                store.setPendingForgetTask(nil)
+            }
+        } message: {
+            Text(L10n.text(
+                "仅移除该条任务历史与恢复入口，不会删除本地气象或地形数据。",
+                "Removes this history entry and restore link only; local weather and terrain data are kept."
+            ))
+        }
     }
 
     /// 统一空态（对齐 macOS NativeTaskHistoryView.emptyState）：FireSkyMarkScene + 标题 + 说明。
@@ -83,11 +105,11 @@ struct HistoryView: View {
             VStack(alignment: .leading, spacing: 14) {
                 if !store.taskHistoryError.isEmpty {
                     Text(store.taskHistoryError)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(fsDanger)
                         .font(.callout)
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                        .background(fsDanger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                 }
 
                 LazyVStack(spacing: 0) {
@@ -110,7 +132,7 @@ struct HistoryView: View {
                             if store.taskHistoryLoading { ProgressView().controlSize(.small) }
                             Text(L10n.loadOlder).font(.callout.weight(.medium))
                         }
-                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.plain)
                     .fireSkySurface(role: .grouped, cornerRadius: 10)
@@ -157,7 +179,7 @@ private struct HistoryRow: View {
                     Text(item.rowTimeLine).font(.caption2).foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
-                if item.canRestoreResult || item.retryPayload != nil {
+                if item.canRestoreResult || item.retryPayload != nil || item.status != "running" {
                     Spacer(minLength: 4)
                     Menu {
                         if item.canRestoreResult {
@@ -168,11 +190,24 @@ private struct HistoryRow: View {
                             Button(L10n.text("恢复参数并重新检查数据", "Restore parameters & re-check")) { store.restoreTaskParameters(item) }
                                 .disabled(store.busy || item.status == "running" || store.restoringTaskID != nil)
                         }
+                        if item.status != "running" {
+                            if item.canRestoreResult || item.retryPayload != nil {
+                                Divider()
+                            }
+                            Button(role: .destructive) {
+                                store.setPendingForgetTask(item.taskID)
+                            } label: {
+                                Label(L10n.text("删除记录", "Delete Record"), systemImage: "trash")
+                            }
+                            .disabled(store.busy || !store.online)
+                        }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                             .foregroundStyle(.secondary)
-                            .frame(minWidth: 32, minHeight: 32)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityLabel(L10n.text("任务操作", "Task actions"))
                 }
             }
             if isSelected {
@@ -198,9 +233,9 @@ private struct HistoryRow: View {
 
     private var statusColor: Color {
         switch item.status {
-        case "done": .green
-        case "failed": .red
-        case "interrupted": .orange
+        case "done": fsSuccess
+        case "failed": fsDanger
+        case "interrupted": fsWarning
         default: .secondary
         }
     }
@@ -220,7 +255,7 @@ private struct TaskDetail: View {
             if store.taskEventsLoading {
                 ProgressView().controlSize(.small)
             } else if !store.taskEventsError.isEmpty {
-                Text(store.taskEventsError).font(.caption).foregroundStyle(.red)
+                Text(store.taskEventsError).font(.caption).foregroundStyle(fsDanger)
             } else if store.taskEvents.isEmpty {
                 Text(L10n.text("没有已记录的事件。", "No recorded events.")).font(.caption).foregroundStyle(.secondary)
             } else {
@@ -280,8 +315,9 @@ private struct ForecastResultCard: View {
                 Text(model.uppercased()).font(.caption.weight(.semibold))
                     .foregroundStyle(modelColor(model))
                 if let error, !error.isEmpty {
-                    Text("\(L10n.t("未完成"))：\(error)").font(.caption2).foregroundStyle(.red)
-                        .textSelection(.enabled).lineLimit(2)
+                    Text("\(L10n.t("未完成"))：\(error)").font(.caption2).foregroundStyle(fsDanger)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else if report == nil {
                     Text(L10n.t("暂无结果")).font(.caption2).foregroundStyle(.secondary)
                 } else {

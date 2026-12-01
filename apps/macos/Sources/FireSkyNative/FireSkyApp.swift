@@ -59,6 +59,62 @@ struct FireSkyApp: App {
                     updater.checkForUpdates(interactive: true)
                 }
             }
+            CommandGroup(after: .toolbar) {
+                Button(L10n.t(store.sidebarVisible ? "隐藏侧栏" : "显示侧栏")) {
+                    store.sidebarVisible.toggle()
+                }
+                .keyboardShortcut("\\", modifiers: .command)
+            }
+            CommandMenu(L10n.text("操作", "Actions")) {
+                Button(L10n.text("开始预测 / 刷新", "Start Forecast / Refresh")) {
+                    switch store.page {
+                    case .point, .regional, .nowcast:
+                        store.beginCheck()
+                    case .data:
+                        Task {
+                            await store.loadInventory()
+                            store.loadTerrain()
+                        }
+                    case .history:
+                        store.loadTaskHistory()
+                    case .settings:
+                        Task {
+                            await store.refreshCAMSConfiguration()
+                            await store.refreshDataSyncState()
+                            store.refreshHelperStatus()
+                        }
+                    }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(!store.online || (store.busy && [.point, .regional, .nowcast].contains(store.page)))
+
+                Button(L10n.text("搜索地点或城市", "Focus Location / City Search")) {
+                    if store.page == .regional {
+                        store.showRegionalInspector = true
+                    } else if store.page != .point && store.page != .nowcast {
+                        store.page = .point
+                    }
+                    store.focusSearchTrigger += 1
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
+                Button(L10n.t("复制摘要")) {
+                    if store.resultKind == .point, store.result != nil {
+                        SummaryExport.copy(SummaryExport.summaryText(store: store, comparison: store.pointComparison))
+                        store.status = L10n.text("已复制观测摘要", "Copied forecast summary")
+                    }
+                }
+                .keyboardShortcut("e", modifiers: .command)
+                .disabled(store.result == nil || store.resultKind != .point)
+
+                Divider()
+
+                Button(L10n.t("取消当前任务")) {
+                    store.cancelActiveTask()
+                }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(!store.hasActiveWork)
+            }
         }
     }
 }
@@ -330,7 +386,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let isSync = (response.notification.request.content.userInfo["kind"] as? String) == "sync"
             || response.notification.request.identifier.hasPrefix("firesky.sync.")
         Task { @MainActor [weak self] in
-            if isSync { self?.store?.page = .settings }
+            if isSync {
+                self?.store?.settingsCategory = .data
+                self?.store?.page = .settings
+            }
             self?.showMainWindow()
             completionHandler()
         }

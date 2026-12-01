@@ -16,6 +16,7 @@
   import { rpcStart } from "../ipc";
   import type { PublishedForecast } from "../forecast-session";
   import { regionalPointSeries, regionalPointTimeSteps } from "../regional-series";
+  import { selectionKeydown } from "../selection-keyboard";
 
   let { result, publication = null, online = true, generation = 0, mapOptions, spot, onPick, onBounds, busy = false, selectionBounds = null, model = "gfs", drawing = $bindable(false) }: {
     result: Record<string, unknown> | null;
@@ -50,6 +51,7 @@
   let selected = $state<readonly [number, number] | null>(null);
   let selectedTimes = $state<Record<string, string>>({});
   let detailTab = $state("diagnostics");
+  const detailTabs = [["diagnostics", "诊断"], ["trend", "趋势"], ["profile", "剖面"], ["ledger", "逐时"]] as const;
   let rankingKind = $state<"grid" | "city">("grid");
   const maps = $state<Partial<Record<Model, MapHandle>>>({});
   const profileQuery = new ProfileQueryController(rpcStart, (next) => { profile = next; });
@@ -269,8 +271,9 @@
     <div class="map-area">
       <div class="model-maps">
         {#each shownModels as model (model)}
+          {@const cycleUtc = typeof reports[model]?.cycle_time_utc === "string" ? String(reports[model]?.cycle_time_utc) : ""}
           <section class="model-map" aria-label={`${model.toUpperCase()} 区域地图`}>
-            <header><strong class:ec={model === "ec"}>{model.toUpperCase()}</strong><span>{typeof reports[model]?.cycle_time_utc === "string" ? String(reports[model]?.cycle_time_utc).replace("T", " ") : ""}</span></header>
+            <header><strong class:ec={model === "ec"}>{model.toUpperCase()}</strong><span title={cycleUtc ? `起报 UTC ${cycleUtc.replace("T", " ")}` : undefined}>{cycleUtc ? displayTime(cycleUtc, spot.timezone_name, true) : ""}</span></header>
             <div class="map-surface">
               <MapView bind:this={maps[model]} {...mapOptions} {spot} {onPick} {selectionBounds} drawing={drawing && model === shownModels[0]} onBounds={drawnBounds} onDrawEnd={() => { drawing = false; }} onReady={() => replay(model)} onGridSelect={select} />
               {#if modelError(result, model)}
@@ -301,8 +304,18 @@
               </div>
             {/each}
             <div class="detail-tabs" role="tablist" aria-label="网格分析">
-              {#each [["diagnostics", "诊断"], ["trend", "趋势"], ["profile", "剖面"], ["ledger", "逐时"]] as [id, label] (id)}
-                <button type="button" role="tab" aria-selected={detailTab === id} class:active={detailTab === id} onclick={() => { detailTab = id; }}>{label}</button>
+              {#each detailTabs as [id, label] (id)}
+                <button
+                  type="button"
+                  role="tab"
+                  id={`regional-tab-${id}`}
+                  aria-controls={`regional-panel-${id}`}
+                  tabindex={detailTab === id ? 0 : -1}
+                  aria-selected={detailTab === id}
+                  class:active={detailTab === id}
+                  onkeydown={selectionKeydown}
+                  onclick={() => { detailTab = id; }}
+                >{label}</button>
               {/each}
             </div>
             {#if selectedTimesForPoint.length}
@@ -314,7 +327,7 @@
                 </select>
               </label>
             {/if}
-            <div class="detail-panel" role="tabpanel" aria-label={detailTab}>
+            <div class="detail-panel" id={`regional-panel-${detailTab}`} role="tabpanel" aria-labelledby={`regional-tab-${detailTab}`} aria-label={detailTabs.find(([id]) => id === detailTab)?.[1] ?? "网格详情"} tabindex="0">
               {#if detailTab === "diagnostics"}
                 {#each shownModels as model (model)}
                   {@const row = rowAt(model, selected)}
@@ -344,9 +357,9 @@
         <div class="inspector-heading">
           <h3>{rankingKind === "city" ? "城市排行" : "高值排行"}</h3>
           <div class="inspector-heading-actions">
-              <div class="segments compact" role="group" aria-label="排行类型">
-                <button class:active={rankingKind === "grid"} type="button" aria-pressed={rankingKind === "grid"} onclick={() => { rankingKind = "grid"; }}>网格</button>
-                <button class:active={rankingKind === "city"} type="button" aria-pressed={rankingKind === "city"} onclick={() => { rankingKind = "city"; }}>城市</button>
+              <div class="segments compact" role="group" data-segmented aria-label="排行类型">
+                <button class:active={rankingKind === "grid"} type="button" aria-pressed={rankingKind === "grid"} onkeydown={selectionKeydown} onclick={() => { rankingKind = "grid"; }}>网格</button>
+                <button class:active={rankingKind === "city"} type="button" aria-pressed={rankingKind === "city"} onkeydown={selectionKeydown} onclick={() => { rankingKind = "city"; }}>城市</button>
               </div>
             <span>{display.toUpperCase()}</span>
           </div>
@@ -356,7 +369,7 @@
           {@const filteredCities = cityItems.filter((item) => !query.trim() || String(item.name ?? "").toLowerCase().includes(query.trim().toLowerCase())).slice(0, 2000)}
           <div class="ranking-list" aria-label="城市排行">
             {#each filteredCities as city (String(city.name ?? city.rank))}
-              <button class="ranking-row city-ranking-row" onclick={() => focusCity(city)}>
+              <button class="ranking-row city-ranking-row" class:selected={selected?.[0] === city.lat && selected?.[1] === city.lon} type="button" onclick={() => focusCity(city)}>
                 <span><span class="coordinate">{String(city.name ?? "未命名城市")}</span><small>{timeLabel(city.best_time_local)} · {String(city.lat ?? "--")}°, {String(city.lon ?? "--")}°</small></span>
                 <strong>{format(city.peak_quality_index ?? city.quality_index)}</strong>
               </button>
@@ -394,7 +407,7 @@
 
 <style>
   .regional-results { display: flex; flex-direction: column; gap: 12px; width: 100%; min-width: 0; min-height: 0; height: 100%; }
-  .regional-summaries { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; padding: 11px; border: 1px solid var(--fs-border); border-radius: 8px; background: var(--fs-surface); backdrop-filter: blur(24px) saturate(1.3); box-shadow: inset 0 1px 0 var(--fs-edge); }
+  .regional-summaries { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; padding: 12px 14px; border: 1px solid var(--fs-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-surface); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: inset 0 1px 0 var(--fs-edge); }
   .regional-metadata { display: flex; flex-wrap: wrap; align-content: center; gap: 6px 12px; border-left: 1px solid var(--fs-border); padding-left: 16px; font-size: 10px; color: var(--fs-ink2); }
   .regional-metadata strong { width: 100%; color: var(--fs-ink); }
   .model-summary { display: flex; align-items: center; gap: 18px; min-width: 0; padding-right: 16px; }
@@ -402,7 +415,7 @@
   .model-status strong { font-size: 13px; }
   .model-status span, .model-count { font-size: 11px; color: var(--fs-ink2); }
   .model-status strong, .model-map header strong, .cell-reading strong { color: var(--fs-accent); }
-  .model-status strong.ec, .model-map header strong.ec, .cell-reading strong.ec { color: var(--fs-teal); }
+  .model-status strong.ec, .model-map header strong.ec, .cell-reading strong.ec { color: var(--fs-cool); }
   .model-peak { display: flex; flex-direction: column; gap: 4px; }
   .model-peak strong { font-size: 25px; font-variant-numeric: tabular-nums; line-height: 1.1; }
   .model-peak span { font-size: 10px; color: var(--fs-ink2); }
@@ -423,8 +436,8 @@
   .icon-toggle input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
   .icon-toggle:has(input:focus-visible) { outline: 2px solid var(--fs-accent); outline-offset: 2px; }
   .map-and-inspector { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; gap: 12px; min-width: 0; min-height: 420px; }
-  .map-and-inspector.with-inspector { grid-template-columns: minmax(0, 1fr) 264px; }
-  .map-area { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border: 1px solid var(--fs-control-border); border-radius: 7px; background: var(--fs-surface); box-shadow: var(--fs-panel-shadow); }
+  .map-and-inspector.with-inspector { grid-template-columns: minmax(0, 1fr) clamp(300px, 27vw, 380px); }
+  .map-area { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border: 1px solid var(--fs-control-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-surface); box-shadow: var(--fs-panel-shadow); }
   .model-maps { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; }
   .model-map { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   .model-map + .model-map { border-left: 1px solid var(--fs-border); }
@@ -439,11 +452,11 @@
   .error, .model-status .error { color: var(--fs-error); }
   .legend { display: flex; align-items: center; gap: 7px; flex: 0 0 32px; padding: 0 12px; font-size: 10px; color: var(--fs-ink2); background: var(--fs-toolbar); border-top: 1px solid var(--fs-border); }
   .legend-scale { width: 160px; max-width: 50%; }
-  .legend-scale > div { display: flex; justify-content: space-between; font-size: 9px; }
+  .legend-scale > div { display: flex; justify-content: space-between; font-size: 10px; font-variant-numeric: tabular-nums; }
   .color-scale { display: block; width: 100%; height: 6px; border-radius: 3px; background: linear-gradient(90deg, #fde6dc, #fbb07a 20%, #f57c66 45%, #ed5b82 70%, #c93c91); }
   .legend-spacer { flex: 1; }
   .no-data { width: 9px; height: 9px; border: 1px dashed var(--fs-ink2); }
-  .inspector { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow-y: auto; padding: 10px; border: 1px solid var(--fs-border); border-radius: 8px; background: var(--fs-surface); backdrop-filter: blur(24px) saturate(1.3); -webkit-backdrop-filter: blur(24px) saturate(1.3); box-shadow: inset 0 1px 0 var(--fs-edge); }
+  .inspector { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow-y: auto; padding: 12px; border: 1px solid var(--fs-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-surface); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: inset 0 1px 0 var(--fs-edge); }
   .inspector-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; }
   h3 { margin: 0; font-size: 12px; font-weight: 600; }
   .inspector-heading-actions > span { font-size: 10px; color: var(--fs-ink2); }
@@ -453,7 +466,7 @@
   .detail-tabs button.active { background: var(--fs-control); color: var(--fs-ink); box-shadow: var(--fs-segment-shadow); font-weight: 500; }
   .detail-time { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--fs-ink2); font-size: 10px; }
   .detail-time select { flex: 1; min-width: 0; height: 30px; padding: 4px 6px; border: 1px solid var(--fs-control-border); border-radius: 4px; background: var(--fs-control); color: var(--fs-ink); font: inherit; }
-  .detail-panel { min-width: 0; overflow: hidden; }
+  .detail-panel { min-width: 0; overflow-x: auto; }
   .detail-panel :global(.physical-trends) { border-top: 0; padding-top: 2px; }
   .detail-panel :global(.plots) { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .detail-panel :global(.series-controls) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -489,11 +502,11 @@
   .ranking-row small { font-size: 10px; color: var(--fs-ink2); }
   .ranking-row strong { font-size: 12px; font-variant-numeric: tabular-nums; }
   .inspector-heading-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
-  .city-ranking-row { cursor: default; }
+  .city-ranking-row { cursor: pointer; }
   .ranking-empty { margin: 32px 0; text-align: center; font-size: 11px; color: var(--fs-ink2); }
-  .ranking-count { margin: 0; font-size: 9px; color: var(--fs-ink2); }
+  .ranking-count { margin: 0; font-size: 10px; color: var(--fs-ink2); }
   @media (max-width: 1150px) {
-    .map-and-inspector.with-inspector { grid-template-columns: minmax(0, 1fr) 264px; }
+    .map-and-inspector.with-inspector { grid-template-columns: minmax(0, 1fr) 290px; }
     .model-summary { gap: 10px; }
     .model-status { flex-basis: 48px; }
     .model-count { gap: 4px; }

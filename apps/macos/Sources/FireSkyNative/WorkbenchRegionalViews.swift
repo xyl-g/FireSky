@@ -3,6 +3,8 @@ import SwiftUI
 
 struct WorkRegionPage: View {
     @EnvironmentObject private var store: Store
+    @Environment(\.colorScheme) private var scheme
+    @FocusState private var inspectorSearchFocused: Bool
     var body: some View {
         VStack(spacing: 8) {
             controls
@@ -15,24 +17,63 @@ struct WorkRegionPage: View {
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
             .fireSkySurface(role: .content, cornerRadius: 12)
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Text(regionalGridLabel).font(.system(size: 10)).foregroundStyle(.secondary)
                 Spacer()
-                Toggle(isOn: $store.showRegionalSmooth) {
-                    Image(systemName: "aqi.medium").accessibilityLabel(L10n.text("平滑过渡渲染", "Smooth rendering"))
-                }.toggleStyle(.button).help(L10n.text("平滑过渡渲染（关闭则显示原始 0.25° 网格方块）",
-                                                      "Smooth interpolated rendering (turn off for raw 0.25° grid squares)"))
-                Toggle(isOn: $store.showRegionalGrid) {
-                    Image(systemName: "square.grid.3x3").accessibilityLabel("显示网格")
-                }.toggleStyle(.button).help("显示网格")
-                Toggle(isOn: $store.showRegionalSamples) {
-                    Image(systemName: "square.stack.3d.up").accessibilityLabel("采样格点")
-                }.toggleStyle(.button).help("采样格点（复用预测点，最多显示 2000 个）")
-                Button { store.regionalFitVersion += 1 } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                    .help("适应预测范围").accessibilityLabel("适应预测范围")
-                Button { store.showRegionalInspector.toggle() } label: { Image(systemName: "sidebar.right") }
-                    .help("网格详情与排行").accessibilityLabel("网格详情与排行")
-            }.buttonStyle(.borderless)
+                mapToolToggle(
+                    isOn: $store.showRegionalSmooth,
+                    symbol: "aqi.medium",
+                    title: L10n.text("平滑", "Smooth"),
+                    helpText: L10n.text("平滑过渡渲染（关闭则显示原始 0.25° 网格方块）",
+                                        "Smooth interpolated rendering (turn off for raw 0.25° grid squares)")
+                )
+                mapToolToggle(
+                    isOn: $store.showRegionalGrid,
+                    symbol: "square.grid.3x3",
+                    title: L10n.text("网格", "Grid"),
+                    helpText: L10n.text("显示或隐藏 0.25° 网格线", "Toggle 0.25° grid lines")
+                )
+                mapToolToggle(
+                    isOn: $store.showRegionalSamples,
+                    symbol: "square.stack.3d.up",
+                    title: L10n.text("采样", "Samples"),
+                    helpText: L10n.text("显示采样格点标注（复用预测点，最多 2000 个）",
+                                        "Show sampled grid markers (reuses forecast points, up to 2000)")
+                )
+                Button { store.regionalFitVersion += 1 } label: {
+                    Label(L10n.text("适配", "Fit"), systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .foregroundStyle(Color.primary.opacity(0.88))
+                        .background(Color.primary.opacity(scheme == .dark ? 0.09 : 0.06), in: Capsule())
+                        .overlay { Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.7) }
+                }
+                .buttonStyle(.plain)
+                .help(L10n.text("缩放地图以适应预测范围", "Fit map to forecast bounds"))
+                .accessibilityLabel(L10n.text("适应预测范围", "Fit forecast bounds"))
+
+                Button { store.showRegionalInspector.toggle() } label: {
+                    Label(L10n.text("详情", "Details"), systemImage: "sidebar.right")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .foregroundStyle(store.showRegionalInspector ? coolAccent : Color.primary.opacity(0.88))
+                        .background(
+                            store.showRegionalInspector
+                                ? coolAccent.opacity(scheme == .dark ? 0.20 : 0.13)
+                                : Color.primary.opacity(scheme == .dark ? 0.09 : 0.06),
+                            in: Capsule()
+                        )
+                        .overlay {
+                            Capsule().strokeBorder(
+                                store.showRegionalInspector ? coolAccent.opacity(0.45) : Color.primary.opacity(0.14),
+                                lineWidth: 0.7
+                            )
+                        }
+                }
+                .buttonStyle(.plain)
+                .help(L10n.text("展开或收起右侧网格详情与排行面板", "Toggle grid detail & ranking inspector"))
+                .accessibilityLabel(L10n.text("网格详情与排行", "Grid detail and ranking"))
+            }
             HStack(alignment: .top, spacing: 12) {
                 VStack(spacing: 0) {
                     map(store.regionalModel)
@@ -190,10 +231,10 @@ struct WorkRegionPage: View {
                 .lineLimit(1).minimumScaleFactor(0.75)
             // 缓存快照可辨认（硬规则 2）：与点页「缓存状态」诊断组对齐，只标注命中。
             if model.cacheStatus == "hit", let generated = model.cacheGeneratedAt {
-                Text("缓存快照 · 生成于 \(String(generated.prefix(16)).replacingOccurrences(of: "T", with: " ")) UTC")
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
+                Text("缓存快照 · 生成于 \(historyTimeText(generated))")
+                    .font(.system(size: 9.5)).foregroundStyle(.secondary)
                     .lineLimit(1).minimumScaleFactor(0.75)
-                    .help("本次结果读取自引擎缓存快照，未重新计算")
+                    .help("UTC: \(generated) · 本次结果读取自引擎缓存快照，未重新计算")
             }
             if !model.nativeTimingsMS.isEmpty {
                 let native = model.nativeTimingsMS
@@ -219,8 +260,10 @@ struct WorkRegionPage: View {
                     .foregroundStyle(model == "gfs" ? warm : coolAccent)
                 Spacer()
                 if let cycle = store.regionalForecast.model(model).cycle {
-                    Text(cycle.replacingOccurrences(of: "T", with: " ").replacingOccurrences(of: "+00:00", with: "Z"))
-                        .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
+                    Text(historyTimeText(cycle))
+                        .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                        .monospacedDigit()
+                        .help("UTC: \(cycle)")
                 }
             }.padding(.horizontal, 12).frame(height: 32)
             ForecastMap(store: store, model: model).frame(minWidth: 200, minHeight: 280)
@@ -319,7 +362,12 @@ struct WorkRegionPage: View {
             WorkSegments(options: ["grid", "cities"], titles: ["网格", "城市"],
                          selection: $store.regionalInspectorMode).frame(width: 124)
             if store.regionalInspectorMode == "cities" {
-                TextField(L10n.t("搜索城市"), text: $store.regionalQuery).textFieldStyle(.roundedBorder)
+                TextField(L10n.t("搜索城市"), text: $store.regionalQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($inspectorSearchFocused)
+                    .onChange(of: store.focusSearchTrigger) { _, _ in
+                        if store.page == .regional { inspectorSearchFocused = true }
+                    }
                 let rows = cityRanking
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -353,7 +401,12 @@ struct WorkRegionPage: View {
                 }
                 Text("前 \(rows.count) 个城市").font(.system(size: 9)).foregroundStyle(.tertiary)
             } else {
-                TextField(L10n.t("搜索网格"), text: $store.regionalQuery).textFieldStyle(.roundedBorder)
+                TextField(L10n.t("搜索网格"), text: $store.regionalQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($inspectorSearchFocused)
+                    .onChange(of: store.focusSearchTrigger) { _, _ in
+                        if store.page == .regional { inspectorSearchFocused = true }
+                    }
                 let rows = ranking
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -395,6 +448,33 @@ struct WorkRegionPage: View {
         let query = store.regionalQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let rows = store.regionalForecast.model(store.regionalModel).cityRanking
         return Array((query.isEmpty ? rows : rows.filter { $0.label.localizedCaseInsensitiveContains(query) }).prefix(2000))
+    }
+
+    private func mapToolToggle(isOn: Binding<Bool>, symbol: String, title: String, helpText: String) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+        } label: {
+            Label(title, systemImage: symbol)
+                .font(.system(size: 10.5, weight: .medium))
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .foregroundStyle(isOn.wrappedValue ? coolAccent : Color.primary.opacity(0.88))
+                .background(
+                    isOn.wrappedValue
+                        ? coolAccent.opacity(scheme == .dark ? 0.20 : 0.13)
+                        : Color.primary.opacity(scheme == .dark ? 0.09 : 0.06),
+                    in: Capsule()
+                )
+                .overlay {
+                    Capsule().strokeBorder(
+                        isOn.wrappedValue ? coolAccent.opacity(0.45) : Color.primary.opacity(0.14),
+                        lineWidth: 0.7
+                    )
+                }
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .accessibilityLabel(title)
+        .accessibilityValue(isOn.wrappedValue ? L10n.text("已开启", "On") : L10n.text("已关闭", "Off"))
     }
 
     private func number(_ title: String, _ value: Binding<Double>) -> some View {
@@ -460,7 +540,7 @@ private struct RegionalCellDetail: View {
 
     private func scoreCard(_ title: String, _ value: Double?) -> some View {
         VStack(alignment: .leading, spacing: 1.5) {
-            Text(title).font(.system(size: 8)).foregroundStyle(.secondary).lineLimit(1)
+            Text(title).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
             Text(value.map { String(format: "%.3f", $0) } ?? "未计算")
                 .font(.system(size: 12.5, weight: .semibold)).monospacedDigit()
                 .foregroundStyle(value == nil ? Color.secondary : Color.primary)
@@ -473,7 +553,7 @@ private struct RegionalCellDetail: View {
 
     private func gridMetric(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(title).font(.system(size: 8)).foregroundStyle(.secondary).lineLimit(1)
+            Text(title).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
             Text(value).font(.system(size: 10, weight: .medium)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.85)
         }

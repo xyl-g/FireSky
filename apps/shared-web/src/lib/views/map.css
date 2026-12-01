@@ -38,37 +38,37 @@
 }
 
 /* 底图色调：暗色下对瓦片做整体调色，保持地形可读 */
-.fs-map-root .map.tint-dark :global(.leaflet-tile-pane) { filter: var(--fs-map-tint); }
-.fs-map-root .map.tint-dark-img :global(.leaflet-tile-pane) { filter: var(--fs-map-tint-img); }
-.fs-map-root .map.tint-muted :global(.leaflet-tile-pane) { filter: saturate(0.62) brightness(1.04) contrast(0.94); }
-.fs-map-root.dark .map.tint-muted :global(.leaflet-tile-pane) { filter: saturate(0.62) brightness(0.86) contrast(1.02); }
+.fs-map-root .map.tint-dark .leaflet-tile-pane { filter: var(--fs-map-tint); }
+.fs-map-root .map.tint-dark-img .leaflet-tile-pane { filter: var(--fs-map-tint-img); }
+.fs-map-root .map.tint-muted .leaflet-tile-pane { filter: saturate(0.62) brightness(1.04) contrast(0.94); }
+.fs-map-root.dark .map.tint-muted .leaflet-tile-pane { filter: saturate(0.62) brightness(0.86) contrast(1.02); }
 
-/* 观测点标记（L.divIcon 动态注入，需 :global） */
-:global(.fs-marker) { position: relative; width: 30px; height: 30px; }
-:global(.fs-marker .halo) {
+/* 观测点标记（L.divIcon 动态注入） */
+.fs-map-root .fs-marker { position: relative; width: 30px; height: 30px; }
+.fs-map-root .fs-marker .halo {
   position: absolute; left: 50%; top: 50%; width: 34px; height: 34px;
   transform: translate(-50%, -50%); border-radius: 50%;
   background: radial-gradient(circle, rgba(242, 124, 66, 0.3), rgba(242, 124, 66, 0) 70%);
 }
-:global(.fs-marker .drop) {
+.fs-map-root .fs-marker .drop {
   position: absolute; left: 50%; top: 3px; width: 18px; height: 18px;
   transform: translate(-50%, 0) rotate(45deg); border-radius: 50% 50% 50% 4px;
   background: linear-gradient(140deg, #ffc169, #e2683f);
   border: 2px solid rgba(255, 255, 255, 0.95);
   box-shadow: 0 3px 10px rgba(120, 50, 20, 0.42);
 }
-:global(.fs-marker .core) {
+.fs-map-root .fs-marker .core {
   position: absolute; left: 50%; top: 9px; width: 5px; height: 5px;
   transform: translate(-50%, 0); background: #fff; border-radius: 50%;
 }
-:global(.fs-marker .ring) {
+.fs-map-root .fs-marker .ring {
   position: absolute; left: 50%; top: 26px; width: 9px; height: 3px;
   transform: translate(-50%, 0); border-radius: 50%;
   background: rgba(60, 40, 30, 0.28); filter: blur(1px);
 }
 
 /* 玻璃浮层 */
-.fs-map-root :global(.fs-panel) {
+.fs-map-root .fs-panel {
   position: absolute; z-index: 800; color: var(--fs-ink);
   background: var(--fs-glass); backdrop-filter: blur(18px) saturate(140%);
   -webkit-backdrop-filter: blur(18px) saturate(140%);
@@ -178,45 +178,45 @@
 .fs-map-root .fs-key-card .alt button:hover { background: rgba(226, 104, 63, 0.18); }
 
 /* Leaflet 控件本地化 */
-.fs-map-root :global(.leaflet-control-zoom) {
+.fs-map-root .leaflet-control-zoom {
   border: 1px solid var(--fs-border) !important; border-radius: 10px !important;
   overflow: hidden; box-shadow: var(--fs-shadow) !important;
 }
-.fs-map-root :global(.leaflet-control-zoom a) {
+.fs-map-root .leaflet-control-zoom a {
   background: var(--fs-glass) !important; color: var(--fs-ink) !important;
   width: 30px !important; height: 30px !important; line-height: 30px !important;
   font-size: 17px !important; border-bottom-color: var(--fs-border) !important;
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
 }
-.fs-map-root :global(.leaflet-control-zoom a:hover) {
+.fs-map-root .leaflet-control-zoom a:hover {
   background: var(--fs-glass-strong) !important; color: var(--fs-accent) !important;
 }
 .fs-map-root .leaflet-control-attribution {
   background: var(--fs-glass) !important; color: var(--fs-ink3) !important;
-  font-size: 9.5px !important; border-radius: 7px 0 0 0;
-  backdrop-filter: blur(10px);
+  font-size: 10px !important; border-radius: 7px 0 0 0;
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
 }
 .fs-map-root .leaflet-control-attribution a { color: var(--fs-ink2) !important; }
-.fs-map-root :global(.leaflet-control-scale-line) {
+.fs-map-root .leaflet-control-scale-line {
   background: var(--fs-glass) !important; border-color: var(--fs-ink2) !important;
   color: var(--fs-ink2) !important; font-size: 10px !important;
 }
 
-.fs-map-root :global(.leaflet-container) {
+.fs-map-root .leaflet-container {
   background: #dfe4e3; font-family: inherit;
 }
-.fs-map-root.dark :global(.leaflet-container) { background: #232a35; }
+.fs-map-root.dark .leaflet-container { background: #232a35; }
 
 /* 小地图模式（单点预测页的内嵌卡片，高约 148px）：
    只保留底图 + 观测点标记 + 点击落点，浮层面板与缩放控件全部隐藏。
    署名必须保留 —— 天地图 / OpenFreeMap/OpenMapTiles/OSM 的使用条款要求。 */
-.fs-map-root.mini :global(.fs-layers),
-.fs-map-root.mini :global(.fs-status),
-.fs-map-root.mini :global(.leaflet-control-zoom),
-.fs-map-root.mini :global(.leaflet-control-scale) { display: none !important; }
+.fs-map-root.mini .fs-layers,
+.fs-map-root.mini .fs-status,
+.fs-map-root.mini .leaflet-control-zoom,
+.fs-map-root.mini .leaflet-control-scale { display: none !important; }
 .fs-map-root.mini .leaflet-control-attribution {
-  font-size: 8.5px !important; padding: 1px 5px !important;
-  border-radius: 6px 0 0 0; opacity: 0.82;
+  font-size: 10px !important; padding: 2px 6px !important;
+  border-radius: 6px 0 0 0; opacity: 0.85;
 }
 .fs-map-root.mini .fs-toast {
   left: 10px; top: auto; bottom: 10px; font-size: 10px; padding: 5px 9px;

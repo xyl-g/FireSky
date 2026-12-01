@@ -79,6 +79,7 @@ private final class CrossSectionZoomState: ObservableObject {
     @Published var scale = 1.0
     @Published var showIsobars = false
     @Published var hoverDistanceKM: Double? = nil
+    @Published var hoverOnLeftHalf = false
 }
 
 /// 距离×高度剖面图层组件（regional-7，区域/单点共用，方案 :123-124）。
@@ -99,12 +100,12 @@ struct CrossSectionFigureView: View {
         self.genusProxy = genusProxy
     }
 
-    private let plotAspectRatio: CGFloat = 2.45
+    private let plotHeightFixed: CGFloat = 360
     private let plotLeftMargin: Double = 44
     private let plotTopMargin: Double = 14
     private let plotBottomOffset: Double = 24
 
-    private var plotRightMargin: Double { zoom.showIsobars ? 46 : 16 }
+    private var plotRightMargin: Double { zoom.showIsobars ? 50 : 16 }
 
     private var data: CrossSectionData? { CrossSectionData(section: section) }
 
@@ -152,7 +153,7 @@ struct CrossSectionFigureView: View {
                 GeometryReader { geometry in
                     let plotWidth = geometry.size.width * CGFloat(zoomScale)
                     let plotHeight = geometry.size.height
-                    ZStack(alignment: .topLeading) {
+                    ZStack(alignment: zoom.hoverOnLeftHalf ? .topTrailing : .topLeading) {
                         ScrollView(.horizontal) {
                             Canvas { context, size in
                                 draw(context: context,
@@ -179,6 +180,7 @@ struct CrossSectionFigureView: View {
                                     }
                                     let ratio = Swift.min(1.0, Swift.max(0.0, (Double(location.x) - left) / (right - left)))
                                     let maxDist = Swift.max(1.0, data.distances.last ?? 1.0)
+                                    zoom.hoverOnLeftHalf = ratio < 0.5
                                     zoom.hoverDistanceKM = ratio * maxDist
                                 case .ended:
                                     zoom.hoverDistanceKM = nil
@@ -192,13 +194,14 @@ struct CrossSectionFigureView: View {
 
                         if let hoverDistance = zoom.hoverDistanceKM {
                             hoverOverlayCard(data: data, distanceKM: hoverDistance)
-                                .padding(.leading, plotLeftMargin + 8)
+                                .padding(.leading, zoom.hoverOnLeftHalf ? 0 : plotLeftMargin + 8)
+                                .padding(.trailing, zoom.hoverOnLeftHalf ? plotRightMargin + 8 : 0)
                                 .padding(.top, plotTopMargin + 8)
                                 .allowsHitTesting(false)
                         }
                     }
                 }
-                .aspectRatio(plotAspectRatio / CGFloat(zoomScale), contentMode: .fit)
+                .frame(height: plotHeightFixed)
                 .accessibilityLabel(canvasAccessibilityLabel)
                 .accessibilityHint(L10n.text("使用放大和缩小按钮查看细节，或选择适配窗口恢复完整剖面。",
                                              "Use zoom buttons for detail or reset to fit the full cross-section."))
@@ -658,7 +661,7 @@ struct CrossSectionFigureView: View {
     private func draw(context: GraphicsContext, size: CGSize, data: CrossSectionData,
                       scale: Double, showIsobars: Bool, hoverDistanceKM: Double?) {
         let left = plotLeftMargin
-        let right = size.width - (showIsobars ? 46.0 : 16.0)
+        let right = size.width - (showIsobars ? 50.0 : 16.0)
         let top = plotTopMargin
         let bottom = size.height - plotBottomOffset
         guard bottom > top + 20, right > left + 20 else { return }
@@ -1129,15 +1132,23 @@ struct CrossSectionFigureView: View {
                 let heightsForLevel = data.distances.indices.compactMap { scalar(data.heights, $0, l) }
                 guard let lastH = heightsForLevel.last else { continue }
                 let lineY = y(lastH)
-                guard lineY >= top + 4, lineY <= bottom - 4, abs(lineY - lastLabelY) >= 13 else { continue }
+                guard lineY >= top + 4, lineY <= bottom - 4, abs(lineY - lastLabelY) >= 15 else { continue }
                 lastLabelY = lineY
-                context.draw(
-                    Text("\(data.levels[l])hPa")
-                        .font(.system(size: Swift.max(8.5, labelSize - 0.5)))
-                        .foregroundStyle(.secondary),
-                    at: CGPoint(x: right + 5, y: lineY),
-                    anchor: .leading
-                )
+                let label = Text("\(data.levels[l])hPa")
+                    .font(.system(size: Swift.max(9.0, labelSize - 0.5), weight: .medium))
+                    .foregroundStyle(scheme == .dark ? Color.primary.opacity(0.92) : Color.secondary)
+                let resolved = context.resolve(label)
+                let textSize = resolved.measure(in: size)
+                let pillW = textSize.width + 8
+                let pillH = textSize.height + 3
+                let pillRect = CGRect(x: right + 3, y: lineY - pillH * 0.5, width: pillW, height: pillH)
+                let pillPath = Path(roundedRect: pillRect, cornerRadius: pillH * 0.5)
+                context.fill(pillPath,
+                             with: .color((scheme == .dark ? Color(0x14, 0x1B, 0x2A) : Color.white).opacity(0.86)))
+                context.stroke(pillPath,
+                               with: .color(Color.secondary.opacity(scheme == .dark ? 0.36 : 0.24)),
+                               lineWidth: 0.6)
+                context.draw(resolved, at: CGPoint(x: pillRect.midX, y: pillRect.midY), anchor: .center)
             }
         }
     }
@@ -1179,14 +1190,16 @@ struct CrossSectionFigureView: View {
                 legendCloudStrata(L10n.text("高/中/低云层", "High/Mid/Low clouds"))
                 legendCorridor(L10n.text("受光区/地影区", "Sunlit / Shadow"))
                 legendLine(L10n.text("受光高度线", "Sunlit threshold"),
-                           Color(red: 0.92, green: 0.59, blue: 0.19), dashed: true)
+                           scheme == .dark ? Color(red: 0.98, green: 0.72, blue: 0.32) : Color(red: 0.92, green: 0.59, blue: 0.19),
+                           dashed: true)
                 legendLine(L10n.text("受光被遮挡", "Lit but occluded"),
-                           Color(red: 0.88, green: 0.58, blue: 0.20), dashed: true)
+                           scheme == .dark ? Color(red: 0.96, green: 0.68, blue: 0.30) : Color(red: 0.88, green: 0.58, blue: 0.20),
+                           dashed: true)
                 legendTerrainSight(L10n.text("地形与视线", "Terrain & sightline"))
                 legendPathTransmission(L10n.text("路径透射 T_c", "Path transmission T_c"))
             }
-            .font(.system(size: 9.5))
-            .foregroundStyle(.secondary)
+            .font(.system(size: 10))
+            .foregroundStyle(scheme == .dark ? Color.primary.opacity(0.82) : Color.secondary)
             .padding(.vertical, 2)
         }
         .help(L10n.text("未着色不代表晴空；缺测层不绘制", "Unshaded does not imply clear sky; missing layers are omitted"))
@@ -1200,17 +1213,26 @@ struct CrossSectionFigureView: View {
                                      startPoint: .top, endPoint: .bottom))
                 .frame(width: 13, height: 8)
                 .overlay(alignment: .bottom) {
-                    Rectangle().fill(Color(red: 1.0, green: 0.54, blue: 0.20)).frame(height: 1.8)
+                    Rectangle().fill(Color(red: 1.0, green: 0.58, blue: 0.24)).frame(height: 2)
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 2)
+                        .stroke(Color.white.opacity(scheme == .dark ? 0.28 : 0.12), lineWidth: 0.6)
                 }
             Text(title)
         }
     }
 
     private func legendCloudStrata(_ title: String) -> some View {
-        HStack(spacing: 3) {
-            Capsule().fill(Color(red: 0.72, green: 0.85, blue: 0.96)).frame(width: 6, height: 7)
-            Capsule().fill(Color(red: 0.48, green: 0.74, blue: 0.78)).frame(width: 6, height: 7)
-            Capsule().fill(Color(red: 0.46, green: 0.51, blue: 0.57)).frame(width: 6, height: 7)
+        let border = Color.white.opacity(scheme == .dark ? 0.32 : 0.15)
+        return HStack(spacing: 3) {
+            Capsule().fill(Color(red: 0.78, green: 0.89, blue: 0.99)).frame(width: 6, height: 7)
+                .overlay { Capsule().stroke(border, lineWidth: 0.6) }
+            Capsule().fill(Color(red: 0.56, green: 0.82, blue: 0.86)).frame(width: 6, height: 7)
+                .overlay { Capsule().stroke(border, lineWidth: 0.6) }
+            Capsule().fill(scheme == .dark ? Color(red: 0.58, green: 0.63, blue: 0.70) : Color(red: 0.46, green: 0.51, blue: 0.57))
+                .frame(width: 6, height: 7)
+                .overlay { Capsule().stroke(border, lineWidth: 0.6) }
             Text(title)
         }
     }
@@ -1218,10 +1240,14 @@ struct CrossSectionFigureView: View {
     private func legendCorridor(_ title: String) -> some View {
         HStack(spacing: 4) {
             RoundedRectangle(cornerRadius: 2)
-                .fill(LinearGradient(colors: [Color(red: 0.98, green: 0.65, blue: 0.26).opacity(0.35),
-                                              Color(red: 0.12, green: 0.18, blue: 0.30).opacity(0.45)],
+                .fill(LinearGradient(colors: [Color(red: 0.98, green: 0.68, blue: 0.30).opacity(scheme == .dark ? 0.58 : 0.38),
+                                              Color(red: 0.18, green: 0.26, blue: 0.42).opacity(scheme == .dark ? 0.78 : 0.48)],
                                      startPoint: .top, endPoint: .bottom))
                 .frame(width: 13, height: 8)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 2)
+                        .stroke(Color.white.opacity(scheme == .dark ? 0.32 : 0.18), lineWidth: 0.6)
+                }
             Text(title)
         }
     }
@@ -1229,12 +1255,15 @@ struct CrossSectionFigureView: View {
     private func legendTerrainSight(_ title: String) -> some View {
         HStack(spacing: 4) {
             ZStack(alignment: .bottomLeading) {
-                Rectangle().fill(Color(red: 0.41, green: 0.46, blue: 0.45).opacity(0.7)).frame(width: 13, height: 4)
+                Rectangle()
+                    .fill(scheme == .dark ? Color(red: 0.56, green: 0.63, blue: 0.61) : Color(red: 0.41, green: 0.46, blue: 0.45).opacity(0.7))
+                    .frame(width: 13, height: 4)
                 Path { p in
                     p.move(to: CGPoint(x: 1, y: 6))
                     p.addLine(to: CGPoint(x: 12, y: 1))
                 }
-                .stroke(Color(red: 0.99, green: 0.62, blue: 0.28), style: StrokeStyle(lineWidth: 1.2, dash: [2.5, 2]))
+                .stroke(scheme == .dark ? Color(red: 1.0, green: 0.74, blue: 0.38) : Color(red: 0.99, green: 0.62, blue: 0.28),
+                        style: StrokeStyle(lineWidth: 1.5, dash: [2.5, 2]))
             }
             .frame(width: 13, height: 8)
             Text(title)
@@ -1245,14 +1274,18 @@ struct CrossSectionFigureView: View {
         HStack(spacing: 4) {
             ZStack {
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color(red: 0.36, green: 0.48, blue: 0.55).opacity(0.42))
+                    .fill(Color(red: 0.42, green: 0.56, blue: 0.64).opacity(scheme == .dark ? 0.65 : 0.42))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .stroke(Color.white.opacity(scheme == .dark ? 0.26 : 0.12), lineWidth: 0.6)
+                    }
                 Path { path in
                     path.move(to: CGPoint(x: 1, y: 8))
                     path.addLine(to: CGPoint(x: 8, y: 1))
                     path.move(to: CGPoint(x: 7, y: 8))
                     path.addLine(to: CGPoint(x: 14, y: 1))
                 }
-                .stroke(Color(red: 0.98, green: 0.79, blue: 0.52).opacity(0.9), lineWidth: 0.8)
+                .stroke(Color(red: 1.0, green: 0.84, blue: 0.56), lineWidth: 1.0)
             }
             .frame(width: 15, height: 9)
             Text(title)
@@ -1261,8 +1294,8 @@ struct CrossSectionFigureView: View {
 
     private func legendLine(_ title: String, _ color: Color, dashed: Bool) -> some View {
         HStack(spacing: 4) {
-            Rectangle().fill(Color.clear).frame(width: 13, height: 0)
-                .overlay { Rectangle().stroke(color, style: StrokeStyle(lineWidth: 1.5, dash: dashed ? [3.5, 2.5] : [])) }
+            Rectangle().fill(Color.clear).frame(width: 14, height: 0)
+                .overlay { Rectangle().stroke(color, style: StrokeStyle(lineWidth: 1.8, dash: dashed ? [3.5, 2.5] : [])) }
                 .frame(height: 7)
             Text(title)
         }

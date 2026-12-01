@@ -1,11 +1,22 @@
 package com.firesky.mobile.store
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.Looper
 import android.provider.Settings
 import androidx.annotation.VisibleForTesting
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,6 +25,7 @@ import com.firesky.mobile.engine.EngineError
 import com.firesky.mobile.engine.EngineTransport
 import com.firesky.mobile.engine.RemoteHttpTransport
 import com.firesky.mobile.ui.friendlyEngineMessage
+import com.firesky.mobile.ui.modelReport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,7 +36,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -34,6 +48,7 @@ import java.nio.charset.StandardCharsets
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.UUID
+import kotlin.coroutines.resume
 
 /**
  * 解析二维码或剪贴板中的 FireSky 配对链接（`firesky://connect?url=...&token=...`）。
@@ -98,6 +113,8 @@ class WorkbenchStore private constructor(
     private var updateDownloadJob: Job? = null
     private var downloadProbeJob: Job? = null
     private var terrainDownloadJob: Job? = null
+    private var locateJob: Job? = null
+    private var frozenProfileJob: Job? = null
     private var metadataGeneration = UUID.randomUUID()
     private var generation = UUID.randomUUID()
     private var workbenchModeSelectionRevision = 0L
@@ -348,11 +365,13 @@ class WorkbenchStore private constructor(
     fun setWorkbenchMode(mode: String) {
         if (mode !in listOf("point", "regional", "nowcast")) return
         workbenchModeSelectionRevision++
+        frozenProfileJob?.cancel()
         _state.update {
             it.copy(
                 workbenchMode = mode,
                 resultTab = "概览",
                 openDiagnostics = false,
+                selectedStepTime = null,
                 frozenProfileState = "idle",
                 frozenProfile = null,
                 frozenProfileError = "",
@@ -465,13 +484,160 @@ class WorkbenchStore private constructor(
         }
     }
 
-    fun locate() {
+    fun reportLocationError(message: String) {
         _state.update {
             it.copy(
-                error = "请使用位置搜索、收藏点或手动输入坐标。",
+                locating = false,
+                error = message,
                 errorPage = "workbench",
             )
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun locate() {
+        val current = _state.value
+        if (current.busy || current.locating) return
+        val context = getApplication<Application>()
+        val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) {
+            reportLocationError("未授予位置权限，请使用位置搜索、收藏点或手动输入坐标。")
+            return
+        }
+        val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (locationManager == null) {
+            reportLocationError("当前设备不支持定位服务，请使用位置搜索或地图选点。")
+            return
+        }
+        val candidates = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+            if (hasFine) add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+        }.filter { provider ->
+            runCatching { locationManager.isProviderEnabled(provider) }.getOrDefault(false)
+        }
+        if (candidates.isEmpty()) {
+            reportLocationError("请先在系统设置中开启位置服务，或使用搜索与地图选点。")
+            return
+        }
+
+        _state.update {
+            it.copy(
+                locating = true,
+                error = "",
+                errorPage = null,
+                status = "正在获取当前定位",
+            )
+        }
+        locateJob?.cancel()
+        locateJob = viewModelScope.launch {
+            try {
+                val fix = withTimeoutOrNull(12_000L) {
+                    requestSingleLocationFix(locationManager, candidates)
+                } ?: latestKnownLocation(locationManager, candidates)
+                if (fix != null) {
+                    _state.update { it.copy(locating = false) }
+                    selectPoint(fix.latitude, fix.longitude)
+                } else {
+                    _state.update {
+                        it.copy(
+                            locating = false,
+                            error = "未能获取当前定位，请稍后重试或手动选点。",
+                            errorPage = "workbench",
+                            status = "定位未成功",
+                        )
+                    }
+                }
+            } catch (error: CancellationException) {
+                _state.update { it.copy(locating = false) }
+                throw error
+            } catch (error: Exception) {
+                _state.update {
+                    it.copy(
+                        locating = false,
+                        error = friendlyEngineMessage(error.message ?: "定位失败"),
+                        errorPage = "workbench",
+                        status = "定位未成功",
+                    )
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun requestSingleLocationFix(
+        locationManager: LocationManager,
+        providers: List<String>,
+    ): Location? = withContext(Dispatchers.Main.immediate) {
+        val provider = providers.firstOrNull() ?: return@withContext null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            suspendCancellableCoroutine { cont ->
+                val signal = CancellationSignal()
+                cont.invokeOnCancellation { signal.cancel() }
+                runCatching {
+                    locationManager.getCurrentLocation(
+                        provider,
+                        signal,
+                        ContextCompat.getMainExecutor(getApplication()),
+                    ) { location ->
+                        if (cont.isActive) cont.resume(location)
+                    }
+                }.onFailure {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        } else {
+            suspendCancellableCoroutine { cont ->
+                val listener = object : LocationListener {
+                    override fun onLocationChanged(location: Location) {
+                        locationManager.removeUpdates(this)
+                        if (cont.isActive) cont.resume(location)
+                    }
+                    @Deprecated("Deprecated in Android API 29")
+                    override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                    override fun onProviderEnabled(provider: String) {}
+                    override fun onProviderDisabled(provider: String) {}
+                }
+                cont.invokeOnCancellation { runCatching { locationManager.removeUpdates(listener) } }
+                @Suppress("DEPRECATION")
+                runCatching {
+                    locationManager.requestSingleUpdate(provider, listener, Looper.getMainLooper())
+                }.onFailure {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun latestKnownLocation(
+        locationManager: LocationManager,
+        providers: List<String>,
+    ): Location? = providers
+        .mapNotNull { provider -> runCatching { locationManager.getLastKnownLocation(provider) }.getOrNull() }
+        .maxByOrNull { it.time }
+
+    fun removeFavorite(index: Int) {
+        val favorite = _state.value.favorites.getOrNull(index) ?: return
+        removeFavorite(favorite)
+    }
+
+    fun removeFavorite(favorite: JSONObject) {
+        val favLat = favorite.optDouble("lat", Double.NaN)
+        val favLon = favorite.optDouble("lon", Double.NaN)
+        val favorites = _state.value.favorites.filterNot { item ->
+            if (!favLat.isNaN() && !favLon.isNaN()) {
+                item.optDouble("lat", Double.NaN) == favLat &&
+                    item.optDouble("lon", Double.NaN) == favLon
+            } else {
+                item.toString() == favorite.toString()
+            }
+        }
+        prefs.edit().putString(PREF_FAVORITES, JSONArray(favorites).toString()).apply()
+        _state.update { it.copy(favorites = favorites) }
     }
 
     fun lookupMetadata() {
@@ -589,12 +755,55 @@ class WorkbenchStore private constructor(
         _state.update { it.copy(openDiagnostics = open) }
     }
 
+    fun selectStepTime(time: String?) {
+        _state.update { it.copy(selectedStepTime = time) }
+    }
+
     fun setNowcastProfileStep(step: String) {
         _state.update { it.copy(nowcastProfileStep = step) }
     }
 
+    fun queryPointProfile() {
+        val current = _state.value
+        val report = if (current.resultKind == "point" || current.resultKind == null) {
+            modelReport(current.result, current.selectedModel)
+        } else null
+        val source = report?.optJSONObject("profile_source")
+        val model = source?.optString("model_source")?.ifEmpty { null } ?: current.selectedModel
+        val validTime = report?.optString("best_time_local")?.ifEmpty { null }
+            ?: report?.optJSONObject("cross_section")?.optString("valid_time_local")?.ifEmpty { null }
+            ?: report?.optString("anchor_local")?.ifEmpty { null }
+        if (report == null || source == null || !source.optBoolean("available", false) || validTime.isNullOrBlank()) {
+            _state.update {
+                it.copy(
+                    frozenProfileModel = model,
+                    frozenProfileTime = validTime.orEmpty(),
+                    frozenProfileState = "unavailable",
+                    frozenProfile = null,
+                    frozenProfileError = "该结果没有可读取的冻结剖面时次。",
+                )
+            }
+            return
+        }
+        val observer = report.optJSONObject("cross_section")?.optJSONObject("observer")
+        val queryLat = observer?.optDouble("lat")?.takeUnless { it.isNaN() }
+            ?: current.resultParams?.optDouble("lat")?.takeUnless { it.isNaN() }
+            ?: current.location.lat
+        val queryLon = observer?.optDouble("lon")?.takeUnless { it.isNaN() }
+            ?: current.resultParams?.optDouble("lon")?.takeUnless { it.isNaN() }
+            ?: current.location.lon
+        runFrozenProfileQuery(
+            model = model,
+            lat = queryLat,
+            lon = queryLon,
+            validTimeLocal = validTime,
+            report = report,
+            unavailableMessage = "所选时次没有可用剖面。",
+            expiredMessage = "冻结源已过期，请重新运行预测以获取新剖面。",
+        )
+    }
+
     fun queryNowcastProfile(validTimeLocal: String) {
-        val activeEngine = engine ?: return
         val current = _state.value
         val report = if (current.resultKind == "nowcast") current.result else null
         val source = report?.optJSONObject("profile_source")
@@ -612,32 +821,68 @@ class WorkbenchStore private constructor(
         }
         val queryLat = current.resultParams?.optDouble("lat")?.takeUnless { it.isNaN() } ?: current.location.lat
         val queryLon = current.resultParams?.optDouble("lon")?.takeUnless { it.isNaN() } ?: current.location.lon
+        runFrozenProfileQuery(
+            model = "satellite",
+            lat = queryLat,
+            lon = queryLon,
+            validTimeLocal = validTimeLocal,
+            report = report,
+            unavailableMessage = "所选时次没有可用剖面。",
+            expiredMessage = "冻结源已过期，请重新运行实况分析以获取新剖面。",
+        )
+    }
+
+    private fun resolveStepUtc(validTimeLocal: String, report: JSONObject): String {
+        val steps = report.optJSONArray("steps") ?: return validTimeLocal
+        for (i in 0 until steps.length()) {
+            val step = steps.optJSONObject(i) ?: continue
+            if (step.optString("valid_time_local") == validTimeLocal) {
+                val utc = step.optString("valid_time_utc", "")
+                if (utc.isNotEmpty()) return utc
+            }
+        }
+        return validTimeLocal
+    }
+
+    private fun runFrozenProfileQuery(
+        model: String,
+        lat: Double,
+        lon: Double,
+        validTimeLocal: String,
+        report: JSONObject,
+        unavailableMessage: String,
+        expiredMessage: String,
+    ) {
+        val activeEngine = engine ?: return
+        val source = report.optJSONObject("profile_source") ?: return
+        val validTimeUtc = resolveStepUtc(validTimeLocal, report)
         val params = JSONObject()
             .put("result_id", source.optString("result_id"))
             .put("source_identity", source.optJSONObject("source_identity") ?: JSONObject())
-            .put("model_source", "satellite")
-            .put("lat", queryLat)
-            .put("lon", queryLon)
-            .put("valid_time_utc", validTimeLocal)
+            .put("model_source", model)
+            .put("lat", lat)
+            .put("lon", lon)
+            .put("valid_time_utc", validTimeUtc)
         _state.update {
             it.copy(
-                frozenProfileModel = "satellite",
+                frozenProfileModel = model,
                 frozenProfileTime = validTimeLocal,
                 frozenProfileState = "loading",
                 frozenProfile = null,
                 frozenProfileError = "",
             )
         }
-        viewModelScope.launch {
+        frozenProfileJob?.cancel()
+        frozenProfileJob = viewModelScope.launch {
             try {
                 val response = activeEngine.call("profile_query", params)
                 val status = response.optString("status", "unavailable")
                 val section = response.optJSONObject("cross_section")
                 if (status != "ready" || section == null) {
                     val reason = if (status == "expired") {
-                        "冻结源已过期，请重新运行实况分析以获取新剖面。"
+                        expiredMessage
                     } else {
-                        response.optString("reason", "").ifEmpty { "所选时次没有可用剖面。" }
+                        response.optString("reason", "").ifEmpty { unavailableMessage }
                     }
                     _state.update {
                         it.copy(
@@ -648,8 +893,10 @@ class WorkbenchStore private constructor(
                     }
                     return@launch
                 }
-                response.optJSONArray("source_times_utc")?.let { times ->
-                    section.put("source_times_utc", times)
+                if (model == "satellite") {
+                    response.optJSONArray("source_times_utc")?.let { times ->
+                        section.put("source_times_utc", times)
+                    }
                 }
                 _state.update {
                     it.copy(
@@ -932,6 +1179,10 @@ class WorkbenchStore private constructor(
                         selectedModel = selected,
                         regionalModel = if (kind == "regional") selected else it.regionalModel,
                         selectedRegionalCell = null,
+                        selectedStepTime = null,
+                        frozenProfileState = "idle",
+                        frozenProfile = null,
+                        frozenProfileError = "",
                         resultTab = "概览",
                         session = null,
                         status = "预测完成",
@@ -1202,24 +1453,50 @@ class WorkbenchStore private constructor(
             nextRemoteServerUrl = normalizedUrl,
             nextRemoteTokenDraft = "",
             nextRemoteTokenSaved = hasSavedToken,
+            nextServerConfigured = true,
         )
         connect()
+    }
+
+    fun clearRemoteServerConfiguration() {
+        val current = _state.value
+        if (current.busy || current.probingDownloads || current.remoteTesting) return
+        prefs.edit()
+            .remove(PREF_REMOTE_SERVER_URL)
+            .remove(PREF_REMOTE_TOKEN)
+            .apply()
+        resetEngineAndState(
+            nextRemoteServerUrl = "",
+            nextRemoteTokenDraft = "",
+            nextRemoteTokenSaved = false,
+            nextServerConfigured = false,
+        )
+        engine = null
+        _state.update {
+            it.copy(
+                remoteWorkspace = "",
+                status = "请先连接 FireSky 服务器",
+            )
+        }
     }
 
     private fun resetEngineAndState(
         nextRemoteServerUrl: String,
         nextRemoteTokenDraft: String,
         nextRemoteTokenSaved: Boolean,
+        nextServerConfigured: Boolean = true,
     ) {
         generation = UUID.randomUUID()
         metadataGeneration = UUID.randomUUID()
         operationJob?.cancel()
         publicationJob?.cancel()
+        locateJob?.cancel()
+        frozenProfileJob?.cancel()
         engine?.stop()
         taskResultCache.clear()
         _state.update {
             it.copy(
-                serverConfigured = true,
+                serverConfigured = nextServerConfigured,
                 remoteServerUrl = nextRemoteServerUrl,
                 remoteTokenDraft = nextRemoteTokenDraft,
                 remoteTokenSaved = nextRemoteTokenSaved,
@@ -1227,6 +1504,7 @@ class WorkbenchStore private constructor(
                 remoteTestOk = false,
                 online = false,
                 busy = false,
+                locating = false,
                 checking = false,
                 publicationsPending = false,
                 session = null,
@@ -1235,13 +1513,17 @@ class WorkbenchStore private constructor(
                 showPreflight = false,
                 showCycleAgeConfirm = false,
                 percent = 0.0,
-                status = "正在连接 FireSky 服务器",
+                status = if (nextServerConfigured) "正在连接 FireSky 服务器" else "请先连接 FireSky 服务器",
                 error = "",
                 errorPage = null,
                 result = null,
                 resultParams = null,
                 resultKind = null,
+                selectedStepTime = null,
                 selectedRegionalCell = null,
+                frozenProfileState = "idle",
+                frozenProfile = null,
+                frozenProfileError = "",
                 camsConfiguration = null,
                 camsMessage = "",
                 camsSaveFailed = false,
@@ -1269,7 +1551,9 @@ class WorkbenchStore private constructor(
                 terrainMessageFailed = false,
             )
         }
-        engine = buildEngine(_state.value)
+        if (nextServerConfigured) {
+            engine = buildEngine(_state.value)
+        }
     }
 
     val camsConfigured: Boolean get() = _state.value.camsConfiguration?.optBoolean("configured", false) == true
@@ -1619,6 +1903,10 @@ class WorkbenchStore private constructor(
                 selectedModel = selected,
                 regionalModel = if (kind == "regional") selected else it.regionalModel,
                 selectedRegionalCell = null,
+                selectedStepTime = null,
+                frozenProfileState = "idle",
+                frozenProfile = null,
+                frozenProfileError = "",
                 resultTab = "概览",
                 restoringTaskId = null,
                 page = "workbench",
@@ -2430,6 +2718,8 @@ class WorkbenchStore private constructor(
         updateDownloadJob?.cancel()
         downloadProbeJob?.cancel()
         terrainDownloadJob?.cancel()
+        locateJob?.cancel()
+        frozenProfileJob?.cancel()
         engine?.stop()
         super.onCleared()
     }

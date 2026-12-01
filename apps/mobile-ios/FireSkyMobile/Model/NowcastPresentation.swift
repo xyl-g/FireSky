@@ -46,7 +46,7 @@ struct NowcastPresentation {
         ("calibrated_sample_coverage_ratio", "采样覆盖率", "卫星有效采样比例"),
         ("confidence", "实况支持度", "卫星反演支持 · 非命中概率"),
         ("effective_convective_risk", "区域对流风险", "雷达有效值 · 非事件概率"),
-        ("effective_path_blocking_risk", "光路阻塞风险", "雷达有效值 · 光路约束风险"),
+        ("effective_path_blocking_risk", "雷达有效光路风险", "雷达有效值 · 光路约束风险"),
         ("convective_score_ceiling", "对流顶棚", "评分顶棚 · 约束封顶上限"),
         ("aod", "AOD 550", "气溶胶光学厚度"),
     ]

@@ -45,21 +45,33 @@ object L10n {
 
 /** 引擎返回的中文状态 → 当前语言（macOS L10n.status 同构）；未覆盖回落原文。 */
 @Composable
-fun statusText(engineTitle: String): String = when (engineTitle) {
-    "已完成" -> stringResource(R.string.st_completed)
-    "需下载" -> stringResource(R.string.st_download_needed)
-    "可更新" -> stringResource(R.string.st_update_available)
-    "已下载" -> stringResource(R.string.st_downloaded)
-    "运行中" -> stringResource(R.string.st_running)
-    "取消中" -> stringResource(R.string.st_cancelling)
-    "已取消" -> stringResource(R.string.st_cancelled)
-    "失败" -> stringResource(R.string.st_failed)
-    "已中断" -> stringResource(R.string.st_interrupted)
-    "发布周期已核验" -> stringResource(R.string.st_pub_verified)
-    "更新待核验" -> stringResource(R.string.st_update_pending)
-    "有新发布的数据可更新" -> stringResource(R.string.st_newer_data)
-    "非最新发布周期" -> stringResource(R.string.st_not_latest)
-    "本次预测数据不完整" -> stringResource(R.string.st_data_incomplete)
-    "尚未下载本次预测数据" -> stringResource(R.string.st_not_downloaded)
-    else -> engineTitle
+fun statusText(engineTitle: String): String {
+    val pastPrefix = "旧日期仅本地缓存 · "
+    if (engineTitle.startsWith(pastPrefix)) {
+        val rest = engineTitle.removePrefix(pastPrefix)
+        return "${stringResource(R.string.st_past_local_cache_prefix)}${statusText(rest)}"
+    }
+    return when (engineTitle) {
+        "已完成" -> stringResource(R.string.st_completed)
+        "需下载" -> stringResource(R.string.st_download_needed)
+        "可更新" -> stringResource(R.string.st_update_available)
+        "已下载" -> stringResource(R.string.st_downloaded)
+        "运行中" -> stringResource(R.string.st_running)
+        "取消中" -> stringResource(R.string.st_cancelling)
+        "已取消" -> stringResource(R.string.st_cancelled)
+        "失败" -> stringResource(R.string.st_failed)
+        "已中断" -> stringResource(R.string.st_interrupted)
+        "等待预测" -> stringResource(R.string.awaiting_forecast)
+        "未完成" -> stringResource(R.string.status_incomplete)
+        "预测完成" -> stringResource(R.string.status_complete)
+        "暂无结果" -> stringResource(R.string.status_no_result)
+        "发布周期已核验" -> stringResource(R.string.st_pub_verified)
+        "更新待核验" -> stringResource(R.string.st_update_pending)
+        "有新发布的数据可更新" -> stringResource(R.string.st_newer_data)
+        "非最新发布周期" -> stringResource(R.string.st_not_latest)
+        "本次预测数据不完整" -> stringResource(R.string.st_data_incomplete)
+        "尚未下载本次预测数据" -> stringResource(R.string.st_not_downloaded)
+        "卫星帧" -> stringResource(R.string.st_satellite_frames)
+        else -> engineTitle
+    }
 }

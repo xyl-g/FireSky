@@ -87,25 +87,26 @@ struct RootView: View {
                 .tag(Page.settings)
         }
         .environment(\.timeZone, TimeZone(identifier: store.timezone) ?? .current)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if store.busy && tab != .point {
+                RunningTaskTopBar()
+            }
+        }
         .onAppear { tab = store.page }
         .onChange(of: tab) { newTab in
-            if store.busy {
-                tab = store.page
-            } else {
-                store.page = newTab
-                if newTab == .data {
-                    Task {
-                        await store.loadInventory()
-                        store.loadTerrain()
-                    }
+            store.page = newTab
+            if newTab == .data {
+                Task {
+                    await store.loadInventory()
+                    store.loadTerrain()
                 }
-                if newTab == .history { store.loadTaskHistory() }
-                if newTab == .settings {
-                    Task {
-                        await store.refreshCAMSConfiguration()
-                        await store.loadRetentionSettings()
-                        await store.loadDataSyncSettings()
-                    }
+            }
+            if newTab == .history { store.loadTaskHistory() }
+            if newTab == .settings {
+                Task {
+                    await store.refreshCAMSConfiguration()
+                    await store.loadRetentionSettings()
+                    await store.loadDataSyncSettings()
                 }
             }
         }
@@ -116,12 +117,50 @@ struct RootView: View {
             if store.checking || store.session != nil && !store.busy { store.closePreflight() }
         }) { PreflightView().tint(warm).interactiveDismissDisabled(store.busy) }
         .sheet(isPresented: $store.showMapPicker) { MapPickerSheet() }
-        .alert("需要配置 CAMS Key", isPresented: $store.showCAMSReminder) {
-            Button("查看教程并配置") { store.openCAMSSetup() }
-            Button("稍后", role: .cancel) {}
+        .alert(L10n.text("需要配置 CAMS Key", "CAMS Key Required"), isPresented: $store.showCAMSReminder) {
+            Button(L10n.text("查看教程并配置", "Setup Guide")) { store.openCAMSSetup() }
+            Button(L10n.text("稍后", "Later"), role: .cancel) {}
         } message: {
-            Text("\(store.camsConfigurationDescription)\n已有本地数据仍可使用。")
+            Text("\(store.camsConfigurationDescription)\n\(L10n.text("已有本地数据仍可使用。", "Existing local data remains usable."))")
         }
         .task { await store.connect() }
+    }
+}
+
+private struct RunningTaskTopBar: View {
+    @EnvironmentObject private var store: Store
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(store.status)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    if store.percent > 0 {
+                        Text(String(format: "%.0f%%", store.percent))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                Button(L10n.text("返回", "Return")) {
+                    store.page = .point
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(warm)
+                .frame(minWidth: 44, minHeight: 44)
+                Button(L10n.cancel, role: .destructive) {
+                    store.cancel()
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(fsDanger)
+                .frame(minWidth: 44, minHeight: 44)
+            }
+            .padding(.horizontal, 14)
+            Divider().opacity(0.45)
+        }
+        .background(.regularMaterial)
     }
 }

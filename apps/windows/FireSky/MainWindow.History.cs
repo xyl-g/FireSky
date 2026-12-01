@@ -153,14 +153,7 @@ public sealed partial class MainWindow
             FontWeight = Microsoft.UI.Text.FontWeights.Medium,
             VerticalAlignment = VerticalAlignment.Center,
         });
-        titleLine.Children.Add(new TextBlock
-        {
-            Text = item.StatusTitle,
-            FontSize = 11,
-            FontWeight = Microsoft.UI.Text.FontWeights.Medium,
-            Foreground = StatusBrush(item.Status),
-            VerticalAlignment = VerticalAlignment.Center,
-        });
+        titleLine.Children.Add(CreateStatusChip(item.StatusTitle, item.Status));
         info.Children.Add(titleLine);
         if (item.ContextTitle.Length > 0)
             info.Children.Add(new TextBlock
@@ -199,7 +192,7 @@ public sealed partial class MainWindow
         var restoreResult = new Button { Content = L10n.T("恢复结果"), Padding = new Thickness(8, 3, 8, 3) };
         ToolTipService.SetToolTip(restoreResult, L10n.T("恢复已发布结果"));
         restoreResult.Visibility = item.CanRestoreResult ? Visibility.Visible : Visibility.Collapsed;
-        restoreResult.Click += (_, _) => _ = RestoreTaskResult(item);
+        restoreResult.Click += (_, _) => _ = ConfirmRestoreTaskResult(item);
         actions.Children.Add(restoreResult);
         var restoreParameters = new Button { Content = L10n.T("恢复参数并重新检查"), Padding = new Thickness(8, 3, 8, 3) };
         ToolTipService.SetToolTip(restoreParameters, L10n.T("恢复参数并重新检查数据"));
@@ -250,12 +243,12 @@ public sealed partial class MainWindow
         return open;
     }
 
-    private static Brush StatusBrush(string status) => status switch
+    private Brush StatusBrush(string status) => status switch
     {
-        "done" => new SolidColorBrush(Colors.Green),
-        "failed" => new SolidColorBrush(Colors.Red),
-        "interrupted" => new SolidColorBrush(Colors.Orange),
-        _ => new SolidColorBrush(Colors.Gray),
+        "done" => ThemeBrush("FireSkySuccessBrush"),
+        "failed" => ThemeBrush("FireSkyDangerBrush"),
+        "interrupted" => ThemeBrush("FireSkyWarningBrush"),
+        _ => (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
     };
 
     private static string StatusGlyph(string status) => status switch
@@ -395,6 +388,7 @@ public sealed partial class MainWindow
         HistoryDetailTitle.Text = item.RowTitle;
         HistoryDetailContext.Text = item.ContextTitle;
         RenderTaskSummary(item);
+        RenderTaskDetailActions(item);
         HistoryEventsTruncated.Visibility = taskHistoryEventsTruncated
             ? Visibility.Visible : Visibility.Collapsed;
         HistoryEventsPanel.Children.Clear();
@@ -408,8 +402,9 @@ public sealed partial class MainWindow
             HistoryEventsPanel.Children.Add(new TextBlock
             {
                 Text = taskHistoryEventsError, FontSize = 11,
-                Foreground = new SolidColorBrush(Colors.Red),
+                Foreground = ThemeBrush("FireSkyDangerBrush"),
                 TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
             });
             return;
         }
@@ -484,6 +479,65 @@ public sealed partial class MainWindow
         if (item.CanRestoreResult) Row(L10n.T("恢复"), L10n.T("可从已发布快照恢复本任务结果"));
         if (item.RetryPayload != null) Row(L10n.T("重试"), L10n.T("可恢复参数并重新检查数据"));
         Row(L10n.T("删除记录"), L10n.T("只删除状态和事件，不影响报告与天气数据"));
+    }
+
+    private void RenderTaskDetailActions(TaskHistoryItem item)
+    {
+        if (HistoryDetailActionsPanel == null) return;
+        HistoryDetailActionsPanel.Children.Clear();
+        var htmlPath = Text(item.ResultRef, "html_report_path");
+        var hasReportFile = htmlPath.Length > 0 && File.Exists(htmlPath);
+        if (!item.CanRestoreResult && !hasReportFile)
+        {
+            HistoryDetailActionsPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        if (item.CanRestoreResult)
+        {
+            var viewResult = new Button
+            {
+                Content = L10n.T("查看该次结果"),
+                Style = (Style)Application.Current.Resources["AccentButtonStyle"],
+                Padding = new Thickness(12, 5, 12, 5),
+                IsEnabled = !busy && restoringTaskHistoryId.Length == 0,
+            };
+            viewResult.Click += (_, _) => _ = ConfirmRestoreTaskResult(item);
+            row.Children.Add(viewResult);
+        }
+        if (hasReportFile)
+        {
+            var openReport = new Button
+            {
+                Content = L10n.T("完整报告"),
+                Padding = new Thickness(10, 5, 10, 5),
+            };
+            openReport.Click += (_, _) => System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo(htmlPath) { UseShellExecute = true });
+            row.Children.Add(openReport);
+        }
+        HistoryDetailActionsPanel.Children.Add(row);
+        HistoryDetailActionsPanel.Visibility = Visibility.Visible;
+    }
+
+    private async Task ConfirmRestoreTaskResult(TaskHistoryItem item)
+    {
+        if (busy || restoringTaskHistoryId.Length > 0 || !item.CanRestoreResult) return;
+        var dialog = new ContentDialog
+        {
+            Title = L10n.T("恢复历史结果？"),
+            Content = new TextBlock
+            {
+                Text = L10n.T("恢复该次结果会替换当前工作台的观测参数与已展示结果。"),
+                TextWrapping = TextWrapping.Wrap,
+            },
+            PrimaryButtonText = L10n.T("恢复结果"),
+            CloseButtonText = L10n.T("取消"),
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Root.XamlRoot,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        await RestoreTaskResult(item);
     }
 
     private async Task ConfirmForgetTask(string taskId)

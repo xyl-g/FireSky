@@ -8,12 +8,12 @@ export interface TrendDefinition {
   dash: string;
 }
 export const TREND_SERIES: TrendDefinition[] = [
-  { key: "cloud", field: "forward_view_cloud_field_amount", label: "前方总云量", color: "var(--trend-cloud)", dash: "" },
-  { key: "coverage", field: "burnable_cloud_coverage", label: "可烧云占比", color: "var(--fs-teal)", dash: "7 3" },
-  { key: "burnable", field: "forward_burnable_cloud_field_amount", label: "前方可烧云量", color: "var(--trend-burnable)", dash: "2 3" },
-  { key: "ratio", field: "forward_burnable_cloud_ratio", label: "可烧比例", color: "var(--trend-ratio)", dash: "8 3 2 3" },
-  { key: "transmission", field: "observer_return_transmission", label: "回程透过率", color: "var(--trend-transmission)", dash: "4 3" },
-  { key: "blocking", field: "solar_incoming_block_risk", label: "太阳入射阻挡", color: "var(--fs-error)", dash: "2 2" },
+  { key: "cloud", field: "forward_view_cloud_field_amount", label: "前方总云量", color: "var(--fs-chart-coverage)", dash: "" },
+  { key: "coverage", field: "burnable_cloud_coverage", label: "可烧云占比", color: "var(--fs-chart-coverage)", dash: "7 3" },
+  { key: "burnable", field: "forward_burnable_cloud_field_amount", label: "前方可烧云量", color: "var(--fs-chart-illumination)", dash: "2 3" },
+  { key: "ratio", field: "forward_burnable_cloud_ratio", label: "可烧比例", color: "var(--fs-chart-illumination)", dash: "8 3 2 3" },
+  { key: "transmission", field: "observer_return_transmission", label: "回程透过率", color: "var(--fs-chart-transmission)", dash: "" },
+  { key: "blocking", field: "solar_incoming_block_risk", label: "太阳入射阻挡", color: "var(--fs-error)", dash: "4 3" },
 ];
 export interface TrendSample {
   utc: string | null;

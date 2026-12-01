@@ -2,13 +2,12 @@ import AppKit
 import Charts
 import SwiftUI
 
-/// 首次成功路径：不替代预检窗口，只把用户下一步要做的四件事放到可见位置。
+/// 首次成功路径：统一的单张引导卡，包含四步紧凑导航与直接 CTA。
 private struct WorkFirstRunGuide: View {
     @EnvironmentObject private var store: Store
     @Environment(\.colorScheme) private var scheme
 
-    private struct Step: View {
-        @Environment(\.colorScheme) private var scheme
+    private struct CompactStep: View {
         let number: String
         let symbol: String
         let title: String
@@ -18,81 +17,136 @@ private struct WorkFirstRunGuide: View {
         let run: () -> Void
 
         var body: some View {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 7) {
-                    Image(systemName: symbol)
-                        .fireSkyFont(size: 13, weight: .semibold, relativeTo: .caption)
-                        .foregroundStyle(warm)
-                    Text(number).fireSkyFont(size: 10, weight: .bold, relativeTo: .caption).monospacedDigit()
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: symbol)
+                    .fireSkyFont(size: 12, weight: .semibold, relativeTo: .caption)
+                    .foregroundStyle(warm)
+                    .frame(width: 16, height: 18)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(number)
+                            .fireSkyFont(size: 10, weight: .bold, relativeTo: .caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        Text(title)
+                            .fireSkyFont(size: 11.5, weight: .semibold)
+                            .lineLimit(1)
+                    }
+                    Text(detail)
+                        .fireSkyFont(size: 10, relativeTo: .caption)
                         .foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(action) { run() }
+                        .buttonStyle(.borderless)
+                        .fireSkyFont(size: 10.5, weight: .medium, relativeTo: .caption)
+                        .disabled(disabled)
+                        .padding(.top, 1)
                 }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).fireSkyFont(size: 12, weight: .semibold)
-                    Text(detail).fireSkyFont(size: 10, relativeTo: .caption)
-                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 2)
-                Button(action) { run() }
-                    .buttonStyle(.borderless)
-                    .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption)
-                    .disabled(disabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(10)
-            .frame(minHeight: 116, alignment: .leading)
-            .background(Color.primary.opacity(scheme == .dark ? 0.045 : 0.035),
-                        in: RoundedRectangle(cornerRadius: 8))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(Color.secondary.opacity(0.16), lineWidth: 1)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .fireSkyFont(size: 13, weight: .semibold, relativeTo: .caption).foregroundStyle(warm)
-                Text(L10n.t("首次预测 · 四步完成")).fireSkyFont(size: 12, weight: .semibold)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 14) {
+                FireSkyMarkScene(size: 48)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.text("准备就绪，开始首次朝晚霞预测", "Ready for your first twilight forecast"))
+                        .fireSkyFont(size: 15, weight: .semibold, relativeTo: .title3)
+                    Text(L10n.text("独立对比 GFS 与 EC（0–2.5 分），并展示太阳方向大气剖面、最佳时刻窗口与逐时台账。",
+                                   "Compares GFS & EC independently (0–2.5), with solar atmospheric profile, viewing window, and hourly ledger."))
+                        .fireSkyFont(size: 11.5, relativeTo: .caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Spacer(minLength: 8)
-                Text(L10n.t("每一步都可稍后调整"))
-                    .fireSkyFont(size: 10, relativeTo: .caption).foregroundStyle(.secondary)
-            }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 158), spacing: 10)], spacing: 10) {
-                Step(number: "01", symbol: "map", title: L10n.t("选好地点"),
-                     detail: L10n.t("搜索、地图选点或选择收藏点"), action: L10n.t("打开地图")) {
-                    store.showMapPicker = true
-                }
-                Step(number: "02", symbol: "location", title: L10n.t("确认位置"),
-                     detail: L10n.t(store.metadataReady ? "海拔与时区已确认" : "获取并确认海拔与时区"),
-                     action: L10n.t(store.metadataReady ? "调整坐标" : "编辑坐标")) {
-                    store.editingCoordinates.toggle()
-                }
-                Step(number: "03", symbol: "key.horizontal", title: L10n.t("数据源"),
-                     detail: store.usesGeosFP
-                        ? L10n.t("GEOS-FP · NASA 免密钥")
-                        : L10n.t(store.camsConfigured ? "CAMS 已配置" : "CAMS 可选，仍可使用本地数据"),
-                     action: store.usesGeosFP
-                        ? L10n.t("切换来源")
-                        : L10n.t(store.camsConfigured ? "查看配置" : "配置 CAMS")) {
-                    store.openCAMSSetup()
-                }
-                Step(number: "04", symbol: "arrow.down.circle", title: L10n.t("预检与下载"),
-                     detail: L10n.t("逐项确认缺失数据，过程中可取消"), action: L10n.t("数据预检"),
-                     disabled: store.busy || !store.online) {
+                Button {
                     store.beginCheck()
+                } label: {
+                    Label(L10n.text("开始首次预测", "Start First Forecast"), systemImage: "play.fill")
+                        .fireSkyFont(size: 12, weight: .semibold)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .foregroundStyle(scheme == .dark ? Color(0x14, 0x14, 0x14) : Color.white)
+                        .background(FSDesign.accentGradient(dark: scheme == .dark),
+                                    in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .disabled(store.busy || !store.online)
+                .opacity(store.busy || !store.online ? 0.45 : 1)
+                .help(store.busy
+                      ? L10n.t("当前有任务正在进行，完成或取消后可开始新预测。")
+                      : !store.online ? L10n.t("引擎未连接，请先在右上角重新连接。")
+                      : L10n.t("先预检本地数据，确认后开始预测。"))
+            }
+
+            Divider().opacity(0.45)
+
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 12) {
+                    step01
+                    Divider().frame(height: 48).opacity(0.4)
+                    step02
+                    Divider().frame(height: 48).opacity(0.4)
+                    step03
+                    Divider().frame(height: 48).opacity(0.4)
+                    step04
+                }
+                .frame(minWidth: 660)
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 10) {
+                    step01
+                    step02
+                    step03
+                    step04
                 }
             }
+
             Text(L10n.t("提示：首次下载量取决于本机缺失的数据集；预检会列出本次所需文件与状态，下载后可随时重新预检。"))
                 .fireSkyFont(size: 10, relativeTo: .caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityLabel(L10n.t("首次下载量取决于本机缺失的数据集，预检会列出本次所需文件与状态。"))
         }
-        .padding(14)
+        .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .fireSkySurface(role: .content, emphasized: true)
+    }
+
+    private var step01: some View {
+        CompactStep(number: "01", symbol: "map", title: L10n.t("选好地点"),
+                    detail: L10n.t("搜索、地图选点或选择收藏点"), action: L10n.t("打开地图")) {
+            store.showMapPicker = true
+        }
+    }
+
+    private var step02: some View {
+        CompactStep(number: "02", symbol: "location", title: L10n.t("确认位置"),
+                    detail: L10n.t(store.metadataReady ? "海拔与时区已确认" : "获取并确认海拔与时区"),
+                    action: L10n.t(store.metadataReady ? "调整坐标" : "编辑坐标")) {
+            store.editingCoordinates.toggle()
+        }
+    }
+
+    private var step03: some View {
+        CompactStep(number: "03", symbol: "key.horizontal", title: L10n.t("数据源"),
+                    detail: store.usesGeosFP
+                        ? L10n.t("GEOS-FP · NASA 免密钥")
+                        : L10n.t(store.camsConfigured ? "CAMS 已配置" : "CAMS 可选，仍可使用本地数据"),
+                    action: store.usesGeosFP
+                        ? L10n.t("切换来源")
+                        : L10n.t(store.camsConfigured ? "查看配置" : "配置 CAMS")) {
+            store.openCAMSSetup()
+        }
+    }
+
+    private var step04: some View {
+        CompactStep(number: "04", symbol: "arrow.down.circle", title: L10n.t("预检与下载"),
+                    detail: L10n.t("逐项确认缺失数据，过程中可取消"), action: L10n.t("数据预检"),
+                    disabled: store.busy || !store.online) {
+            store.beginCheck()
+        }
     }
 }
 
@@ -550,41 +604,56 @@ struct WorkHeroView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             WorkStaleResultBanner()
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading),
-                                    count: dynamicTypeSize.isAccessibilitySize ? 1 : 2),
-                      alignment: .leading, spacing: 6) {
-                ForEach(ForecastComparison.models, id: \.self) { model in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 8) {
-                            Text(model.uppercased()).foregroundStyle(modelColor(model))
-                            Text(format(comparison.peak(model), digits: 2) + " / 2.5")
-                                .monospacedDigit()
-                            Spacer(minLength: 0)
-                            Text(timeLabel(comparison.report(model)?["best_time_local"] as? String))
-                                .monospacedDigit()
-                                .help(L10n.t("最佳时刻"))
-                                .accessibilityLabel(L10n.t("最佳时刻") + " " +
-                                    timeLabel(comparison.report(model)?["best_time_local"] as? String))
-                        }
-                        .fireSkyFont(size: 12, weight: .semibold)
-                        Text(L10n.status(comparison.status(model)))
-                            .fireSkyFont(size: 10.5, relativeTo: .caption)
-                            .foregroundStyle(comparison.error(model) == nil ? Color.secondary : Color.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if let error = comparison.error(model) {
-                            Text(error).fireSkyFont(size: 10.5, relativeTo: .caption)
-                                .foregroundStyle(.red).textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .help(modelSourceNote(model, usesGeosFP: store.usesGeosFP))
-                    .accessibilityElement(children: .combine)
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 6) {
+                    analysisModelSummary("gfs")
+                    Divider().opacity(0.45)
+                    analysisModelSummary("ec")
+                }
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    analysisModelSummary("gfs")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Divider().frame(maxHeight: 44).opacity(0.5)
+                    analysisModelSummary("ec")
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .workSurface()
+    }
+
+    private func analysisModelSummary(_ model: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    Circle().fill(modelColor(model)).frame(width: 6, height: 6)
+                    Text(model.uppercased()).foregroundStyle(modelColor(model))
+                }
+                Text(format(comparison.peak(model), digits: 2) + " / 2.5")
+                    .monospacedDigit()
+                Spacer(minLength: 0)
+                Text(timeLabel(comparison.report(model)?["best_time_local"] as? String))
+                    .monospacedDigit()
+                    .help(L10n.t("最佳时刻"))
+                    .accessibilityLabel(L10n.t("最佳时刻") + " " +
+                        timeLabel(comparison.report(model)?["best_time_local"] as? String))
+            }
+            .fireSkyFont(size: 12, weight: .semibold)
+            Text(L10n.status(comparison.status(model)))
+                .fireSkyFont(size: 10.5, relativeTo: .caption)
+                .foregroundStyle(comparison.error(model) == nil ? Color.secondary : Color.red)
+                .fixedSize(horizontal: false, vertical: true)
+            if let error = comparison.error(model) {
+                Text(error).fireSkyFont(size: 10.5, relativeTo: .caption)
+                    .foregroundStyle(.red).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .help(modelSourceNote(model, usesGeosFP: store.usesGeosFP))
+        .accessibilityElement(children: .combine)
     }
 
     private func summary(_ model: String) -> some View {
@@ -595,6 +664,7 @@ struct WorkHeroView: View {
             HStack {
                 Circle().fill(modelColor(model)).frame(width: 6, height: 6)
                 Text(model.uppercased()).fireSkyFont(size: 11.5, weight: .semibold)
+                    .foregroundStyle(modelColor(model))
                 Spacer(minLength: 4)
                 Text(L10n.status(comparison.status(model)))
                     .fireSkyFont(size: 10.5, relativeTo: .caption)
@@ -602,13 +672,25 @@ struct WorkHeroView: View {
                     .lineLimit(1)
             }
             HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(format(quality, digits: 2)).fireSkyFont(size: 26, weight: .semibold, relativeTo: .title)
-                            .monospacedDigit().foregroundStyle(quality == nil ? Color.secondary : modelColor(model))
+                            .monospacedDigit().foregroundStyle(quality == nil ? Color.secondary : Color.primary)
                             .lineLimit(1).minimumScaleFactor(0.8)
                         Text("/ 2.5").fireSkyFont(size: 10, relativeTo: .caption).foregroundStyle(.secondary)
                     }
+                    GeometryReader { geo in
+                        let fraction = quality.map { min(max($0 / 2.5, 0), 1) } ?? 0
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.secondary.opacity(0.16))
+                            if quality != nil {
+                                Capsule()
+                                    .fill(modelColor(model))
+                                    .frame(width: max(3, geo.size.width * CGFloat(fraction)))
+                            }
+                        }
+                    }
+                    .frame(width: 96, height: 4)
                     Text(L10n.qualityLevel(report?["peak_quality_level"] as? String
                         ?? report?["quality_level"] as? String ?? L10n.t("峰值质量指数")))
                         .fireSkyFont(size: 10.5, relativeTo: .caption)
@@ -722,17 +804,11 @@ struct WorkResultsView: View {
         Group {
             if comparison.result == nil {
                 if dynamicTypeSize.isAccessibilitySize {
-                    VStack(spacing: 10) {
-                        WorkHeroView()
-                        firstRunEmptyCanvas
-                    }
+                    WorkHeroView()
                 } else {
                     ScrollView {
-                        VStack(spacing: 10) {
-                            WorkHeroView()
-                            firstRunEmptyCanvas
-                        }
-                        .padding(.trailing, 2)
+                        WorkHeroView()
+                            .padding(.trailing, 2)
                     }
                     .defaultScrollAnchor(.top)
                     .scrollIndicators(.hidden)
@@ -987,70 +1063,6 @@ struct WorkResultsView: View {
                 .help(captionText)
         }
     }
-
-    /// 首次无结果空态：隐藏十余张空「—」占位卡，聚焦行动路径与将展示的专业能力。
-    private var firstRunEmptyCanvas: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
-                FireSkyMarkScene(size: 52)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(L10n.text("准备就绪，开始首次朝晚霞预测", "Ready for your first twilight forecast"))
-                        .fireSkyFont(size: 15, weight: .semibold, relativeTo: .title3)
-                    Text(L10n.text("预测完成后，这里会依次展示双模式行动结论、GFS 与 EC 独立指数、大气垂直剖面和逐时台账。",
-                                   "Once complete, you will see the action summary, independent GFS/EC scores, atmospheric cross-section, and hourly ledger here."))
-                        .fireSkyFont(size: 12).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-            }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 10)], spacing: 10) {
-                emptyPreviewItem(
-                    symbol: "chart.bar.xaxis",
-                    title: L10n.text("双模式独立对比", "Independent GFS & EC"),
-                    detail: L10n.text("GFS 0.25° 与 EC 公开数据各自评分（0–2.5），不平均、不互相填补。",
-                                      "GFS 0.25° and EC Open Data scored independently on 0–2.5 without blending.")
-                )
-                emptyPreviewItem(
-                    symbol: "cloud.sun",
-                    title: L10n.text("太阳方向大气剖面", "Solar Atmospheric Profile"),
-                    detail: L10n.text("沿太阳光路查看高中低云层、地形遮挡与理论受光高度。",
-                                      "Inspect cloud layers, terrain masking, and illuminated altitudes along the solar path.")
-                )
-                emptyPreviewItem(
-                    symbol: "clock.badge.checkmark",
-                    title: L10n.text("最佳时刻与窗口", "Best Time & Window"),
-                    detail: L10n.text("给出推荐到达时段、主要限制因素，并支持设置提醒或导出摘要。",
-                                      "Recommended viewing window, limiting factors, reminders, and text summary export.")
-                )
-            }
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .workSurface()
-    }
-
-    private func emptyPreviewItem(symbol: String, title: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 7) {
-                Image(systemName: symbol)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(warm)
-                Text(title).fireSkyFont(size: 12, weight: .semibold)
-            }
-            Text(detail)
-                .fireSkyFont(size: 11, relativeTo: .caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 84, alignment: .topLeading)
-        .background(Color.primary.opacity(scheme == .dark ? 0.04 : 0.03),
-                    in: RoundedRectangle(cornerRadius: 10))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.secondary.opacity(0.14), lineWidth: 1)
-        }
-    }
 }
 
 private final class BreakdownDisclosureState: ObservableObject {
@@ -1239,13 +1251,15 @@ private struct WorkQualityBreakdownView: View {
             let load = format(c["forward_burnable_cloud_load_effective"] ?? c["forward_burnable_cloud_load_peak"], digits: 2)
             return CellContent(
                 primary: delta ?? "—",
-                detail: "有效 \(ratioText(c["burnable_cloud_coverage_effective"])) · 载荷 \(load)",
+                detail: L10n.text("有效 \(ratioText(c["burnable_cloud_coverage_effective"])) · 载荷 \(load)",
+                                  "Eff. \(ratioText(c["burnable_cloud_coverage_effective"])) · load \(load)"),
                 primaryColor: deltaColor(delta)
             )
         case 1:
             return CellContent(
                 primary: ratioText(c["forward_burnable_cloud_ratio_peak"]),
-                detail: "前方可烧 \(ratioText(c["forward_burnable_cloud_field_amount_peak"])) / 总云 \(ratioText(c["forward_view_cloud_field_amount_peak"]))",
+                detail: L10n.text("前方可烧 \(ratioText(c["forward_burnable_cloud_field_amount_peak"])) / 总云 \(ratioText(c["forward_view_cloud_field_amount_peak"]))",
+                                  "Burnable \(ratioText(c["forward_burnable_cloud_field_amount_peak"])) / total \(ratioText(c["forward_view_cloud_field_amount_peak"]))"),
                 primaryColor: .primary
             )
         case 2:
@@ -1259,7 +1273,8 @@ private struct WorkQualityBreakdownView: View {
             let mins = format(report["duration_minutes"] ?? c["duration_minutes"], digits: 0)
             return CellContent(
                 primary: delta ?? "—",
-                detail: "\(mins) 分 · ×\(format(c["duration_factor"], digits: 3))",
+                detail: L10n.text("\(mins) 分 · ×\(format(c["duration_factor"], digits: 3))",
+                                  "\(mins) min · ×\(format(c["duration_factor"], digits: 3))"),
                 primaryColor: deltaColor(delta)
             )
         case 4:
@@ -1273,7 +1288,8 @@ private struct WorkQualityBreakdownView: View {
             let delta = signedDelta(c["observer_aod_adjustment"])
             return CellContent(
                 primary: delta ?? "—",
-                detail: "对比 ×\(format(c["observer_aod_contrast_factor"], digits: 3))",
+                detail: L10n.text("对比 ×\(format(c["observer_aod_contrast_factor"], digits: 3))",
+                                  "Contrast ×\(format(c["observer_aod_contrast_factor"], digits: 3))"),
                 primaryColor: deltaColor(delta)
             )
         }
@@ -1286,10 +1302,14 @@ private struct WorkQualityBreakdownView: View {
             .flatMap { $0.isEmpty ? nil : L10n.qualityLimit($0) }
         switch (gfs, ec) {
         case (nil, nil): return nil
-        case let (g?, e?) where g == e: return "当前限制因素：\(g)"
-        case let (g?, e?): return "限制因素 · GFS：\(g) · EC：\(e)"
-        case let (g?, nil): return "GFS 限制因素：\(g)"
-        case let (nil, e?): return "EC 限制因素：\(e)"
+        case let (g?, e?) where g == e:
+            return L10n.text("当前限制因素：\(g)", "Limiting factor: \(g)")
+        case let (g?, e?):
+            return L10n.text("限制因素 · GFS：\(g) · EC：\(e)", "Limiting factors · GFS: \(g) · EC: \(e)")
+        case let (g?, nil):
+            return L10n.text("GFS 限制因素：\(g)", "GFS limiting factor: \(g)")
+        case let (nil, e?):
+            return L10n.text("EC 限制因素：\(e)", "EC limiting factor: \(e)")
         }
     }
 
@@ -1300,25 +1320,30 @@ private struct WorkQualityBreakdownView: View {
         let sector = valueSuffix(sampleComp["forward_sector_half_angle_deg"], "°", digits: 0, sign: "±")
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
-                Text("分析范围 \(radius) · 太阳方向扇区 \(sector)")
+                Text(L10n.text("分析范围 \(radius) · 太阳方向扇区 \(sector)",
+                               "Analysis radius \(radius) · Solar sector \(sector)"))
                     .fireSkyFont(size: 10, weight: .medium, relativeTo: .caption).foregroundStyle(.secondary)
                     .monospacedDigit()
             }
             ForEach(ForecastComparison.models, id: \.self) { model in
                 if let r = comparison.report(model) {
                     let c = r["quality_components"] as? JSONObject ?? [:]
-                    let src = (r["model_source"] as? String ?? model) == "ec" ? "EC TCC + PL-RH 代理" : "GFS 全量云场"
+                    let src = (r["model_source"] as? String ?? model) == "ec"
+                        ? L10n.text("EC TCC + PL-RH 代理", "EC TCC + PL-RH proxy")
+                        : L10n.text("GFS 全量云场", "GFS full cloud field")
                     HStack(spacing: 8) {
                         Text(model.uppercased())
                             .fireSkyFont(size: 10, weight: .semibold).foregroundStyle(modelColor(model))
                             .frame(width: 28, alignment: .leading)
-                        Text("原始分 \(format(c["raw_quality_index"], digits: 3)) · \(src) · 观测回程 τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))")
+                        Text(L10n.text("原始分 \(format(c["raw_quality_index"], digits: 3)) · \(src) · 观测回程 τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))",
+                                       "Raw \(format(c["raw_quality_index"], digits: 3)) · \(src) · Return τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))"))
                             .fireSkyFont(size: 10, relativeTo: .caption).foregroundStyle(.secondary).monospacedDigit()
                             .lineLimit(1).minimumScaleFactor(0.8)
                     }
                 }
             }
-            Text("几何遮挡已包含在可烧云量中，不再重复扣分；同一视线由近及远合成（低云遮挡其后中高云）。摄影焦段、Top-K、代表云与云边界不进入主评分。")
+            Text(L10n.text("几何遮挡已包含在可烧云量中，不再重复扣分；同一视线由近及远合成（低云遮挡其后中高云）。摄影焦段、Top-K、代表云与云边界不进入主评分。",
+                           "Geometric occlusion is included in burnable cloud coverage; sightlines composite near-to-far. Focal length, Top-K, and cloud boundaries do not affect the main score."))
                 .fireSkyFont(size: 9.5, relativeTo: .caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -1347,6 +1372,8 @@ private struct WorkQualityBreakdownView: View {
 /// @StateObject/@Published 为普通属性包装器，可正常展开。
 private final class ChartHoverState: ObservableObject {
     @Published var date: Date?
+    @Published var ratioDate: Date?
+    @Published var aodDate: Date?
 }
 
 struct WorkComparisonCurveView: View {
@@ -1364,7 +1391,8 @@ struct WorkComparisonCurveView: View {
         let selectedDate = Self.time(points, matching: store.pointSelectedTime)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                Text("霞光质量与大气趋势").font(.system(size: 12.5, weight: .semibold))
+                Text(L10n.text("霞光质量与大气趋势", "Glow Quality & Atmospheric Trends"))
+                    .font(.system(size: 12.5, weight: .semibold))
                 Text(L10n.text("GFS 实线 · EC 虚线 · 有效太阳窗内绘制", "GFS solid · EC dashed · plotted in solar window"))
                     .font(.system(size: 9)).foregroundStyle(.secondary)
                 Spacer()
@@ -1393,17 +1421,19 @@ struct WorkComparisonCurveView: View {
             return parts.isEmpty ? "—" : parts.joined(separator: " · ")
         }()
         return HStack(spacing: 14) {
-            summaryChip("峰值质量", peak.map { String(format: "%.3f / 2.5", $0.quality) } ?? "—")
-            summaryChip("峰值时刻", peak.map { ObservationDate.timeLabel($0.time, timezone: timezone) } ?? "—")
-            summaryChip("有效时次", modelValidityText)
-            summaryChip("AOD 550 范围",
+            summaryChip(L10n.text("峰值质量", "Peak quality"),
+                        peak.map { String(format: "%.3f / 2.5", $0.quality) } ?? "—")
+            summaryChip(L10n.text("峰值时刻", "Peak time"),
+                        peak.map { ObservationDate.timeLabel($0.time, timezone: timezone) } ?? "—")
+            summaryChip(L10n.text("有效时次", "Valid steps"), modelValidityText)
+            summaryChip(L10n.text("AOD 550 范围", "AOD 550 range"),
                         aodValues.isEmpty ? "—" : String(format: "%.3f–%.3f", aodValues.min() ?? 0, aodValues.max() ?? 0))
         }
     }
 
     private func summaryChip(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 8)).foregroundStyle(.secondary)
+            Text(title).font(.system(size: 10)).foregroundStyle(.secondary)
             Text(value).font(.system(size: 11, weight: .medium)).monospacedDigit().lineLimit(1)
         }.help(title)
     }
@@ -1421,18 +1451,43 @@ struct WorkComparisonCurveView: View {
         }
     }
 
-    /// 距悬停时刻最近的有效曲线点（循环实现避免过重的类型推断表达式）。
-    private static func hoveredPoint(_ points: [ForecastCurvePoint], near date: Date) -> ForecastCurvePoint? {
-        var best: ForecastCurvePoint?
+    /// 距悬停时刻最近的有效曲线点集合（同一时刻同时返回 GFS 与 EC）。
+    private static func hoveredPoints(_ points: [ForecastCurvePoint], near date: Date) -> [ForecastCurvePoint] {
+        var nearestTime: Date?
         var bestDelta = Double.infinity
         for point in points {
             let delta = abs(point.time.timeIntervalSince(date))
             if delta < bestDelta {
                 bestDelta = delta
-                best = point
+                nearestTime = point.time
             }
         }
-        return best
+        guard let anchor = nearestTime else { return [] }
+        return points
+            .filter { abs($0.time.timeIntervalSince(anchor)) <= 1.0 }
+            .sorted { ($0.model == "gfs" ? 0 : 1) < ($1.model == "gfs" ? 0 : 1) }
+    }
+
+    private static func hoveredRatios(_ ratios: [ForecastRatioPoint], near date: Date) -> [ForecastRatioPoint] {
+        var nearestTime: Date?
+        var bestDelta = Double.infinity
+        for point in ratios {
+            let delta = abs(point.time.timeIntervalSince(date))
+            if delta < bestDelta {
+                bestDelta = delta
+                nearestTime = point.time
+            }
+        }
+        guard let anchor = nearestTime else { return [] }
+        let kindOrder = ["coverage": 0, "ratio": 1, "transmission": 2]
+        return ratios
+            .filter { abs($0.time.timeIntervalSince(anchor)) <= 1.0 }
+            .sorted {
+                let m0 = $0.model == "gfs" ? 0 : 1
+                let m1 = $1.model == "gfs" ? 0 : 1
+                if m0 != m1 { return m0 < m1 }
+                return (kindOrder[$0.kind] ?? 3) < (kindOrder[$1.kind] ?? 3)
+            }
     }
 
     @ChartContentBuilder
@@ -1454,31 +1509,44 @@ struct WorkComparisonCurveView: View {
                 PointMark(x: .value("时间", best.time), y: .value("质量指数", best.quality))
                     .symbol(.diamond).symbolSize(46)
                     .foregroundStyle(modelColor(model))
-                    .accessibilityLabel("\(model.uppercased()) 最佳时刻 \(ObservationDate.timeLabel(best.time, timezone: timezone))，质量 \(String(format: "%.3f", best.quality))")
+                    .accessibilityLabel("\(model.uppercased()) \(L10n.t("最佳时刻")) \(ObservationDate.timeLabel(best.time, timezone: timezone))，\(L10n.t("质量")) \(String(format: "%.3f", best.quality))")
             }
         }
     }
 
     @ChartContentBuilder
     private func hoverMarks(_ points: [ForecastCurvePoint]) -> some ChartContent {
-        // 悬停读数（原生图形规范 tooltip）：取最近有效点，数值直接来自曲线数据。
-        if let hoverDate = hover.date,
-           let hovered = Self.hoveredPoint(points, near: hoverDate) {
-            RuleMark(x: .value("悬停时刻", hovered.time))
-                .foregroundStyle(Color.secondary.opacity(0.35))
-                .lineStyle(StrokeStyle(lineWidth: 1))
-            PointMark(x: .value("时间", hovered.time), y: .value("质量指数", hovered.quality))
-                .symbol(.circle).symbolSize(30)
-                .foregroundStyle(modelColor(hovered.model))
-                .annotation(position: .top, spacing: 5) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("\(hovered.model.uppercased()) \(ObservationDate.timeLabel(hovered.time, timezone: timezone))")
-                            .font(.system(size: 9, weight: .medium))
-                        Text("质量 \(String(format: "%.3f", hovered.quality))")
-                            .font(.system(size: 9)).monospacedDigit()
-                    }.padding(4).fireSkySurface(role: .overlay, cornerRadius: 4)
-                        .accessibilityHidden(true)
+        if let hoverDate = hover.date {
+            let hovered = Self.hoveredPoints(points, near: hoverDate)
+            if let anchor = hovered.first {
+                let topPoint = hovered.max { $0.quality < $1.quality } ?? anchor
+                RuleMark(x: .value("悬停时刻", anchor.time))
+                    .foregroundStyle(Color.secondary.opacity(0.35))
+                    .lineStyle(StrokeStyle(lineWidth: 1))
+                ForEach(hovered) { point in
+                    PointMark(x: .value("时间", point.time), y: .value("质量指数", point.quality))
+                        .symbol(.circle).symbolSize(30)
+                        .foregroundStyle(modelColor(point.model))
                 }
+                PointMark(x: .value("时间", topPoint.time), y: .value("质量指数", topPoint.quality))
+                    .symbolSize(0)
+                    .annotation(position: .top, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ObservationDate.timeLabel(anchor.time, timezone: timezone))
+                                .font(.system(size: 9.5, weight: .semibold)).monospacedDigit()
+                            ForEach(hovered) { point in
+                                HStack(spacing: 4) {
+                                    Circle().fill(modelColor(point.model)).frame(width: 5, height: 5)
+                                    Text("\(point.model.uppercased()) \(String(format: "%.3f", point.quality))")
+                                        .font(.system(size: 9.5)).monospacedDigit()
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 6).padding(.vertical, 4)
+                        .fireSkySurface(role: .overlay, cornerRadius: 5)
+                        .accessibilityHidden(true)
+                    }
+            }
         }
     }
 
@@ -1490,7 +1558,7 @@ struct WorkComparisonCurveView: View {
                 RuleMark(x: .value("选中时刻", selectedDate))
                     .foregroundStyle(Color.secondary.opacity(0.55))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    .accessibilityLabel("选中时刻")
+                    .accessibilityLabel(L10n.text("选中时刻", "Selected time"))
             }
             hoverMarks(points)
         }
@@ -1513,15 +1581,16 @@ struct WorkComparisonCurveView: View {
                 }
             }
         }
-        .chartYAxisLabel("质量指数 · 0–2.5")
+        .chartYAxisLabel(L10n.text("质量指数 · 0–2.5", "Quality · 0–2.5"))
         .frame(height: 164)
         .overlay {
             if points.isEmpty {
-                Text(comparison.result == nil ? "等待预测" : "暂无质量曲线")
+                Text(comparison.result == nil ? L10n.t("等待预测") : L10n.text("暂无质量曲线", "No quality curve"))
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
         }
-        .accessibilityLabel("逐时质量趋势，GFS 实线，EC 虚线，菱形为各模式最佳时刻，竖虚线为选中时刻")
+        .accessibilityLabel(L10n.text("逐时质量趋势，GFS 实线，EC 虚线，菱形为各模式最佳时刻，竖虚线为选中时刻",
+                                     "Hourly quality trend: GFS solid, EC dashed, diamonds mark best times, dashed line marks selection"))
         .chartOverlay { proxy in
             Rectangle().fill(Color.clear).contentShape(Rectangle())
                 .onContinuousHover { phase in
@@ -1537,6 +1606,42 @@ struct WorkComparisonCurveView: View {
         }
     }
 
+    @ChartContentBuilder
+    private func ratioHoverMarks(_ ratios: [ForecastRatioPoint]) -> some ChartContent {
+        if let hoverDate = hover.ratioDate {
+            let hovered = Self.hoveredRatios(ratios, near: hoverDate)
+            if let anchor = hovered.first {
+                let topPoint = hovered.max { $0.value < $1.value } ?? anchor
+                RuleMark(x: .value("悬停时刻", anchor.time))
+                    .foregroundStyle(Color.secondary.opacity(0.35))
+                    .lineStyle(StrokeStyle(lineWidth: 1))
+                ForEach(hovered) { point in
+                    PointMark(x: .value("时间", point.time), y: .value("条件占比", point.value))
+                        .symbol(.circle).symbolSize(24)
+                        .foregroundStyle(ratioSeriesColor(point.kind))
+                }
+                PointMark(x: .value("时间", topPoint.time), y: .value("条件占比", topPoint.value))
+                    .symbolSize(0)
+                    .annotation(position: .top, spacing: 5) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ObservationDate.timeLabel(anchor.time, timezone: timezone))
+                                .font(.system(size: 9.5, weight: .semibold)).monospacedDigit()
+                            ForEach(hovered) { point in
+                                HStack(spacing: 4) {
+                                    Circle().fill(ratioSeriesColor(point.kind)).frame(width: 5, height: 5)
+                                    Text("\(point.model.uppercased()) \(L10n.t(ratioSeriesLabel(point.kind))) \(Int((point.value * 100).rounded()))%")
+                                        .font(.system(size: 9)).monospacedDigit()
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 6).padding(.vertical, 4)
+                        .fireSkySurface(role: .overlay, cornerRadius: 5)
+                        .accessibilityHidden(true)
+                    }
+            }
+        }
+    }
+
     /// 0–100% aligned sub-plot for the three ratio series (plan: 右轴或对齐小图).
     private func ratioChart(_ ratios: [ForecastRatioPoint]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1544,11 +1649,11 @@ struct WorkComparisonCurveView: View {
                 ForEach(["coverage", "ratio", "transmission"], id: \.self) { kind in
                     HStack(spacing: 5) {
                         Rectangle().fill(ratioSeriesColor(kind)).frame(width: 12, height: 2.5)
-                        Text(ratioSeriesLabel(kind))
-                    }.font(.system(size: 9)).foregroundStyle(.secondary)
+                        Text(L10n.t(ratioSeriesLabel(kind)))
+                    }.font(.system(size: 9.5)).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text("EC 为虚线").font(.system(size: 9)).foregroundStyle(.tertiary)
+                Text(L10n.text("EC 为虚线", "EC dashed")).font(.system(size: 9.5)).foregroundStyle(.tertiary)
             }
             Chart {
                 ForEach(ratios) { point in
@@ -1557,8 +1662,10 @@ struct WorkComparisonCurveView: View {
                         .foregroundStyle(ratioSeriesColor(point.kind))
                         .lineStyle(StrokeStyle(lineWidth: 1.8, dash: point.model == "ec" ? [4, 3] : []))
                 }
+                ratioHoverMarks(ratios)
             }
-            .accessibilityLabel("覆盖率、照明与透过率趋势，共 \(ratios.count) 个采样点；EC 为虚线。")
+            .accessibilityLabel(L10n.text("覆盖率、照明与透过率趋势，共 \(ratios.count) 个采样点；EC 为虚线。",
+                                         "Coverage, burn ratio and transmission trends, \(ratios.count) samples; EC dashed."))
             .chartYScale(domain: 0...1)
             .chartYAxis {
                 AxisMarks(position: .trailing, values: [0, 0.5, 1]) { value in
@@ -1578,15 +1685,65 @@ struct WorkComparisonCurveView: View {
                     }
                 }
             }
-            .chartYAxisLabel("条件占比 · 0–100%")
+            .chartYAxisLabel(L10n.text("条件占比 · 0–100%", "Ratio · 0–100%"))
             .frame(height: 128)
             .overlay {
                 if ratios.isEmpty {
-                    Text("暂无 0–100% 比例序列")
+                    Text(L10n.text("暂无 0–100% 比例序列", "No 0–100% ratio series"))
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
             }
-            .accessibilityLabel("可烧云占比、可烧比例与回程透过率趋势，占比轴固定 0 到 100%")
+            .chartOverlay { proxy in
+                Rectangle().fill(Color.clear).contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            hover.ratioDate = proxy.value(atX: location.x, as: Date.self)
+                        case .ended:
+                            hover.ratioDate = nil
+                        @unknown default:
+                            hover.ratioDate = nil
+                        }
+                    }
+            }
+            .accessibilityLabel(L10n.text("可烧云占比、可烧比例与回程透过率趋势，占比轴固定 0 到 100%",
+                                         "Burnable cloud coverage, burnable ratio, and return transmission trends (0–100%)"))
+        }
+    }
+
+    @ChartContentBuilder
+    private func aodHoverMarks(_ aod: [ForecastCurvePoint]) -> some ChartContent {
+        if let hoverDate = hover.aodDate {
+            let hovered = Self.hoveredPoints(aod, near: hoverDate)
+            if let anchor = hovered.first {
+                let topPoint = hovered.max { $0.quality < $1.quality } ?? anchor
+                RuleMark(x: .value("悬停时刻", anchor.time))
+                    .foregroundStyle(Color.secondary.opacity(0.35))
+                    .lineStyle(StrokeStyle(lineWidth: 1))
+                ForEach(hovered) { point in
+                    PointMark(x: .value("时间", point.time), y: .value("AOD 550", point.quality))
+                        .symbol(.circle).symbolSize(24)
+                        .foregroundStyle(modelColor(point.model))
+                }
+                PointMark(x: .value("时间", topPoint.time), y: .value("AOD 550", topPoint.quality))
+                    .symbolSize(0)
+                    .annotation(position: .top, spacing: 5) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ObservationDate.timeLabel(anchor.time, timezone: timezone))
+                                .font(.system(size: 9.5, weight: .semibold)).monospacedDigit()
+                            ForEach(hovered) { point in
+                                HStack(spacing: 4) {
+                                    Circle().fill(modelColor(point.model)).frame(width: 5, height: 5)
+                                    Text("\(point.model.uppercased()) \(String(format: "%.3f", point.quality))")
+                                        .font(.system(size: 9.5)).monospacedDigit()
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 6).padding(.vertical, 4)
+                        .fireSkySurface(role: .overlay, cornerRadius: 5)
+                        .accessibilityHidden(true)
+                    }
+            }
         }
     }
 
@@ -1596,14 +1753,15 @@ struct WorkComparisonCurveView: View {
         let domain = Self.aodDomain(aod)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text("AOD 550 趋势").font(.system(size: 11, weight: .semibold))
-                Text(values.isEmpty ? "暂无可用 AOD550 时序"
-                     : String(format: "范围 %.3f–%.3f · 来源 %@", values.min() ?? 0, values.max() ?? 0, comparison.aod.source))
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
+                Text(L10n.text("AOD 550 趋势", "AOD 550 Trend")).font(.system(size: 11, weight: .semibold))
+                Text(values.isEmpty ? L10n.text("暂无可用 AOD550 时序", "No AOD 550 time series")
+                     : L10n.text(String(format: "范围 %.3f–%.3f · 来源 %@", values.min() ?? 0, values.max() ?? 0, comparison.aod.source),
+                                 String(format: "Range %.3f–%.3f · Source %@", values.min() ?? 0, values.max() ?? 0, comparison.aod.source)))
+                    .font(.system(size: 9.5)).foregroundStyle(.secondary)
                 Spacer()
                 if let first = times.min(), let last = times.max() {
-                    Text("时次 \(ObservationDate.timeLabel(first, timezone: timezone))–\(ObservationDate.timeLabel(last, timezone: timezone))")
-                        .font(.system(size: 9)).foregroundStyle(.secondary).monospacedDigit()
+                    Text(L10n.text("时次", "Steps") + " \(ObservationDate.timeLabel(first, timezone: timezone))–\(ObservationDate.timeLabel(last, timezone: timezone))")
+                        .font(.system(size: 9.5)).foregroundStyle(.secondary).monospacedDigit()
                 }
             }
             Chart {
@@ -1615,6 +1773,7 @@ struct WorkComparisonCurveView: View {
                     PointMark(x: .value("时间", point.time), y: .value("AOD 550", point.quality))
                         .foregroundStyle(modelColor(point.model)).symbolSize(6)
                 }
+                aodHoverMarks(aod)
             }
             .chartYScale(domain: domain)
             .chartXAxis {
@@ -1629,11 +1788,25 @@ struct WorkComparisonCurveView: View {
             .frame(height: 118)
             .overlay {
                 if aod.isEmpty {
-                    Text(comparison.result == nil ? "等待预测" : "暂无可用 AOD550 时序")
+                    Text(comparison.result == nil ? L10n.t("等待预测") : L10n.text("暂无可用 AOD550 时序", "No AOD 550 time series"))
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
             }
-            .accessibilityLabel("AOD 550 逐时趋势，自适应取值范围，缺测时段断线")
+            .chartOverlay { proxy in
+                Rectangle().fill(Color.clear).contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            hover.aodDate = proxy.value(atX: location.x, as: Date.self)
+                        case .ended:
+                            hover.aodDate = nil
+                        @unknown default:
+                            hover.aodDate = nil
+                        }
+                    }
+            }
+            .accessibilityLabel(L10n.text("AOD 550 逐时趋势，自适应取值范围，缺测时段断线",
+                                         "Hourly AOD 550 trend, adaptive scale, breaks on missing data"))
         }
     }
 
@@ -1644,16 +1817,17 @@ struct WorkComparisonCurveView: View {
         let validSteps = steps.filter(ForecastComparison.isStepValid)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text("事件时间轴（\(store.selectedModel.uppercased())）")
+                Text(L10n.text("事件时间轴（\(store.selectedModel.uppercased())）",
+                               "Event Timeline (\(store.selectedModel.uppercased()))"))
                     .font(.system(size: 11, weight: .semibold))
-                Text("点击选择时刻；选中态不驱动地图")
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
+                Text(L10n.text("点击选择时刻；选中态不驱动地图", "Click to select step; does not move map"))
+                    .font(.system(size: 9.5)).foregroundStyle(.secondary)
                 Spacer()
-                Text("深色为峰值 · 高亮为当前")
-                    .font(.system(size: 9)).foregroundStyle(.tertiary)
+                Text(L10n.text("深色为峰值 · 高亮为当前", "Darker = peak · Highlight = selected"))
+                    .font(.system(size: 9.5)).foregroundStyle(.tertiary)
             }
             if steps.isEmpty {
-                Text(comparison.result == nil ? "等待预测" : "暂无时次")
+                Text(comparison.result == nil ? L10n.t("等待预测") : L10n.text("暂无时次", "No steps"))
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             } else {
                 HStack(alignment: .bottom, spacing: 3) {
@@ -1670,15 +1844,16 @@ struct WorkComparisonCurveView: View {
                                     .fill(selected ? warm : isPeak ? warm.opacity(0.62) : Color.secondary.opacity(0.32))
                                     .frame(height: selected ? 18 : 10)
                             }.buttonStyle(.plain)
-                                .accessibilityLabel("查看 \(timeLabel(local))，质量 \(format(step["instant_quality_index"], digits: 3))")
+                                .accessibilityLabel(L10n.text("查看 \(timeLabel(local))，质量 \(format(step["instant_quality_index"], digits: 3))",
+                                                              "Inspect \(timeLabel(local)), quality \(format(step["instant_quality_index"], digits: 3))"))
                                 .accessibilityAddTraits(selected ? .isSelected : [])
-                                .help("\(timeLabel(local))\(isPeak ? " · 峰值" : "")")
+                                .help("\(timeLabel(local))\(isPeak ? L10n.text(" · 峰值", " · Peak") : "")")
                         } else {
                             RoundedRectangle(cornerRadius: 2)
                                 .stroke(Color.secondary.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
                                 .frame(height: 10)
                                 .accessibilityHidden(true)
-                                .help("超出有效太阳窗口")
+                                .help(L10n.t("外推窗外/未判断"))
                         }
                     }
                 }
@@ -1688,7 +1863,7 @@ struct WorkComparisonCurveView: View {
                         Text(timeLabel(first)).monospacedDigit()
                         Spacer()
                         Text(timeLabel(last)).monospacedDigit()
-                    }.font(.system(size: 9)).foregroundStyle(.secondary)
+                    }.font(.system(size: 9.5)).foregroundStyle(.secondary)
                 }
             }
         }
@@ -1732,27 +1907,45 @@ struct WorkLedgerView: View {
     }
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                VStack(spacing: 0) {
-                    header
-                    Divider()
-                    ForEach(Array(visibleSteps.enumerated()), id: \.offset) { _, item in
-                        row(item)
-                        Divider().opacity(0.5)
+            if report == nil {
+                Text(L10n.t("等待预测")).foregroundStyle(.secondary).padding(40)
+                    .frame(maxWidth: .infinity)
+            } else if visibleSteps.isEmpty {
+                Text(L10n.text("当前时段内没有有效判断时次。", "No valid evaluated time steps in this window."))
+                    .font(.callout).foregroundStyle(.secondary).padding(28)
+                    .frame(maxWidth: .infinity)
+            } else {
+                HStack(alignment: .top, spacing: 0) {
+                    VStack(spacing: 0) {
+                        pinnedTimeHeader
+                        Divider()
+                        ForEach(Array(visibleSteps.enumerated()), id: \.offset) { _, item in
+                            pinnedTimeRow(item)
+                            Divider().opacity(0.5)
+                        }
                     }
-                    if report == nil {
-                        Text(L10n.t("等待预测")).foregroundStyle(.secondary).padding(40)
-                    } else if visibleSteps.isEmpty {
-                        Text(L10n.text("当前时段内没有有效判断时次。", "No valid evaluated time steps in this window."))
-                            .font(.callout).foregroundStyle(.secondary).padding(28)
+                    .frame(width: 98, alignment: .leading)
+
+                    Divider()
+
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        VStack(spacing: 0) {
+                            header
+                            Divider()
+                            ForEach(Array(visibleSteps.enumerated()), id: \.offset) { _, item in
+                                row(item)
+                                Divider().opacity(0.5)
+                            }
+                        }
+                        .frame(minWidth: 1196, alignment: .leading)
                     }
                 }
-                .frame(minWidth: 1284, alignment: .leading)
             }
             Divider().opacity(0.45)
             HStack(spacing: 10) {
-                Text("云底–云顶为海拔 ASL 口径，「云层 AGL」为离地口径；— 表示缺测，默认仅展示有效判断时次；点击行仅切换本地选中时刻，不驱动地图。")
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
+                Text(L10n.text("云底–云顶为海拔 ASL 口径，「云层 AGL」为离地口径；— 表示缺测，默认仅展示有效判断时次；点击行仅切换本地选中时刻，不驱动地图。",
+                               "Cloud base–top uses ASL; Layer AGL is above ground. — means missing; only evaluated steps shown by default; clicking selects a time step locally."))
+                    .font(.system(size: 9.5)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 if hiddenInvalidCount > 0 {
@@ -1775,9 +1968,47 @@ struct WorkLedgerView: View {
         .workSurface()
     }
 
+    private var pinnedTimeHeader: some View {
+        Text(L10n.t("时间"))
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(width: 78, height: 14, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+    }
+
+    private func pinnedTimeRow(_ item: JSONObject) -> some View {
+        let valid = ForecastComparison.isStepValid(item)
+        let local = item["valid_time_local"] as? String ?? ""
+        let selected = !local.isEmpty && selectedTime == local
+        let isBest = !local.isEmpty && local == bestTime
+        return Button {
+            guard valid, !local.isEmpty else { return }
+            selectedTime = local
+        } label: {
+            HStack(spacing: 4) {
+                Text(timeLabel(local)).lineLimit(1)
+                if isBest {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(warm)
+                }
+            }
+            .font(.system(size: 11))
+            .monospacedDigit()
+            .frame(width: 78, height: 16, alignment: .leading)
+            .padding(.vertical, 7)
+            .padding(.horizontal, 10)
+            .contentShape(Rectangle())
+            .background(selected ? warm.opacity(0.10) : Color.clear)
+        }
+        .buttonStyle(.plain)
+        .disabled(!valid || local.isEmpty)
+        .accessibilityHidden(true)
+    }
+
     private var header: some View {
         HStack(spacing: 0) {
-            Text(L10n.t("时间")).frame(width: 88, alignment: .leading)
             Text(L10n.t("质量")).frame(width: 68, alignment: .leading)
             Text(L10n.t("档位")).frame(width: 92, alignment: .leading)
             Text(L10n.t("可烧")).frame(width: 52, alignment: .leading)
@@ -1795,6 +2026,7 @@ struct WorkLedgerView: View {
         }
         .font(.system(size: 10, weight: .semibold))
         .foregroundStyle(.secondary)
+        .frame(height: 14)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
     }
@@ -1814,29 +2046,22 @@ struct WorkLedgerView: View {
             selectedTime = local
         } label: {
             HStack(spacing: 0) {
-                HStack(spacing: 4) {
-                    Text(timeLabel(local))
-                    if isBest {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(warm)
-                    }
-                }
-                .frame(width: 88, alignment: .leading)
                 Text(valid ? format(item["instant_quality_index"], digits: 3) : "—")
                     .frame(width: 68, alignment: .leading)
-                Text(valid ? item["instant_quality_level"] as? String ?? "—" : L10n.t("外推窗外/未判断"))
+                Text(valid ? L10n.qualityLevel(item["instant_quality_level"] as? String ?? "—") : L10n.t("外推窗外/未判断"))
                     .frame(width: 92, alignment: .leading)
+                    .lineLimit(1)
                     .foregroundStyle(valid ? Color.primary : Color.secondary)
                 Image(systemName: !valid || burnable == nil ? "minus"
                       : burnable == true ? "checkmark" : "xmark")
                     .foregroundStyle(!valid || burnable == nil ? Color.secondary : burnable == true ? coolAccent : Color.orange)
                     .frame(width: 52, alignment: .leading)
-                    .accessibilityLabel(!valid ? "缺测" : burnable == true ? "可烧" : burnable == false ? "不可烧" : "未提供")
+                    .accessibilityLabel(!valid ? L10n.t("缺测") : burnable == true ? L10n.t("可烧") : burnable == false ? L10n.text("不可烧", "Not burnable") : L10n.text("未提供", "Not provided"))
                 Text(valid ? percent(item["burnable_cloud_coverage"]) : "—")
                     .frame(width: 84, alignment: .leading)
-                Text(valid ? familyLabel(item["dominant_burnable_pressure_family"]) : "—")
+                Text(valid ? L10n.t(familyLabel(item["dominant_burnable_pressure_family"])) : "—")
                     .frame(width: 96, alignment: .leading)
+                    .lineLimit(1)
                     .foregroundStyle(item["dominant_burnable_pressure_family"] == nil ? Color.secondary : Color.primary)
                 Text(valid ? aslRangeLabel(base: baseASL, top: topASL) : "—")
                     .frame(width: 120, alignment: .leading)
@@ -1856,17 +2081,21 @@ struct WorkLedgerView: View {
                     .frame(width: 78, alignment: .leading)
                 Text(valid ? sceneLabel(item["selected_regime"]) : "—")
                     .frame(width: 138, alignment: .leading)
+                    .lineLimit(1)
             }
             .font(.system(size: 11))
             .monospacedDigit()
+            .frame(height: 16)
             .padding(.vertical, 7)
             .padding(.horizontal, 10)
             .contentShape(Rectangle())
-            .background(selected ? warm.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+            .background(selected ? warm.opacity(0.10) : Color.clear)
         }
         .buttonStyle(.plain)
         .disabled(!valid || local.isEmpty)
-        .accessibilityLabel(valid ? "时次 \(timeLabel(local))，质量 \(format(item["instant_quality_index"], digits: 3))\(isBest ? "，最佳时刻" : "")" : "缺测时次")
+        .accessibilityLabel(valid ? L10n.text("时次 \(timeLabel(local))，质量 \(format(item["instant_quality_index"], digits: 3))\(isBest ? "，最佳时刻" : "")",
+                                              "Step \(timeLabel(local)), quality \(format(item["instant_quality_index"], digits: 3))\(isBest ? ", best time" : "")")
+                            : L10n.text("缺测时次", "Missing step"))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 

@@ -14,6 +14,9 @@ namespace FireSky;
 public sealed partial class MainWindow
 {
     private double regionalCrossSectionZoomScale = 1.0;
+    private List<JsonObject> lastRegionalPoints = [];
+    private List<JsonObject> lastRegionalCities = [];
+    private string lastRegionalCityReason = "";
 
     internal sealed class ProfileQuerySpec
     {
@@ -86,6 +89,9 @@ public sealed partial class MainWindow
     {
         RegionalGridRows.Items.Clear();
         CityRankingRows.Items.Clear();
+        lastRegionalPoints = [];
+        lastRegionalCities = [];
+        lastRegionalCityReason = "";
         if (report == null)
         {
             RegionalGridSummary.Text = L10n.T("当前模式没有可用区域结果。");
@@ -93,7 +99,7 @@ public sealed partial class MainWindow
             CollapseRegionalCrossSection();
             return;
         }
-        var points = (report["points"] as JsonArray ?? [])
+        lastRegionalPoints = (report["points"] as JsonArray ?? [])
             .OfType<JsonObject>()
             .Where(row => double.IsFinite(Number(row, "lat")) && double.IsFinite(Number(row, "lon")))
             .OrderByDescending(row => Score(row))
@@ -101,38 +107,89 @@ public sealed partial class MainWindow
             .ThenBy(row => Number(row, "lon"))
             .ToList();
         var cityReport = report["city_ranking"] as JsonObject;
-        var cities = (cityReport?["items"] as JsonArray ?? [])
+        lastRegionalCities = (cityReport?["items"] as JsonArray ?? [])
             .OfType<JsonObject>()
             .Where(row => double.IsFinite(Number(row, "lat")) && double.IsFinite(Number(row, "lon")))
             .OrderByDescending(row => Score(row))
             .ToList();
+        lastRegionalCityReason = Text(cityReport, "reason");
         var missing = (long?)DoubleValue(report["error_count"]) ?? 0;
-        var usable = (long?)DoubleValue(report["usable_count"]) ?? points.Count;
+        var usable = (long?)DoubleValue(report["usable_count"]) ?? lastRegionalPoints.Count;
         RegionalGridSummary.Text =
-            $"{points.Count} 个网格点 · {cities.Count} 个城市 · 缺测 {missing} · 周期 {Text(report, "cycle_time_utc")}"
+            $"{lastRegionalPoints.Count} 个网格点 · {lastRegionalCities.Count} 个城市 · 缺测 {missing} · 周期 {Text(report, "cycle_time_utc")}"
             + (Text(report, "spacing_deg") is { Length: > 0 } spacing ? $" · 格点 {spacing}°" : "");
-        foreach (var row in points.Take(2000))
-            RegionalGridRows.Items.Add(RegionalRowButton(row, false));
-        foreach (var row in cities.Take(2000))
-            CityRankingRows.Items.Add(RegionalRowButton(row, true));
-        if (points.Count == 0)
-            RegionalGridRows.Items.Add(new TextBlock
-            {
-                Text = L10n.T("暂无可用网格结果。"), Opacity = .65, Margin = new Thickness(4),
-            });
-        if (cities.Count == 0)
-        {
-            var reason = Text(cityReport, "reason");
-            CityRankingRows.Items.Add(new TextBlock
-            {
-                Text = string.IsNullOrWhiteSpace(reason) ? L10n.T("该区域暂无城市排名。") : reason,
-                Opacity = .65, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(4),
-            });
-        }
+        ApplyRegionalFilter();
         RegionalProfileSelection.Text = string.IsNullOrWhiteSpace(regionalProfileModel)
             ? L10n.T("选择网格后读取冻结剖面")
             : $"{regionalProfileModel.ToUpperInvariant()} · {regionalProfileLat:0.00}°, {regionalProfileLon:0.00}°";
         RenderProfileSection();
+    }
+
+    private void OnRegionalSearchChanged(object sender, TextChangedEventArgs args)
+    {
+        if (!initialized) return;
+        ApplyRegionalFilter();
+    }
+
+    private void ApplyRegionalFilter()
+    {
+        if (RegionalGridRows == null || CityRankingRows == null) return;
+        RegionalGridRows.Items.Clear();
+        CityRankingRows.Items.Clear();
+        var query = RegionalSearchBox?.Text?.Trim() ?? "";
+        bool Matches(JsonObject row, bool city)
+        {
+            if (query.Length == 0) return true;
+            var coords = $"{Number(row, "lat"):0.00}, {Number(row, "lon"):0.00}";
+            var coordsDeg = $"{Number(row, "lat"):0.00}°, {Number(row, "lon"):0.00}°";
+            if (coords.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || coordsDeg.Contains(query, StringComparison.OrdinalIgnoreCase))
+                return true;
+            return city && Text(row, "name").Contains(query, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var filteredPoints = lastRegionalPoints.Where(row => Matches(row, false)).Take(2000).ToList();
+        var filteredCities = lastRegionalCities.Where(row => Matches(row, true)).Take(2000).ToList();
+        foreach (var row in filteredPoints)
+            RegionalGridRows.Items.Add(RegionalRowButton(row, false));
+        foreach (var row in filteredCities)
+            CityRankingRows.Items.Add(RegionalRowButton(row, true));
+
+        if (filteredPoints.Count == 0)
+            RegionalGridRows.Items.Add(new TextBlock
+            {
+                Text = lastRegionalPoints.Count == 0 ? L10n.T("暂无可用网格结果。") : L10n.T("没有匹配的网格或城市。"),
+                Opacity = .65, Margin = new Thickness(4),
+            });
+        if (filteredCities.Count == 0)
+            CityRankingRows.Items.Add(new TextBlock
+            {
+                Text = lastRegionalCities.Count == 0
+                    ? (string.IsNullOrWhiteSpace(lastRegionalCityReason) ? L10n.T("该区域暂无城市排名。") : lastRegionalCityReason)
+                    : L10n.T("没有匹配的网格或城市。"),
+                Opacity = .65, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(4),
+            });
+    }
+
+    private void OnToggleRegionalInspector(object sender, RoutedEventArgs args)
+    {
+        regionalInspectorCollapsed = !regionalInspectorCollapsed;
+        ApplyRegionalInspectorVisibility();
+        if (mapReady)
+            _ = Map.ExecuteScriptAsync("window.dispatchEvent(new Event('resize'))");
+    }
+
+    private void ApplyRegionalInspectorVisibility()
+    {
+        if (RegionalInspector == null) return;
+        var visible = page == "regional" && !regionalInspectorCollapsed;
+        RegionalInspector.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        if (RegionalInspectorColumn != null)
+            RegionalInspectorColumn.Width = visible ? new GridLength(360) : new GridLength(0);
+        if (RegionalInspectorToggleIcon != null)
+            RegionalInspectorToggleIcon.Glyph = regionalInspectorCollapsed ? "\uE760" : "\uE761";
+        if (RegionalInspectorToggleText != null)
+            RegionalInspectorToggleText.Text = L10n.T(regionalInspectorCollapsed ? "展开列表" : "收起列表");
     }
 
     private Button RegionalRowButton(JsonObject row, bool city)
@@ -142,11 +199,39 @@ public sealed partial class MainWindow
             name = $"{Number(row, "lat"):0.00}°, {Number(row, "lon"):0.00}°";
         var score = row["peak_quality_index"] ?? row["quality_index"];
         var best = TimeLabel(Text(row, "best_time_local"));
+        var grid = new Grid { ColumnSpacing = 8 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.Children.Add(new TextBlock
+        {
+            Text = name,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var scoreText = new TextBlock
+        {
+            Text = score == null ? "--" : Score(row).ToString("0.00"),
+            FontFamily = new FontFamily("Consolas"),
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(scoreText, 1);
+        grid.Children.Add(scoreText);
+        var timeText = new TextBlock
+        {
+            Text = best,
+            FontFamily = new FontFamily("Consolas"),
+            Opacity = .75,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(timeText, 2);
+        grid.Children.Add(timeText);
         var button = new Button
         {
-            Content = $"{name}    {(score == null ? "--" : Score(row).ToString("0.00"))}    {best}",
+            Content = grid,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Left,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Padding = new Thickness(8, 6, 8, 6),
             Background = new SolidColorBrush(Colors.Transparent),
         };
@@ -256,14 +341,24 @@ public sealed partial class MainWindow
         if (Text(row, "reason") is { Length: > 0 } reason)
             detail.Children.Add(new TextBlock
             {
-                Text = reason, FontSize = 11, Foreground = new SolidColorBrush(Colors.Orange),
+                Text = reason, FontSize = 11, Foreground = ThemeBrush("FireSkyWarningBrush"),
                 TextWrapping = TextWrapping.Wrap,
             });
         var open = new Button { Content = L10n.T("在单点模式打开"), Padding = new Thickness(10, 4, 10, 4) };
         open.Click += (_, _) => OpenRegionalCellInPointForecast(row);
         detail.Children.Add(open);
-        RegionalProfileRows.Items.Clear();
-        RegionalProfileRows.Items.Add(detail);
+        if (RegionalCellDetailPanel != null)
+        {
+            RegionalCellDetailPanel.Children.Clear();
+            RegionalCellDetailPanel.Children.Add(detail);
+            RegionalCellDetailPanel.Children.Add(new Border
+            {
+                Height = 1,
+                Margin = new Thickness(0, 4, 0, 2),
+                Background = (Brush)Application.Current.Resources["DividerStrokeColorDefaultBrush"],
+            });
+            RegionalCellDetailPanel.Visibility = Visibility.Visible;
+        }
     }
 
     private static string PercentText(JsonNode? node) =>
@@ -472,6 +567,11 @@ public sealed partial class MainWindow
             RegionalProfileStatus.Text = L10n.T("未选择网格");
         if (RegionalProfileRows != null)
             RegionalProfileRows.Items.Clear();
+        if (RegionalCellDetailPanel != null)
+        {
+            RegionalCellDetailPanel.Children.Clear();
+            RegionalCellDetailPanel.Visibility = Visibility.Collapsed;
+        }
         regionalCrossSectionZoomScale = 1.0;
         UpdateRegionalCrossSectionZoomControls();
         CollapseRegionalCrossSection();

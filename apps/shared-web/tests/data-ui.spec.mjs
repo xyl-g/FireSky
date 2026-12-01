@@ -91,6 +91,7 @@ async function fixture(page) {
       if (method === "inventory") return { datasets, categories: [{ category: "point-forecasts", file_count: 2, bytes: 2048 }] };
       if (method === "terrain_inventory") return { coverage_ok: true, tile: { name: "N30E120", exists: true }, tile_count: 1, tiles: [{ name: "N30E120" }] };
       if (method === "cams_credentials") return { configured: false, can_save: true, description: "fixture CAMS not configured" };
+      if (method === "data_sync_settings") return { settings: { enabled: false }, state: { sources: {} } };
       if (method === "dismiss") return { dismissed: true };
       if (method === "publications") return { session: "fixture-session", report: report(false) };
       if (method === "retention_settings") return { settings: { prune_on_prepare: false } };

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import { Search, LocateFixed, Star, Maximize2, SlidersHorizontal, RotateCcw, Download, Square, SquareDashed, Play, MapPin, Map, ChevronDown, CalendarDays, RefreshCw, ExternalLink, X, LoaderCircle, CircleCheck, CircleAlert, Database } from "@lucide/svelte";
+  import { Search, LocateFixed, Star, Maximize2, SlidersHorizontal, RotateCcw, Download, Square, SquareDashed, Play, MapPin, Map, ChevronDown, CalendarDays, RefreshCw, ExternalLink, X, LoaderCircle, CircleCheck, CircleAlert, Database, Copy, Check } from "@lucide/svelte";
   import MapView from "./MapView.svelte";
   import ForecastResults from "./ForecastResults.svelte";
   import ForecastWelcome from "./ForecastWelcome.svelte";
@@ -14,10 +14,11 @@
   import { parseRestoredRequest, restoredRequest } from "../workbench-restore";
   import { validCustomRegionBounds } from "../map-region";
   import { metadataSourceTitle, withElevationSource, type ElevationSource } from "../settings-state";
+  import { selectionKeydown } from "../selection-keyboard";
 
-  let { kind, online, generation, regions = [], ecSource, aerosolSource = "cams", elevationSource = "auto", mapOptions, spot = $bindable(), onOpenMap, onOpenSettings = () => {}, onBusy = () => {} }: {
+  let { kind, online, generation, regions = [], ecSource, aerosolSource = "cams", elevationSource = "auto", mapOptions, spot = $bindable(), onOpenMap, onOpenSettings = () => {}, onBusy = () => {}, onSwitchKind }: {
     kind: ForecastKind; online: boolean; generation: number; regions?: Array<Record<string, unknown>>;
-    ecSource: string; aerosolSource?: string; elevationSource?: ElevationSource; mapOptions: MapOptions; spot: ObservationSpot; onOpenMap: () => void; onOpenSettings?: () => void; onBusy?: (busy: boolean, message?: string, percent?: number) => void;
+    ecSource: string; aerosolSource?: string; elevationSource?: ElevationSource; mapOptions: MapOptions; spot: ObservationSpot; onOpenMap: () => void; onOpenSettings?: () => void; onBusy?: (busy: boolean, message?: string, percent?: number) => void; onSwitchKind?: (next: ForecastKind) => void;
   } = $props();
   const controller = new ForecastSessionController({ start: rpcStart, request: rpcRequest }, (next) => { session = next; });
   let session = $state<ForecastSessionState>(controller.state);
@@ -43,14 +44,22 @@
   let cycleAgeConfirmed = $state(false);
   let autoStart = $state(false);
   let autoStartNotice = $state("");
+  let copiedError = $state(false);
   let preflight: HTMLDialogElement;
+  let regionMenu = $state<HTMLDetailsElement>();
   let searchInput = $state<HTMLInputElement>();
   let openingReport = $state(false);
   let alive = false;
   let locationRevision = 0;
   let previousSnapshot = "";
+  let previousKind: ForecastKind | "" = "";
+  let previousOnline: boolean | null = null;
   let previousGeneration = -1;
   const busy = $derived(["checking", "preparing", "forecasting", "cancelling"].includes(session.phase));
+  const allDatasetsVerifiedCurrent = $derived(
+    !!session.report?.datasets.length
+    && session.report.datasets.every((row) => row.ready === true && row.verified === true && row.is_latest === true),
+  );
   const regionOptions = $derived(regions.filter((item) => typeof item.code === "string" && typeof item.label === "string"));
   const regionTitle = $derived([...regionOptions.filter((item) => selectedRegions.includes(String(item.code))).map((item) => String(item.label)), ...(customRegion ? ["自定义范围"] : [])].join("、"));
   const regionMenuTitle = $derived.by(() => {
@@ -63,9 +72,15 @@
     catch { localError = "浏览器未允许保存默认区域。"; }
   }
   const progress = $derived(Math.max(0, Math.min(100, session.progress?.percent ?? 0)));
+  function todayDateForZone() {
+    const parts = new Intl.DateTimeFormat("en", { timeZone: validTimezone() ? spot.timezone_name : "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(calendarClock));
+    const part = (name: string) => parts.find((item) => item.type === name)!.value;
+    return `${part("year")}-${part("month")}-${part("day")}`;
+  }
+  const effectiveTargetDate = $derived(kind === "nowcast" ? todayDateForZone() : targetDate);
   const payload = $derived({
     name: spot.name, lat: spot.lat, lon: spot.lon, elevation_m: spot.elevation_m, timezone_name: spot.timezone_name,
-    target_date: targetDate, phenomenon, model_source: "both", workers: 1, forecast_mode: "model",
+    target_date: effectiveTargetDate, phenomenon, model_source: "both", workers: 1, forecast_mode: "model",
     satellite_source: "off", ecmwf_source: ecSource, aerosol_source: aerosolSource,
     ...(kind === "regional" ? { model_source: regionalModel, regions: [...selectedRegions].sort().concat(customRegion ? ["custom"] : []), custom_bounds: { west, east, south, north }, custom_timezone_name: spot.timezone_name, spacing_deg: .25 } : {}),
   });
@@ -246,6 +261,19 @@
   });
   export async function cancelTask() { await controller.cancel(); }
   export function focusSearch() { searchInput?.focus(); searchInput?.select(); }
+  export function fetchMetadata() { void metadata(); }
+  function toggleAutoStart(checked: boolean) {
+    autoStart = checked;
+    try { localStorage.setItem("firesky.autoStart", checked ? "true" : "false"); } catch { /* Optional storage. */ }
+  }
+  async function copyErrorText(text: string) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedError = true;
+      setTimeout(() => { if (alive) copiedError = false; }, 2200);
+    } catch { /* Clipboard permission optional. */ }
+  }
   export function restoreRequest(nextKind: ForecastKind, nextPayload: Record<string, unknown>): boolean {
     if (busy) return false;
     const restored = restoredRequest(kind, nextKind, nextPayload);
@@ -280,13 +308,22 @@
     const snapshot = JSON.stringify([kind, payload, spot.metadataReady, online]);
     const gen = generation;
     if (snapshot !== previousSnapshot || gen !== previousGeneration) {
-      previousSnapshot = snapshot; previousGeneration = gen;
+      const canSkipWhileBusy = untrack(() => busy)
+        && previousKind === kind
+        && previousOnline === online
+        && previousGeneration === gen;
+      previousSnapshot = snapshot;
+      previousKind = kind;
+      previousOnline = online;
+      previousGeneration = gen;
+      if (canSkipWhileBusy) return;
       untrack(() => { controller.invalidate(); preflightOpen = false; ++locationRevision; locationBusy = false; locating = false; });
     }
   });
   $effect(() => { if (preflightOpen) preflight?.showModal(); else preflight?.close(); });
   onMount(() => {
     alive = true;
+    try { autoStart = localStorage.getItem("firesky.autoStart") === "true"; } catch { /* Optional storage. */ }
     const clock = window.setInterval(() => { calendarClock = Date.now(); }, 60_000);
     let stop: (() => void) | undefined;
     void onEngineProgress((id, event) => controller.progress(id, event)).then((unlisten) => { if (alive) stop = unlisten; else unlisten(); }).catch(() => { if (alive) localError = "进度订阅失败，请重新连接。"; });
@@ -303,14 +340,28 @@
 </script>
 
 {#snippet dateControls()}
-  <div class="segments date-segments" role="group" aria-label="目标日期">
-    {#each ["今天", "明天", "自定义"] as item}<button class:active={dateTab === item} aria-pressed={dateTab === item} onclick={() => chooseDate(item)}>{item}</button>{/each}
+  {@const shownDateTab = kind === "nowcast" ? "今天" : dateTab}
+  <div class="segments date-segments" role="group" data-segmented aria-label="目标日期">
+    {#each ["今天", "明天", "自定义"] as item}
+      <button
+        class:active={shownDateTab === item}
+        aria-pressed={shownDateTab === item}
+        disabled={kind === "nowcast" && item !== "今天"}
+        title={kind === "nowcast" && item !== "今天" ? "卫星实况仅适用距朝霞/晚霞 4 小时以内的当前观测窗口" : undefined}
+        onkeydown={selectionKeydown}
+        onclick={() => chooseDate(item)}
+      >{item}</button>
+    {/each}
   </div>
-  {#if dateTab === "自定义"}<label class="custom-date"><CalendarDays size={14} /><input aria-label="目标日期" type="date" bind:value={targetDate} required /></label>{/if}
+  {#if kind === "nowcast"}
+    <p class="nowcast-date-hint">仅适用今天 ±4 小时实况窗口；远期请 <button type="button" class="plain inline-switch" onclick={() => onSwitchKind?.("point")}>切换单点预测</button></p>
+  {:else if dateTab === "自定义"}
+    <label class="custom-date"><CalendarDays size={14} /><input aria-label="目标日期" type="date" bind:value={targetDate} required /></label>
+  {/if}
 {/snippet}
 {#snippet eventControls()}
-  <div class="segments accented" role="group" aria-label="观测现象">
-    {#each [["dawn", "朝霞"], ["dusk", "晚霞"]] as [value, title]}<button class:active={phenomenon === value} aria-pressed={phenomenon === value} onclick={() => { phenomenon = value; }}>{title}</button>{/each}
+  <div class="segments accented" role="group" data-segmented aria-label="观测现象">
+    {#each [["dawn", "朝霞"], ["dusk", "晚霞"]] as [value, title]}<button class:active={phenomenon === value} aria-pressed={phenomenon === value} onkeydown={selectionKeydown} onclick={() => { phenomenon = value; }}>{title}</button>{/each}
   </div>
 {/snippet}
 {#snippet publicationActions()}
@@ -322,12 +373,24 @@
   {/if}
 {/snippet}
 
-<svelte:window onkeydown={(event) => { if (event.key === "Escape") showBounds = false; }} />
+<svelte:window
+  onkeydown={(event) => {
+    if (event.key === "Escape") {
+      showBounds = false;
+      if (regionMenu) regionMenu.open = false;
+    }
+  }}
+  onclick={(event) => {
+    if (regionMenu?.open && event.target instanceof Node && !regionMenu.contains(event.target)) {
+      regionMenu.open = false;
+    }
+  }}
+/>
 
 <div class="workbench" class:regional={kind === "regional"}>
   {#if kind === "regional"}
     <fieldset class="regional-toolbar" disabled={busy}>
-      <details class="region-menu">
+      <details class="region-menu" bind:this={regionMenu}>
         <summary title={regionTitle}><Map size={14} />{regionMenuTitle}<ChevronDown size={12} /></summary>
         <div class="region-options">
           {#each regionOptions as item}<label><input type="checkbox" checked={selectedRegions.includes(String(item.code))} onchange={(event) => { const code = String(item.code); selectedRegions = event.currentTarget.checked ? [...selectedRegions, code] : selectedRegions.filter((value) => value !== code); }} />{String(item.label)}</label>{/each}
@@ -346,10 +409,15 @@
     </fieldset>{/if}
       </div>
       {#if customRegion}<button class="icon-button" title="清除绘制范围" aria-label="清除绘制范围" onclick={() => { customRegion = false; drawing = false; }}><X size={14} /></button>{/if}
-      <label class="regional-date"><CalendarDays size={14} /><input aria-label="区域目标日期" type="date" bind:value={targetDate} onchange={() => { dateTab = "自定义"; }} required /></label>
+      <div class="regional-date-group">
+        <div class="segments compact-date-segments" role="group" data-segmented aria-label="快捷日期">
+          {#each ["今天", "明天"] as item}<button type="button" class:active={dateTab === item} aria-pressed={dateTab === item} onkeydown={selectionKeydown} onclick={() => chooseDate(item)}>{item}</button>{/each}
+        </div>
+        <label class="regional-date"><CalendarDays size={14} /><input aria-label="区域目标日期" type="date" bind:value={targetDate} onchange={() => { dateTab = "自定义"; }} required /></label>
+      </div>
       {@render eventControls()}
-      <div class="segments" role="group" aria-label="区域模式">
-        {#each [["gfs", "GFS"], ["ec", "EC"]] as [value, title]}<button class:active={regionalModel === value} aria-pressed={regionalModel === value} onclick={() => { regionalModel = value; }}>{title}</button>{/each}
+      <div class="segments" role="group" data-segmented aria-label="区域模式">
+        {#each [["gfs", "GFS"], ["ec", "EC"]] as [value, title]}<button class:active={regionalModel === value} aria-pressed={regionalModel === value} onkeydown={selectionKeydown} onclick={() => { regionalModel = value; }}>{title}</button>{/each}
       </div>
       <span class="spacing-label">0.25° × 0.25°</span>
       <button class="primary" disabled={!online || busy} onclick={beginCheck}><Play size={13} />开始预测</button>
@@ -362,22 +430,22 @@
       onBounds={(bounds) => {
         if (bounds) {
           west = bounds.west; east = bounds.east; south = bounds.south; north = bounds.north;
-          customRegion = true; showBounds = true;
+          customRegion = true;
         } else customRegion = false;
       }} />
   {:else}
     <aside class="control-rail">
       <div class="control-scroll">
       <fieldset class="location-panel" disabled={busy}>
-        <div class="panel-head"><h2>观测点</h2><div class="segments" role="group" aria-label="地点视图">{#each ["地图", "收藏"] as item}<button class:active={locationTab === item} aria-pressed={locationTab === item} onclick={() => { locationTab = item; }}>{item}</button>{/each}</div></div>
+        <div class="panel-head"><h2>观测点</h2><div class="segments" role="group" data-segmented aria-label="地点视图">{#each ["地图", "收藏"] as item}<button class:active={locationTab === item} aria-pressed={locationTab === item} onkeydown={selectionKeydown} onclick={() => { locationTab = item; }}>{item}</button>{/each}</div></div>
         <form class="search-row" onsubmit={(event) => { event.preventDefault(); void findLocation(); }}>
           <input bind:this={searchInput} aria-label="搜索地名" placeholder="搜索地名，如「西湖」或「杭州」" bind:value={query} oninput={() => { ++locationRevision; locationBusy = false; locating = false; }} />
-          <button class="icon-button" title="搜索位置" aria-label="搜索位置" disabled={!online || locationBusy || !query.trim()}><Search size={16} /></button>
-          <button type="button" class="icon-button" title="获取当前位置" aria-label="获取当前位置" disabled={locating || locationBusy} onclick={locate}><LocateFixed size={16} /></button>
+          <button class="icon-button" title="搜索位置" aria-label="搜索位置" disabled={!online || locationBusy || !query.trim()}>{#if locationBusy}<LoaderCircle size={15} class="activity-spinner" />{:else}<Search size={16} />{/if}</button>
+          <button type="button" class="icon-button" title="获取当前位置" aria-label="获取当前位置" disabled={locating || locationBusy} onclick={locate}>{#if locating}<LoaderCircle size={15} class="activity-spinner" />{:else}<LocateFixed size={16} />{/if}</button>
         </form>
-        {#if locationTab === "地图"}<div class="mini-map"><MapView {...mapOptions} {spot} mini onPick={(lat, lon) => { spot = { ...spot, lat, lon, name: "地图选点", metadataReady: false, metadataSource: undefined }; }} /></div>
+        {#if locationTab === "地图"}<div class="mini-map"><MapView {...mapOptions} {spot} mini onPick={(lat, lon) => { spot = { ...spot, lat, lon, name: "地图选点", metadataReady: false, metadataSource: undefined }; void metadata(); }} /></div>
         {:else}<div class="favorites">{#each favorites as favorite (`${favorite.lat},${favorite.lon}`)}<div class="favorite-row"><button onclick={() => { ++locationRevision; locationBusy = false; locating = false; spot = { ...favorite }; }}><MapPin size={13} />{favorite.name}</button><button class="favorite-remove" title={`删除收藏 ${favorite.name}`} aria-label={`删除收藏 ${favorite.name}`} onclick={() => removeFavorite(favorite)}><X size={12} /></button></div>{:else}<p>暂无收藏地点</p>{/each}</div>{/if}
-        <div class="location-name"><i></i><div><strong>{spot.name}</strong><span class="coordinates">{Math.abs(spot.lat).toFixed(4)}° {spot.lat >= 0 ? "N" : "S"}, {Math.abs(spot.lon).toFixed(4)}° {spot.lon >= 0 ? "E" : "W"}</span></div></div>
+        <div class="location-name"><i aria-hidden="true"></i><div><strong>{spot.name}</strong><span class="coordinates">{Math.abs(spot.lat).toFixed(4)}° {spot.lat >= 0 ? "N" : "S"}, {Math.abs(spot.lon).toFixed(4)}° {spot.lon >= 0 ? "E" : "W"}</span></div></div>
         <div class="location-meta"><span>{spot.metadataReady ? `海拔 ${spot.elevation_m.toFixed(0)} m` : "海拔未确认"}</span><span>{spot.timezone_name}</span>{#if spotSourceTitle}<span>{spotSourceTitle}</span>{/if}</div>
         <div class="location-actions"><button class="plain" onclick={starLocation}><Star size={13} />收藏当前点</button><button class="plain" onclick={onOpenMap}><Maximize2 size={13} />大地图</button></div>
       </fieldset>
@@ -402,8 +470,7 @@
       </fieldset>
       </div>
       <button class="primary start-button" disabled={!online || busy || locationBusy || locating} onclick={beginCheck}>{kind === "nowcast" ? "开始实况分析" : "开始预测"}</button>
-      {#if kind === "nowcast"}<button class="plain warmup" disabled={!online || busy} onclick={beginCheck}><Download size={13} />预热卫星与数据</button>{/if}
-      {#if !online}<p class="engine-warning">引擎未连接</p>{/if}
+      {#if !online}<p class="engine-warning">引擎未连接 <button type="button" class="plain inline-switch" onclick={onOpenSettings}>前往设置连接</button></p>{/if}
     </aside>
     <div class="results-column">
       {@render publicationActions()}
@@ -411,20 +478,26 @@
       {#if !result && kind === "point"}
         <ForecastWelcome metadataReady={spot.metadataReady} {online} onMap={onOpenMap} onCoordinates={() => { editCoordinates = true; }} onSettings={onOpenSettings} onCheck={beginCheck} />
       {:else}
-        <ForecastResults {result} publication={published} {online} {generation} nowcast={kind === "nowcast"} name={resultSpot.name} date={resultDate} phenomenon={resultPhenomenon} timezone={resultSpot.timezone_name} />
+        <ForecastResults {result} publication={published} {online} {generation} nowcast={kind === "nowcast"} name={resultSpot.name} date={resultDate} phenomenon={resultPhenomenon} timezone={resultSpot.timezone_name} onStartNowcast={beginCheck} canStartNowcast={online && !busy && !locationBusy && !locating} onSwitchToPoint={() => onSwitchKind?.("point")} />
       {/if}
     </div>
   {/if}
   {#if (busy && !preflightOpen) || localError || session.error}
     <div class="work-status" role="status">
-      {#if busy && !preflightOpen}<progress max="100" value={progress} aria-label="预测进度"></progress><span>{session.phase === "cancelling" ? status : session.progress?.message || status} · {progress}%</span><button class="plain" disabled={session.phase === "cancelling"} onclick={() => controller.cancel()}><Square size={12} />{session.phase === "cancelling" ? "取消中…" : "取消任务"}</button>{/if}
-      {#if localError || session.error}<p class="error" role="alert">{localError || session.error}</p>{/if}
+      {#if busy && !preflightOpen}<progress max="100" value={progress} aria-label="预测进度"></progress><span>{session.phase === "cancelling" ? status : session.progress?.message || status} · {Math.round(progress)}%</span><button class="plain" disabled={session.phase === "cancelling"} onclick={() => controller.cancel()}><Square size={12} />{session.phase === "cancelling" ? "取消中…" : "取消任务"}</button>{/if}
+      {#if localError || session.error}
+        {@const errText = localError || session.error || ""}
+        <p class="error" role="alert">{errText}</p>
+        <button type="button" class="plain copy-error" title="复制错误详情" onclick={() => copyErrorText(errText)}>
+          {#if copiedError}<Check size={12} />已复制{:else}<Copy size={12} />复制错误{/if}
+        </button>
+      {/if}
     </div>
   {/if}
 </div>
 
-<dialog bind:this={preflight} class="preflight" aria-labelledby="preflight-title" oncancel={(event) => { event.preventDefault(); void closePreflight(); }}>
-  <header><div class="preflight-heading"><h2 id="preflight-title">{kind === "nowcast" ? "实况准备" : "预测准备"}</h2><button class="icon-button plain" disabled={busy} title="关闭准备窗口" aria-label="关闭准备窗口" onclick={closePreflight}><X size={16} /></button></div><p>{kind === "regional" ? regionTitle : spot.name} · {targetDate} · {phenomenon === "dawn" ? "朝霞" : "晚霞"}</p></header>
+<dialog bind:this={preflight} class="preflight" aria-labelledby="preflight-title" oncancel={(event) => { event.preventDefault(); if (!busy) void closePreflight(); }}>
+  <header><div class="preflight-heading"><h2 id="preflight-title">{kind === "nowcast" ? "实况准备" : "预测准备"}</h2><button class="icon-button plain" disabled={busy} title="关闭准备窗口" aria-label="关闭准备窗口" onclick={closePreflight}><X size={16} /></button></div><p>{kind === "regional" ? regionTitle : spot.name} · {effectiveTargetDate} · {phenomenon === "dawn" ? "朝霞" : "晚霞"}</p></header>
   <ol class="preflight-steps" aria-label="准备阶段">
     {#each ["检查数据", "准备数据", kind === "nowcast" ? "开始分析" : "开始预测"] as step, index}
       <li class:current={preflightStep === index} class:complete={preflightStep > index} aria-current={preflightStep === index ? "step" : undefined}><span>{#if preflightStep > index}<CircleCheck size={14} />{:else}{index + 1}{/if}</span>{step}</li>
@@ -438,22 +511,28 @@
   {#if session.report?.datasets.length}
   <div class="preflight-rows">
     {#each session.report?.datasets ?? [] as row}
+      {@const chipState = row.ready !== true ? "pending" : row.verified !== true ? "unverified" : row.is_latest === false ? "stale" : "ready"}
       <div class="preflight-row">{#if row.ready}<CircleCheck size={18} class="dataset-ready" />{:else}<Download size={18} />{/if}<div>
         <strong>{sourceTitle(row.source === "cams" && row.aerosol_source === "geos-fp" ? "geos-fp" : row.source)}</strong>
         <span>所需周期 UTC：{row.request_cycle || "未解析"}</span>
         <span>{row.ready ? "本地数据完整" : `缺少 ${row.missing_count ?? "--"} 项`}</span>
         <span>{row.verified ? `最新发布 UTC：${row.latest_available_cycle ?? "未知"}${row.is_latest ? " · 当前周期" : " · 有更新周期"}` : "最新发布：未核验"}</span>
         {#if !row.ready && missingDetails(row)}<span class="preflight-missing">{missingDetails(row)}</span>{/if}
-      </div><b class:ready={row.ready}>{row.ready ? "已齐" : "待下载"}</b></div>
+      </div><span class="preflight-chip {chipState}">{row.ready ? "已齐" : "待下载"}</span></div>
     {/each}
   </div>
   {/if}
   {#if cycleAgeConfirmationRequired}
     <label class="cycle-confirmation"><input type="checkbox" bind:checked={cycleAgeConfirmed} disabled={busy || session.publicationPending} /><span>{cycleAgeConfirmationText}</span></label>
   {/if}
-  {#if session.error}<p class="error" role="alert">{session.error}</p>{/if}
+  {#if session.error}
+    <div class="preflight-error-row">
+      <p class="error" role="alert">{session.error}</p>
+      <button type="button" class="plain copy-error" onclick={() => copyErrorText(session.error ?? "")}><Copy size={12} />复制</button>
+    </div>
+  {/if}
   {#if session.publicationError}<p class="error" role="alert">发布核验未完成：{session.publicationError}</p>{/if}
-  {#if session.report && !session.report.ready && session.phase !== "cancelling"}<label class="auto-start"><input type="checkbox" bind:checked={autoStart} />数据准备完成后自动开始{kind === "nowcast" ? "分析" : "预测"}</label>{/if}
+  {#if session.report && !session.report.ready && session.phase !== "cancelling"}<label class="auto-start"><input type="checkbox" checked={autoStart} onchange={(event) => toggleAutoStart(event.currentTarget.checked)} />数据准备完成后自动开始{kind === "nowcast" ? "分析" : "预测"}</label>{/if}
   {#if autoStartNotice}<p class="preflight-status" role="status">{autoStartNotice}</p>{/if}
   {#if session.report && !busy}<div class="preflight-secondary"><button class="plain" disabled={!session.session || session.publicationPending} onclick={() => controller.publications()}><RefreshCw size={13} />{session.publicationPending ? "正在核验…" : "核验最新发布"}</button><button class="plain" disabled={session.publicationPending} onclick={() => controller.check(kind, payload, kind === "regional" ? regionTitle : spot.name)}>重新检查</button></div>{/if}
   <footer><button disabled={session.phase === "cancelling"} onclick={closePreflight}>{session.phase === "cancelling" ? "正在取消…" : busy ? "取消任务" : "返回"}</button><span></span>
@@ -461,7 +540,7 @@
       {#if session.error || !session.report}<button class="primary" onclick={() => controller.check(kind, payload, kind === "regional" ? regionTitle : spot.name)}><RefreshCw size={14} />重新检查</button>
       {:else if !session.report.ready}<button class="primary" disabled={!session.session || session.publicationPending} onclick={prepare}><Download size={14} />下载缺失数据</button>
       {:else}
-        <button disabled={!session.session || session.publicationPending} onclick={prepare}><Download size={14} />更新数据</button>
+        {#if !allDatasetsVerifiedCurrent}<button disabled={!session.session || session.publicationPending} onclick={prepare}><Download size={14} />更新数据</button>{/if}
         <button class="primary" disabled={session.publicationPending || !session.session || (cycleAgeConfirmationRequired && !cycleAgeConfirmed)} onclick={forecast}><Play size={14} />{kind === "nowcast" ? "确认分析" : "确认预测"}</button>
       {/if}
     {/if}
@@ -508,10 +587,12 @@
   .location-name strong { font-size: 13px; overflow-wrap: anywhere; }
   .coordinates { font-size: 10px; color: var(--fs-ink2); font-variant-numeric: tabular-nums; }
   .location-meta { display: flex; flex-wrap: wrap; gap: 5px; }
-  .location-meta span { font-size: 10px; color: var(--fs-ink2); overflow-wrap: anywhere; }
+  .location-meta span { font-size: 10px; color: var(--fs-ink2); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .location-actions { display: flex; justify-content: space-between; gap: 8px; }
-  .plain { border: 0; background: transparent; color: var(--fs-accent); padding: 2px 0; min-height: 26px; font-size: 11px; box-shadow: none; }
+  .plain { border: 0; background: transparent; color: var(--fs-accent-link, var(--fs-accent)); padding: 2px 0; min-height: 26px; font-size: 11px; box-shadow: none; }
   .plain:hover:enabled { background: transparent; text-decoration: underline; text-underline-offset: 3px; }
+  .inline-switch { display: inline; min-height: 0; padding: 0 2px; vertical-align: baseline; }
+  .nowcast-date-hint { margin: 2px 0 0; font-size: 10px; line-height: 1.5; color: var(--fs-ink2); }
   .segments { display: flex; gap: 2px; padding: 2px; border-radius: 6px; background: var(--fs-segment); box-shadow: inset 0 1px 1px #00000004; }
   .segments button { flex: 1; min-width: 0; min-height: 26px; padding: 3px 8px; border: 0; border-radius: 4px; background: transparent; box-shadow: none; color: var(--fs-ink2); font-size: 11px; }
   .segments button.active { background: var(--fs-control); color: var(--fs-ink); box-shadow: var(--fs-segment-shadow); font-weight: 500; }
@@ -526,21 +607,25 @@
   .coordinate-form input { width: 160px; }
   .coordinate-form .confirmation { justify-content: flex-start; }
   .confirmation input { width: 14px; height: 14px; accent-color: var(--fs-accent); }
-  button.primary { background: var(--fs-accent); color: var(--fs-on-accent); border-color: #00000008; font-weight: 600; box-shadow: inset 0 1px 0 #ffffff24, 0 1px 2px #00000012; }
-  button.primary:hover:enabled { background: var(--fs-accent); filter: brightness(1.05); }
-  .start-button { flex: 0 0 34px; min-height: 34px; width: 100%; font-size: 12px; background: var(--fs-accent-gradient); }
-  .warmup { align-self: center; margin-top: -8px; }
+  button.primary { background: var(--fs-accent-gradient); color: var(--fs-on-accent); border-color: #00000008; font-weight: 600; box-shadow: inset 0 1px 0 #ffffff24, 0 1px 2px #00000012; }
+  button.primary:hover:enabled { background: var(--fs-accent-gradient); filter: brightness(1.05); }
+  .start-button { flex: 0 0 36px; min-height: 36px; width: 100%; font-size: 12px; background: var(--fs-accent-gradient); }
   .engine-warning, .error { color: var(--fs-error); font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; }
   .engine-warning { text-align: center; margin: 0; }
-  .work-status { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 10px; color: var(--fs-ink2); }
+  .work-status { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 10px; color: var(--fs-ink2); font-variant-numeric: tabular-nums; }
   .work-status progress { width: 130px; }
   .work-status p { margin: 0; }
+  .copy-error { flex-shrink: 0; font-size: 10.5px; }
+  .preflight-error-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-top: 10px; }
+  .preflight-error-row p { margin: 0; }
   progress { accent-color: var(--fs-accent); height: 5px; }
   .regional { display: flex; flex-direction: column; align-items: stretch; gap: 12px; min-height: 100%; }
   .regional-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 0 0 12px; width: 100%; border-bottom: 1px solid var(--fs-border); }
   .regional-toolbar label { display: flex; align-items: center; gap: 8px; font-size: 10px; }
+  .regional-date-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .compact-date-segments { flex: 0 0 auto; }
   .regional-date { display: flex; gap: 8px; }
-  .regional-date input { width: 150px; }
+  .regional-date input { width: 146px; }
   .region-menu { position: relative; }
   .region-menu summary { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 6px 10px; border: 1px solid var(--fs-control-border); border-radius: 5px; background: var(--fs-control); box-shadow: var(--fs-control-shadow); font-size: 11px; cursor: pointer; list-style: none; }
   .region-menu summary::-webkit-details-marker { display: none; }
@@ -557,9 +642,9 @@
   .custom-bounds button { grid-column: 2; justify-self: end; }
   .custom-bounds label { display: flex; align-items: center; gap: 6px; font-size: 10px; }
   .custom-bounds input { width: 85px; }
-  @media (max-width: 600px) { .custom-bounds { position: fixed; top: 106px; left: 70px; right: 14px; width: auto; max-height: calc(100dvh - 126px); overflow-y: auto; } .custom-bounds input { width: 100%; min-width: 0; } }
-  .preflight { --preflight-x: 24px; --preflight-y: 20px; width: min(560px, calc(100vw - 28px)); max-height: calc(100dvh - 28px); overflow: auto; overscroll-behavior: contain; margin: auto; border: 1px solid var(--fs-control-border); border-radius: 8px; padding: var(--preflight-y) var(--preflight-x); background: var(--fs-glass-strong); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); color: var(--fs-ink); box-shadow: inset 0 1px 0 var(--fs-edge), 0 16px 56px #0004; }
-  .preflight::backdrop { background: #0005; backdrop-filter: blur(4px); }
+  @media (max-width: 600px) { .custom-bounds { position: fixed; inset: auto 12px 68px 12px; width: auto; max-height: calc(100dvh - 140px); overflow-y: auto; } .custom-bounds input { width: 100%; min-width: 0; } }
+  .preflight { --preflight-x: 24px; --preflight-y: 20px; width: min(560px, calc(100vw - 28px)); max-height: calc(100dvh - 28px); overflow: auto; overscroll-behavior: contain; margin: auto; border: 1px solid var(--fs-control-border); border-radius: 16px; padding: var(--preflight-y) var(--preflight-x); background: var(--fs-glass-strong); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); color: var(--fs-ink); box-shadow: inset 0 1px 0 var(--fs-edge), 0 16px 56px #0004; }
+  .preflight::backdrop { background: #0005; backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
   .preflight-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .preflight header h2 { font-size: 17px; }
   .preflight header p { margin: 4px 0 18px; color: var(--fs-ink2); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
@@ -568,7 +653,7 @@
   .preflight-steps li > span { display: grid; place-items: center; width: 22px; height: 22px; flex: 0 0 22px; border: 1px solid var(--fs-border); border-radius: 50%; font-variant-numeric: tabular-nums; }
   .preflight-steps .current { color: var(--fs-ink); font-weight: 600; }
   .preflight-steps .current > span { color: var(--fs-on-accent); background: var(--fs-accent); border-color: transparent; }
-  .preflight-steps .complete { color: var(--fs-teal); }
+  .preflight-steps .complete { color: var(--fs-success); }
   .preflight-activity { display: grid; grid-template-columns: 20px minmax(0, 1fr); align-items: center; gap: 12px; padding: 22px 0; color: var(--fs-ink2); }
   .preflight-activity > :global(svg) { color: var(--fs-accent); }
   .preflight-activity > div { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
@@ -579,16 +664,29 @@
   :global(.activity-spinner) { animation: preparation-spin 1.2s linear infinite; }
   @keyframes preparation-spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { :global(.activity-spinner) { animation: none; } }
-  .preflight-rows { border-top: 1px solid var(--fs-border); }
+  .preflight-rows { border-top: 1px solid var(--fs-border); font-variant-numeric: tabular-nums; }
   .preflight-row { display: flex; align-items: flex-start; gap: 12px; padding: 16px 0; border-bottom: 1px solid var(--fs-border); }
   .preflight-row > :global(svg) { color: var(--fs-ink2); flex: 0 0 18px; margin-top: 1px; }
-  .preflight-row > :global(.dataset-ready) { color: var(--fs-teal); }
+  .preflight-row > :global(.dataset-ready) { color: var(--fs-success); }
   .preflight-row > div { display: flex; flex: 1; flex-direction: column; gap: 5px; min-width: 0; }
   .preflight-row strong { font-size: 13px; }
   .preflight-row span { color: var(--fs-ink2); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
   .preflight-row .preflight-missing { color: var(--fs-error); }
-  .preflight-row b { flex: 0 0 auto; margin-left: auto; font-size: 10px; color: var(--fs-ink2); white-space: nowrap; }
-  .preflight-row b.ready { color: var(--fs-teal); }
+  .preflight-chip {
+    flex: 0 0 auto;
+    margin-left: auto;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    border: 1px solid var(--fs-border);
+    background: var(--fs-hover);
+    color: var(--fs-ink2);
+  }
+  .preflight-chip.ready { background: var(--fs-chip-done-bg); color: var(--fs-success); border-color: color-mix(in srgb, var(--fs-success) 32%, transparent); }
+  .preflight-chip.unverified, .preflight-chip.stale { background: var(--fs-chip-warn-bg); color: var(--fs-warning); border-color: color-mix(in srgb, var(--fs-warning) 32%, transparent); }
+  .preflight-chip.pending { background: var(--fs-accent-soft); color: var(--fs-accent); border-color: color-mix(in srgb, var(--fs-accent) 32%, transparent); }
   .cycle-confirmation { display: flex; align-items: flex-start; gap: 9px; margin-top: 12px; color: var(--fs-ink); font-size: 11px; line-height: 1.6; }
   .cycle-confirmation input { width: 15px; height: 15px; flex: 0 0 15px; margin: 2px 0 0; accent-color: var(--fs-accent); }
   .preflight-status { margin: 12px 0; font-size: 11px; color: var(--fs-ink2); line-height: 1.6; }
@@ -601,4 +699,8 @@
   @media (max-width: 900px) { .workbench { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 100%; } .control-scroll { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; overflow: visible; } .results-column { overflow: visible; } .regional-date { flex-wrap: wrap; } }
   @media (max-width: 600px) { .control-scroll { align-items: stretch; } }
   @media (max-width: 600px) { .workbench { padding: 12px 14px 18px; } .control-scroll { display: flex; } .control-rail { display: flex; align-items: stretch; } .regional-toolbar { gap: 8px; } .spacing-label { display: none; } .regional-toolbar .primary { margin-left: auto; } .regional-date { width: 100%; } .preflight { --preflight-x: 16px; --preflight-y: 20px; } .preflight-secondary button, .preflight footer button { min-height: 44px; } .cycle-confirmation { min-height: 44px; } .preflight footer > span { display: none; } .preflight footer button { flex: 1; } }
+  @media (pointer: coarse) {
+    .icon-button, .segments button, .plain, .favorite-remove { min-height: 44px; }
+    .icon-button, .favorite-remove { width: 44px; flex-basis: 44px; }
+  }
 </style>

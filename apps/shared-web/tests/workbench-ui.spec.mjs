@@ -73,6 +73,7 @@ async function fixture(page) {
       ] };
       if (method === "inventory") return { datasets: [] };
       if (method === "cams_credentials") return { configured: false, can_save: true };
+      if (method === "data_sync_settings") return { settings: { enabled: false }, state: { sources: {} } };
       if (method === "dismiss") return { dismissed: true };
       if (method === "publications") {
         if (failPublications) throw Object.assign(new Error("fixture publication verification failed"), { code: "operation_failed" });
@@ -274,7 +275,7 @@ test("published identity and report survive edited parameters and failure until 
   await page.getByRole("button", { name: "区域预测", exact: true }).click();
   await expect(page.locator(".regional-summaries")).toContainText("等待预测");
   await page.getByRole("button", { name: "实况观测", exact: true }).click();
-  await expect(page.getByRole("region", { name: "实况摘要", exact: true })).toContainText("等待分析");
+  await expect(page.getByRole("region", { name: "实况空态", exact: true })).toContainText("准备进行卫星临近实况分析");
   await page.getByRole("button", { name: "单点预测", exact: true }).click();
   await expect(context).toHaveText(firstContext);
   await expect(publication).toHaveAttribute("datetime", firstPublishedAt);

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
-  import { curveSegments, format, metricValue, metrics, modelError, modelReport, nowcastMetrics, record, timeLabel, windowLabel, type RecordValue } from "../forecast-display";
+  import { curveSegments, format, metricValue, metrics, modelError, modelReport, nowcastMetrics, numeric, record, timeLabel, windowLabel, type RecordValue } from "../forecast-display";
   import ProfileChart from "./ProfileChart.svelte";
   import WebReportDetails from "./WebReportDetails.svelte";
   import WebHourlyLedger from "./WebHourlyLedger.svelte";
@@ -12,17 +12,20 @@
   import { ProfileQueryController, profileRequest, profileRequestKey, type ProfileQueryState } from "../profile-query";
   import { rpcStart } from "../ipc";
   import type { PublishedForecast } from "../forecast-session";
-  import { Copy, Download, Telescope, CircleAlert, Sun, MoonStar, SlidersHorizontal, X } from "@lucide/svelte";
+  import { Copy, Check, Download, Telescope, CircleAlert, Sun, MoonStar, SlidersHorizontal, X, Play, ArrowRight } from "@lucide/svelte";
   import { resultSummary, resultSummaryText } from "../result-summary";
-  let { result, nowcast = false, name, date, phenomenon, timezone, publication = null, online = true, generation = 0 }: {
+  let { result, nowcast = false, name, date, phenomenon, timezone, publication = null, online = true, generation = 0, onStartNowcast = () => {}, canStartNowcast = false, onSwitchToPoint = () => {} }: {
     result: RecordValue | null; nowcast?: boolean; name: string; date: string; phenomenon: string; timezone: string;
     publication?: PublishedForecast | null; online?: boolean; generation?: number;
+    onStartNowcast?: () => void; canStartNowcast?: boolean; onSwitchToPoint?: () => void;
   } = $props();
   // 对齐 macOS WorkAnalysisTabs：居中 3 胶囊（概览 / 大气剖面 / 逐时台账）+ 右侧独立「诊断」弹窗按钮。
   const tabs = ["概览", "大气剖面", "逐时台账"];
   let tab = $state("概览");
   let model = $state("gfs");
   let exportMessage = $state("");
+  let exportTimer: ReturnType<typeof setTimeout> | null = null;
+  let copiedError = $state(false);
   let diagnosticsOpen = $state(false);
   let diagnosticsDialog: HTMLDialogElement;
   let clock = $state(Date.now());
@@ -30,18 +33,30 @@
     const timer = window.setInterval(() => { clock = Date.now(); }, 30_000);
     return () => window.clearInterval(timer);
   });
+  function showExportMessage(msg: string) {
+    exportMessage = msg;
+    if (exportTimer) clearTimeout(exportTimer);
+    exportTimer = setTimeout(() => { exportMessage = ""; exportTimer = null; }, 3000);
+  }
   const actionSummary = $derived(resultSummary(result, nowcast, timezone));
   async function copySummary() {
     if (!result) return;
-    try { await navigator.clipboard.writeText(resultSummaryText(result, nowcast, name, date, phenomenon, timezone)); exportMessage = "摘要已复制"; }
-    catch { exportMessage = "无法访问剪贴板，请下载摘要。"; }
+    try { await navigator.clipboard.writeText(resultSummaryText(result, nowcast, name, date, phenomenon, timezone)); showExportMessage("摘要已复制"); }
+    catch { showExportMessage("无法访问剪贴板，请下载摘要。"); }
   }
   function downloadSummary() {
     if (!result) return;
     const url = URL.createObjectURL(new Blob([resultSummaryText(result, nowcast, name, date, phenomenon, timezone)], { type: "text/plain;charset=utf-8" }));
     const link = document.createElement("a");
     link.href = url; link.download = `FireSky-${nowcast ? "nowcast" : "forecast"}-${date || "summary"}.txt`;
-    link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); exportMessage = "摘要已下载";
+    link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); showExportMessage("摘要已下载");
+  }
+  async function copyText(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedError = true;
+      setTimeout(() => { copiedError = false; }, 2200);
+    } catch { /* Optional clipboard access. */ }
   }
 
   function lightWindowBadge(report: RecordValue | null, key: "golden_hour" | "blue_hour"): string | null {
@@ -84,7 +99,7 @@
     if (diagnosticsOpen) diagnosticsDialog?.showModal();
     else diagnosticsDialog?.close();
   });
-  onDestroy(() => query.dispose());
+  onDestroy(() => { query.dispose(); if (exportTimer) clearTimeout(exportTimer); });
   const specs = $derived(nowcast ? nowcastMetrics : metrics);
   const groups = $derived(nowcast ? ["卫星云况", "运动与采样", "光学与雷达"] : ["云况与色彩", "大气光学", "时效与可靠性"]);
   const observation = $derived(record(result?.nowcast));
@@ -98,10 +113,23 @@
   const groupSpecs = (index: number) => nowcast
     ? index === 0 ? specs.slice(0, observation.cloud_type_label ? 7 : 6) : index === 1 ? specs.slice(7, 11) : [specs[14], ...specs.slice(11, 14)]
     : specs.slice(index * 3, index * 3 + 3);
+  const isSpecActive = (spec: string[]) => models.some((id) => {
+    const val = metricValue(spec[0], reportFor(id), nowcast);
+    return val !== "--" && val !== "未计算";
+  });
   const curves = $derived(models.flatMap((id) => curveSegments(reportFor(id)).map((points) => ({ id, points }))));
   const times = $derived(curves.flatMap((line) => line.points.map((point) => point.time)));
   const low = $derived(times.length ? Math.min(...times) : 0);
   const high = $derived(times.length ? Math.max(...times) : 1);
+  const selectedTimeMs = $derived.by(() => {
+    if (!selectedUtc) return null;
+    const ms = Date.parse(selectedUtc);
+    return Number.isFinite(ms) ? ms : null;
+  });
+  function selectCurveTime(timeMs: number) {
+    const match = resultTimes.find((row) => Date.parse(row.utc) === timeMs);
+    if (match) selectTime(match.utc);
+  }
   const x = (time: number) => 42 + (time - low) / Math.max(1, high - low) * 620;
   const y = (value: number) => 160 - Math.min(2.5, Math.max(0, value)) / 2.5 * 140;
   const chartTime = (value: number) => {
@@ -111,6 +139,22 @@
 </script>
 
 <div class="forecast-results" class:nowcast>
+  {#if nowcast && !result}
+    <section class="glass-card result-empty" aria-label="实况空态">
+      <div class="empty-head">
+        <Telescope size={24} />
+        <div>
+          <h2>准备进行卫星临近实况分析</h2>
+          <p>{name} · {date} {phenomenon === "dawn" ? "朝霞" : "晚霞"}</p>
+        </div>
+      </div>
+      <p class="nowcast-window">卫星实况仅适用距朝霞/晚霞 4 小时以内的当前观测窗口；远期日期请改用「单点预测」或「区域预测」。</p>
+      <div class="empty-actions">
+        <button type="button" class="primary-cta" disabled={!canStartNowcast} onclick={onStartNowcast}><Play size={14} />立即开始分析</button>
+        <button type="button" class="link-action" onclick={onSwitchToPoint}>改用单点预测 <ArrowRight size={13} /></button>
+      </div>
+    </section>
+  {:else}
   {#if result && !nowcast}
     <section class="glass-card action-summary" aria-label="观测行动摘要">
       <div class="action-heading">
@@ -138,10 +182,10 @@
       {#if exportMessage}<p role="status">{exportMessage}</p>{/if}
     </section>
   {:else if !nowcast}
-    <section class="glass-card result-empty" aria-label={nowcast ? "实况空态" : "预测空态"}>
+    <section class="glass-card result-empty" aria-label="预测空态">
       <Telescope size={24} />
-      <h2>{nowcast ? "准备观测实况" : "选择地点，开始下一次观测"}</h2>
-      <p>{nowcast ? "确认观测位置和日期后开始实况分析。" : "确认地点、日期与朝晚霞后开始预测。"}</p>
+      <h2>选择地点，开始下一次观测</h2>
+      <p>确认地点、日期与朝晚霞后开始预测。</p>
     </section>
   {/if}
 
@@ -159,16 +203,18 @@
         {@const timeline = skyTimeline(report, timezone, clock)}
         {@const golden = lightWindowBadge(report, "golden_hour")}
         {@const blue = lightWindowBadge(report, "blue_hour")}
+        {@const scoreNum = numeric(report?.peak_quality_index ?? report?.quality_index)}
         <div class="model-summary" class:ec={id === "ec"} class:satellite={nowcast}>
           <div class="model-heading">
-            <strong><i></i>{nowcast ? "卫星实况" : id.toUpperCase()}</strong>
+            <strong><i aria-hidden="true"></i>{nowcast ? "卫星实况" : id.toUpperCase()}</strong>
             <span class="status-tag" class:done={!!report && !error} class:error={!!error}>
               {error ? "未完成" : report ? nowcast ? "分析完成" : "预测完成" : nowcast ? "等待分析" : "等待预测"}
             </span>
           </div>
           <div class="score-row">
-            <div>
+            <div class="score-block">
               <div class="score" class:missing={!report}><b>{format(report?.peak_quality_index ?? report?.quality_index)}</b><span>/ 2.5</span></div>
+              <div class="quality-meter" aria-hidden="true"><span style:width={`${scoreNum == null ? 0 : Math.min(100, Math.max(0, (scoreNum / 2.5) * 100))}%`}></span></div>
               <p>{String(report?.peak_quality_level ?? report?.quality_level ?? "峰值质量指数")}{#if nowcast} · 卫星覆盖：{report ? `${coverageStatus} · ${coverageText}` : "等待分析"}{/if}</p>
             </div>
             <div class="best-time">
@@ -200,15 +246,16 @@
               {#if blue}<span class="light-chip blue"><MoonStar size={11} />蓝调 {blue}</span>{/if}
             </div>
           {/if}
-          {#if error}<p class="error">{error}</p>{/if}
+          {#if error}
+            <div class="model-error-row">
+              <p class="error">{error}</p>
+              <button type="button" class="copy-err-btn" title="复制错误信息" onclick={() => copyText(error)}>{#if copiedError}<Check size={12} />{:else}<Copy size={12} />{/if}</button>
+            </div>
+          {/if}
         </div>
       {/each}
     </div>
   </section>
-
-  {#if nowcast && !result}
-    <section class="nowcast-ready"><h2>准备进行卫星临近实况分析</h2></section>
-  {:else}
 
   <!-- 对齐 macOS WorkAnalysisTabs：居中 3 胶囊 + 右侧独立「诊断」胶囊按钮 -->
   <div class="analysis-bar">
@@ -232,8 +279,8 @@
 
   <div class="result-body" id="analysis-panel" role="tabpanel" aria-labelledby={`analysis-tab-${tabs.indexOf(tab)}`} tabindex="0">
     {#if tab !== "概览" && !nowcast}
-      <div class="model-selector" role="group" aria-label="结果模式">
-        {#each ["gfs", "ec"] as id}<button class:active={model === id} aria-pressed={model === id} onclick={() => { model = id; }}>{id.toUpperCase()}</button>{/each}
+      <div class="model-selector" role="group" data-segmented aria-label="结果模式">
+        {#each ["gfs", "ec"] as id}<button class:active={model === id} aria-pressed={model === id} onkeydown={selectionKeydown} onclick={() => { model = id; }}>{id.toUpperCase()}</button>{/each}
       </div>
     {/if}
     {#if tab !== "概览" && resultTimes.length}
@@ -245,11 +292,14 @@
       </div>
     {/if}
     {#if tab === "概览"}
+      {@const allFirst = groupSpecs(0)}
+      {@const activeFirst = nowcast ? allFirst.filter(isSpecActive) : allFirst}
+      {@const inactiveFirst = nowcast ? allFirst.filter((s) => !isSpecActive(s)) : []}
       <!-- 第一组：云况与色彩（通栏 3 列） -->
       <section class="glass-card metric-group" aria-label={groups[0]}>
         <h2>{groups[0]}</h2>
         <div class="metrics">
-          {#each groupSpecs(0) as spec}
+          {#each (activeFirst.length ? activeFirst : allFirst) as spec}
             <article class="metric">
               <h3>{spec[1]}</h3>
               <div class="metric-values">
@@ -259,6 +309,22 @@
             </article>
           {/each}
         </div>
+        {#if nowcast && activeFirst.length && inactiveFirst.length}
+          <details class="uncomputed-metrics">
+            <summary>未接入 / 未计算项（{inactiveFirst.length}）</summary>
+            <div class="metrics">
+              {#each inactiveFirst as spec}
+                <article class="metric">
+                  <h3>{spec[1]}</h3>
+                  <div class="metric-values">
+                    {#each models as id}<div><span class:ec={id === "ec"}>{nowcast ? "" : id.toUpperCase()}</span><strong>{metricValue(spec[0], reportFor(id), nowcast)}</strong></div>{/each}
+                  </div>
+                  <p>{spec[2]}</p>
+                </article>
+              {/each}
+            </div>
+          </details>
+        {/if}
       </section>
 
       <!-- 第二、三组：大气光学 & 时效与可靠性（对齐 macOS 宽屏左右并排） -->
@@ -283,43 +349,69 @@
       </div>
 
       <section class="glass-card curve">
-        <div class="curve-title"><h2>质量指数趋势</h2><span>{nowcast ? "卫星实况" : "GFS"} <i></i>{#if !nowcast} EC <i class="ec"></i>{/if}</span></div>
+        <div class="curve-title"><h2>质量指数趋势</h2><span>{nowcast ? "卫星实况" : "GFS"} <i aria-hidden="true"></i>{#if !nowcast} EC <i class="ec" aria-hidden="true"></i>{/if}</span></div>
         {#if curves.length}
           <svg viewBox="0 0 690 190" role="img" aria-label="质量指数时间曲线">
             {#each [0, .5, 1, 1.5, 2, 2.5] as value}
               <line x1="42" x2="662" y1={y(value)} y2={y(value)} class="guide" />
               <text x="30" y={y(value) + 4} text-anchor="end">{value.toFixed(1)}</text>
             {/each}
+            {#if selectedTimeMs !== null && selectedTimeMs >= low && selectedTimeMs <= high}
+              <line x1={x(selectedTimeMs)} x2={x(selectedTimeMs)} y1="16" y2="164" class="selected-guide" />
+            {/if}
             {#each curves as line}
               <polyline points={line.points.map((point) => `${x(point.time)},${y(point.value)}`).join(" ")} class:ec={line.id === "ec"} />
-              {#each line.points as point}<circle cx={x(point.time)} cy={y(point.value)} r="2.5" class:ec={line.id === "ec"}><title>{chartTime(point.time)} · {point.value.toFixed(3)}</title></circle>{/each}
+              {#each line.points as point}
+                {@const isSelected = selectedTimeMs === point.time}
+                <circle
+                  cx={x(point.time)}
+                  cy={y(point.value)}
+                  r={isSelected ? "4.5" : "2.5"}
+                  class:ec={line.id === "ec"}
+                  class:active={isSelected}
+                  role="button"
+                  tabindex="0"
+                  aria-label={`${line.id.toUpperCase()} ${chartTime(point.time)} 质量指数 ${point.value.toFixed(3)}`}
+                  onclick={() => selectCurveTime(point.time)}
+                  onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectCurveTime(point.time); } }}
+                ><title>{chartTime(point.time)} · {point.value.toFixed(3)}</title></circle>
+              {/each}
             {/each}
             <text x="42" y="183">{chartTime(low)}</text><text x="662" y="183" text-anchor="end">{chartTime(high)}</text>
           </svg>
         {:else}<p class="empty">{nowcast ? "等待实况分析" : "等待预测"}</p>{/if}
       </section>
       {#if !nowcast}
-        <div class="model-selector" role="group" aria-label="概览细节模式">
-          {#each ["gfs", "ec"] as id}<button class:active={model === id} aria-pressed={model === id} onclick={() => { model = id; }}>{id.toUpperCase()}</button>{/each}
+        <div class="model-selector" role="group" data-segmented aria-label="概览细节模式">
+          {#each ["gfs", "ec"] as id}<button class:active={model === id} aria-pressed={model === id} onkeydown={selectionKeydown} onclick={() => { model = id; }}>{id.toUpperCase()}</button>{/each}
         </div>
       {/if}
-      <WebTrendChart report={selectedReport} {timezone} {selectedUtc} {nowcast} onSelect={selectTime} />
+      <div class="glass-card">
+        <WebTrendChart report={selectedReport} {timezone} {selectedUtc} {nowcast} onSelect={selectTime} />
+      </div>
       {#if !nowcast}<WebReportDetails report={selectedReport} {timezone} mode="overview" />{/if}
     {:else if !nowcast && modelError(result, model)}
-      <p class="error result-notice">{model.toUpperCase()} 未完成：{modelError(result, model)}</p>
+      <div class="result-notice error-row">
+        <p class="error">{model.toUpperCase()} 未完成：{modelError(result, model)}</p>
+        <button type="button" class="copy-err-btn" title="复制错误信息" onclick={() => copyText(modelError(result, model))}>{#if copiedError}<Check size={12} />已复制{:else}<Copy size={12} />复制{/if}</button>
+      </div>
     {:else if tab === "逐时台账"}
-      <WebHourlyLedger report={selectedReport} {timezone} {selectedUtc} onSelect={selectTime} emptyLabel={nowcast ? "等待实况分析" : "等待预测"} />
+      <div class="glass-card">
+        <WebHourlyLedger report={selectedReport} {timezone} {selectedUtc} onSelect={selectTime} emptyLabel={nowcast ? "等待实况分析" : "等待预测"} />
+      </div>
     {:else}
       {#if request}
         {#if !online}<p class="profile-status" role="status">服务未连接，动态剖面暂不可用。</p>
         {:else if currentProfile?.phase === "ready" && currentProfile.crossSection}
-          {#if nowcast}<SatellitePathDiagnostics section={currentProfile.crossSection} utc={selectedUtc!} />
-          {:else}<ProfileChart report={{ ...selectedReport, cross_section: currentProfile.crossSection }} />{/if}
+          <div class="glass-card">
+            {#if nowcast}<SatellitePathDiagnostics section={currentProfile.crossSection} utc={selectedUtc!} />
+            {:else}<ProfileChart report={{ ...selectedReport, cross_section: currentProfile.crossSection }} />{/if}
+          </div>
         {:else}<p class="profile-status" class:error={currentProfile?.phase === "error"} role="status">{currentProfile?.message || "正在读取所选时次剖面…"}</p>{/if}
       {:else if selectedReport}
         <p class="profile-status" role="status">{resultTimes.length ? "报告内嵌剖面 · 无动态资源" : "报告内嵌剖面 · 无可查询的 UTC 时次"}</p>
       {/if}
-      {#if nowcast || !request}<ProfileChart report={selectedReport} satellite={nowcast} />{/if}
+      {#if nowcast || !request}<div class="glass-card"><ProfileChart report={selectedReport} satellite={nowcast} /></div>{/if}
     {/if}
   </div>
   {/if}
@@ -340,8 +432,8 @@
     </div>
     <div class="diag-controls">
       {#if !nowcast}
-        <div class="model-selector" role="group" aria-label="诊断模式">
-          {#each ["gfs", "ec"] as id}<button class:active={model === id} aria-pressed={model === id} onclick={() => { model = id; }}>{id.toUpperCase()}</button>{/each}
+        <div class="model-selector" role="group" data-segmented aria-label="诊断模式">
+          {#each ["gfs", "ec"] as id}<button class:active={model === id} aria-pressed={model === id} onkeydown={selectionKeydown} onclick={() => { model = id; }}>{id.toUpperCase()}</button>{/each}
         </div>
       {/if}
       <button type="button" class="diag-close" aria-label="关闭诊断" onclick={() => { diagnosticsOpen = false; }}><X size={15} /></button>
@@ -360,10 +452,22 @@
 
 <style>
   .nowcast-status { margin-left: auto; color: var(--fs-ink2); font-size: 10px; white-space: nowrap; }
-  .radar-timeliness { color: var(--fs-ink2); font-size: 9.5px; margin-bottom: 8px; }
-  .nowcast-window { margin: 8px 0; padding: 5px 9px; border-radius: 6px; background: var(--fs-accent-soft); color: var(--fs-ink2); font-size: 10.5px; line-height: 1.6; }
-  .nowcast-ready { padding: 20px 11px; }
-  .nowcast-ready h2 { font-size: 14px; }
+  .radar-timeliness { color: var(--fs-ink2); font-size: 10px; margin-bottom: 8px; }
+  .nowcast-window { margin: 8px 0; padding: 6px 10px; border-radius: 8px; background: var(--fs-accent-soft); color: var(--fs-ink2); font-size: 11px; line-height: 1.6; }
+  .empty-head { display: flex; align-items: center; gap: 12px; }
+  .empty-head > :global(svg) { color: var(--fs-accent); flex-shrink: 0; }
+  .empty-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 6px; }
+  .primary-cta {
+    display: inline-flex; align-items: center; gap: 6px;
+    min-height: 36px; padding: 7px 14px; border-radius: var(--fs-radius-control, 8px);
+    background: var(--fs-accent-gradient); color: var(--fs-on-accent); font-size: 12px; font-weight: 600;
+  }
+  .primary-cta:disabled { opacity: .45; cursor: default; }
+  .link-action { display: inline-flex; align-items: center; gap: 4px; color: var(--fs-accent-link, var(--fs-accent)); font-size: 11.5px; font-weight: 500; }
+  .link-action:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .uncomputed-metrics { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--fs-border); }
+  .uncomputed-metrics summary { cursor: pointer; font-size: 11px; color: var(--fs-ink2); padding: 4px 0; }
+  .uncomputed-metrics .metrics { margin-top: 8px; }
   .nowcast .forecast-hero { padding: 11px; }
   .nowcast .model-heading { display: none; }
   .nowcast .score-row { align-items: center; }
@@ -396,7 +500,7 @@
   .glass-card {
     padding: 15px 18px;
     border: 1px solid var(--fs-border);
-    border-radius: 14px;
+    border-radius: var(--fs-radius-card, 16px);
     background: var(--fs-glass);
     backdrop-filter: var(--fs-glass-filter);
     -webkit-backdrop-filter: var(--fs-glass-filter);
@@ -441,31 +545,38 @@
   .model-summary + .model-summary { padding-left: 18px; border-left: 1px solid var(--fs-border); }
   .model-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .model-heading strong { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 650; }
-  .status-tag { font-size: 10px; padding: 2px 7px; border-radius: 999px; background: var(--fs-hover); color: var(--fs-ink2); font-weight: 500; }
-  .status-tag.done { background: var(--fs-chip-done-bg); color: var(--fs-teal); }
-  .status-tag.error { background: var(--fs-chip-failed-bg); color: var(--fs-error); }
+  .status-tag { font-size: 10px; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--fs-border); background: var(--fs-hover); color: var(--fs-ink2); font-weight: 500; }
+  .status-tag.done { background: var(--fs-chip-done-bg); color: var(--fs-success); border-color: color-mix(in srgb, var(--fs-success) 30%, transparent); }
+  .status-tag.error { background: var(--fs-chip-failed-bg); color: var(--fs-error); border-color: color-mix(in srgb, var(--fs-error) 30%, transparent); }
   .score-row p, .window-fallback { font-size: 11px; color: var(--fs-ink2); }
   i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--fs-accent); }
-  .ec i, i.ec { background: var(--fs-cool); } .satellite i { background: var(--fs-teal); }
+  .ec i, i.ec { background: var(--fs-cool); } .satellite i { background: var(--fs-success); }
   .score-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .score-block { flex: 1; min-width: 0; }
   .score { display: flex; align-items: baseline; gap: 5px; white-space: nowrap; }
-  .score b { font-size: 28px; font-weight: 650; line-height: 1.15; color: var(--fs-accent); font-variant-numeric: tabular-nums; }
-  .ec .score b { color: var(--fs-cool); }
-  .score span { font-size: 10px; color: var(--fs-ink2); }
+  .score b { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 32px; font-weight: 600; line-height: 1.1; color: var(--fs-ink); font-variant-numeric: tabular-nums; }
+  .score span { font-size: 10.5px; color: var(--fs-ink2); }
   .missing b { color: var(--fs-ink2) !important; }
+  .quality-meter { height: 4px; width: 100%; max-width: 140px; margin: 5px 0 4px; border-radius: 999px; background: var(--fs-segment); overflow: hidden; }
+  .quality-meter span { display: block; height: 100%; border-radius: 999px; background: var(--fs-accent-gradient); }
+  .ec .quality-meter span { background: var(--fs-cool); }
+  .satellite .quality-meter span { background: var(--fs-success); }
   .best-time { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
   .best-time span { font-size: 10px; color: var(--fs-ink2); }
   .best-time strong { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
   .sky-timeline { display: flex; flex-direction: column; gap: 4px; }
   .sky-track { position: relative; height: 7px; border-radius: 999px; background: var(--fs-segment); overflow: visible; }
   .sky-fill { position: absolute; inset: 0; border-radius: 999px; background: var(--fs-accent-gradient); opacity: 0.9; }
-  .sky-dot { position: absolute; top: 50%; width: 9px; height: 9px; transform: translate(-50%, -50%); border-radius: 50%; background: #fff; border: 2px solid var(--fs-teal); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28); }
+  .sky-dot { position: absolute; top: 50%; width: 9px; height: 9px; transform: translate(-50%, -50%); border-radius: 50%; background: var(--fs-surface-strong); border: 2px solid var(--fs-success); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28); }
   .sky-labels { display: flex; justify-content: space-between; gap: 6px; font-size: 10px; color: var(--fs-ink2); font-variant-numeric: tabular-nums; }
-  .sky-best { color: var(--fs-teal); font-weight: 600; }
+  .sky-best { color: var(--fs-success); font-weight: 600; }
   .light-windows-row { display: flex; flex-wrap: wrap; gap: 6px; }
   .light-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-variant-numeric: tabular-nums; border: 1px solid var(--fs-border); background: var(--fs-grouped, var(--fs-hover)); color: var(--fs-ink2); }
-  .light-chip.golden :global(svg) { color: #d98c24; }
+  .light-chip.golden :global(svg) { color: var(--fs-chart-illumination); }
   .light-chip.blue :global(svg) { color: var(--fs-cool); }
+  .model-error-row, .error-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+  .copy-err-btn { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--fs-border); background: var(--fs-control); color: var(--fs-ink2); font-size: 10.5px; flex-shrink: 0; }
+  .copy-err-btn:hover { color: var(--fs-ink); background: var(--fs-hover); }
 
   .analysis-bar {
     position: sticky;
@@ -525,7 +636,7 @@
   h3 { margin: 0 0 7px; font-size: 11px; font-weight: 550; color: var(--fs-ink); }
   .metric-values { display: flex; gap: 8px; margin-bottom: 6px; }
   .metric-values > div { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: 2px; }
-  .metric-values span { color: var(--fs-accent); font-size: 9.5px; font-weight: 600; }
+  .metric-values span { color: var(--fs-accent); font-size: 10px; font-weight: 600; }
   .metric-values span.ec { color: var(--fs-cool); }
   .metric-values strong { font-size: 16.5px; line-height: 1.25; font-weight: 650; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .metric p { font-size: 10px; color: var(--fs-ink2); }
@@ -534,14 +645,16 @@
   svg { display: block; width: 100%; max-height: 210px; margin-top: 10px; }
   svg text { font-size: 10px; fill: var(--fs-ink2); }
   .guide { stroke: var(--fs-border); }
+  .selected-guide { stroke: var(--fs-ink2); stroke-dasharray: 3 4; opacity: 0.6; }
   polyline { fill: none; stroke: var(--fs-accent); stroke-width: 2; }
   polyline.ec { stroke: var(--fs-cool); stroke-dasharray: 5 4; }
-  circle { fill: var(--fs-accent); } circle.ec { fill: var(--fs-cool); }
+  circle { fill: var(--fs-accent); cursor: pointer; } circle.ec { fill: var(--fs-cool); }
+  circle.active { stroke: var(--fs-ink); stroke-width: 1.5; }
   .empty { text-align: center; color: var(--fs-ink2); padding: 40px 12px; font-size: 12px; }
   .model-selector { align-self: flex-start; display: flex; gap: 2px; padding: 3px; border-radius: 9px; background: var(--fs-segment); border: 1px solid var(--fs-border); }
   .model-selector button { min-width: 60px; padding: 4px 11px; border-radius: 6px; font-size: 11px; }
   .model-selector button.active { color: var(--fs-ink); background: var(--fs-control); box-shadow: var(--fs-segment-shadow); font-weight: 600; }
-  .error, .model-summary > p.error { color: var(--fs-error); }
+  .error, .model-error-row .error { color: var(--fs-error); }
   .result-notice { padding: 16px 18px; border-radius: 12px; background: var(--fs-glass); border: 1px solid var(--fs-border); }
 
   .diagnostics-dialog {
@@ -595,9 +708,13 @@
     .glass-card { padding: 14px; }
     .model-summaries { flex-direction: column; gap: 14px; }
     .model-summary + .model-summary { padding-left: 0; padding-top: 14px; border-left: 0; border-top: 1px solid var(--fs-border); }
-    .analysis-tabs button { padding: 4px 10px; font-size: 11px; }
+    .analysis-tabs button { padding: 4px 10px; font-size: 11px; min-height: 36px; }
     .metrics, .compact-metrics { grid-template-columns: 1fr; gap: 8px; }
     .metric { min-height: 92px; }
     .metric-values strong { font-size: 19px; }
+  }
+  @media (pointer: coarse) {
+    .summary-actions button, .diag-close, .diag-pill, .analysis-tabs button, .copy-err-btn { min-height: 44px; }
+    .summary-actions button, .diag-close { width: 44px; }
   }
 </style>

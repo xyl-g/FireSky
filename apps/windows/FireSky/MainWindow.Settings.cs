@@ -82,13 +82,13 @@ public sealed partial class MainWindow
         CamConfigText.Text = CamConfigurationDescription();
         CamStatusIcon.Glyph = camsConfigured ? "\uE73E" : "\uE192";
         CamStatusIcon.Foreground = camsConfigured
-            ? new SolidColorBrush(Colors.Green)
+            ? ThemeBrush("FireSkySuccessBrush")
             : (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
         CamOverrideHint.Visibility = camsConfiguration != null && !canSaveCams
             ? Visibility.Visible : Visibility.Collapsed;
         CamMessageText.Text = camsMessage;
         CamMessageText.Foreground = camsSaveFailed
-            ? new SolidColorBrush(Colors.Red)
+            ? ThemeBrush("FireSkyDangerBrush")
             : (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
         SaveCamKeyButton.IsEnabled = online && !busy && !savingCams && canSaveCams
             && CamKeyBox.Password.Trim().Length > 0;
@@ -268,10 +268,10 @@ public sealed partial class MainWindow
                 icon = new TextBlock
                 {
                     Text = row.Passed ? "✓" : row.State == "waiting" || row.State == "cancelled" ? "○" : "!",
-                    Foreground = row.Passed ? new SolidColorBrush(Colors.Green)
+                    Foreground = row.Passed ? ThemeBrush("FireSkySuccessBrush")
                         : row.State is "waiting" or "cancelled"
                             ? (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"]
-                            : new SolidColorBrush(Colors.Orange),
+                            : ThemeBrush("FireSkyWarningBrush"),
                     FontSize = 13,
                 };
             }
@@ -293,13 +293,13 @@ public sealed partial class MainWindow
                 {
                     Text = row.Measurement, FontSize = 10, Opacity = .65,
                 });
-            var label = new TextBlock
-            {
-                Text = row.Label, FontSize = 11,
-                Foreground = row.Passed ? new SolidColorBrush(Colors.Green)
-                    : (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
-                VerticalAlignment = VerticalAlignment.Top,
-            };
+            var chipState = row.Passed ? "done"
+                : row.Active ? "running"
+                : row.State == "cancelled" ? "cancelled"
+                : row.State == "waiting" ? "neutral"
+                : "warning";
+            var label = CreateStatusChip(row.Label, chipState);
+            label.VerticalAlignment = VerticalAlignment.Top;
             Grid.SetColumn(icon, 0);
             Grid.SetColumn(titleLine, 1);
             Grid.SetColumn(label, 2);
@@ -364,8 +364,39 @@ public sealed partial class MainWindow
         dataSyncConfigured = BoolValue(response, "configured") == true;
         dataSyncRetentionConfigured = BoolValue(response, "retention_configured") == true;
         dataSyncState = (response["state"] as JsonObject)?["sources"] as JsonObject ?? new JsonObject();
+        savedSyncEnabled = dataSyncEnabled;
+        savedSyncCams = dataSyncCams;
+        savedSyncGfs = dataSyncGfs;
+        savedSyncEc = dataSyncEc;
+        savedSyncInterval = dataSyncInterval;
+        savedSyncLeadHorizon = dataSyncLeadHorizon;
+        savedSyncAnchor = dataSyncAnchor;
         dataSyncLoaded = true;
         ApplySyncControls();
+    }
+
+    private bool savedSyncEnabled, savedSyncCams, savedSyncGfs, savedSyncEc;
+    private string savedSyncInterval = "", savedSyncLeadHorizon = "", savedSyncAnchor = "";
+
+    private void UpdateSyncCamsLabel()
+    {
+        if (SyncCamsToggle != null)
+            SyncCamsToggle.Content = aerosolSource == "geos-fp" ? "GEOS-FP (AOD)" : "CAMS (AOD)";
+    }
+
+    private void UpdateSyncUnsavedBadge()
+    {
+        if (SyncUnsavedBadge == null || !dataSyncLoaded) return;
+        var currentInterval = (SyncIntervalBox?.Text ?? dataSyncInterval).Trim();
+        var currentLead = (SyncLeadBox?.Text ?? dataSyncLeadHorizon).Trim();
+        var dirty = dataSyncEnabled != savedSyncEnabled
+            || dataSyncCams != savedSyncCams
+            || dataSyncGfs != savedSyncGfs
+            || dataSyncEc != savedSyncEc
+            || currentInterval != savedSyncInterval
+            || currentLead != savedSyncLeadHorizon
+            || dataSyncAnchor != savedSyncAnchor;
+        SyncUnsavedBadge.Visibility = dirty ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void ApplySyncControls()
@@ -373,6 +404,7 @@ public sealed partial class MainWindow
         suppressDraftEvents = true;
         try
         {
+            UpdateSyncCamsLabel();
             SyncEnabledToggle.IsOn = dataSyncEnabled;
             SyncCamsToggle.IsChecked = dataSyncCams;
             SyncGfsToggle.IsChecked = dataSyncGfs;
@@ -398,10 +430,17 @@ public sealed partial class MainWindow
         SyncIntervalBox.IsEnabled = dataSyncEnabled;
         SyncLeadBox.IsEnabled = dataSyncEnabled;
         SyncAnchorPicker.IsEnabled = dataSyncEnabled;
+        UpdateSyncUnsavedBadge();
         RenderSyncMessage();
         RenderSyncStatusRows();
         UpdateSyncControls();
         UpdateRuntimeSummary();
+    }
+
+    private void OnSyncFieldChanged(object sender, TextChangedEventArgs args)
+    {
+        if (!initialized || suppressDraftEvents) return;
+        UpdateSyncUnsavedBadge();
     }
 
     private void OnSyncToggled(object sender, RoutedEventArgs args)
@@ -415,6 +454,7 @@ public sealed partial class MainWindow
         SyncLeadBox.IsEnabled = dataSyncEnabled;
         SyncAnchorPicker.IsEnabled = dataSyncEnabled;
         SyncRetentionWarning.IsOpen = dataSyncEnabled && !dataSyncRetentionConfigured;
+        UpdateSyncUnsavedBadge();
         UpdateRuntimeSummary();
     }
 
@@ -424,12 +464,14 @@ public sealed partial class MainWindow
         dataSyncCams = SyncCamsToggle.IsChecked == true;
         dataSyncGfs = SyncGfsToggle.IsChecked == true;
         dataSyncEc = SyncEcToggle.IsChecked == true;
+        UpdateSyncUnsavedBadge();
     }
 
     private void OnSyncAnchorChanged(object sender, SelectionChangedEventArgs args)
     {
         if (!initialized || suppressDraftEvents) return;
         dataSyncAnchor = TagOf(SyncAnchorPicker.SelectedItem) ?? "";
+        UpdateSyncUnsavedBadge();
     }
 
     private static long? DataSyncInteger(string value)
@@ -662,7 +704,7 @@ public sealed partial class MainWindow
     {
         SyncMessageText.Text = dataSyncMessage;
         SyncMessageText.Foreground = dataSyncSaveFailed
-            ? new SolidColorBrush(Colors.Red)
+            ? ThemeBrush("FireSkyDangerBrush")
             : (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
         if (dataSyncMessage.Length == 0 && dataSyncLoaded)
             SyncMessageText.Text = dataSyncEnabled ? L10n.T("后台同步已启用") : L10n.T("已配置，当前关闭");
@@ -682,6 +724,9 @@ public sealed partial class MainWindow
             var result = state["last_result"] as JsonObject ?? new JsonObject();
             var status = Text(result, "status");
             var files = (long?)DoubleValue(result["files"]) ?? 0;
+            var elapsedMs = DoubleValue(result["elapsed_ms"]);
+            var missingCycles = (result["missing_cycles"] as JsonArray)?.Count
+                ?? (long?)DoubleValue(result["missing_cycles"]) ?? 0;
             var cycle = Text(state, "last_cycle");
             var failures = (long?)DoubleValue(state["consecutive_failures"]) ?? 0;
             var suspended = BoolValue(state, "suspended") == true;
@@ -700,6 +745,13 @@ public sealed partial class MainWindow
             var details = new List<string>();
             if (cycle.Length > 0) details.Add($"最近周期 {cycle}");
             if (files > 0) details.Add($"{files} 个文件");
+            if (elapsedMs is > 0)
+            {
+                var dur = elapsedMs >= 1000 ? $"{elapsedMs.Value / 1000.0:0.0}s" : $"{elapsedMs.Value:0}ms";
+                details.Add(L10n.IsEnglish ? $"Elapsed {dur}" : $"耗时 {dur}");
+            }
+            if (!inProgress && live == null && missingCycles > 0)
+                details.Add(L10n.IsEnglish ? $"Missing {missingCycles} cycles" : $"缺周期 {missingCycles}");
             if (Text(state, "last_attempt_utc") is { Length: > 0 } attempt)
                 details.Add($"上次同步 {HistoryTime.Text(attempt)}");
             if (!inProgress && live == null)
@@ -721,9 +773,9 @@ public sealed partial class MainWindow
             row.Children.Add(new TextBlock
             {
                 Text = label, FontWeight = Microsoft.UI.Text.FontWeights.Medium, FontSize = 12,
-                MinWidth = 44,
+                MinWidth = 54, VerticalAlignment = VerticalAlignment.Top,
             });
-            var body = new StackPanel { Spacing = 3 };
+            var body = new StackPanel { Spacing = 4 };
             if (live != null || inProgress)
             {
                 var livePercent = live != null
@@ -750,31 +802,27 @@ public sealed partial class MainWindow
                 {
                     var progressLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
                     progressLine.Children.Add(new ProgressRing { Width = 14, Height = 14, IsActive = true });
-                    progressLine.Children.Add(new TextBlock
-                    {
-                        Text = liveMessage.Length > 0 ? liveMessage : badge,
-                        FontSize = 12,
-                        Foreground = ThemeBrush("FireSkyCoolAccentBrush"),
-                        TextWrapping = TextWrapping.Wrap,
-                    });
+                    progressLine.Children.Add(CreateStatusChip(
+                        liveMessage.Length > 0 ? liveMessage : badge, "in_progress"));
                     body.Children.Add(progressLine);
                 }
             }
             else
             {
-                body.Children.Add(new TextBlock
+                var chipState = status switch
                 {
-                    Text = badge, FontSize = 12,
-                    Foreground = status is "synced" or "current" ? new SolidColorBrush(Colors.Green)
-                        : status == "failed" ? new SolidColorBrush(Colors.Red)
-                        : (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
-                });
+                    "synced" or "current" => "done",
+                    "failed" => "failed",
+                    "cancelled" => "cancelled",
+                    _ => "neutral",
+                };
+                body.Children.Add(CreateStatusChip(badge, chipState));
             }
             if (details.Count > 0)
                 body.Children.Add(new TextBlock
                 {
                     Text = string.Join(" · ", details), FontSize = 11, Opacity = .65,
-                    TextWrapping = TextWrapping.Wrap,
+                    TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
                 });
             row.Children.Add(body);
             SyncStatusRows.Children.Add(row);
@@ -825,7 +873,39 @@ public sealed partial class MainWindow
 
     // ---------- 数据：存储与保留 ----------
 
-    private bool applyingRetention;
+    private bool applyingRetention, retentionLoaded;
+    private string savedRetentionGfs = "", savedRetentionEcmwf = "", savedRetentionCams = "";
+    private string savedRetentionSatelliteDays = "", savedRetentionReportDays = "", savedRetentionMapDays = "";
+
+    private void SnapshotSavedRetention()
+    {
+        savedRetentionGfs = (RetentionGfs?.Text ?? "").Trim();
+        savedRetentionEcmwf = (RetentionEcmwf?.Text ?? "").Trim();
+        savedRetentionCams = (RetentionCams?.Text ?? "").Trim();
+        savedRetentionSatelliteDays = (RetentionSatelliteDays?.Text ?? "").Trim();
+        savedRetentionReportDays = (RetentionReportDays?.Text ?? "").Trim();
+        savedRetentionMapDays = (RetentionMapDays?.Text ?? "").Trim();
+        retentionLoaded = true;
+        UpdateRetentionUnsavedBadge();
+    }
+
+    private void UpdateRetentionUnsavedBadge()
+    {
+        if (RetentionUnsavedBadge == null || !retentionLoaded) return;
+        var dirty = (RetentionGfs?.Text ?? "").Trim() != savedRetentionGfs
+            || (RetentionEcmwf?.Text ?? "").Trim() != savedRetentionEcmwf
+            || (RetentionCams?.Text ?? "").Trim() != savedRetentionCams
+            || (RetentionSatelliteDays?.Text ?? "").Trim() != savedRetentionSatelliteDays
+            || (RetentionReportDays?.Text ?? "").Trim() != savedRetentionReportDays
+            || (RetentionMapDays?.Text ?? "").Trim() != savedRetentionMapDays;
+        RetentionUnsavedBadge.Visibility = dirty ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnRetentionFieldChanged(object sender, TextChangedEventArgs args)
+    {
+        if (!initialized || suppressDraftEvents) return;
+        UpdateRetentionUnsavedBadge();
+    }
 
     private void UpdateRetentionControls()
     {
@@ -847,12 +927,18 @@ public sealed partial class MainWindow
         {
             var response = await engine.Call("retention_settings");
             var settings = response["settings"] as JsonObject ?? new JsonObject();
-            RetentionGfs.Text = RetentionText(settings["gfs_cycles"]);
-            RetentionEcmwf.Text = RetentionText(settings["ecmwf_cycles"]);
-            RetentionCams.Text = RetentionText(settings["cams_cycles"]);
-            RetentionSatelliteDays.Text = RetentionText(settings["satellite_days"]);
-            RetentionReportDays.Text = RetentionText(settings["report_days"]);
-            RetentionMapDays.Text = RetentionText(settings["map_days"]);
+            suppressDraftEvents = true;
+            try
+            {
+                RetentionGfs.Text = RetentionText(settings["gfs_cycles"]);
+                RetentionEcmwf.Text = RetentionText(settings["ecmwf_cycles"]);
+                RetentionCams.Text = RetentionText(settings["cams_cycles"]);
+                RetentionSatelliteDays.Text = RetentionText(settings["satellite_days"]);
+                RetentionReportDays.Text = RetentionText(settings["report_days"]);
+                RetentionMapDays.Text = RetentionText(settings["map_days"]);
+            }
+            finally { suppressDraftEvents = false; }
+            SnapshotSavedRetention();
             var configured = BoolValue(response, "configured") == true;
             RetentionStatus.Text = configured ? L10n.T("已启用自定义保留策略。") : L10n.T("未启用自定义保留策略。");
             dataSyncRetentionConfigured = configured;
@@ -884,12 +970,18 @@ public sealed partial class MainWindow
             var response = await engine.Call("save_retention_settings",
                 new JsonObject { ["settings"] = settings });
             var saved = response["settings"] as JsonObject ?? new JsonObject();
-            RetentionGfs.Text = RetentionText(saved["gfs_cycles"]);
-            RetentionEcmwf.Text = RetentionText(saved["ecmwf_cycles"]);
-            RetentionCams.Text = RetentionText(saved["cams_cycles"]);
-            RetentionSatelliteDays.Text = RetentionText(saved["satellite_days"]);
-            RetentionReportDays.Text = RetentionText(saved["report_days"]);
-            RetentionMapDays.Text = RetentionText(saved["map_days"]);
+            suppressDraftEvents = true;
+            try
+            {
+                RetentionGfs.Text = RetentionText(saved["gfs_cycles"]);
+                RetentionEcmwf.Text = RetentionText(saved["ecmwf_cycles"]);
+                RetentionCams.Text = RetentionText(saved["cams_cycles"]);
+                RetentionSatelliteDays.Text = RetentionText(saved["satellite_days"]);
+                RetentionReportDays.Text = RetentionText(saved["report_days"]);
+                RetentionMapDays.Text = RetentionText(saved["map_days"]);
+            }
+            finally { suppressDraftEvents = false; }
+            SnapshotSavedRetention();
             var configured = BoolValue(response, "configured") == true;
             RetentionStatus.Text = configured
                 ? L10n.T("保留设置已保存；可点击「立即按策略清理」，或等待下一次成功准备后自动清理。")

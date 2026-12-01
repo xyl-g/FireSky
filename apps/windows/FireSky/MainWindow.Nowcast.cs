@@ -101,6 +101,7 @@ public sealed partial class MainWindow
     {
         var report = SelectedReport();
         var card = heroCards["gfs"];
+        card.TitleText.Text = L10n.T("卫星实况");
         var observation = report?["nowcast"] as JsonObject ?? new JsonObject();
         var quality = report != null && DoubleValue(report["peak_quality_index"] ?? report["quality_index"]) is { } q
             ? q : (double?)null;
@@ -119,14 +120,16 @@ public sealed partial class MainWindow
         var channel = Text(observation, "image_channel");
         var frame = Text(observation, "image_valid_time_utc");
         if (frame.Length == 0) frame = Text(observation, "frame_time_utc");
+        var frameLocal = frame.Length > 0 ? HistoryTime.Text(frame) : "";
         card.Chips.Text = string.Join("   ",
             new[]
             {
-                frame.Length >= 16 ? $"卫星帧 {frame[0..16].Replace("T", " ")}" : "",
+                frameLocal.Length > 0 ? $"{L10n.T("卫星帧")} {frameLocal}" : "",
                 bands is { Length: > 0 } ? bands : channel,
-                source is { Length: > 0 } ? $"来源 {source}" : "",
+                source is { Length: > 0 } ? $"{L10n.T("来源")} {source}" : "",
             }.Where(part => part.Length > 0));
-        ToolTipService.SetToolTip(card.Chips, L10n.T("卫星帧时次与通道来自真实观测载荷；缺项如实显示。"));
+        var chipsTip = L10n.T("卫星帧时次与通道来自真实观测载荷；缺项如实显示。");
+        ToolTipService.SetToolTip(card.Chips, frame.Length > 0 ? $"UTC：{frame}\n{chipsTip}" : chipsTip);
         card.Source.Text = L10n.T("HSD B07/B13/B15 云概率代理（posterior）；HSD 分支不发布 COT、云相或官方云高真值。");
         card.GenusText.Text = "";
         card.GenusBadge.Visibility = Visibility.Collapsed;
@@ -184,6 +187,7 @@ public sealed partial class MainWindow
                 {
                     Text = aod.Value,
                     FontSize = 17,
+                    FontFamily = new FontFamily("Consolas"),
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 });
                 if (aod.Available)
@@ -205,6 +209,7 @@ public sealed partial class MainWindow
                 {
                     Text = NowcastValue(spec.Key, report),
                     FontSize = 17,
+                    FontFamily = new FontFamily("Consolas"),
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 });
             }
@@ -222,7 +227,7 @@ public sealed partial class MainWindow
             return stack;
         }
 
-        Border BuildGroupedGridCard(string title, string? subtitle,
+        Border BuildGroupedGridCard(string title, string? subtitle, string? subtitleTooltip,
             IReadOnlyList<(string Key, string Key1, string Title, string Caption)> specs, int columns)
         {
             var cardStack = new StackPanel { Spacing = 10 };
@@ -247,7 +252,7 @@ public sealed partial class MainWindow
                     MaxLines = 1,
                     VerticalAlignment = VerticalAlignment.Center,
                 };
-                ToolTipService.SetToolTip(sub, subtitle);
+                ToolTipService.SetToolTip(sub, string.IsNullOrEmpty(subtitleTooltip) ? subtitle : subtitleTooltip);
                 Grid.SetColumn(sub, 1);
                 header.Children.Add(sub);
             }
@@ -284,7 +289,7 @@ public sealed partial class MainWindow
             {
                 Child = cardStack,
                 Padding = new Thickness(14),
-                CornerRadius = new CornerRadius(14),
+                CornerRadius = new CornerRadius(16),
                 Background = ThemeBrush("FireSkyCardBrush"),
                 BorderBrush = ThemeBrush("FireSkyCardBorderBrush"),
                 BorderThickness = new Thickness(1),
@@ -295,7 +300,7 @@ public sealed partial class MainWindow
         var cloudSpecs = NowcastMetrics[0..6].ToList();
         if (Text(observation, "cloud_type_label") is { Length: > 0 })
             cloudSpecs.Add(NowcastMetrics[6]);
-        MetricHost.Children.Add(BuildGroupedGridCard(L10n.T("卫星云况"), null, cloudSpecs, 3));
+        MetricHost.Children.Add(BuildGroupedGridCard(L10n.T("卫星云况"), null, null, cloudSpecs, 3));
 
         // 2. 运动与采样 (2×2) | 光学与雷达 (2×2 + 内联雷达时效)
         var motionSpecs = NowcastMetrics[7..11];
@@ -307,15 +312,18 @@ public sealed partial class MainWindow
             NowcastMetrics[13],
         };
         var radarSource = Text(observation, "radar_source");
+        var radarUtc = Text(observation, "radar_valid_time_utc");
+        var radarLocal = radarUtc.Length > 0 ? HistoryTime.Text(radarUtc) : "--";
         var radarTimeliness = string.IsNullOrEmpty(radarSource)
             ? L10n.T("雷达：后端未接入雷达观测")
-            : $"雷达 {radarSource} · 观测 {TimeLabel(Text(observation, "radar_valid_time_utc"))} UTC · 帧龄 {(DoubleValue(observation["radar_age_minutes"]) is { } age ? $"{age:0}" : "—")} 分钟";
+            : $"雷达 {radarSource} · 观测 {radarLocal} · 帧龄 {(DoubleValue(observation["radar_age_minutes"]) is { } age ? $"{age:0}" : "—")} 分钟";
+        var radarTip = radarUtc.Length > 0 ? $"{radarTimeliness}\nUTC：{radarUtc}" : radarTimeliness;
 
         var split = new Grid { ColumnSpacing = 12 };
         split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        var leftCard = BuildGroupedGridCard(L10n.T("运动与采样"), null, motionSpecs, 2);
-        var rightCard = BuildGroupedGridCard(L10n.T("光学与雷达"), radarTimeliness, opticsRadarSpecs, 2);
+        var leftCard = BuildGroupedGridCard(L10n.T("运动与采样"), null, null, motionSpecs, 2);
+        var rightCard = BuildGroupedGridCard(L10n.T("光学与雷达"), radarTimeliness, radarTip, opticsRadarSpecs, 2);
         Grid.SetColumn(leftCard, 0);
         Grid.SetColumn(rightCard, 1);
         split.Children.Add(leftCard);
@@ -516,7 +524,7 @@ public sealed partial class MainWindow
         // 遥测胶囊 + GFS 先验等压线开关
         ProfileControlsBar.Visibility = Visibility.Visible;
         ProfileTelemetryPills.Children.Clear();
-        AddTelemetryPill(ProfileTelemetryPills, L10n.T("时次"), TimeLabel(Text(profile, "valid_time_utc")));
+        AddTelemetryPill(ProfileTelemetryPills, L10n.T("时次"), HistoryTime.Text(Text(profile, "valid_time_utc")));
         AddTelemetryPill(ProfileTelemetryPills, L10n.T("状态"), statusLabel);
         AddTelemetryPill(ProfileTelemetryPills, L10n.T("采样点"), $"{usable}/{sampleCount}");
         AddTelemetryPill(ProfileTelemetryPills, L10n.T("覆盖率"), coverageText);

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
@@ -212,6 +213,7 @@ fun HistoryScreen(store: WorkbenchStore, state: WorkbenchState) {
 
 @Composable
 private fun HistoryRow(store: WorkbenchStore, state: WorkbenchState, item: TaskHistoryItem) {
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     val selected = state.selectedTaskId == item.taskId
     WorkSurface(
         modifier = Modifier.fillMaxWidth().testTag("history-task-${item.taskId}"),
@@ -237,18 +239,19 @@ private fun HistoryRow(store: WorkbenchStore, state: WorkbenchState, item: TaskH
                     Text(
                         item.rowTimeLine,
                         fontSize = 11.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.52f),
                     )
                 }
-                if (item.canRestoreResult || item.retryPayload != null) {
+                if (item.canRestoreResult || item.retryPayload != null || item.status != "running") {
                     var menuExpanded by remember { mutableStateOf(false) }
                     Box {
                         IconButton(
                             onClick = { menuExpanded = true },
                             enabled = !state.busy,
-                            modifier = Modifier.size(30.dp),
+                            modifier = Modifier.size(44.dp),
                         ) {
-                            Icon(Icons.Filled.MoreHoriz, contentDescription = stringResource(R.string.cd_task_actions), Modifier.size(16.dp))
+                            Icon(Icons.Filled.MoreHoriz, contentDescription = stringResource(R.string.cd_task_actions), Modifier.size(18.dp))
                         }
                         DropdownMenu(
                             expanded = menuExpanded,
@@ -274,6 +277,31 @@ private fun HistoryRow(store: WorkbenchStore, state: WorkbenchState, item: TaskH
                                     enabled = !state.busy && item.status != "running" && state.restoringTaskId == null,
                                 )
                             }
+                            if (item.status != "running") {
+                                DropdownMenuItem(
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Filled.Delete,
+                                            contentDescription = null,
+                                            tint = dangerColor(),
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    },
+                                    text = {
+                                        Text(
+                                            stringResource(R.string.delete_task_record),
+                                            fontSize = 12.sp,
+                                            color = dangerColor(),
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        store.setPendingForgetTask(item.taskId)
+                                        showDeleteConfirm = true
+                                    },
+                                    enabled = !state.busy,
+                                )
+                            }
                         }
                     }
                 }
@@ -282,6 +310,36 @@ private fun HistoryRow(store: WorkbenchStore, state: WorkbenchState, item: TaskH
                 TaskDetail(state, item)
             }
         }
+    }
+    if (showDeleteConfirm || state.pendingForgetTaskId == item.taskId) {
+        AlertDialog(
+            onDismissRequest = {
+                showDeleteConfirm = false
+                store.setPendingForgetTask(null)
+            },
+            title = { Text(stringResource(R.string.delete_task_title), fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = { Text(stringResource(R.string.delete_task_body), fontSize = 13.sp) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirm = false
+                        store.setPendingForgetTask(item.taskId)
+                        store.forgetPendingTask()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = dangerColor()),
+                ) {
+                    Text(stringResource(R.string.delete_task_record))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showDeleteConfirm = false
+                    store.setPendingForgetTask(null)
+                }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
     }
 }
 
@@ -300,7 +358,9 @@ private fun TaskDetail(state: WorkbenchState, item: TaskHistoryItem) {
                 Text(stringResource(R.string.loading_events), fontSize = 11.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
             }
         } else if (state.taskEventsError.isNotEmpty()) {
-            Text(state.taskEventsError, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+            SelectionContainer {
+                Text(state.taskEventsError, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+            }
         } else if (state.taskEvents.isEmpty()) {
             Text(stringResource(R.string.no_events), fontSize = 11.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
         } else {
@@ -385,11 +445,13 @@ private fun ForecastResultCard(state: WorkbenchState, taskId: String) {
                 }
             }
             state.taskResultError.isNotEmpty() -> {
-                Text(
-                    stringResource(R.string.result_detail_unavailable, state.taskResultError),
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
-                )
+                SelectionContainer {
+                    Text(
+                        stringResource(R.string.result_detail_unavailable, state.taskResultError),
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+                    )
+                }
             }
             state.taskResult != null -> {
                 WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 10.dp) {
@@ -494,8 +556,8 @@ internal fun summaryText(report: JSONObject?): String {
 
 @Composable
 private fun statusColor(status: String) = when (status) {
-    "done" -> Color(0xFF3B9C57)
-    "failed" -> Color(0xFFC4574A)
-    "interrupted" -> Color(0xFFC9A23C)
+    "done" -> successColor()
+    "failed" -> dangerColor()
+    "interrupted" -> warningColor()
     else -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f)
 }

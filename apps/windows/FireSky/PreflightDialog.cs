@@ -28,8 +28,20 @@ public sealed class PreflightDialog : ContentDialog
     private readonly JsonObject payload;
     private readonly bool isNowcast;
     private readonly StackPanel rows = new() { Spacing = 0 };
-    private readonly TextBlock headerSubtitle = new() { FontSize = 13, Opacity = .8, TextWrapping = TextWrapping.Wrap };
-    private readonly TextBlock state = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock headerSubtitle = new() { FontSize = 12, Opacity = .78, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock state = new() { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+    private readonly StackPanel publicationsPending = new()
+    {
+        Orientation = Orientation.Horizontal,
+        Spacing = 6,
+        Visibility = Visibility.Collapsed,
+        Children =
+        {
+            new ProgressRing { Width = 12, Height = 12, IsActive = true },
+            new TextBlock { Text = L10n.T("正在核验最新发布周期…"), FontSize = 11, Opacity = .72 },
+        },
+    };
+    private readonly Border beforeDownloadHint;
     private readonly CheckBox autoStartCheck = new()
     {
         Content = L10n.T("下载完成后自动开始预测"),
@@ -91,6 +103,7 @@ public sealed class PreflightDialog : ContentDialog
             Text = payload["name"]?.GetValue<string>() ?? L10n.T("本次区域"),
             FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
         });
+        headerSubtitle.Text = FormatContextSubtitle();
         header.Children.Add(headerSubtitle);
         var headerGrid = new Grid();
         headerGrid.Children.Add(header);
@@ -103,10 +116,39 @@ public sealed class PreflightDialog : ContentDialog
         headerGrid.Children.Add(refresh);
         content.Children.Add(headerGrid);
         content.Children.Add(rows);
+        var hintStack = new StackPanel { Spacing = 4 };
+        hintStack.Children.Add(new TextBlock
+        {
+            Text = L10n.T("下载前先知道"),
+            FontSize = 12,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+        });
+        hintStack.Children.Add(new TextBlock
+        {
+            Text = L10n.T("首次下载耗时取决于本机缺失的数据集与网络。上方只列本次预测所需文件；已下载文件不会重复下载，过程中可取消，失败项会保留并提示重试。"),
+            FontSize = 11,
+            Opacity = .75,
+            TextWrapping = TextWrapping.Wrap,
+            IsTextSelectionEnabled = true,
+        });
+        beforeDownloadHint = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12, 10, 12, 10),
+            Background = MainWindow.ThemeBrush("FireSkyGroupedCardBrush"),
+            BorderBrush = MainWindow.ThemeBrush("FireSkyGroupedBorderBrush"),
+            BorderThickness = new Thickness(1),
+            Visibility = Visibility.Collapsed,
+            Child = hintStack,
+        };
+        content.Children.Add(beforeDownloadHint);
         content.Children.Add(autoStartCheck);
         content.Children.Add(bar);
         state.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-        content.Children.Add(state);
+        var stateRow = new StackPanel { Spacing = 6 };
+        stateRow.Children.Add(state);
+        stateRow.Children.Add(publicationsPending);
+        content.Children.Add(stateRow);
         content.Children.Add(quickSwitchAerosol);
         Content = dialogContent = new Grid();
         preflightBody = WrapScrollable(content);
@@ -246,26 +288,7 @@ public sealed class PreflightDialog : ContentDialog
             Grid.SetColumn(textCol, 1);
             line.Children.Add(textCol);
 
-            var badgeColor = row.Old
-                ? Windows.UI.Color.FromArgb(0x24, 0xD2, 0x5A, 0x36)
-                : Windows.UI.Color.FromArgb(0x20, 0x8A, 0x63, 0x21);
-            var badgeTextColor = row.Old
-                ? Windows.UI.Color.FromArgb(0xFF, 0xD2, 0x5A, 0x36)
-                : Windows.UI.Color.FromArgb(0xFF, 0xB8, 0x7A, 0x1A);
-            var chip = new Border
-            {
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(8, 3, 8, 3),
-                Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(badgeColor),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = row.StatusBadge,
-                    FontSize = 11,
-                    FontWeight = Microsoft.UI.Text.FontWeights.Medium,
-                    Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(badgeTextColor),
-                },
-            };
+            var chip = MainWindow.CreateStatusChip(row.StatusBadge, row.Old ? "update" : "unverified");
             Grid.SetColumn(chip, 2);
             line.Children.Add(chip);
             listPanel.Children.Add(line);
@@ -293,15 +316,18 @@ public sealed class PreflightDialog : ContentDialog
         dialogContent.Children.Add(WrapScrollable(body));
     }
 
+    private bool AllVerifiedCurrent =>
+        ready && checkRows.Count > 0 && checkRows.All(row => row.Ready && row.Verified && row.Latest);
+
     private void RestorePreflightMode()
     {
         mode = "preflight";
         Title = isNowcast ? L10n.T("实况准备") : L10n.T("预测准备");
         PrimaryButtonText = ready ? ConfirmTitle : L10n.T("下载缺失数据");
-        SecondaryButtonText = ready ? L10n.T("更新数据") : ConfirmTitle;
+        SecondaryButtonText = ready ? (AllVerifiedCurrent ? "" : L10n.T("更新数据")) : ConfirmTitle;
         CloseButtonText = L10n.T("取消");
         IsPrimaryButtonEnabled = !working && session != null;
-        IsSecondaryButtonEnabled = !working && ready && session != null;
+        IsSecondaryButtonEnabled = !working && ready && !AllVerifiedCurrent && session != null;
         DefaultButton = ContentDialogButton.Primary;
         refresh.IsEnabled = !working;
         dialogContent.Children.Clear();
@@ -333,9 +359,9 @@ public sealed class PreflightDialog : ContentDialog
                 ? (isNowcast ? L10n.T("下载并开始分析") : L10n.T("下载并开始预测"))
                 : L10n.T("下载缺失数据");
         SecondaryButtonText = mode == "cycleage" ? L10n.T("使用当前缓存继续")
-            : ready ? L10n.T("更新数据") : ConfirmTitle;
+            : ready ? (AllVerifiedCurrent ? "" : L10n.T("更新数据")) : ConfirmTitle;
         IsPrimaryButtonEnabled = !value && session != null;
-        IsSecondaryButtonEnabled = !value && session != null && (mode == "cycleage" || ready);
+        IsSecondaryButtonEnabled = !value && session != null && (mode == "cycleage" || (ready && !AllVerifiedCurrent));
         if (GetTemplateChild("SecondaryButton") is Button secondary)
         {
             var tip = mode == "cycleage"
@@ -355,7 +381,9 @@ public sealed class PreflightDialog : ContentDialog
         var old = session; session = null; ready = false;
         if (old != null) _ = engine.Call("dismiss", new() { ["session"] = old });
         operation = new(); Busy(true); state.Text = L10n.T("正在检查本地数据");
-        headerSubtitle.Text = "";
+        headerSubtitle.Text = FormatContextSubtitle();
+        beforeDownloadHint.Visibility = Visibility.Collapsed;
+        publicationsPending.Visibility = Visibility.Collapsed;
         try
         {
             var response = await engine.Call("check",
@@ -380,12 +408,17 @@ public sealed class PreflightDialog : ContentDialog
 
     private async Task Publications(int current, string token)
     {
+        publicationsPending.Visibility = Visibility.Visible;
         try
         {
             var response = await engine.Call("publications", new() { ["session"] = token });
             if (!closed && current == revision && !working) { Render(response); Busy(false); }
         }
         catch (Exception) { /* Local readiness does not depend on provider availability. */ }
+        finally
+        {
+            if (!closed && current == revision) publicationsPending.Visibility = Visibility.Collapsed;
+        }
     }
 
     private async Task Prepare()
@@ -453,13 +486,18 @@ public sealed class PreflightDialog : ContentDialog
             var latest = item["is_latest"]?.GetValue<bool>() ?? false;
             var old = verified && !latest;
             var count = item["missing_count"]?.GetValue<int>() ?? 0;
+            var policy = item["policy"]?.GetValue<string>() ?? "";
+            var historicalLocalOnly = policy == "past_local_only"
+                || (item["historical_local_only"]?.GetValue<bool>() == true);
             var baseDetail = !available ? (count > 0 ? L10n.T("本次预测数据不完整") : L10n.T("尚未下载本次预测数据"))
                 : old ? L10n.T("有新发布的数据可更新") : verified ? L10n.T("发布周期已核验") : L10n.T("更新待核验");
             var cycleHint = FormatCycleHint(
                 item["latest_local_cycle"]?.GetValue<string>() ?? item["request_cycle"]?.GetValue<string>() ?? "",
                 item["latest_available_cycle_utc"]?.GetValue<string>() ?? "");
-            var detail = cycleHint.Length > 0 ? $"{baseDetail} · {cycleHint}" : baseDetail;
+            var coreDetail = cycleHint.Length > 0 ? $"{baseDetail} · {cycleHint}" : baseDetail;
+            var detail = historicalLocalOnly ? L10n.T("旧日期仅本地缓存 · ") + coreDetail : coreDetail;
             var badgeText = !available ? L10n.T("需下载") : old ? L10n.T("可更新") : verified ? L10n.T("已下载") : L10n.T("待核验");
+            var chipState = !available ? "pending" : old ? "update" : verified ? "done" : "unverified";
             checkRows.Add(new CheckRow
             {
                 Source = source, Title = title, Detail = detail, StatusBadge = badgeText,
@@ -480,31 +518,13 @@ public sealed class PreflightDialog : ContentDialog
             labels.Children.Add(new TextBlock
             {
                 Text = detail,
-                FontSize = 12, Opacity = .8,
+                FontSize = 12, Opacity = .8, TextWrapping = TextWrapping.Wrap,
             });
             Grid.SetColumn(labels, 1);
             line.Children.Add(labels);
-            var badge = new StackPanel
-            {
-                Orientation = Orientation.Horizontal, Spacing = 6,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            var glyph = new FontIcon
-            {
-                Glyph = !available ? "\uE896" : old ? "\uE72C" : "\uE73E",
-                FontSize = 15,
-                Foreground = !available || old
-                    ? (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorPrimaryBrush"]
-                    : new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Green),
-            };
-            badge.Children.Add(glyph);
-            badge.Children.Add(new TextBlock
-            {
-                Text = !available ? L10n.T("需下载") : old ? L10n.T("可更新") : L10n.T("已下载"),
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-            Grid.SetColumn(badge, 2);
-            line.Children.Add(badge);
+            var chip = MainWindow.CreateStatusChip(badgeText, chipState);
+            Grid.SetColumn(chip, 2);
+            line.Children.Add(chip);
             rows.Children.Add(line);
             if (index < datasetRows.Count - 1)
                 rows.Children.Add(new Microsoft.UI.Xaml.Controls.Border
@@ -514,11 +534,32 @@ public sealed class PreflightDialog : ContentDialog
                         ["CardStrokeColorDefaultBrush"],
                 });
         }
+        beforeDownloadHint.Visibility = !ready && checkRows.Count > 0
+            ? Visibility.Visible : Visibility.Collapsed;
         state.Text = !ready ? L10n.T("需下载 ") + string.Join("、", missing)
             : updates.Count > 0 ? L10n.T("数据已齐，可更新 ") + string.Join("、", updates)
             : isNowcast ? L10n.T("数据已齐，可开始分析") : L10n.T("数据已齐，可开始预测");
-        headerSubtitle.Text = state.Text;
+        headerSubtitle.Text = FormatContextSubtitle();
         Busy(false);
+    }
+
+    private string FormatContextSubtitle()
+    {
+        var location = payload["name"]?.GetValue<string>()?.Trim();
+        if (string.IsNullOrEmpty(location) && payload["regions"] is JsonArray regions)
+        {
+            var names = regions.Select(n => n?.GetValue<string>() ?? "")
+                .Where(s => s.Length > 0).ToList();
+            if (names.Count > 0) location = string.Join("、", names);
+        }
+        var date = payload["target_date"]?.GetValue<string>() ?? "";
+        var phenom = (payload["phenomenon"]?.GetValue<string>() ?? "") switch
+        {
+            "dawn" => L10n.T("朝霞"),
+            "dusk" => L10n.T("晚霞"),
+            _ => "",
+        };
+        return string.Join(" · ", new[] { location ?? "", date, phenom }.Where(s => s.Length > 0));
     }
 
     private void UpdateQuickSwitchAerosol(string? rawError)

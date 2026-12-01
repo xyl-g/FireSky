@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Air
@@ -167,7 +169,13 @@ fun NowcastResultSection(store: WorkbenchStore, state: WorkbenchState) {
             when (state.resultTab) {
                 "大气剖面" -> NowcastProfileContent(store, state, report, nowcast, profileStats)
                 "逐时台账" -> NowcastLedgerContent(report)
-                else -> NowcastOverviewContent(report, nowcast)
+                else -> NowcastOverviewContent(
+                    report = report,
+                    nowcast = nowcast,
+                    profileStats = profileStats,
+                    selectedStepTime = state.selectedStepTime,
+                    onSelectStepTime = { store.selectStepTime(it) },
+                )
             }
         }
     }
@@ -270,8 +278,8 @@ private fun NowcastHeroCard(
                 val friendlyReason = friendlyEngineMessage(mapCapability.optString("reason", ""))
                 if (friendlyReason.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(Icons.Filled.Warning, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFFD98F24))
-                        Text(friendlyReason, fontSize = 11.sp, color = Color(0xFFD98F24))
+                        Icon(Icons.Filled.Warning, contentDescription = null, modifier = Modifier.size(14.dp), tint = warningColor())
+                        Text(friendlyReason, fontSize = 11.sp, color = warningColor())
                     }
                 }
             }
@@ -280,82 +288,118 @@ private fun NowcastHeroCard(
                 Surface(
                     Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
-                    color = warm.copy(alpha = 0.10f),
+                    color = warningColor().copy(alpha = 0.10f),
+                    border = BorderStroke(0.75.dp, warningColor().copy(alpha = 0.34f)),
                 ) {
                     Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(R.string.stale_result_banner), fontSize = 11.sp, modifier = Modifier.weight(1f))
+                        Text(stringResource(R.string.stale_result_banner), fontSize = 11.sp, color = warningColor(), modifier = Modifier.weight(1f))
                         TextButton(onClick = { store.beginCheck() }, enabled = !state.busy && state.online) {
-                            Text(stringResource(R.string.rerun_with_new_params), fontSize = 11.sp)
+                            Text(stringResource(R.string.rerun_with_new_params), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
             }
 
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-                Column(Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Box(Modifier.size(7.dp).background(cool, CircleShape))
-                        Text(stringResource(R.string.nowcast_mode_label), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    Row(verticalAlignment = Alignment.Bottom) {
-                        Text(
-                            fmt(report.optNum("peak_quality_index") ?: report.optNum("quality_index")),
-                            fontSize = 34.sp,
-                            fontWeight = FontWeight.Bold,
-                            style = tnumStyle,
-                            color = warm,
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text("/ 2.5", fontSize = 12.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f), modifier = Modifier.padding(bottom = 5.dp))
-                    }
-                    Text(
-                        report.optString("peak_quality_level", "").ifEmpty {
-                            report.optString("quality_level", stringResource(R.string.quality_index_fallback))
-                        },
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
-                    )
-                    Text(
-                        stringResource(R.string.recommended_window, windowLabel(report)),
-                        fontSize = 11.sp,
-                        style = tnumStyle,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f),
-                    )
-                    val golden = lightWindowRange(report, "golden_hour")
-                    val blue = lightWindowRange(report, "blue_hour")
-                    if (golden != null || blue != null) {
-                        val parts = buildList {
-                            if (golden != null) add("${stringResource(R.string.golden_hour_short)} $golden")
-                            if (blue != null) add("${stringResource(R.string.blue_hour_short)} $blue")
+            val scoreNum = report.optNum("peak_quality_index") ?: report.optNum("quality_index")
+            val meterFraction = ((scoreNum ?: 0.0) / 2.5).toFloat().coerceIn(0f, 1f)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val compact = maxWidth < 420.dp
+                @Composable
+                fun ScoreCol(colMod: Modifier) {
+                    Column(colMod, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(Modifier.size(7.dp).background(cool, CircleShape))
+                            Text(stringResource(R.string.nowcast_mode_label), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            Text(
+                                fmt(scoreNum),
+                                fontSize = 34.sp,
+                                fontWeight = FontWeight.Bold,
+                                style = tnumStyle,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("/ 2.5", fontSize = 12.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f), modifier = Modifier.padding(bottom = 5.dp))
+                        }
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.12f)),
+                        ) {
+                            if (meterFraction > 0f) {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth(meterFraction)
+                                        .fillMaxHeight()
+                                        .background(cool, RoundedCornerShape(2.dp)),
+                                )
+                            }
                         }
                         Text(
-                            parts.joinToString(" · "),
-                            fontSize = 10.sp,
+                            report.optString("peak_quality_level", "").ifEmpty {
+                                report.optString("quality_level", stringResource(R.string.quality_index_fallback))
+                            },
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
+                        )
+                        Text(
+                            stringResource(R.string.recommended_window, windowLabel(report)),
+                            fontSize = 11.sp,
                             style = tnumStyle,
-                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f),
+                        )
+                        val golden = lightWindowRange(report, "golden_hour")
+                        val blue = lightWindowRange(report, "blue_hour")
+                        if (golden != null || blue != null) {
+                            val parts = buildList {
+                                if (golden != null) add("${stringResource(R.string.golden_hour_short)} $golden")
+                                if (blue != null) add("${stringResource(R.string.blue_hour_short)} $blue")
+                            }
+                            Text(
+                                parts.joinToString(" · "),
+                                fontSize = 10.sp,
+                                style = tnumStyle,
+                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+                            )
+                        }
+                    }
+                }
+                @Composable
+                fun TimingCol(colMod: Modifier) {
+                    Column(colMod, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(stringResource(R.string.best_time), fontSize = 11.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+                        Text(timeLabel(report.optString("best_time_local")), fontSize = 24.sp, fontWeight = FontWeight.Bold, style = tnumStyle)
+                        Text(
+                            stringResource(R.string.nowcast_coverage_fmt, "${profileStats.statusLabel} · ${profileStats.coverageText}"),
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f),
+                        )
+                        val src = nowcast.optString("source", "").ifEmpty { stringResource(R.string.not_provided) }
+                        val ch = nowcast.optString("image_channel", "").ifEmpty { "—" }
+                        Text(
+                            stringResource(R.string.nowcast_source_channel_fmt, src, ch),
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
-
-                Box(Modifier.width(0.5.dp).height(128.dp).background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f)))
-
-                Column(Modifier.weight(1f).padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(stringResource(R.string.best_time), fontSize = 11.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
-                    Text(timeLabel(report.optString("best_time_local")), fontSize = 24.sp, fontWeight = FontWeight.Bold, style = tnumStyle)
-                    Text(
-                        stringResource(R.string.nowcast_coverage_fmt, "${profileStats.statusLabel} · ${profileStats.coverageText}"),
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f),
-                    )
-                    val src = nowcast.optString("source", "").ifEmpty { stringResource(R.string.not_provided) }
-                    val ch = nowcast.optString("image_channel", "").ifEmpty { "—" }
-                    Text(
-                        stringResource(R.string.nowcast_source_channel_fmt, src, ch),
-                        fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                if (compact) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ScoreCol(Modifier.fillMaxWidth())
+                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f))
+                        TimingCol(Modifier.fillMaxWidth())
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                        ScoreCol(Modifier.weight(1f).padding(end = 10.dp))
+                        Box(Modifier.width(0.5.dp).height(136.dp).background(MaterialTheme.colorScheme.onBackground.copy(alpha = 0.14f)))
+                        TimingCol(Modifier.weight(1f).padding(start = 12.dp))
+                    }
                 }
             }
         }
@@ -369,7 +413,15 @@ private data class NowcastMetricSpec(val key: String, val title: String, val cap
  * 并在光学与雷达卡片标题行内嵌雷达时效状态），接续 5 分钟质量曲线、光谱预览与方位雷达。
  */
 @Composable
-private fun NowcastOverviewContent(report: JSONObject, nowcast: JSONObject) {
+private fun NowcastOverviewContent(
+    report: JSONObject,
+    nowcast: JSONObject,
+    profileStats: NowcastProfileStats,
+    selectedStepTime: String?,
+    onSelectStepTime: (String?) -> Unit,
+) {
+    val cloudTypeTitle = stringResource(R.string.nc_cloud_type_label)
+    val cloudTypeCap = stringResource(R.string.nc_cloud_type_cap)
     val cloudMetrics = buildList {
         add(NowcastMetricSpec("near_cloud_ratio", stringResource(R.string.nc_near_cloud), stringResource(R.string.nc_near_cloud_cap)))
         add(NowcastMetricSpec("far_cloud_ratio", stringResource(R.string.nc_far_cloud), stringResource(R.string.nc_far_cloud_cap)))
@@ -379,7 +431,7 @@ private fun NowcastOverviewContent(report: JSONObject, nowcast: JSONObject) {
         add(NowcastMetricSpec("satellite_low_cloud_state", stringResource(R.string.nc_low_cloud), stringResource(R.string.nc_low_cloud_cap)))
         val cloudTypeLabel = nowcast.optString("cloud_type_label", "").trim()
         if (cloudTypeLabel.isNotEmpty()) {
-            add(NowcastMetricSpec("cloud_type_label", "多光谱云类", "多光谱云型反演"))
+            add(NowcastMetricSpec("cloud_type_label", cloudTypeTitle, cloudTypeCap))
         }
     }
 
@@ -412,6 +464,7 @@ private fun NowcastOverviewContent(report: JSONObject, nowcast: JSONObject) {
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        NowcastHighlightsCard(nowcast, profileStats)
         NowcastGroupedCard(
             title = stringResource(R.string.nc_group_clouds),
             subtitle = null,
@@ -433,9 +486,52 @@ private fun NowcastOverviewContent(report: JSONObject, nowcast: JSONObject) {
             report = report,
             nowcast = nowcast,
         )
-        NowcastCurveCard(report)
+        NowcastCurveCard(
+            report = report,
+            selectedStepTime = selectedStepTime,
+            onSelectStepTime = onSelectStepTime,
+        )
         report.optJSONObject("spectral_color")?.let { SpectralColorCard(it) }
         report.optJSONObject("azimuth_radar")?.let { AzimuthRadarCard(it) }
+    }
+}
+
+@Composable
+private fun NowcastHighlightsCard(nowcast: JSONObject, profileStats: NowcastProfileStats) {
+    val secondary = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f)
+    val tnum = TextStyle(fontFeatureSettings = "tnum")
+    val b13Trend = nowcast.optNum("lagrangian_b13_trend_k_per_hour")
+    val gapScore = nowcast.optNum("horizon_gap_score")
+    val shadowFactor = nowcast.optNum("overcast_shadow_factor")
+
+    WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 14.dp) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.nc_highlights_title), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = secondary)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(stringResource(R.string.nc_highlight_cov), fontSize = 10.sp, color = secondary)
+                    Text("${profileStats.statusLabel} · ${profileStats.coverageText}", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, style = tnum)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(stringResource(R.string.nc_highlight_b13_title), fontSize = 10.sp, color = secondary)
+                    Text(b13Trend?.let { "%+.2f K/h".format(it) } ?: "—", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, style = tnum)
+                    Text(stringResource(R.string.nc_highlight_b13_detail), fontSize = 10.sp, color = secondary)
+                }
+            }
+            if (gapScore != null || shadowFactor != null) {
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.10f))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(stringResource(R.string.nc_highlight_gap_title), fontSize = 10.sp, color = secondary)
+                        Text(gapScore?.let { "%.0f%%".format(it * 100.0) } ?: "—", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, style = tnum)
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(stringResource(R.string.nc_highlight_shadow_title), fontSize = 10.sp, color = secondary)
+                        Text(shadowFactor?.let { "%.2f".format(it) } ?: "—", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, style = tnum)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -462,7 +558,7 @@ private fun NowcastGroupedCard(
                     Spacer(Modifier.weight(1f))
                     Text(
                         subtitle,
-                        fontSize = 9.5.sp,
+                        fontSize = 10.sp,
                         color = secondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -498,7 +594,7 @@ private fun NowcastGroupedCard(
                             )
                             Text(
                                 spec.caption,
-                                fontSize = 9.5.sp,
+                                fontSize = 10.sp,
                                 color = secondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -512,52 +608,215 @@ private fun NowcastGroupedCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun NowcastCurveCard(report: JSONObject) {
-    val points = remember(report) {
-        val arr = report.optJSONArray("steps") ?: JSONArray()
-        (0 until arr.length()).mapNotNull { i ->
-            val step = arr.optJSONObject(i) ?: return@mapNotNull null
-            if (!isStepValid(step)) return@mapNotNull null
-            val q = step.optNum("instant_quality_index") ?: return@mapNotNull null
-            val t = parseLocalTime(step.optString("valid_time_local")) ?: return@mapNotNull null
-            (t.toEpochSecond(java.time.ZoneOffset.UTC) / 60) to q
-        }.sortedBy { it.first }
-    }
-    val cool = coolAccentColor()
-    val faint = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.18f)
+private fun NowcastCurveCard(
+    report: JSONObject,
+    selectedStepTime: String? = null,
+    onSelectStepTime: (String?) -> Unit = {},
+) {
+    val points = remember(report) { stepMetricSeries(report, "instant_quality_index") }
+    val coverageSeries = remember(report) { stepMetricSeries(report, "burnable_cloud_coverage") }
+    val burnRatioSeries = remember(report) { stepMetricSeries(report, "forward_burnable_cloud_ratio") }
+    val transmissionSeries = remember(report) { stepMetricSeries(report, "observer_return_transmission") }
+    val aodSeries = remember(report) { stepMetricSeries(report, "quality_aod550") }
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val cool = coolAccentColor()
+    val warm = MaterialTheme.colorScheme.primary
+    val covColor = chartCoverageColor()
+    val illColor = chartIlluminationColor()
+    val trColor = chartTransmissionColor()
+    val secondary = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.62f)
+    val faint = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.16f)
+    val tnum = TextStyle(fontFeatureSettings = "tnum")
+    val textMeasurer = rememberTextMeasurer()
+
+    val selectedMin = remember(selectedStepTime, points) {
+        selectedStepTime?.let { sel ->
+            points.firstOrNull { it.validTimeLocal == sel }?.epochMinutes
+                ?: parseLocalTime(sel)?.let { it.toEpochSecond(java.time.ZoneOffset.UTC) / 60 }
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.nowcast_curve_title), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.weight(1f))
             Text("5 min", fontSize = 10.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.58f))
         }
-        Box(Modifier.fillMaxWidth().height(150.dp)) {
-            Canvas(Modifier.fillMaxWidth().height(150.dp)) {
+        if (selectedMin != null) {
+            val pt = points.minByOrNull { abs(it.epochMinutes - selectedMin) }?.takeIf { abs(it.epochMinutes - selectedMin) <= 10 }
+            val labelText = pt?.label ?: timeLabel(selectedStepTime)
+            Surface(
+                onClick = { onSelectStepTime(null) },
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.06f),
+                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.onBackground.copy(alpha = 0.16f)),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(stringResource(R.string.selected_step_fmt, labelText), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, style = tnum)
+                    pt?.let { Text(fmt(it.value, 3), fontSize = 10.sp, color = cool, fontWeight = FontWeight.SemiBold, style = tnum) }
+                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.dismiss), modifier = Modifier.size(12.dp), tint = secondary)
+                }
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(166.dp)) {
+            Canvas(
+                Modifier
+                    .fillMaxWidth()
+                    .height(166.dp)
+                    .pointerInput(points) {
+                        if (points.isEmpty()) return@pointerInput
+                        val leftPx = 32.dp.toPx()
+                        val rightPx = size.width - 8.dp.toPx()
+                        val minT = points.first().epochMinutes
+                        val maxT = points.last().epochMinutes
+                        val spanT = (maxT - minT).coerceAtLeast(1L)
+                        detectTapGestures { offset ->
+                            if (rightPx <= leftPx) return@detectTapGestures
+                            val frac = ((offset.x - leftPx) / (rightPx - leftPx)).coerceIn(0f, 1f)
+                            val targetMin = minT + (frac * spanT).roundToInt()
+                            val nearest = points.minByOrNull { abs(it.epochMinutes - targetMin) }
+                            if (nearest != null) {
+                                onSelectStepTime(if (selectedStepTime == nearest.validTimeLocal) null else nearest.validTimeLocal)
+                            }
+                        }
+                    },
+            ) {
                 if (points.isEmpty()) return@Canvas
-                val minT = points.first().first
-                val maxT = points.last().first
+                val left = 32.dp.toPx()
+                val right = size.width - 8.dp.toPx()
+                val top = 8.dp.toPx()
+                val bottom = size.height - 22.dp.toPx()
+                val minT = points.first().epochMinutes
+                val maxT = points.last().epochMinutes
                 val span = (maxT - minT).coerceAtLeast(1L)
-                fun x(t: Long): Float = size.width * ((t - minT).toFloat() / span)
-                fun y(v: Double): Float = size.height * (1f - (v / 2.5).toFloat().coerceIn(0f, 1f))
+                fun x(t: Long): Float = left + ((t - minT).toFloat() / span) * (right - left)
+                fun y(v: Double): Float = bottom - ((v / 2.5).toFloat().coerceIn(0f, 1f) * (bottom - top))
+                val axisStyle = TextStyle(fontSize = 10.sp, color = secondary, fontFeatureSettings = "tnum")
+
                 for (level in listOf(0.0, 1.25, 2.5)) {
-                    drawLine(faint, Offset(0f, y(level)), Offset(size.width, y(level)), strokeWidth = 1f)
+                    val ly = y(level)
+                    drawLine(faint, Offset(left, ly), Offset(right, ly), strokeWidth = 1f)
+                    val label = if (level == 1.25) "1.25" else "%.1f".format(level)
+                    val m = textMeasurer.measure(label, axisStyle)
+                    drawText(m, topLeft = Offset((left - m.size.width - 4.dp.toPx()).coerceAtLeast(0f), ly - m.size.height / 2f))
+                }
+                val tickIndices = if (points.size >= 3) listOf(0, points.size / 2, points.lastIndex) else listOf(0, points.lastIndex).distinct()
+                for (idx in tickIndices) {
+                    val pt = points[idx]
+                    val m = textMeasurer.measure(pt.label, axisStyle)
+                    val tx = (x(pt.epochMinutes) - m.size.width / 2f).coerceIn(left, right - m.size.width)
+                    drawText(m, topLeft = Offset(tx, bottom + 4.dp.toPx()))
+                }
+                if (selectedMin != null) {
+                    val sx = x(selectedMin)
+                    drawLine(
+                        secondary.copy(alpha = 0.55f),
+                        Offset(sx, top),
+                        Offset(sx, bottom),
+                        strokeWidth = 1.2.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx())),
+                    )
                 }
                 if (points.size >= 2) {
                     val path = Path()
                     points.forEachIndexed { index, pt ->
-                        val off = Offset(x(pt.first), y(pt.second))
+                        val off = Offset(x(pt.epochMinutes), y(pt.value))
                         if (index == 0) path.moveTo(off.x, off.y) else path.lineTo(off.x, off.y)
                     }
                     drawPath(path, cool, style = Stroke(width = 4f, cap = StrokeCap.Round))
                 }
                 for (pt in points) {
-                    drawCircle(cool, radius = 4f, center = Offset(x(pt.first), y(pt.second)))
+                    drawCircle(cool, radius = 4f, center = Offset(x(pt.epochMinutes), y(pt.value)))
                 }
             }
             if (points.isEmpty()) {
                 Text(stringResource(R.string.no_curve), fontSize = 10.sp, modifier = Modifier.align(Alignment.Center))
+            }
+        }
+        if (coverageSeries.isNotEmpty() || burnRatioSeries.isNotEmpty() || transmissionSeries.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    RatioLegendDot(stringResource(R.string.ratio_coverage), covColor)
+                    RatioLegendDot(stringResource(R.string.ratio_burnable), illColor)
+                    RatioLegendDot(stringResource(R.string.ratio_transmission), trColor)
+                }
+                Canvas(Modifier.fillMaxWidth().height(106.dp)) {
+                    val ratioTimes = (coverageSeries + burnRatioSeries + transmissionSeries).map { it.epochMinutes }
+                    if (ratioTimes.isEmpty()) return@Canvas
+                    val left = 32.dp.toPx()
+                    val right = size.width - 8.dp.toPx()
+                    val top = 6.dp.toPx()
+                    val bottom = size.height - 6.dp.toPx()
+                    val minT = ratioTimes.min()
+                    val maxT = ratioTimes.max()
+                    val span = (maxT - minT).coerceAtLeast(1L)
+                    fun x(t: Long): Float = left + ((t - minT).toFloat() / span) * (right - left)
+                    fun y(v: Double): Float = bottom - (v.toFloat().coerceIn(0f, 1f) * (bottom - top))
+                    val axisStyle = TextStyle(fontSize = 10.sp, color = secondary, fontFeatureSettings = "tnum")
+                    for ((lvl, lbl) in listOf(0.0 to "0%", 0.5 to "50%", 1.0 to "100%")) {
+                        val ly = y(lvl)
+                        drawLine(faint, Offset(left, ly), Offset(right, ly), strokeWidth = 0.8f)
+                        val m = textMeasurer.measure(lbl, axisStyle)
+                        drawText(m, topLeft = Offset((left - m.size.width - 4.dp.toPx()).coerceAtLeast(0f), ly - m.size.height / 2f))
+                    }
+                    listOf(
+                        Triple(coverageSeries, covColor, null),
+                        Triple(burnRatioSeries, illColor, null),
+                        Triple(transmissionSeries, trColor, PathEffect.dashPathEffect(floatArrayOf(12f, 9f))),
+                    ).forEach { (series, c, dash) ->
+                        if (series.size >= 2) {
+                            val p = Path()
+                            series.forEachIndexed { i, pt ->
+                                val o = Offset(x(pt.epochMinutes), y(pt.value))
+                                if (i == 0) p.moveTo(o.x, o.y) else p.lineTo(o.x, o.y)
+                            }
+                            drawPath(p, c, style = Stroke(width = 3.5f, cap = StrokeCap.Round, pathEffect = dash))
+                        }
+                        series.forEach { pt -> drawCircle(c, radius = 3.2f, center = Offset(x(pt.epochMinutes), y(pt.value))) }
+                    }
+                }
+            }
+        }
+        if (aodSeries.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                RatioLegendDot("AOD 550", warm)
+                Canvas(Modifier.fillMaxWidth().height(88.dp)) {
+                    val left = 32.dp.toPx()
+                    val right = size.width - 8.dp.toPx()
+                    val top = 6.dp.toPx()
+                    val bottom = size.height - 6.dp.toPx()
+                    val minT = aodSeries.minOf { it.epochMinutes }
+                    val maxT = aodSeries.maxOf { it.epochMinutes }
+                    val span = (maxT - minT).coerceAtLeast(1L)
+                    val maxAod = max(0.5, ceil(aodSeries.maxOf { it.value } * 4.0) / 4.0)
+                    fun x(t: Long): Float = left + ((t - minT).toFloat() / span) * (right - left)
+                    fun y(v: Double): Float = bottom - ((v / maxAod).toFloat().coerceIn(0f, 1f) * (bottom - top))
+                    val axisStyle = TextStyle(fontSize = 10.sp, color = secondary, fontFeatureSettings = "tnum")
+                    for (lvl in listOf(0.0, maxAod * 0.5, maxAod)) {
+                        val ly = y(lvl)
+                        drawLine(faint, Offset(left, ly), Offset(right, ly), strokeWidth = 0.8f)
+                        val m = textMeasurer.measure("%.2f".format(lvl), axisStyle)
+                        drawText(m, topLeft = Offset((left - m.size.width - 4.dp.toPx()).coerceAtLeast(0f), ly - m.size.height / 2f))
+                    }
+                    if (aodSeries.size >= 2) {
+                        val p = Path()
+                        aodSeries.forEachIndexed { i, pt ->
+                            val o = Offset(x(pt.epochMinutes), y(pt.value))
+                            if (i == 0) p.moveTo(o.x, o.y) else p.lineTo(o.x, o.y)
+                        }
+                        drawPath(p, warm, style = Stroke(width = 3.5f, cap = StrokeCap.Round))
+                    }
+                    aodSeries.forEach { pt -> drawCircle(warm, radius = 3.2f, center = Offset(x(pt.epochMinutes), y(pt.value))) }
+                }
             }
         }
     }
@@ -770,7 +1029,7 @@ private fun NowcastProfileContent(
                 stringResource(R.string.nc_profile_takeaway_none)
             }
             val bannerText = stringResource(R.string.nc_profile_takeaway_fmt, bearingText, stats.statusLabel, stats.coverageText, detailText)
-            val tint = if (hasSignal) RetrievedColor else UnknownAmberColor
+            val tint = if (hasSignal) coolAccentColor() else warningColor()
             Surface(
                 Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(8.dp),
@@ -965,7 +1224,7 @@ private fun NowcastScrubReadout(
     }
     val statusColor = when {
         exact != null && exact.probability != null -> RetrievedColor
-        exact != null || columnUnknown -> UnknownAmberColor
+        exact != null || columnUnknown -> warningColor()
         else -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
     }
     val dark = LocalFireSkyDark.current
@@ -1020,7 +1279,7 @@ private fun DrawScope.drawNowcastProfileV3(
     val maxDataHeight = max(cells.maxOfOrNull { it.topKM } ?: 16.0, rows.maxOfOrNull { it.heightKM } ?: 15.0)
     val maxHeightKM = max(16.0, ceil(maxDataHeight))
     val maxDistanceKM = max(1.0, cells.maxOfOrNull { it.endKM } ?: 100.0)
-    val labelSp = min(12f, max(9f, 9.2f * scale)).sp
+    val labelSp = min(12f, max(10f, 10f * scale)).sp
     val labelStyle = TextStyle(fontSize = labelSp, color = secondaryText, fontFamily = FontFamily.Monospace)
     val left = 38.dp.toPx()
     val right = size.width - (if (showIsobars) 46.dp.toPx() else 14.dp.toPx())
@@ -1119,7 +1378,7 @@ private fun DrawScope.drawNowcastProfileV3(
                 if (veilRect.width >= 20.dp.toPx()) {
                     val measured = textMeasurer.measure(
                         unknownBadgeText,
-                        TextStyle(fontSize = 8.sp, fontWeight = FontWeight.SemiBold, color = UnknownAmberColor),
+                        TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = UnknownAmberColor),
                     )
                     val pw = measured.size.width + 8.dp.toPx()
                     val ph = measured.size.height + 4.dp.toPx()
@@ -1325,7 +1584,7 @@ private fun DrawScope.drawNowcastProfileV3(
         val sunColor = if (dark) Color(0xFFFAB857) else Color(0xFFB85C08)
         val sunMeasured = textMeasurer.measure(
             sunCueText,
-            TextStyle(fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, color = sunColor),
+            TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = sunColor),
         )
         val sunPadH = 7.dp.toPx()
         val sunPadV = 3.dp.toPx()
@@ -1398,7 +1657,7 @@ private fun DrawScope.drawNowcastProfileV3(
 
     // Outside axis labels: pressure rows (right)
     if (showIsobars) {
-        val isoStyle = labelStyle.copy(fontSize = max(8.5f, labelSp.value - 0.5f).sp, color = RetrievedColor)
+        val isoStyle = labelStyle.copy(fontSize = max(10f, labelSp.value - 0.5f).sp, color = RetrievedColor)
         var lastLabelY = Float.NEGATIVE_INFINITY
         val minSpacing = 12.dp.toPx()
         for (row in rows.sortedByDescending { it.heightKM }) {
@@ -1430,7 +1689,7 @@ private fun NowcastProfileLegendV3(hcai: Boolean) {
                         .clip(CircleShape)
                         .background(Brush.horizontalGradient(listOf(RetrievedColor.copy(alpha = 0.14f), RetrievedBrightColor.copy(alpha = 0.84f)))),
                 )
-                Text(stringResource(R.string.nc_legend_posterior), fontSize = 9.5.sp, color = secondary)
+                Text(stringResource(R.string.nc_legend_posterior), fontSize = 10.sp, color = secondary)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Box(
@@ -1439,18 +1698,18 @@ private fun NowcastProfileLegendV3(hcai: Boolean) {
                         .background(UnknownFillColor)
                         .border(0.9.dp, UnknownAmberColor),
                 )
-                Text(stringResource(R.string.nc_legend_unknown), fontSize = 9.5.sp, color = secondary)
+                Text(stringResource(R.string.nc_legend_unknown), fontSize = 10.sp, color = secondary)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Box(Modifier.size(width = 12.dp, height = 1.5.dp).background(RetrievedColor.copy(alpha = 0.65f)))
-                Text(stringResource(R.string.nc_legend_isobars), fontSize = 9.5.sp, color = secondary)
+                Text(stringResource(R.string.nc_legend_isobars), fontSize = 10.sp, color = secondary)
             }
         }
         Text(
             stringResource(if (hcai) R.string.nc_legend_hcai else R.string.nc_legend_hsd),
-            fontSize = 9.sp,
+            fontSize = 10.sp,
             color = secondary,
-            lineHeight = 12.sp,
+            lineHeight = 13.sp,
         )
     }
 }
@@ -1535,17 +1794,24 @@ private fun NowcastFrozenQueryBlock(
                         val distCount = sec?.optJSONArray("distances_km")?.length() ?: 0
                         val azText = sec?.optNum("solar_azimuth_deg")?.let { "%.1f°".format(it) } ?: "—"
                         val elText = sec?.optNum("solar_elevation_deg")?.let { "%.1f°".format(it) } ?: "—"
-                        Text("方位 $azText · 仰角 $elText · 距离样本 $distCount", fontSize = 10.sp, color = secondary)
+                        Text(
+                            stringResource(R.string.nc_frozen_meta_fmt, azText, elText, distCount),
+                            fontSize = 10.sp,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            color = secondary,
+                        )
                         if (times.isNotEmpty()) {
-                            Text("卫星源时次 $times", fontSize = 9.5.sp, color = secondary)
+                            Text(stringResource(R.string.nc_frozen_source_times_fmt, times), fontSize = 10.sp, color = secondary)
                         }
                     }
                     "idle" -> Text(stringResource(R.string.nc_frozen_query_idle), fontSize = 10.sp, color = secondary)
-                    else -> Text(
-                        state.frozenProfileError.ifEmpty { stringResource(R.string.nc_frozen_query_unavailable) },
-                        fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+                    else -> SelectionContainer {
+                        Text(
+                            state.frozenProfileError.ifEmpty { stringResource(R.string.nc_frozen_query_unavailable) },
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                 }
             }
         }
@@ -1602,12 +1868,12 @@ private fun NowcastDiagnosticContent(
             WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 12.dp) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(stringResource(R.string.breakdown_title), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                    DiagLine("云量基础分", fmt(components.optNum("coverage_base_score") ?: components.optNum("coverage_score"), 3))
-                    DiagLine("修正后原始分", fmt(components.optNum("raw_quality_index"), 3))
-                    DiagLine("可烧云占比（峰值）", percent(components.optNum("forward_burnable_cloud_ratio_peak")))
-                    DiagLine("可烧载荷（有效）", fmt(components.optNum("forward_burnable_cloud_load_effective"), 3))
-                    DiagLine("入射遮挡（均值）", percent(components.optNum("solar_incoming_block_risk_mean")))
-                    DiagLine("质量用 AOD 550", fmt(components.optNum("quality_aod550"), 3))
+                    DiagLine(stringResource(R.string.nc_diag_cov_base), fmt(components.optNum("coverage_base_score") ?: components.optNum("coverage_score"), 3))
+                    DiagLine(stringResource(R.string.nc_diag_raw_quality), fmt(components.optNum("raw_quality_index"), 3))
+                    DiagLine(stringResource(R.string.nc_diag_burn_ratio), percent(components.optNum("forward_burnable_cloud_ratio_peak")))
+                    DiagLine(stringResource(R.string.nc_diag_burn_load), fmt(components.optNum("forward_burnable_cloud_load_effective"), 3))
+                    DiagLine(stringResource(R.string.nc_diag_solar_block), percent(components.optNum("solar_incoming_block_risk_mean")))
+                    DiagLine(stringResource(R.string.nc_diag_aod550), fmt(components.optNum("quality_aod550"), 3))
                 }
             }
         }
@@ -1750,7 +2016,7 @@ private fun NowcastLedgerContent(report: JSONObject) {
         ) {
             Text(
                 stringResource(R.string.ledger_footer_note),
-                fontSize = 9.sp,
+                fontSize = 10.sp,
                 color = secondary,
                 modifier = Modifier.weight(1f),
             )
@@ -1792,7 +2058,7 @@ private fun NowcastLedgerContent(report: JSONObject) {
 @Composable
 private fun NowcastStatChip(title: String, value: String) {
     Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-        Text(title, fontSize = 8.5.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.56f))
+        Text(title, fontSize = 10.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.56f))
         Text(value, fontSize = 10.5.sp, fontWeight = FontWeight.Medium, fontFamily = FontFamily.Monospace)
     }
 }

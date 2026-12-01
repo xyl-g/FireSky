@@ -88,6 +88,7 @@ enum L10n {
         "分钟": "min",
         "个": "files",
         "同步": "Sync",
+        "预警": "Alerts",
         "慢速": "Slow",
         // 软件更新
         "软件更新": "Software update",
@@ -420,7 +421,7 @@ enum L10n {
             "This result uses earlier settings. Recalculate to update it.",
         "当前有任务正在进行（%@），完成或取消后可开始新预测。":
             "A task is already running (%@). Finish or cancel it before starting another forecast.",
-        "引擎未连接，请先在左下角重新连接。": "Engine is offline. Reconnect from the lower-left corner.",
+        "引擎未连接，请先在右上角重新连接。": "Engine is offline. Reconnect from the top-right corner.",
         "先预检本地数据，确认后开始预测。": "Check local data before starting the forecast.",
         "预热卫星与数据": "Prepare satellite and forecast data",
         "预测结果": "Forecast result",

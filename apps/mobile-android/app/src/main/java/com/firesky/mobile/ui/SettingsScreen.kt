@@ -24,6 +24,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Landscape
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Palette
@@ -59,11 +61,13 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -141,7 +145,9 @@ fun SettingsScreen(store: WorkbenchStore, state: WorkbenchState) {
             DismissibleErrorBanner(pageError, onDismiss = { store.clearError() })
         }
         when (state.settingsCategory) {
-            "数据" -> ServerStatusSection(store, state)
+            "数据" -> ServerStatusSection(store, state) { targetY ->
+                scope.launch { scrollState.animateScrollTo(targetY) }
+            }
             "高级" -> EngineSection(store, state)
             else -> GeneralSection(store, state)
         }
@@ -158,14 +164,16 @@ private fun AnchorPillChip(label: String, onClick: () -> Unit) {
         shape = CircleShape,
         color = fill,
         border = BorderStroke(0.75.dp, border),
+        modifier = Modifier.heightIn(min = 44.dp),
     ) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
-        )
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
@@ -185,10 +193,11 @@ private fun Section(
     title: String,
     icon: ImageVector? = null,
     iconTint: Color = MaterialTheme.colorScheme.primary,
+    modifier: Modifier = Modifier,
     trailing: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
-    WorkSurface(Modifier.fillMaxWidth()) {
+    WorkSurface(modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (icon != null) {
@@ -484,7 +493,7 @@ private fun RuntimeSummaryCard(store: WorkbenchStore, state: WorkbenchState) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     StatusSummaryBadge(
                         title = if (state.aerosolSource == "geos-fp") "GEOS-FP" else stringResource(R.string.runtime_cams),
-                        value = if (state.aerosolSource == "geos-fp") "免密钥直连"
+                        value = if (state.aerosolSource == "geos-fp") stringResource(R.string.aod_direct_no_key)
                         else if (store.camsConfigured) stringResource(R.string.runtime_configured)
                         else stringResource(R.string.runtime_not_configured),
                         healthy = state.aerosolSource == "geos-fp" || store.camsConfigured,
@@ -536,7 +545,7 @@ private fun RuntimeSummaryCard(store: WorkbenchStore, state: WorkbenchState) {
 
 @Composable
 private fun StatusSummaryBadge(title: String, value: String, healthy: Boolean, modifier: Modifier = Modifier) {
-    val dotColor = if (healthy) Color(0xFF3B9C57) else Color(0xFFC98B2C)
+    val dotColor = if (healthy) successColor() else warningColor()
     WorkSurface(modifier = modifier, grouped = true, cornerRadius = 12.dp) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
@@ -560,39 +569,111 @@ private fun StatusSummaryBadge(title: String, value: String, healthy: Boolean, m
     }
 }
 
-/** 服务端只读状态视图（CAMS 状态 + 后台同步运行状态 + 保留规则摘要；所有写操作留在桌面端）。 */
+/** 服务端只读状态视图（AOD / CAMS 状态 + 下载探测 + 后台同步运行状态 + 保留规则 + 海拔来源）。 */
 @Composable
-private fun ServerStatusSection(store: WorkbenchStore, state: WorkbenchState) {
+private fun ServerStatusSection(
+    store: WorkbenchStore,
+    state: WorkbenchState,
+    onScrollTo: (Int) -> Unit = {},
+) {
+    var aodY by remember { mutableIntStateOf(0) }
+    var camsY by remember { mutableIntStateOf(0) }
+    var probeY by remember { mutableIntStateOf(0) }
+    var syncY by remember { mutableIntStateOf(0) }
+    var retentionY by remember { mutableIntStateOf(0) }
+    var elevationY by remember { mutableIntStateOf(0) }
+
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AnchorPillChip("AOD") { onScrollTo(aodY) }
+            AnchorPillChip(stringResource(R.string.anchor_cams)) { onScrollTo(camsY) }
+            AnchorPillChip(stringResource(R.string.anchor_probe)) { onScrollTo(probeY) }
+            AnchorPillChip(stringResource(R.string.anchor_sync)) { onScrollTo(syncY) }
+            AnchorPillChip(stringResource(R.string.anchor_retention)) { onScrollTo(retentionY) }
+            AnchorPillChip(stringResource(R.string.anchor_elevation)) { onScrollTo(elevationY) }
+        }
         ReadOnlyNoticeBanner(stringResource(R.string.readonly_settings_notice))
-        AerosolSourceCard(store, state)
-        CamsStatusCard(store, state)
-        DownloadProbeCard(store, state)
-        DataSyncReadOnlyCard(state)
-        RetentionReadOnlyCard(state)
+        Box(Modifier.onGloballyPositioned { aodY = it.positionInParent().y.roundToInt() }) {
+            AerosolSourceCard(store, state)
+        }
+        Box(Modifier.onGloballyPositioned { camsY = it.positionInParent().y.roundToInt() }) {
+            CamsStatusCard(store, state)
+        }
+        Box(Modifier.onGloballyPositioned { probeY = it.positionInParent().y.roundToInt() }) {
+            DownloadProbeCard(store, state)
+        }
+        Box(Modifier.onGloballyPositioned { syncY = it.positionInParent().y.roundToInt() }) {
+            DataSyncReadOnlyCard(store, state)
+        }
+        Box(Modifier.onGloballyPositioned { retentionY = it.positionInParent().y.roundToInt() }) {
+            RetentionReadOnlyCard(state)
+        }
+        Box(Modifier.onGloballyPositioned { elevationY = it.positionInParent().y.roundToInt() }) {
+            ElevationSourceCard(store, state)
+        }
     }
 }
 
 @Composable
 private fun AerosolSourceCard(store: WorkbenchStore, state: WorkbenchState) {
     Section(
-        title = "AOD 数据来源",
+        title = stringResource(R.string.aod_source_title),
         icon = Icons.Filled.Sync,
         iconTint = coolAccentColor(),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             SelectableSourceRow(
-                label = "CAMS · Copernicus ADS",
+                label = stringResource(R.string.aod_source_cams),
                 selected = state.aerosolSource == "cams",
                 onSelect = { store.setAerosolSource("cams") },
             )
             SelectableSourceRow(
-                label = "NASA GEOS-FP（免密钥直连）",
+                label = stringResource(R.string.aod_source_geos),
                 selected = state.aerosolSource == "geos-fp",
                 onSelect = { store.setAerosolSource("geos-fp") },
             )
             Text(
-                "CAMS 需在服务端配置 ADS Key；NASA GEOS-FP 通过 HTTPS 免密钥直连。",
+                stringResource(R.string.aod_source_note),
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ElevationSourceCard(store: WorkbenchStore, state: WorkbenchState) {
+    Section(
+        title = stringResource(R.string.elevation_source_title),
+        icon = Icons.Filled.Landscape,
+        iconTint = MaterialTheme.colorScheme.primary,
+    ) {
+        Column(
+            Modifier.selectableGroup(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SelectableSourceRow(
+                label = stringResource(R.string.elevation_source_auto),
+                selected = state.elevationSource == "auto",
+                onSelect = { store.setElevationSource("auto") },
+            )
+            SelectableSourceRow(
+                label = stringResource(R.string.elevation_source_http),
+                selected = state.elevationSource == "http",
+                onSelect = { store.setElevationSource("http") },
+            )
+            SelectableSourceRow(
+                label = stringResource(R.string.elevation_source_srtm),
+                selected = state.elevationSource == "srtm",
+                onSelect = { store.setElevationSource("srtm") },
+            )
+            Text(
+                stringResource(R.string.elevation_source_note),
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
             )
@@ -617,7 +698,7 @@ private fun CamsStatusCard(store: WorkbenchStore, state: WorkbenchState) {
                 Icons.Filled.CheckCircle,
                 contentDescription = null,
                 Modifier.size(18.dp),
-                tint = if (store.camsConfigured) Color(0xFF2E8B72)
+                tint = if (store.camsConfigured) successColor()
                 else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.5f),
             )
             Text(camsStatusDescription(state.camsConfiguration), fontSize = 12.sp, modifier = Modifier.weight(1f))
@@ -712,22 +793,24 @@ private fun DownloadProbeCard(store: WorkbenchStore, state: WorkbenchState) {
             if (checkedAt != null && !state.probingDownloads) {
                 IconButton(
                     onClick = { clipboard.setText(AnnotatedString(store.downloadProbeReport())) },
-                    modifier = Modifier.size(32.dp),
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
                         Icons.Filled.ContentCopy,
                         contentDescription = stringResource(R.string.cd_copy_probe_report),
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(16.dp),
                     )
                 }
             }
         }
         if (state.downloadProbeError.isNotEmpty()) {
-            Text(
-                state.downloadProbeError,
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.error,
-            )
+            SelectionContainer {
+                Text(
+                    state.downloadProbeError,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
         }
     }
 }
@@ -744,8 +827,8 @@ private fun DownloadProbeResultRow(row: DownloadProbeRow) {
         else -> stringResource(R.string.download_probe_status_error)
     }
     val tint = when (row.state) {
-        "passed" -> Color(0xFF2E8B72)
-        "timeout", "error", "connection_error", "not_configured" -> Color(0xFFD98F24)
+        "passed" -> successColor()
+        "timeout", "error", "connection_error", "not_configured" -> warningColor()
         else -> MaterialTheme.colorScheme.onBackground.copy(alpha = 0.5f)
     }
     Row(
@@ -803,31 +886,56 @@ private fun formatDownloadProbeDate(value: String): String = runCatching {
         .format(instant)
 }.getOrDefault(value)
 
-/** 只读后台同步状态卡。 */
+/** 只读后台同步状态卡（含手动刷新与同步中 3s 轮询）。 */
 @Composable
-private fun DataSyncReadOnlyCard(state: WorkbenchState) {
+private fun DataSyncReadOnlyCard(store: WorkbenchStore, state: WorkbenchState) {
+    val aerosolTitle = if (state.aerosolSource == "geos-fp") "GEOS-FP" else "CAMS"
+    val anyInProgress = listOf("gfs", "ec", "cams").any { key ->
+        state.dataSyncState.optJSONObject(key)?.optBoolean("in_progress", false) == true
+    }
+    LaunchedEffect(state.online, anyInProgress) {
+        if (state.online && anyInProgress) {
+            while (true) {
+                delay(3_000)
+                store.loadDataSyncSettings()
+            }
+        }
+    }
     val enabledSources = listOfNotNull(
         if (state.dataSyncGFS) "GFS" else null,
         if (state.dataSyncEC) "EC" else null,
-        if (state.dataSyncCAMS) "CAMS" else null,
+        if (state.dataSyncCAMS) aerosolTitle else null,
     )
     Section(
         title = stringResource(R.string.sync_section),
         icon = Icons.Filled.Sync,
         iconTint = coolAccentColor(),
         trailing = {
-            val statusColor = if (state.dataSyncEnabled) Color(0xFF2E8B72) else MaterialTheme.colorScheme.onSurfaceVariant
-            SoftPillChip(
-                text = stringResource(if (state.dataSyncEnabled) R.string.sync_status_enabled else R.string.sync_status_disabled),
-                tint = statusColor,
-                leadingDotColor = statusColor,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                val statusColor = if (state.dataSyncEnabled) successColor() else MaterialTheme.colorScheme.onSurfaceVariant
+                SoftPillChip(
+                    text = stringResource(if (state.dataSyncEnabled) R.string.sync_status_enabled else R.string.sync_status_disabled),
+                    tint = statusColor,
+                    leadingDotColor = statusColor,
+                )
+                IconButton(
+                    onClick = { store.loadDataSyncSettings() },
+                    enabled = state.online,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Refresh,
+                        contentDescription = stringResource(R.string.cd_refresh_sync),
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
         },
     ) {
         if (state.dataSyncEnabled && !state.dataSyncRetentionConfigured) {
             Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Filled.Warning, contentDescription = null, modifier = Modifier.size(15.dp), tint = Color(0xFFD98F24))
-                Text(stringResource(R.string.sync_retention_warning), fontSize = 11.sp, color = Color(0xFFD98F24))
+                Icon(Icons.Filled.Warning, contentDescription = null, modifier = Modifier.size(15.dp), tint = warningColor())
+                Text(stringResource(R.string.sync_retention_warning), fontSize = 11.sp, color = warningColor())
             }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -855,7 +963,7 @@ private fun DataSyncReadOnlyCard(state: WorkbenchState) {
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
             )
-            listOf("gfs" to "GFS", "ec" to "EC", "cams" to "CAMS").forEach { (key, label) ->
+            listOf("gfs" to "GFS", "ec" to "EC", "cams" to aerosolTitle).forEach { (key, label) ->
                 SyncSourceStatusRow(
                     label = label,
                     sourceState = state.dataSyncState.optJSONObject(key) ?: JSONObject(),
@@ -953,8 +1061,8 @@ private fun SyncSourceStatusRow(label: String, sourceState: JSONObject) {
         inProgress && livePercent != null ->
             "${stringResource(R.string.sync_status_in_progress)} ${livePercent.roundToInt()}%" to coolAccentColor()
         inProgress -> stringResource(R.string.sync_status_in_progress) to coolAccentColor()
-        status == "synced" -> stringResource(R.string.sync_status_synced) to Color(0xFF2E8B72)
-        status == "current" -> stringResource(R.string.sync_status_current) to Color(0xFF2E8B72)
+        status == "synced" -> stringResource(R.string.sync_status_synced) to successColor()
+        status == "current" -> stringResource(R.string.sync_status_current) to successColor()
         status == "failed" -> stringResource(R.string.sync_status_failed) to MaterialTheme.colorScheme.error
         status == "cancelled" -> stringResource(R.string.sync_status_cancelled) to MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
         else -> stringResource(R.string.sync_status_never) to MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
@@ -1074,10 +1182,11 @@ private fun RemoteServerSection(store: WorkbenchStore, state: WorkbenchState) {
         iconTint = coolAccentColor(),
         trailing = {
             if (state.online) {
+                val ok = successColor()
                 SoftPillChip(
                     text = stringResource(R.string.remote_connected_badge),
-                    tint = Color(0xFF2E8B72),
-                    leadingDotColor = Color(0xFF2E8B72),
+                    tint = ok,
+                    leadingDotColor = ok,
                 )
             }
         },
@@ -1086,5 +1195,6 @@ private fun RemoteServerSection(store: WorkbenchStore, state: WorkbenchState) {
     }
 }
 
+@Composable
 private fun onlineColor(state: WorkbenchState): Color =
-    if (state.online) Color(0xFF3B9C57) else Color(0xFFC4574A)
+    if (state.online) successColor() else dangerColor()

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudQueue
@@ -145,8 +146,11 @@ private fun InventoryCard(store: WorkbenchStore, state: WorkbenchState) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 IconBadge(Icons.Filled.Storage, tint = coolAccentColor())
                 Text(stringResource(R.string.local_data), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                IconButton(onClick = { store.loadInventory() }) {
-                    Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.cd_refresh_inventory), Modifier.size(16.dp))
+                IconButton(
+                    onClick = { store.loadInventory() },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.cd_refresh_inventory), Modifier.size(18.dp))
                 }
             }
             val datasets = state.inventory
@@ -206,9 +210,10 @@ private fun DatasetRows(dataset: JSONObject) {
         Row(
             Modifier
                 .fillMaxWidth()
+                .heightIn(min = 48.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .clickable { expanded = !expanded }
-                .padding(vertical = 4.dp),
+                .padding(vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -352,23 +357,33 @@ private fun TerrainCard(store: WorkbenchStore, state: WorkbenchState) {
                 IconBadge(Icons.Filled.Landscape, tint = MaterialTheme.colorScheme.primary)
                 Column(Modifier.weight(1f)) {
                     Text(stringResource(R.string.terrain_title), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Text(terrainSubtitle(state), fontSize = 11.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+                    Text(
+                        terrainSubtitle(state),
+                        fontSize = 11.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+                    )
                 }
                 if (state.terrainLoading) {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 } else {
-                    IconButton(onClick = { store.loadTerrain() }) {
-                        Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.cd_refresh_terrain), Modifier.size(16.dp))
+                    IconButton(
+                        onClick = { store.loadTerrain() },
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.cd_refresh_terrain), Modifier.size(18.dp))
                     }
                 }
             }
             if (state.terrainMessage.isNotEmpty()) {
-                Text(
-                    state.terrainMessage,
-                    fontSize = 12.sp,
-                    color = if (state.terrainMessageFailed) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
-                )
+                SelectionContainer {
+                    Text(
+                        state.terrainMessage,
+                        fontSize = 12.sp,
+                        color = if (state.terrainMessageFailed) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                    )
+                }
             }
             localTilesLine(state)
         }
@@ -395,10 +410,12 @@ private fun terrainSubtitle(state: WorkbenchState): String {
 @Composable
 private fun localTilesLine(state: WorkbenchState) {
     val count = state.terrain?.optInt("tile_count", 0) ?: 0
+    val numStyle = TextStyle(fontFeatureSettings = "tnum")
     if (count > 8) {
         Text(
             stringResource(R.string.local_tiles_count, count),
             fontSize = 11.sp,
+            style = numStyle,
             color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
         )
     } else {
@@ -409,6 +426,7 @@ private fun localTilesLine(state: WorkbenchState) {
                 Text(
                     stringResource(R.string.local_tiles_list, names.joinToString("、")),
                     fontSize = 11.sp,
+                    style = numStyle,
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
                 )
             }

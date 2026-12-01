@@ -20,6 +20,9 @@
                     <SolidColorBrush x:Key="AccentButtonBackground" Color="#C95331"/>
                     <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#B84B2E"/>
                     <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#9B401F"/>
+                    <SolidColorBrush x:Key="AccentButtonForeground" Color="#FFFFFF"/>
+                    <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#FFFFFF"/>
+                    <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#FFFFFF"/>
                     <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" Color="#B84B2E"/>
                     <SolidColorBrush x:Key="AccentTextFillColorSecondaryBrush" Color="#9B401F"/>
                     <SolidColorBrush x:Key="AccentTextFillColorTertiaryBrush" Color="#D25A36"/>
@@ -31,13 +34,16 @@
                     <SolidColorBrush x:Key="FireSkyAccentBrush" Color="#D25A36"/>
                     <SolidColorBrush x:Key="FireSkyAccentHoverBrush" Color="#B84B2E"/>
                     <SolidColorBrush x:Key="FireSkyAccentButtonForegroundBrush" Color="#FFFFFF"/>
+                    <SolidColorBrush x:Key="FireSkyCoolBrush" Color="#4F76B8"/>
                     <SolidColorBrush x:Key="FireSkyCoolAccentBrush" Color="#4F76B8"/>
                     <SolidColorBrush x:Key="FireSkyAccentTintBrush" Color="#1AD25A36"/>
                     <SolidColorBrush x:Key="FireSkyCoolTintBrush" Color="#1A4F76B8"/>
                     <SolidColorBrush x:Key="FireSkySuccessBrush" Color="#1F6E5A"/>
-                    <SolidColorBrush x:Key="FireSkySuccessTintBrush" Color="#212E8C73"/>
+                    <SolidColorBrush x:Key="FireSkySuccessTintBrush" Color="#241F6E5A"/>
                     <SolidColorBrush x:Key="FireSkyWarningBrush" Color="#8A6321"/>
-                    <SolidColorBrush x:Key="FireSkyWarningTintBrush" Color="#21CC9942"/>
+                    <SolidColorBrush x:Key="FireSkyWarningTintBrush" Color="#248A6321"/>
+                    <SolidColorBrush x:Key="FireSkyDangerBrush" Color="#B83E38"/>
+                    <SolidColorBrush x:Key="FireSkyDangerTintBrush" Color="#24B83E38"/>
                     <LinearGradientBrush x:Key="FireSkyPageBgBrush" StartPoint="0,0" EndPoint="1,1">
                         <GradientStop Color="#EEF3F8" Offset="0.0"/>
                         <GradientStop Color="#F8F5F0" Offset="0.5"/>
@@ -71,9 +77,12 @@
                     <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#C95331"/>
                     <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#D25A36"/>
                     <SolidColorBrush x:Key="AccentFillColorTertiaryBrush" Color="#B84B2E"/>
-                    <SolidColorBrush x:Key="AccentButtonBackground" Color="#C95331"/>
-                    <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#D25A36"/>
-                    <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#B84B2E"/>
+                    <SolidColorBrush x:Key="AccentButtonBackground" Color="#FF9B6A"/>
+                    <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#FFC273"/>
+                    <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#D25A36"/>
+                    <SolidColorBrush x:Key="AccentButtonForeground" Color="#241810"/>
+                    <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#241810"/>
+                    <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#241810"/>
                     <SolidColorBrush x:Key="AccentTextFillColorPrimaryBrush" Color="#FF9B6A"/>
                     <SolidColorBrush x:Key="AccentTextFillColorSecondaryBrush" Color="#FFC273"/>
                     <SolidColorBrush x:Key="AccentTextFillColorTertiaryBrush" Color="#FF9B6A"/>
@@ -85,13 +94,16 @@
                     <SolidColorBrush x:Key="FireSkyAccentBrush" Color="#FF9B6A"/>
                     <SolidColorBrush x:Key="FireSkyAccentHoverBrush" Color="#FFC273"/>
                     <SolidColorBrush x:Key="FireSkyAccentButtonForegroundBrush" Color="#241810"/>
+                    <SolidColorBrush x:Key="FireSkyCoolBrush" Color="#8EB7FF"/>
                     <SolidColorBrush x:Key="FireSkyCoolAccentBrush" Color="#8EB7FF"/>
                     <SolidColorBrush x:Key="FireSkyAccentTintBrush" Color="#26FF9B6A"/>
                     <SolidColorBrush x:Key="FireSkyCoolTintBrush" Color="#268EB7FF"/>
                     <SolidColorBrush x:Key="FireSkySuccessBrush" Color="#63D6AB"/>
-                    <SolidColorBrush x:Key="FireSkySuccessTintBrush" Color="#264DD1A6"/>
+                    <SolidColorBrush x:Key="FireSkySuccessTintBrush" Color="#2463D6AB"/>
                     <SolidColorBrush x:Key="FireSkyWarningBrush" Color="#FFC273"/>
-                    <SolidColorBrush x:Key="FireSkyWarningTintBrush" Color="#26FFC273"/>
+                    <SolidColorBrush x:Key="FireSkyWarningTintBrush" Color="#24FFC273"/>
+                    <SolidColorBrush x:Key="FireSkyDangerBrush" Color="#FF8A7A"/>
+                    <SolidColorBrush x:Key="FireSkyDangerTintBrush" Color="#24FF8A7A"/>
                     <LinearGradientBrush x:Key="FireSkyPageBgBrush" StartPoint="0,0" EndPoint="1,1">
                         <GradientStop Color="#0B1222" Offset="0.0"/>
                         <GradientStop Color="#121B2E" Offset="0.5"/>
@@ -136,8 +148,8 @@
             <Color x:Key="FireSkyCardBorderLight">#D9C9D5E1</Color>
             <Color x:Key="FireSkyChipSuccessDark">#264DD1A6</Color>
             <Color x:Key="FireSkyChipDangerDark">#26FF8A7A</Color>
-            <x:Double x:Key="FireSkyCardRadius">14</x:Double>
-            <x:Double x:Key="FireSkyInnerRadius">10</x:Double>
+            <x:Double x:Key="FireSkyCardRadius">16</x:Double>
+            <x:Double x:Key="FireSkyInnerRadius">12</x:Double>
             <x:Double x:Key="FireSkyChipRadius">6</x:Double>
         </ResourceDictionary>
     </Application.Resources>

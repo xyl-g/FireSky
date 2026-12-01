@@ -29,14 +29,6 @@ private let transmissionColor = Color(nsColor: NSColor(name: nil) { appearance i
         : NSColor(calibratedRed: 0.04, green: 0.36, blue: 0.56, alpha: 1)
 })
 
-/// 侧栏显示状态。语义与 NavigationSplitViewVisibility 对齐；本机工具链下
-/// 直接替换根容器会让 1120×720 窗口裁掉品牌行和顶栏，因此继续由自定根布局消费。
-private final class SidebarVisibility: ObservableObject {
-    @Published var column: NavigationSplitViewVisibility = .all
-
-    var visible: Bool { column != .detailOnly }
-}
-
 struct WorkbenchRootView: View {
     @EnvironmentObject private var store: Store
     @EnvironmentObject private var updater: Updater
@@ -44,12 +36,10 @@ struct WorkbenchRootView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    /// 本机工具链无 SwiftUIMacros，使用普通 ObservableObject 代替 @State。
-    @StateObject private var sidebarState = SidebarVisibility()
 
     var body: some View {
         HStack(spacing: 0) {
-            if sidebarState.visible {
+            if store.sidebarVisible {
                 sidebar
                 Divider().opacity(0.6)
             }
@@ -150,6 +140,13 @@ struct WorkbenchRootView: View {
                 store.loadTaskHistory()
             }
             if page == .settings { Task { await store.refreshCAMSConfiguration() } }
+        }
+        .onExitCommand {
+            if store.editingRegionOnMap {
+                store.editingRegionOnMap = false
+            } else if store.hasActiveWork {
+                store.cancelActiveTask()
+            }
         }
     }
 
@@ -272,7 +269,7 @@ struct WorkbenchRootView: View {
         HStack(alignment: .center, spacing: 10) {
             Button {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                    sidebarState.column = sidebarState.visible ? .detailOnly : .all
+                    store.sidebarVisible.toggle()
                 }
             } label: {
                 Image(systemName: "sidebar.left")
@@ -284,8 +281,8 @@ struct WorkbenchRootView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
-            .help(L10n.t(sidebarState.visible ? "隐藏侧栏" : "显示侧栏"))
-            .accessibilityLabel(L10n.t(sidebarState.visible ? "隐藏侧栏" : "显示侧栏"))
+            .help(L10n.t(store.sidebarVisible ? "隐藏侧栏" : "显示侧栏"))
+            .accessibilityLabel(L10n.t(store.sidebarVisible ? "隐藏侧栏" : "显示侧栏"))
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(store.page.title).fireSkyFont(size: 16, weight: .semibold, relativeTo: .title2)
@@ -358,7 +355,7 @@ struct WorkbenchRootView: View {
             .help(appearanceHelpText)
             .accessibilityLabel(appearanceHelpText)
         }
-        .padding(.leading, sidebarState.visible ? 14 : 74)
+        .padding(.leading, store.sidebarVisible ? 14 : 74)
         .padding(.trailing, 14)
         .padding(.vertical, 6)
         .frame(minHeight: 46)
@@ -445,16 +442,9 @@ struct WorkbenchRootView: View {
             .disabled(store.busy || !store.online)
             .help(store.busy
                   ? L10n.tf("当前有任务正在进行（%@），完成或取消后可开始新预测。", store.status)
-                  : !store.online ? L10n.t("引擎未连接，请先在左下角重新连接。")
+                  : !store.online ? L10n.t("引擎未连接，请先在右上角重新连接。")
                   : L10n.t("先预检本地数据，确认后开始预测。"))
             .accessibilityHint(startAccessibilityHint)
-            if store.page == .nowcast {
-                Button(L10n.t("预热卫星与数据"), systemImage: "arrow.down.to.line") {
-                    store.beginCheck()
-                }
-                .buttonStyle(.borderless).fireSkyFont(size: 10, relativeTo: .caption)
-                .disabled(store.busy || !store.online)
-            }
             if store.busy {
                 ProgressView(value: store.percent, total: 100)
                 HStack {
@@ -494,6 +484,7 @@ struct WorkbenchRootView: View {
 struct WorkLocationView: View {
     @EnvironmentObject private var store: Store
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @FocusState private var searchFocused: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -533,6 +524,12 @@ struct WorkLocationView: View {
                 TextField(L10n.text("搜索地名（如西湖、杭州）", "Search place (e.g. West Lake)"), text: $store.query).onSubmit { store.search() }
                     .textFieldStyle(.roundedBorder).controlSize(.regular)
                     .font(.system(size: 11))
+                    .focused($searchFocused)
+                    .onChange(of: store.focusSearchTrigger) { _, _ in
+                        if store.page == .point || store.page == .nowcast {
+                            searchFocused = true
+                        }
+                    }
                 Button { store.search() } label: {
                     if store.searching { ProgressView().controlSize(.mini).frame(width: 14, height: 14) }
                     else { Image(systemName: "magnifyingglass").frame(width: 14, height: 14) }
@@ -652,10 +649,30 @@ struct WorkParametersView: View {
             }
             VStack(alignment: .leading, spacing: 8) {
                 Text(L10n.t("目标日期")).fireSkyFont(size: 10.5, relativeTo: .caption).foregroundStyle(.secondary)
-                WorkSegments(options: ["今天", "明天", "自定义"],
-                             selection: Binding(get: { store.dateTab }, set: { store.chooseDate($0) }))
+                if store.page == .nowcast {
+                    WorkSegments(options: ["今天", "明天", "自定义"],
+                                 selection: Binding(get: { store.dateTab }, set: { store.chooseDate($0) }),
+                                 disabledOptions: ["明天", "自定义"])
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(L10n.text("实况仅支持距朝/晚霞 4 小时内窗口",
+                                       "Nowcast supports only the 4-hour window before dawn/dusk"))
+                            .fireSkyFont(size: 10, relativeTo: .caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button(L10n.text("切到单点", "Point Forecast")) {
+                            store.page = .point
+                        }
+                        .buttonStyle(.borderless)
+                        .fireSkyFont(size: 10, weight: .medium, relativeTo: .caption)
+                        .foregroundStyle(warm)
+                    }
+                } else {
+                    WorkSegments(options: ["今天", "明天", "自定义"],
+                                 selection: Binding(get: { store.dateTab }, set: { store.chooseDate($0) }))
+                }
             }
-            if store.dateTab == "自定义" {
+            if store.dateTab == "自定义" && store.page != .nowcast {
                 WorkDateButton()
             }
             VStack(alignment: .leading, spacing: 8) {
@@ -976,12 +993,14 @@ struct WorkSegments: View {
     var titles: [String]? = nil
     @Binding var selection: String
     var accented = false
+    var disabledOptions: Set<String> = []
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     var body: some View {
         HStack(spacing: 2) {
             ForEach(Array(options.enumerated()), id: \.element) { index, value in
                 let selected = selection == value
+                let isDisabled = disabledOptions.contains(value)
                 let label = titles?[index] ?? value
                 Button { selection = value } label: {
                     Text(L10n.t(label))
@@ -1015,6 +1034,8 @@ struct WorkSegments: View {
                         }
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain)
+                    .disabled(isDisabled)
+                    .opacity(isDisabled ? 0.42 : 1)
                     .accessibilityLabel(L10n.text(
                         "\(label)\(selected ? "，已选中" : "")",
                         "\(L10n.t(label))\(selected ? ", selected" : "")"

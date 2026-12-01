@@ -48,6 +48,7 @@
   let forecastBusy = $state(false);
   let forecastStatus = $state("");
   let forecastProgress = $state(0);
+  let cancellingTask = $state(false);
   let settingsBusy = $state(false);
   let settingsCategory = $state<"general" | "data" | "advanced">("general");
   let settingsView = $state<SettingsView>();
@@ -349,6 +350,10 @@
     try {
       const value = localStorage.getItem("firesky.appearance");
       if (value === "system" || value === "light" || value === "dark") appearance = value;
+      const savedProvider = localStorage.getItem("firesky.mapProvider");
+      if (savedProvider === "openfreemap" || savedProvider === "tianditu") mapProvider = savedProvider;
+      const savedBase = localStorage.getItem("firesky.mapBase");
+      if (savedBase === "imagery" || savedBase === "vector" || savedBase === "terrain") mapBase = savedBase;
     } catch { /* Keep the system appearance when storage is unavailable. */ }
     const listeners: Array<() => void> = [];
     const subscribe = async (subscription: Promise<() => void>) => {
@@ -414,7 +419,7 @@
             class:active={current === item.id}
             aria-current={current === item.id ? "page" : undefined}
             aria-label={item.label}
-            title={item.label}
+            title={canNavigate(item.id) ? item.label : "当前有任务正在运行，请先等待完成或取消"}
             disabled={!canNavigate(item.id)}
             onclick={() => (current = item.id)}
           >
@@ -493,15 +498,30 @@
         </button>
       </div>
     </header>
+    {#if engineOk === false || subscriptionError}
+      <div class="mobile-engine-alert" role="alert">
+        <span>{subscriptionError || engineDetail}</span>
+        <div class="mobile-alert-actions">
+          <button type="button" disabled={reconnecting || forecastBusy} onclick={reconnect}><RefreshCw size={12} />{reconnecting ? "重连中…" : "重连"}</button>
+          <button type="button" disabled={forecastBusy} onclick={() => { current = "settings"; }}><Settings size={12} />配置</button>
+        </div>
+      </div>
+    {/if}
     {#if forecastBusy && current !== workKind}
       <div class="active-task-bar" role="status">
-        <button title="返回当前任务" aria-label="返回当前任务" onclick={() => { current = workKind; }}><ArrowLeft size={13} /><span>{forecastStatus} · {forecastProgress}%</span></button>
-        <button class="cancel-task" title="取消当前预测任务" aria-label="取消当前预测任务" onclick={() => workbench?.cancelTask()}><Square size={12} />取消</button>
+        <button title="返回当前任务" aria-label="返回当前任务" onclick={() => { current = workKind; }}>
+          <ArrowLeft size={13} />
+          <span>{forecastStatus} · {Math.round(forecastProgress)}%</span>
+          <progress max="100" value={forecastProgress} aria-label="后台预测进度"></progress>
+        </button>
+        <button class="cancel-task" disabled={cancellingTask} title="取消当前预测任务" aria-label="取消当前预测任务" onclick={() => { cancellingTask = true; void workbench?.cancelTask(); }}>
+          <Square size={12} />{cancellingTask ? "取消中…" : "取消"}
+        </button>
       </div>
     {/if}
     <div class="workspace">
     <div hidden={current === "data" || current === "history" || current === "settings"}>
-      <WorkbenchView bind:this={workbench} kind={workKind} online={engineOk === true} generation={engineGeneration} {regions} {ecSource} {aerosolSource} {elevationSource} {mapOptions} bind:spot onOpenMap={() => { showMap = true; }} onOpenSettings={() => { current = "settings"; }} onBusy={(value, message, percent) => { forecastBusy = value; forecastStatus = message ?? "正在预测"; forecastProgress = percent ?? 0; }} />
+      <WorkbenchView bind:this={workbench} kind={workKind} online={engineOk === true} generation={engineGeneration} {regions} {ecSource} {aerosolSource} {elevationSource} {mapOptions} bind:spot onOpenMap={() => { showMap = true; }} onOpenSettings={() => { current = "settings"; }} onSwitchKind={(next) => { workKind = next; current = next; }} onBusy={(value, message, percent) => { forecastBusy = value; if (!value) cancellingTask = false; forecastStatus = message ?? "正在预测"; forecastProgress = percent ?? 0; }} />
     </div>
     {#if dataVisited}
       <div hidden={current !== "data"}>
@@ -515,7 +535,7 @@
     {/if}
     {#if settingsVisited}
       <div hidden={current !== "settings"}>
-        <SettingsView bind:this={settingsView} bind:category={settingsCategory} visible={current === "settings"} onBusy={(value) => { settingsBusy = value; }} bind:provider={mapProvider} bind:tdtKey bind:base={mapBase} bind:appearance bind:ecSource bind:aerosolSource bind:elevationSource {serverAerosolSource} {serverEcSource} {ecManualOverride} {aerosolManualOverride} onManualEcSource={handleManualEcSource} onManualAerosolSource={handleManualAerosolSource} onAdoptServerSources={adoptServerSources} online={engineOk === true} generation={engineGeneration} {engineWorkspace} {engineBinary} onReconnect={reconnect} {reconnecting} />
+        <SettingsView bind:this={settingsView} bind:category={settingsCategory} visible={current === "settings"} {forecastBusy} onBusy={(value) => { settingsBusy = value; }} bind:provider={mapProvider} bind:tdtKey bind:base={mapBase} bind:appearance bind:ecSource bind:aerosolSource bind:elevationSource {serverAerosolSource} {serverEcSource} {ecManualOverride} {aerosolManualOverride} onManualEcSource={handleManualEcSource} onManualAerosolSource={handleManualAerosolSource} onAdoptServerSources={adoptServerSources} online={engineOk === true} generation={engineGeneration} {engineWorkspace} {engineBinary} onReconnect={reconnect} {reconnecting} />
       </div>
     {/if}
     </div>
@@ -525,7 +545,7 @@
 <dialog bind:this={mapDialog} class="map-dialog" aria-labelledby="map-picker-title" oncancel={() => { showMap = false; }} onclose={() => { showMap = false; }}>
   <header><div><h2 id="map-picker-title">地图选点</h2><span class="coordinates">{spot.lat.toFixed(5)}°, {spot.lon.toFixed(5)}°</span></div><button onclick={() => { showMap = false; }}>完成</button></header>
   {#if mapVisited}<div class="persistent-map"><MapView {...mapOptions} {spot}
-    onPick={(lat, lon) => { spot = { ...spot, lat, lon, name: "地图选点", metadataReady: false, metadataSource: undefined }; }}
+    onPick={(lat, lon) => { spot = { ...spot, lat, lon, name: "地图选点", metadataReady: false, metadataSource: undefined }; void workbench?.fetchMetadata(); }}
     onReady={() => { mapState = ""; mapError = ""; }}
     onError={(error) => { if (error.kind === "initialization") mapState = "地图初始化失败"; if (error.kind !== "tiles") mapError = error.message; }} /></div>{/if}
   {#if mapState || mapError}<footer aria-live="polite">{mapState}{mapError ? ` · ${mapError}` : ""}</footer>{/if}
@@ -680,43 +700,103 @@
     font-weight: 600;
   }
   .pill-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fs-ink2); flex-shrink: 0; }
-  .service-pill.ok .pill-dot { background: var(--fs-teal); }
+  .service-pill.ok .pill-dot { background: var(--fs-success); }
   .service-pill.bad .pill-dot { background: var(--fs-accent); }
   .coordinates { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-variant-numeric: tabular-nums; }
   .workspace { flex: 1; min-height: 0; overflow: auto; }
+  .mobile-engine-alert { display: none; }
   .active-task-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 14px; border-bottom: 1px solid var(--fs-border); background: var(--fs-accent-soft); }
-  .active-task-bar button { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 4px 0; border: 0; background: transparent; color: var(--fs-ink); font: inherit; font-size: 11px; cursor: pointer; }
-  .active-task-bar button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .active-task-bar button:hover { color: var(--fs-accent); }
+  .active-task-bar button { display: inline-flex; align-items: center; gap: 8px; min-width: 0; padding: 4px 0; border: 0; background: transparent; color: var(--fs-ink); font: inherit; font-size: 11px; cursor: pointer; }
+  .active-task-bar button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .active-task-bar progress { width: 72px; height: 4px; accent-color: var(--fs-accent); flex-shrink: 0; }
+  .active-task-bar button:hover:enabled { color: var(--fs-accent); }
   .active-task-bar .cancel-task { flex-shrink: 0; }
+  .active-task-bar .cancel-task:disabled { opacity: 0.6; cursor: wait; }
   .workspace > div:not([hidden]) { height: 100%; min-height: 100%; }
-  .map-dialog { width: min(900px, calc(100vw - 28px)); height: min(620px, calc(100dvh - 28px)); max-width: none; max-height: none; margin: auto; padding: 0; border: 1px solid var(--fs-border); border-radius: 14px; color: var(--fs-ink); background: var(--fs-bg-strong); box-shadow: 0 24px 80px #0003, 0 0 0 1px #00000008; overflow: hidden; }
+  .map-dialog { width: min(900px, calc(100vw - 28px)); height: min(620px, calc(100dvh - 28px)); max-width: none; max-height: none; margin: auto; padding: 0; border: 1px solid var(--fs-border); border-radius: 16px; color: var(--fs-ink); background: var(--fs-bg-strong); box-shadow: 0 24px 80px #0003, 0 0 0 1px #00000008; overflow: hidden; }
   .map-dialog[open] { display: flex; flex-direction: column; }
-  .map-dialog::backdrop { background: #0005; backdrop-filter: blur(4px); }
+  .map-dialog::backdrop { background: #0005; backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
   .map-dialog header { display: flex; flex: 0 0 auto; justify-content: space-between; align-items: center; padding: 14px 16px; gap: 12px; border-bottom: 1px solid var(--fs-border); }
   .map-dialog h2 { font-size: 14px; margin: 0 0 4px; }
   .map-dialog .coordinates { font-size: 10px; color: var(--fs-ink2); }
   .map-dialog header button { min-height: 30px; padding: 5px 12px; color: var(--fs-ink); border: 1px solid var(--fs-border); border-radius: 8px; background: var(--fs-surface-strong); font: inherit; cursor: pointer; }
   .persistent-map { display: flex; flex: 1; min-height: 0; }
   .map-dialog footer { flex: 0 0 auto; padding: 6px 12px; font-size: 10px; color: var(--fs-ink2); overflow-wrap: anywhere; }
-  .exit-dialog { width: min(480px, calc(100vw - 28px)); padding: 24px; margin: auto; border: 1px solid var(--fs-control-border); border-radius: 14px; background: var(--fs-bg-strong); color: var(--fs-ink); box-shadow: 0 16px 56px #0004; }
-  .exit-dialog::backdrop { background: #0005; backdrop-filter: blur(4px); }
+  .exit-dialog { width: min(480px, calc(100vw - 28px)); padding: 24px; margin: auto; border: 1px solid var(--fs-control-border); border-radius: 16px; background: var(--fs-bg-strong); color: var(--fs-ink); box-shadow: 0 16px 56px #0004; }
+  .exit-dialog::backdrop { background: #0005; backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
   .exit-dialog h2 { margin: 0 0 12px; font-size: 18px; }
   .exit-dialog p { font-size: 12px; line-height: 1.7; }
   .exit-dialog footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
   .exit-dialog button { min-height: 32px; border: 1px solid var(--fs-control-border); border-radius: 8px; padding: 6px 12px; background: var(--fs-control); color: var(--fs-ink); font: inherit; cursor: pointer; }
   .exit-dialog button:disabled { opacity: .5; cursor: wait; }
-  .exit-dialog .destructive, .exit-dialog .error { color: var(--fs-error); }
+  .exit-dialog .error { color: var(--fs-error); }
+  .exit-dialog .destructive { background: var(--fs-error); color: #ffffff; border-color: transparent; font-weight: 600; }
   @media (max-width: 700px) {
-    .sidebar { flex-basis: 56px; padding: 14px 6px; }
-    .brand { justify-content: center; padding: 2px 0 12px; }
-    .brand-text, .nav-caption, .nav-label, .engine-alert { display: none; }
-    .nav-item { justify-content: center; padding: 0; width: 42px; }
+    .shell { flex-direction: column; }
+    .sidebar {
+      order: 2;
+      flex: 0 0 auto;
+      width: 100%;
+      flex-direction: row;
+      padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px));
+      border-right: 0;
+      border-top: 1px solid var(--fs-border);
+      box-shadow: inset 0 1px 0 var(--fs-edge);
+    }
+    .brand, .nav-caption, .nav-spacer, .nav-divider, .engine-alert, .topbar-left .toolbar-icon { display: none; }
+    nav { flex-direction: row; justify-content: space-around; gap: 2px; width: 100%; }
+    .nav-item {
+      flex: 1 1 0;
+      flex-direction: column;
+      justify-content: center;
+      gap: 2px;
+      min-height: 44px;
+      min-width: 0;
+      padding: 4px 2px;
+      text-align: center;
+    }
+    .nav-label { flex: 0 0 auto; font-size: 10px; max-width: 100%; }
+    .nav-item.active::before {
+      left: 50%;
+      top: 0;
+      transform: translateX(-50%);
+      width: 20px;
+      height: 2.5px;
+    }
     .nav-item :global(.nav-chevron) { display: none; }
     .topbar { padding: 6px 12px; }
     .service-pill { max-width: 144px; padding: 4px 8px; }
+    .mobile-engine-alert {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      border-bottom: 1px solid color-mix(in srgb, var(--fs-accent) 30%, var(--fs-border));
+      background: var(--fs-accent-soft);
+      font-size: 11px;
+      color: var(--fs-ink);
+    }
+    .mobile-engine-alert span { min-width: 0; overflow-wrap: anywhere; }
+    .mobile-alert-actions { display: flex; gap: 6px; flex-shrink: 0; }
+    .mobile-alert-actions button {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-height: 36px;
+      padding: 4px 10px;
+      border: 1px solid var(--fs-border);
+      border-radius: 8px;
+      background: var(--fs-control);
+      color: var(--fs-ink);
+      font: inherit;
+      font-size: 11px;
+      cursor: pointer;
+    }
   }
   @media (pointer: coarse) {
-    .nav-item { min-height: 42px; }
+    .nav-item { min-height: 44px; }
+    .toolbar-icon { width: 44px; height: 44px; }
+    .service-pill { min-height: 36px; }
   }
 </style>
