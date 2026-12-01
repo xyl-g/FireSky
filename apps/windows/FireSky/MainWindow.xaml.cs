@@ -992,7 +992,7 @@ public sealed partial class MainWindow : Window
         {
             Modifiers = VirtualKeyModifiers.Control, Key = (VirtualKey)188,
         };
-        settings.Invoked += (_, args) =>
+        settings.Invoked += (s, args) =>
         {
             NavigateTo("settings");
             args.Handled = true;
@@ -1000,7 +1000,7 @@ public sealed partial class MainWindow : Window
         Root.KeyboardAccelerators.Add(settings);
 
         var runAccel = new KeyboardAccelerator { Modifiers = VirtualKeyModifiers.Control, Key = VirtualKey.R };
-        runAccel.Invoked += (_, args) =>
+        runAccel.Invoked += (s, args) =>
         {
             if (page is "point" or "regional" or "nowcast")
             {
@@ -1022,7 +1022,7 @@ public sealed partial class MainWindow : Window
         Root.KeyboardAccelerators.Add(runAccel);
 
         var findAccel = new KeyboardAccelerator { Modifiers = VirtualKeyModifiers.Control, Key = VirtualKey.F };
-        findAccel.Invoked += (_, args) =>
+        findAccel.Invoked += (s, args) =>
         {
             if (page is "point" or "nowcast")
             {
@@ -1043,7 +1043,7 @@ public sealed partial class MainWindow : Window
         Root.KeyboardAccelerators.Add(findAccel);
 
         var exportAccel = new KeyboardAccelerator { Modifiers = VirtualKeyModifiers.Control, Key = VirtualKey.E };
-        exportAccel.Invoked += (_, args) =>
+        exportAccel.Invoked += (s, args) =>
         {
             if (page is "point" or "nowcast" && result != null && resultKind == page)
             {
@@ -1054,7 +1054,7 @@ public sealed partial class MainWindow : Window
         Root.KeyboardAccelerators.Add(exportAccel);
 
         var escAccel = new KeyboardAccelerator { Modifiers = VirtualKeyModifiers.None, Key = VirtualKey.Escape };
-        escAccel.Invoked += (_, args) =>
+        escAccel.Invoked += (s, args) =>
         {
             if (HasActiveWork)
             {

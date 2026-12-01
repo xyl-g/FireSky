@@ -135,8 +135,8 @@ public sealed class PreflightDialog : ContentDialog
         {
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(12, 10, 12, 10),
-            Background = MainWindow.ThemeBrush("FireSkyGroupedCardBrush"),
-            BorderBrush = MainWindow.ThemeBrush("FireSkyGroupedBorderBrush"),
+            Background = MainWindow.ResolveThemeBrush("FireSkyGroupedCardBrush"),
+            BorderBrush = MainWindow.ResolveThemeBrush("FireSkyGroupedBorderBrush"),
             BorderThickness = new Thickness(1),
             Visibility = Visibility.Collapsed,
             Child = hintStack,
