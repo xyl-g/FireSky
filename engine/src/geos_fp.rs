@@ -1,4 +1,4 @@
-//! NASA GEOS-FP HTTPS archive client and self-validating optical cache (.fsopt).
+//! NASA GEOS-FP OPeNDAP client with HTTPS archive fallback and optical cache (.fsopt).
 //!
 //! Provides the two optical fields required by FireSky without registration, API
 //! keys, queues, or extra native NetCDF/HDF5 libraries:
@@ -31,7 +31,7 @@ use std::{
     time::{Duration as StdDuration, Instant, SystemTime},
 };
 
-pub const DEFAULT_BASE_URL: &str = crate::geos_fp_https::BASE;
+pub const DEFAULT_BASE_URL: &str = "https://opendap.nccs.nasa.gov/dods/GEOS-5/fp/0.25_deg/fcast";
 pub const COL_2D_AOD: &str = "inst1_2d_hwl_Nx";
 pub const COL_3D_EXT: &str = "inst3_3d_ext_Np";
 pub const FSOPT_MAGIC: &[u8; 8] = b"FSOPT001";
@@ -879,6 +879,7 @@ pub struct CycleAxes {
     pub cycle: DateTime<Utc>,
     pub aod_time: TimeAxis,
     pub ext_time: TimeAxis,
+    pub(crate) source_base: String,
 }
 
 fn candidate_cycles(anchor_utc: DateTime<Utc>, count: usize) -> Result<Vec<DateTime<Utc>>, String> {
@@ -913,6 +914,66 @@ fn load_cycle_axes_with_progress(
     cancel: &AtomicBool,
     on_bytes: &impl Fn(usize) -> Result<(), String>,
 ) -> Result<Option<CycleAxes>, String> {
+    load_cycle_axes_with_sources(
+        client,
+        base,
+        archive_fallback(base),
+        cycle,
+        attempts,
+        cancel,
+        on_bytes,
+    )
+}
+
+fn archive_fallback(base: &str) -> Option<&'static str> {
+    (base.trim_end_matches('/') == DEFAULT_BASE_URL).then_some(crate::geos_fp_https::BASE)
+}
+
+fn load_cycle_axes_with_sources(
+    client: &Client,
+    base: &str,
+    fallback: Option<&str>,
+    cycle: DateTime<Utc>,
+    attempts: u32,
+    cancel: &AtomicBool,
+    on_bytes: &impl Fn(usize) -> Result<(), String>,
+) -> Result<Option<CycleAxes>, String> {
+    let callback_failed = AtomicBool::new(false);
+    let report = |bytes| {
+        let result = on_bytes(bytes);
+        if result.is_err() {
+            callback_failed.store(true, Ordering::Release);
+        }
+        result
+    };
+    let primary = load_cycle_axes_from_source(client, base, cycle, attempts, cancel, &report);
+    if matches!(&primary, Ok(Some(_)))
+        || cancel.load(Ordering::Acquire)
+        || callback_failed.load(Ordering::Acquire)
+    {
+        return primary;
+    }
+    let Some(fallback) = fallback else {
+        return primary;
+    };
+    match load_cycle_axes_from_source(client, fallback, cycle, attempts, cancel, &report) {
+        Ok(Some(axes)) => Ok(Some(axes)),
+        Ok(None) => primary,
+        Err(error) => match primary {
+            Err(primary) => Err(format!("{primary}; HTTPS archive fallback: {error}")),
+            Ok(_) => Err(error),
+        },
+    }
+}
+
+fn load_cycle_axes_from_source(
+    client: &Client,
+    base: &str,
+    cycle: DateTime<Utc>,
+    attempts: u32,
+    cancel: &AtomicBool,
+    on_bytes: &impl Fn(usize) -> Result<(), String>,
+) -> Result<Option<CycleAxes>, String> {
     if crate::geos_fp_https::is_archive(base) {
         let url = crate::geos_fp_https::directory(base, cycle);
         let bytes = match fetch_bytes(client, &url, attempts, cancel, on_bytes) {
@@ -921,7 +982,12 @@ fn load_cycle_axes_with_progress(
             Err(e) => return Err(e.into()),
         };
         let text = std::str::from_utf8(&bytes).map_err(|_| "invalid GEOS-FP archive directory")?;
-        return crate::geos_fp_https::parse_axes(text, cycle);
+        return crate::geos_fp_https::parse_axes(text, cycle).map(|axes| {
+            axes.map(|mut axes| {
+                axes.source_base = base.to_owned();
+                axes
+            })
+        });
     }
     let aod_url = das_url(base, COL_2D_AOD, cycle);
     let ext_url = das_url(base, COL_3D_EXT, cycle);
@@ -949,6 +1015,7 @@ fn load_cycle_axes_with_progress(
         cycle,
         aod_time,
         ext_time,
+        source_base: base.to_owned(),
     }))
 }
 
@@ -1069,10 +1136,11 @@ fn choose_runs_for_targets(
         match load_cycle_axes(client, base, cycle, 2, cancel) {
             Ok(Some(axes)) => {
                 loaded.push(axes);
-                if targets
-                    .iter()
-                    .all(|&t| loaded.iter().any(|a| step_for_target(a, t, refresh_before).is_some()))
-                {
+                if targets.iter().all(|&t| {
+                    loaded
+                        .iter()
+                        .any(|a| step_for_target(a, t, refresh_before).is_some())
+                }) {
                     break;
                 }
             }
@@ -1087,9 +1155,9 @@ fn choose_runs_for_targets(
         }
     }
     if loaded.is_empty() {
-        return Err(last_error.unwrap_or_else(|| {
-            "no usable GEOS-FP 00Z/12Z forecast cycles found".into()
-        }));
+        return Err(
+            last_error.unwrap_or_else(|| "no usable GEOS-FP 00Z/12Z forecast cycles found".into())
+        );
     }
     let mut chosen = Vec::with_capacity(targets.len());
     for &target in targets {
@@ -1269,7 +1337,6 @@ pub fn assemble_step_tensors(
 
 fn fetch_step_to_fsopt(
     client: &Client,
-    base: &str,
     root: &Path,
     area_bounds: [f64; 4],
     area_key: &str,
@@ -1315,86 +1382,128 @@ fn fetch_step_to_fsopt(
     }
 
     let subset = compute_subset(area_bounds)?;
-    let (lat_axis, lon_axis, aod, extinction) = if crate::geos_fp_https::is_archive(base) {
-        let (aod, seam, ext, ext_seam) = crate::geos_fp_https::grids(
-            client, base, step.axes.cycle, step.target, &subset, cancel, on_bytes,
-        )?;
-        assemble_step_tensors(&subset, &aod, seam.as_ref(), &ext, ext_seam.as_deref())?
-    } else {
-    let s = subset.stride;
-    let q2d = format!(
-        "totexttau[{}:{}][{}:{}:{}][{}:{}:{}]",
-        step.idx_2d, step.idx_2d, subset.lat_start, s, subset.lat_end, subset.lon_start, s, subset.lon_end
-    );
-    let url_2d = dods_url(base, COL_2D_AOD, step.axes.cycle, &q2d);
-    let bytes_2d = fetch_bytes(client, &url_2d, 3, cancel, on_bytes).map_err(String::from)?;
-    let grids_2d = parse_dods_grids(&bytes_2d, &[3])?;
-
-    let grid_2d_seam = if subset.seam {
-        let q_seam = format!(
-            "totexttau[{}:{}][{}:{}:{}][0:0]",
-            step.idx_2d, step.idx_2d, subset.lat_start, s, subset.lat_end
-        );
-        let url_seam = dods_url(base, COL_2D_AOD, step.axes.cycle, &q_seam);
-        let b = fetch_bytes(client, &url_seam, 3, cancel, on_bytes).map_err(String::from)?;
-        Some(parse_dods_grids(&b, &[3])?.into_iter().next().unwrap())
-    } else {
-        None
+    let callback_failed = AtomicBool::new(false);
+    let on_bytes = |bytes| {
+        let result = on_bytes(bytes);
+        if result.is_err() {
+            callback_failed.store(true, Ordering::Release);
+        }
+        result
     };
-
-    let q3d = EXT_SPECIES
-        .iter()
-        .map(|v| {
-            format!(
-                "{v}[{}:{}][0:{}][{}:{}:{}][{}:{}:{}]",
-                step.idx_3d,
-                step.idx_3d,
-                GEOS_MAX_LEVEL_INDEX,
+    let read = |base: &str| -> Result<_, String> {
+        let tensors = if crate::geos_fp_https::is_archive(base) {
+            let (aod, seam, ext, ext_seam) = crate::geos_fp_https::grids(
+                client,
+                base,
+                step.axes.cycle,
+                step.target,
+                &subset,
+                root,
+                cancel,
+                &on_bytes,
+            )?;
+            assemble_step_tensors(&subset, &aod, seam.as_ref(), &ext, ext_seam.as_deref())?
+        } else {
+            let s = subset.stride;
+            let q2d = format!(
+                "totexttau[{}:{}][{}:{}:{}][{}:{}:{}]",
+                step.idx_2d,
+                step.idx_2d,
                 subset.lat_start,
                 s,
                 subset.lat_end,
                 subset.lon_start,
                 s,
                 subset.lon_end
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let url_3d = dods_url(base, COL_3D_EXT, step.axes.cycle, &q3d);
-    let bytes_3d = fetch_bytes(client, &url_3d, 3, cancel, on_bytes).map_err(String::from)?;
-    let dims_3d = [4usize; EXT_SPECIES.len()];
-    let grids_3d = parse_dods_grids(&bytes_3d, &dims_3d)?;
+            );
+            let url_2d = dods_url(base, COL_2D_AOD, step.axes.cycle, &q2d);
+            let bytes_2d =
+                fetch_bytes(client, &url_2d, 2, cancel, &on_bytes).map_err(String::from)?;
+            let grids_2d = parse_dods_grids(&bytes_2d, &[3])?;
 
-    let grids_3d_seam = if subset.seam {
-        let q3d_seam = EXT_SPECIES
-            .iter()
-            .map(|v| {
-                format!(
-                    "{v}[{}:{}][0:{}][{}:{}:{}][0:0]",
-                    step.idx_3d,
-                    step.idx_3d,
-                    GEOS_MAX_LEVEL_INDEX,
-                    subset.lat_start,
-                    s,
-                    subset.lat_end
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let url_seam = dods_url(base, COL_3D_EXT, step.axes.cycle, &q3d_seam);
-        let b = fetch_bytes(client, &url_seam, 3, cancel, on_bytes).map_err(String::from)?;
-        Some(parse_dods_grids(&b, &dims_3d)?)
-    } else {
-        None
+            let grid_2d_seam = if subset.seam {
+                let q_seam = format!(
+                    "totexttau[{}:{}][{}:{}:{}][0:0]",
+                    step.idx_2d, step.idx_2d, subset.lat_start, s, subset.lat_end
+                );
+                let url_seam = dods_url(base, COL_2D_AOD, step.axes.cycle, &q_seam);
+                let b =
+                    fetch_bytes(client, &url_seam, 2, cancel, &on_bytes).map_err(String::from)?;
+                Some(parse_dods_grids(&b, &[3])?.into_iter().next().unwrap())
+            } else {
+                None
+            };
+
+            let q3d = EXT_SPECIES
+                .iter()
+                .map(|v| {
+                    format!(
+                        "{v}[{}:{}][0:{}][{}:{}:{}][{}:{}:{}]",
+                        step.idx_3d,
+                        step.idx_3d,
+                        GEOS_MAX_LEVEL_INDEX,
+                        subset.lat_start,
+                        s,
+                        subset.lat_end,
+                        subset.lon_start,
+                        s,
+                        subset.lon_end
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let url_3d = dods_url(base, COL_3D_EXT, step.axes.cycle, &q3d);
+            let bytes_3d =
+                fetch_bytes(client, &url_3d, 2, cancel, &on_bytes).map_err(String::from)?;
+            let dims_3d = [4usize; EXT_SPECIES.len()];
+            let grids_3d = parse_dods_grids(&bytes_3d, &dims_3d)?;
+
+            let grids_3d_seam = if subset.seam {
+                let q3d_seam = EXT_SPECIES
+                    .iter()
+                    .map(|v| {
+                        format!(
+                            "{v}[{}:{}][0:{}][{}:{}:{}][0:0]",
+                            step.idx_3d,
+                            step.idx_3d,
+                            GEOS_MAX_LEVEL_INDEX,
+                            subset.lat_start,
+                            s,
+                            subset.lat_end
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let url_seam = dods_url(base, COL_3D_EXT, step.axes.cycle, &q3d_seam);
+                let b =
+                    fetch_bytes(client, &url_seam, 2, cancel, &on_bytes).map_err(String::from)?;
+                Some(parse_dods_grids(&b, &dims_3d)?)
+            } else {
+                None
+            };
+
+            assemble_step_tensors(
+                &subset,
+                &grids_2d[0],
+                grid_2d_seam.as_ref(),
+                &grids_3d,
+                grids_3d_seam.as_deref(),
+            )?
+        };
+        Ok(tensors)
     };
-
-    assemble_step_tensors(
-        &subset,
-        &grids_2d[0],
-        grid_2d_seam.as_ref(),
-        &grids_3d,
-        grids_3d_seam.as_deref(),
-    )?
+    // Retry the complete tensor read so AOD and extinction never mix transports.
+    let (lat_axis, lon_axis, aod, extinction) = match read(&step.axes.source_base) {
+        Ok(tensors) => tensors,
+        Err(primary) => {
+            let Some(fallback) = archive_fallback(&step.axes.source_base) else {
+                return Err(primary);
+            };
+            if cancel.load(Ordering::Acquire) || callback_failed.load(Ordering::Acquire) {
+                return Err(primary);
+            }
+            read(fallback).map_err(|error| format!("{primary}; HTTPS archive fallback: {error}"))?
+        }
     };
     let bounds_written = [
         *lat_axis.last().unwrap(),
@@ -1526,7 +1635,6 @@ pub(crate) fn download_targets_with_base(
                 };
                 match fetch_step_to_fsopt(
                     &client,
-                    &base,
                     root,
                     area_bounds,
                     area_key,
@@ -1599,6 +1707,32 @@ fn probe_sample_with_base(
     cancel: &AtomicBool,
     on_bytes: &impl Fn(usize) -> Result<(), String>,
 ) -> Result<String, String> {
+    let callback_failed = AtomicBool::new(false);
+    let report = |bytes| {
+        let result = on_bytes(bytes);
+        if result.is_err() {
+            callback_failed.store(true, Ordering::Release);
+        }
+        result
+    };
+    let primary = probe_sample_from_source(base, now, cancel, &report);
+    if primary.is_ok() || cancel.load(Ordering::Acquire) || callback_failed.load(Ordering::Acquire)
+    {
+        return primary;
+    }
+    let Some(fallback) = archive_fallback(base) else {
+        return primary;
+    };
+    probe_sample_from_source(fallback, now, cancel, &report)
+        .map_err(|error| format!("{}; HTTPS archive fallback: {error}", primary.unwrap_err()))
+}
+
+fn probe_sample_from_source(
+    base: &str,
+    now: DateTime<Utc>,
+    cancel: &AtomicBool,
+    on_bytes: &impl Fn(usize) -> Result<(), String>,
+) -> Result<String, String> {
     let client = http_client(StdDuration::from_secs(25))?;
     let candidates = candidate_cycles(now, 6)?;
     let mut chosen = None;
@@ -1608,7 +1742,7 @@ fn probe_sample_with_base(
         if cancel.load(Ordering::Acquire) {
             return Err("desktop operation cancelled".into());
         }
-        match load_cycle_axes_with_progress(&client, base, cycle, 1, cancel, on_bytes) {
+        match load_cycle_axes_from_source(&client, base, cycle, 1, cancel, on_bytes) {
             Ok(Some(axes)) => {
                 chosen = Some(axes);
                 break;
@@ -1652,7 +1786,7 @@ fn probe_sample_with_base(
         return Err("GEOS-FP 探测样本包含异常或缺失数值".into());
     }
     Ok(format!(
-        "最小 GEOS-FP 样本已下载并校验（周期 {}，550nm AOD + 3D 消光廓线）",
+        "GEOS-FP OPeNDAP 区域样本已下载并校验（周期 {}，550nm AOD + 3D 消光廓线）",
         axes.cycle.format("%Y-%m-%d %HZ")
     ))
 }
@@ -1660,6 +1794,62 @@ fn probe_sample_with_base(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_prefers_opendap_and_falls_back_without_changing_cycle() {
+        use std::io::{BufRead, BufReader, Write};
+        for (status, reject_progress) in [(200, false), (503, false), (404, false), (200, true)] {
+            let cycle = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let primary = format!("http://{}/dods", listener.local_addr().unwrap());
+            let fallback = format!("http://{}/forecast", listener.local_addr().unwrap());
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let archive_hits = std::sync::Arc::new(AtomicUsize::new(0));
+            let server_stop = stop.clone();
+            let hits = archive_hits.clone();
+            let listing = mock_archive_listing(cycle, 120, None);
+            let worker = std::thread::spawn(move || {
+                while !server_stop.load(Ordering::Acquire) {
+                    let Ok((mut socket, _)) = listener.accept() else {
+                        std::thread::sleep(StdDuration::from_millis(5));
+                        continue;
+                    };
+                    socket.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(socket.try_clone().unwrap());
+                    let mut request = String::new();
+                    reader.read_line(&mut request).unwrap();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+                    }
+                    let (code, body) = if request.contains("/forecast/") {
+                        assert!(request.contains("/Y2026/M11/D30/H12/"));
+                        hits.fetch_add(1, Ordering::AcqRel);
+                        (200, listing.clone())
+                    } else {
+                        let step = if request.contains(COL_2D_AOD) { 60 } else { 180 };
+                        (status, format!("Attributes {{\n time {{\n String grads_size \"243\";\n String grads_min \"12z30nov2026\";\n String grads_step \"{step}mn\";\n }}\n}}\n"))
+                    };
+                    let _ = write!(socket, "HTTP/1.1 {code} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            });
+            let client = Client::builder().no_proxy().timeout(StdDuration::from_secs(2)).build().unwrap();
+            let result = load_cycle_axes_with_sources(&client, &primary, Some(&fallback), cycle, 1,
+                &AtomicBool::new(false), &|_| if reject_progress { Err("stop".into()) } else { Ok(()) });
+            stop.store(true, Ordering::Release);
+            worker.join().unwrap();
+            if reject_progress {
+                assert!(result.is_err());
+                assert_eq!(archive_hits.load(Ordering::Acquire), 0);
+            } else {
+                let axes = result.unwrap().unwrap();
+                assert_eq!(axes.cycle, cycle);
+                assert_eq!(axes.source_base, if status == 200 { primary } else { fallback });
+                assert_eq!(archive_hits.load(Ordering::Acquire), usize::from(status != 200));
+            }
+        }
+    }
 
     fn mock_archive_listing(cycle: DateTime<Utc>, max_hour: i64, skip_hour: Option<i64>) -> String {
         let mut out = String::new();
@@ -1778,7 +1968,8 @@ mod tests {
     #[ignore = "downloads real NASA HTTPS archive data"]
     fn live_https_archive_to_fsopt() {
         let now = DateTime::<Utc>::from(SystemTime::now());
-        let cycle = latest_publication_cycle(now, 20.0).unwrap();
+        let base = crate::geos_fp_https::BASE;
+        let cycle = latest_publication_cycle_with_base(base, now, 20.0).unwrap();
         let target = cycle + Duration::hours(3);
         let root = tempfile::tempdir().unwrap();
         let bytes = AtomicU64::new(0);
@@ -1796,8 +1987,18 @@ mod tests {
             Ok(())
         };
         let cancel = AtomicBool::new(false);
-        let paths = download_targets(root.path(), [30.5,120.0,30.0,120.5], "live-https", &[target], None,
-            "test", &cancel, Some(&progress)).unwrap();
+        let paths = download_targets_with_base(
+            base,
+            root.path(),
+            [30.5, 120.0, 30.0, 120.5],
+            "live-https",
+            &[target],
+            None,
+            "test",
+            &cancel,
+            Some(&progress),
+        )
+        .unwrap();
         let optics = decode_fsopt(&paths[&target]).unwrap();
         assert_eq!(optics.valid_time, target);
         assert!(optics.aod.iter().any(|v| *v > 0.0));
@@ -1805,10 +2006,18 @@ mod tests {
         eprintln!("HTTPS full profile: cycle={cycle}, target={target}, bytes={}, elapsed={:?}, path={}",
             bytes.load(Ordering::Relaxed), started.elapsed(), paths[&target].display());
         let client = http_client(READ_TIMEOUT).unwrap();
-        let axes = load_cycle_axes(&client, DEFAULT_BASE_URL, cycle, 1, &cancel).unwrap().unwrap();
+        let axes = load_cycle_axes(&client, base, cycle, 1, &cancel).unwrap().unwrap();
         let step = step_for_target(&axes, target, None).unwrap();
-        let cached = fetch_step_to_fsopt(&client, DEFAULT_BASE_URL, root.path(), [30.5,120.0,30.0,120.5], "live-https", &step, &cancel,
-            &|_| Err("cache hit should not transfer".into())).unwrap();
+        let cached = fetch_step_to_fsopt(
+            &client,
+            root.path(),
+            [30.5, 120.0, 30.0, 120.5],
+            "live-https",
+            &step,
+            &cancel,
+            &|_| Err("cache hit should not transfer".into()),
+        )
+        .unwrap();
         assert!(!cached.1);
     }
 

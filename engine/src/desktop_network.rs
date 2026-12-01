@@ -551,7 +551,7 @@ fn geos_fp<F: Fn(Value) -> Result<(), String>>(
 ) -> ProbeResult<String> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let timed_out = std::sync::atomic::AtomicBool::new(false);
-    let _ = transfer.tick("正在连接 NASA GEOS-FP HTTPS 归档")?;
+    let _ = transfer.tick("正在连接 NASA GEOS-FP 区域数据服务")?;
     let bytes = std::sync::atomic::AtomicUsize::new(0);
     let outcome = crate::geos_fp::probe_sample(now, &cancel, &|n| {
         if Instant::now() >= transfer.deadline {

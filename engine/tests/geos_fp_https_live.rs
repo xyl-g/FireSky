@@ -10,6 +10,8 @@ use std::{
 #[test]
 #[ignore = "downloads approximately 275 MB from NASA; retains output/geos-fp-https-live"]
 fn https_download_decode_and_sample() {
+    assert!(geos_fp::base_url().ends_with("/forecast"),
+        "set FIRESKY_GEOS_FP_BASE_URL to the HTTPS archive to run archive acceptance");
     let cycle = geos_fp::latest_publication_cycle(SystemTime::now().into(), 20.0).unwrap();
     let target = cycle + Duration::hours(3);
     let root =

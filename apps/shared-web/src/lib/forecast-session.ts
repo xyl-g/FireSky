@@ -204,7 +204,7 @@ export class ForecastSessionController {
           });
         } else {
           const prepared = result as SessionResult;
-          this.update({ phase: "checked", session: prepared.session, report: prepared.report });
+          this.update({ phase: "checked", session: prepared.session, report: prepared.report, progress: null });
         }
       } catch (error) {
         if (!this.disposed && revision === this.revision && !operation.cancelled) {

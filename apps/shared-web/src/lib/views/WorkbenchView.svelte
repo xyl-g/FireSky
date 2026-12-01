@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import { Search, LocateFixed, Star, Maximize2, SlidersHorizontal, RotateCcw, Download, Square, SquareDashed, Play, MapPin, Map, ChevronDown, CalendarDays, RefreshCw, ExternalLink, X } from "@lucide/svelte";
+  import { Search, LocateFixed, Star, Maximize2, SlidersHorizontal, RotateCcw, Download, Square, SquareDashed, Play, MapPin, Map, ChevronDown, CalendarDays, RefreshCw, ExternalLink, X, LoaderCircle, CircleCheck, CircleAlert, Database } from "@lucide/svelte";
   import MapView from "./MapView.svelte";
   import ForecastResults from "./ForecastResults.svelte";
   import ForecastWelcome from "./ForecastWelcome.svelte";
@@ -99,6 +99,10 @@
     : session.phase === "cancelling" ? "正在取消，等待当前阶段结束"
     : session.report ? session.report.ready ? "本次数据已下载" : "本次数据有缺失"
     : result ? "预测完成" : "");
+  const preflightMessage = $derived(session.phase === "cancelling" ? status
+    : busy ? session.progress?.message || status
+    : session.error ? "数据准备未完成" : status);
+  const preflightStep = $derived(session.phase === "checking" || !session.report ? 0 : session.report.ready ? 2 : 1);
 
   function chooseDate(value: string) {
     dateTab = value;
@@ -379,10 +383,12 @@
       </fieldset>
       <fieldset class="parameter-panel" disabled={busy}>
         <div class="panel-head"><h2>观测参数</h2><button class="plain" onclick={() => { chooseDate("今天"); phenomenon = "dusk"; }}><RotateCcw size={12} />重置</button></div>
-        <span class="field-caption">目标日期</span>
+        <div class="parameter-group"><span class="field-caption">目标日期</span>
         {@render dateControls()}
-        <span class="field-caption">观测现象</span>
+        </div>
+        <div class="parameter-group"><span class="field-caption">观测现象</span>
         {@render eventControls()}
+        </div>
         <button class="plain edit-coordinates" aria-expanded={editCoordinates} onclick={() => { editCoordinates = !editCoordinates; }}><SlidersHorizontal size={13} />编辑坐标</button>
         {#if editCoordinates}<div class="coordinate-form">
           <label>名称<input bind:value={spot.name} /></label>
@@ -418,43 +424,62 @@
 </div>
 
 <dialog bind:this={preflight} class="preflight" aria-labelledby="preflight-title" oncancel={(event) => { event.preventDefault(); void closePreflight(); }}>
-  <header><h2 id="preflight-title">{kind === "nowcast" ? "实况准备" : "预测准备"}</h2><p>{kind === "regional" ? regionTitle : spot.name} · {targetDate} · {phenomenon === "dawn" ? "朝霞" : "晚霞"}</p></header>
+  <header><div class="preflight-heading"><h2 id="preflight-title">{kind === "nowcast" ? "实况准备" : "预测准备"}</h2><button class="icon-button plain" disabled={busy} title="关闭准备窗口" aria-label="关闭准备窗口" onclick={closePreflight}><X size={16} /></button></div><p>{kind === "regional" ? regionTitle : spot.name} · {targetDate} · {phenomenon === "dawn" ? "朝霞" : "晚霞"}</p></header>
+  <ol class="preflight-steps" aria-label="准备阶段">
+    {#each ["检查数据", "准备数据", kind === "nowcast" ? "开始分析" : "开始预测"] as step, index}
+      <li class:current={preflightStep === index} class:complete={preflightStep > index} aria-current={preflightStep === index ? "step" : undefined}><span>{#if preflightStep > index}<CircleCheck size={14} />{:else}{index + 1}{/if}</span>{step}</li>
+    {/each}
+  </ol>
+  <div class="preflight-activity" class:failed={!!session.error} role="status" aria-live="polite">
+    {#if busy}<LoaderCircle size={20} class="activity-spinner" />{:else if session.error}<CircleAlert size={20} />{:else if session.report?.ready}<CircleCheck size={20} />{:else}<Database size={20} />{/if}
+    <div><strong>{preflightMessage || "等待检查数据"}</strong>{#if busy && session.progress?.percent !== undefined}<span>{Math.round(progress)}%</span>{/if}</div>
+    {#if busy}<progress max="100" value={session.progress?.percent !== undefined ? progress : undefined} aria-label="数据准备进度"></progress>{/if}
+  </div>
+  {#if session.report?.datasets.length}
   <div class="preflight-rows">
     {#each session.report?.datasets ?? [] as row}
-      <div class="preflight-row"><Download size={21} /><div>
+      <div class="preflight-row">{#if row.ready}<CircleCheck size={18} class="dataset-ready" />{:else}<Download size={18} />{/if}<div>
         <strong>{sourceTitle(row.source === "cams" && row.aerosol_source === "geos-fp" ? "geos-fp" : row.source)}</strong>
         <span>所需周期 UTC：{row.request_cycle || "未解析"}</span>
         <span>{row.ready ? "本地数据完整" : `缺少 ${row.missing_count ?? "--"} 项`}</span>
         <span>{row.verified ? `最新发布 UTC：${row.latest_available_cycle ?? "未知"}${row.is_latest ? " · 当前周期" : " · 有更新周期"}` : "最新发布：未核验"}</span>
         {#if !row.ready && missingDetails(row)}<span class="preflight-missing">{missingDetails(row)}</span>{/if}
       </div><b class:ready={row.ready}>{row.ready ? "已齐" : "待下载"}</b></div>
-    {:else}<p class="preflight-empty">{session.phase === "checking" ? "正在检查本地数据…" : session.error ? "数据检查未完成" : "暂无数据清单"}</p>{/each}
+    {/each}
   </div>
+  {/if}
   {#if cycleAgeConfirmationRequired}
     <label class="cycle-confirmation"><input type="checkbox" bind:checked={cycleAgeConfirmed} disabled={busy || session.publicationPending} /><span>{cycleAgeConfirmationText}</span></label>
   {/if}
-  <p class="preflight-status" role="status">{session.phase === "cancelling" ? status : session.progress?.message || status}</p>
-  {#if busy}<progress max="100" value={session.progress ? progress : undefined} aria-label="数据准备进度"></progress>{/if}
   {#if session.error}<p class="error" role="alert">{session.error}</p>{/if}
   {#if session.publicationError}<p class="error" role="alert">发布核验未完成：{session.publicationError}</p>{/if}
-  <label class="auto-start"><input type="checkbox" bind:checked={autoStart} disabled={busy} />数据准备完成后自动开始{kind === "nowcast" ? "分析" : "预测"}</label>
+  {#if session.report && !session.report.ready && session.phase !== "cancelling"}<label class="auto-start"><input type="checkbox" bind:checked={autoStart} />数据准备完成后自动开始{kind === "nowcast" ? "分析" : "预测"}</label>{/if}
   {#if autoStartNotice}<p class="preflight-status" role="status">{autoStartNotice}</p>{/if}
-  <div class="preflight-secondary"><button class="plain" disabled={busy || !session.session || session.publicationPending} onclick={() => controller.publications()}><RefreshCw size={13} />{session.publicationPending ? "正在核验…" : "核验最新发布"}</button><button class="plain" disabled={busy} onclick={() => controller.check(kind, payload, kind === "regional" ? regionTitle : spot.name)}>重新检查</button></div>
-  <footer><button disabled={session.phase === "cancelling"} onclick={closePreflight}>{busy ? "取消任务" : "返回"}</button><span></span>
-    <button disabled={busy || !session.session} onclick={prepare}><Download size={14} />{session.report?.ready ? "更新数据" : "下载缺失数据"}</button>
-    <button class="primary" disabled={busy || session.publicationPending || !session.report?.ready || !session.session || (cycleAgeConfirmationRequired && !cycleAgeConfirmed)} onclick={forecast}>{kind === "nowcast" ? "确认分析" : "确认预测"}</button></footer>
+  {#if session.report && !busy}<div class="preflight-secondary"><button class="plain" disabled={!session.session || session.publicationPending} onclick={() => controller.publications()}><RefreshCw size={13} />{session.publicationPending ? "正在核验…" : "核验最新发布"}</button><button class="plain" disabled={session.publicationPending} onclick={() => controller.check(kind, payload, kind === "regional" ? regionTitle : spot.name)}>重新检查</button></div>{/if}
+  <footer><button disabled={session.phase === "cancelling"} onclick={closePreflight}>{session.phase === "cancelling" ? "正在取消…" : busy ? "取消任务" : "返回"}</button><span></span>
+    {#if !busy}
+      {#if session.error || !session.report}<button class="primary" onclick={() => controller.check(kind, payload, kind === "regional" ? regionTitle : spot.name)}><RefreshCw size={14} />重新检查</button>
+      {:else if !session.report.ready}<button class="primary" disabled={!session.session || session.publicationPending} onclick={prepare}><Download size={14} />下载缺失数据</button>
+      {:else}
+        <button disabled={!session.session || session.publicationPending} onclick={prepare}><Download size={14} />更新数据</button>
+        <button class="primary" disabled={session.publicationPending || !session.session || (cycleAgeConfirmationRequired && !cycleAgeConfirmed)} onclick={forecast}><Play size={14} />{kind === "nowcast" ? "确认分析" : "确认预测"}</button>
+      {/if}
+    {/if}
+  </footer>
 </dialog>
 
 <style>
-  .workbench { display: grid; grid-template-columns: 274px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; align-items: stretch; gap: 12px; padding: 10px 14px 12px; height: 100%; min-height: 0; }
-  .control-rail { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; }
-  .control-scroll { display: flex; flex: 1; min-height: 0; overflow-y: auto; flex-direction: column; gap: 10px; padding: 0 0 4px; scrollbar-width: thin; }
+  .workbench { display: grid; grid-template-columns: 310px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; align-items: stretch; gap: 16px; padding: 14px 16px 16px; height: 100%; min-height: 0; }
+  .control-rail { display: flex; flex-direction: column; gap: 14px; min-width: 0; min-height: 0; }
+  .control-scroll { display: flex; flex: 1; min-height: 0; overflow-y: auto; flex-direction: column; gap: 14px; padding: 0 0 4px; scrollbar-width: thin; }
   .results-column { min-width: 0; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
   .published-context { margin: 0; font-size: 11px; color: var(--fs-ink2); overflow-wrap: anywhere; }
   .report-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 12px; margin-bottom: 8px; }
   .report-actions time { align-self: center; margin-right: auto; color: var(--fs-ink2); font-size: 10px; overflow-wrap: anywhere; }
   fieldset { margin: 0; border: 0; min-width: 0; }
-  .location-panel, .parameter-panel { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--fs-edge); border-radius: 16px; background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: var(--fs-panel-shadow); }
+  .location-panel, .parameter-panel { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fs-edge); border-radius: 16px; background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: var(--fs-panel-shadow); }
+  .parameter-panel { gap: 16px; }
+  .parameter-group { display: flex; flex-direction: column; gap: 8px; }
   .control-scroll > fieldset { flex-shrink: 0; }
   .stale-result { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 0; margin: 0 0 12px; color: var(--fs-warning); font-size: 11px; border-bottom: 1px solid var(--fs-border); }
   .auto-start { display: flex; align-items: center; gap: 8px; margin: 12px 0; color: var(--fs-ink2); font-size: 12px; }
@@ -466,11 +491,11 @@
   button:hover:enabled { background: var(--fs-hover); }
   button:disabled { opacity: .45; cursor: default; }
   input { min-width: 0; height: 32px; padding: 5px 8px; border: 1px solid var(--fs-control-border); border-radius: 5px; background: var(--fs-control); box-shadow: inset 0 1px 2px #00000004; }
-  .search-row { display: flex; gap: 6px; }
+  .search-row { display: flex; gap: 8px; }
   .search-row > input { flex: 1; width: 0; font-size: 11px; }
   .icon-button { width: 32px; height: 32px; flex: 0 0 32px; padding: 0; }
-  .mini-map { display: flex; height: 136px; flex: 0 0 136px; overflow: hidden; border: 0; border-radius: 6px; background: var(--fs-bg-strong); }
-  .favorites { display: flex; flex-direction: column; height: 176px; overflow: auto; padding: 8px; gap: 6px; }
+  .mini-map { display: flex; height: 160px; flex: 0 0 160px; overflow: hidden; border: 0; border-radius: 6px; background: var(--fs-bg-strong); }
+  .favorites { display: flex; flex-direction: column; height: 160px; overflow: auto; padding: 8px; gap: 8px; }
   .favorite-row { display: flex; align-items: center; gap: 4px; }
   .favorite-row > button:first-child { flex: 1; min-width: 0; }
   .favorites button { justify-content: flex-start; border: 0; background: transparent; color: var(--fs-accent); font-size: 11px; }
@@ -533,27 +558,46 @@
   .custom-bounds label { display: flex; align-items: center; gap: 6px; font-size: 10px; }
   .custom-bounds input { width: 85px; }
   @media (max-width: 600px) { .custom-bounds { position: fixed; top: 106px; left: 70px; right: 14px; width: auto; max-height: calc(100dvh - 126px); overflow-y: auto; } .custom-bounds input { width: 100%; min-width: 0; } }
-  .preflight { --preflight-x: 26px; --preflight-y: 26px; width: min(490px, calc(100vw - 28px)); max-height: calc(100dvh - 28px); overflow: auto; overscroll-behavior: contain; margin: auto; border: 1px solid var(--fs-control-border); border-radius: 8px; padding: var(--preflight-y) var(--preflight-x); background: var(--fs-bg-strong); color: var(--fs-ink); box-shadow: inset 0 1px 0 var(--fs-edge), 0 16px 56px #0004; }
+  .preflight { --preflight-x: 24px; --preflight-y: 20px; width: min(560px, calc(100vw - 28px)); max-height: calc(100dvh - 28px); overflow: auto; overscroll-behavior: contain; margin: auto; border: 1px solid var(--fs-control-border); border-radius: 8px; padding: var(--preflight-y) var(--preflight-x); background: var(--fs-glass-strong); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); color: var(--fs-ink); box-shadow: inset 0 1px 0 var(--fs-edge), 0 16px 56px #0004; }
   .preflight::backdrop { background: #0005; backdrop-filter: blur(4px); }
-  .preflight header h2 { font-size: 20px; }
-  .preflight header p { margin: 8px 0 20px; color: var(--fs-ink2); font-size: 11px; overflow-wrap: anywhere; }
-  .preflight-row { display: flex; align-items: flex-start; gap: 12px; min-height: 72px; padding: 12px 0; border-bottom: 1px solid var(--fs-border); }
-  .preflight-row > :global(svg) { color: var(--fs-ink2); flex: 0 0 21px; }
+  .preflight-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .preflight header h2 { font-size: 17px; }
+  .preflight header p { margin: 4px 0 18px; color: var(--fs-ink2); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+  .preflight-steps { display: flex; padding: 0 0 18px; margin: 0; list-style: none; gap: 16px; border-bottom: 1px solid var(--fs-border); }
+  .preflight-steps li { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--fs-ink2); }
+  .preflight-steps li > span { display: grid; place-items: center; width: 22px; height: 22px; flex: 0 0 22px; border: 1px solid var(--fs-border); border-radius: 50%; font-variant-numeric: tabular-nums; }
+  .preflight-steps .current { color: var(--fs-ink); font-weight: 600; }
+  .preflight-steps .current > span { color: var(--fs-on-accent); background: var(--fs-accent); border-color: transparent; }
+  .preflight-steps .complete { color: var(--fs-teal); }
+  .preflight-activity { display: grid; grid-template-columns: 20px minmax(0, 1fr); align-items: center; gap: 12px; padding: 22px 0; color: var(--fs-ink2); }
+  .preflight-activity > :global(svg) { color: var(--fs-accent); }
+  .preflight-activity > div { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
+  .preflight-activity strong { font-size: 12px; line-height: 1.7; font-weight: 500; color: var(--fs-ink); overflow-wrap: anywhere; }
+  .preflight-activity span { flex: 0 0 auto; margin-left: auto; font-size: 11px; font-variant-numeric: tabular-nums; }
+  .preflight-activity progress { grid-column: 1 / -1; width: 100%; height: 5px; }
+  .preflight-activity.failed > :global(svg) { color: var(--fs-error); }
+  :global(.activity-spinner) { animation: preparation-spin 1.2s linear infinite; }
+  @keyframes preparation-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { :global(.activity-spinner) { animation: none; } }
+  .preflight-rows { border-top: 1px solid var(--fs-border); }
+  .preflight-row { display: flex; align-items: flex-start; gap: 12px; padding: 16px 0; border-bottom: 1px solid var(--fs-border); }
+  .preflight-row > :global(svg) { color: var(--fs-ink2); flex: 0 0 18px; margin-top: 1px; }
+  .preflight-row > :global(.dataset-ready) { color: var(--fs-teal); }
   .preflight-row > div { display: flex; flex: 1; flex-direction: column; gap: 5px; min-width: 0; }
   .preflight-row strong { font-size: 13px; }
-  .preflight-row span { color: var(--fs-ink2); font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
+  .preflight-row span { color: var(--fs-ink2); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
   .preflight-row .preflight-missing { color: var(--fs-error); }
   .preflight-row b { flex: 0 0 auto; margin-left: auto; font-size: 10px; color: var(--fs-ink2); white-space: nowrap; }
   .preflight-row b.ready { color: var(--fs-teal); }
   .cycle-confirmation { display: flex; align-items: flex-start; gap: 9px; margin-top: 12px; color: var(--fs-ink); font-size: 11px; line-height: 1.6; }
   .cycle-confirmation input { width: 15px; height: 15px; flex: 0 0 15px; margin: 2px 0 0; accent-color: var(--fs-accent); }
-  .preflight-empty { min-height: 160px; display: grid; place-items: center; color: var(--fs-ink2); }
-  .preflight-status { min-height: 30px; margin: 16px 0 0; font-size: 11px; color: var(--fs-ink2); }
-  .preflight > progress { width: 100%; }
-  .preflight-secondary { display: flex; justify-content: space-between; gap: 12px; padding: 12px 0; }
+  .preflight-status { margin: 12px 0; font-size: 11px; color: var(--fs-ink2); line-height: 1.6; }
+  .preflight-secondary { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; padding: 8px 0 16px; }
   .preflight footer { position: sticky; bottom: calc(-1 * var(--preflight-y)); z-index: 1; display: flex; flex-wrap: wrap; gap: 8px; margin: 0 calc(-1 * var(--preflight-x)) calc(-1 * var(--preflight-y)); border-top: 1px solid var(--fs-border); padding: 16px var(--preflight-x) var(--preflight-y); background: var(--fs-bg-strong); }
   .preflight footer > span { flex: 1; }
-  .preflight footer button { font-size: 11px; }
+  .preflight footer button { font-size: 12px; min-height: 34px; }
+  .preflight .auto-start { margin: 16px 0; line-height: 1.6; }
+  .preflight .auto-start input { flex: 0 0 15px; }
   @media (max-width: 900px) { .workbench { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 100%; } .control-scroll { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; overflow: visible; } .results-column { overflow: visible; } .regional-date { flex-wrap: wrap; } }
   @media (max-width: 600px) { .control-scroll { align-items: stretch; } }
   @media (max-width: 600px) { .workbench { padding: 12px 14px 18px; } .control-scroll { display: flex; } .control-rail { display: flex; align-items: stretch; } .regional-toolbar { gap: 8px; } .spacing-label { display: none; } .regional-toolbar .primary { margin-left: auto; } .regional-date { width: 100%; } .preflight { --preflight-x: 16px; --preflight-y: 20px; } .preflight-secondary button, .preflight footer button { min-height: 44px; } .cycle-confirmation { min-height: 44px; } .preflight footer > span { display: none; } .preflight footer button { flex: 1; } }

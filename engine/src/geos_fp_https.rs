@@ -3,9 +3,12 @@ use crate::geos_fp::{CycleAxes, DodsGrid, SubsetSpec, TimeAxis, COL_2D_AOD, COL_
 use chrono::{DateTime, NaiveDateTime, Utc};
 use hdf5_pure::{FormatError, Source};
 use reqwest::blocking::Client;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io::Read,
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -16,6 +19,7 @@ use std::{
 pub(crate) const BASE: &str = "https://portal.nccs.nasa.gov/datashare/gmao/geos-fp/forecast";
 const PAGE: u64 = 256 * 1024;
 const MAX_TRANSFER: u64 = 512 * 1024 * 1024;
+const MAX_RANGE_CACHE: u64 = 1024 * 1024 * 1024;
 
 pub(crate) fn is_archive(base: &str) -> bool {
     base.trim_end_matches('/').ends_with("/forecast")
@@ -77,6 +81,7 @@ pub(crate) fn parse_axes(text: &str, cycle: DateTime<Utc>) -> Result<Option<Cycl
         cycle,
         aod_time: axes.remove(0),
         ext_time: axes.remove(0),
+        source_base: BASE.to_owned(),
     }))
 }
 
@@ -143,6 +148,7 @@ pub(crate) fn grids(
     cycle: DateTime<Utc>,
     target: DateTime<Utc>,
     subset: &SubsetSpec,
+    cache_root: &Path,
     cancel: &AtomicBool,
     on_bytes: &impl Fn(usize) -> Result<(), String>,
 ) -> Result<
@@ -155,9 +161,10 @@ pub(crate) fn grids(
     String,
 > {
     let read = |collection: &str, names: &[&str], profile: bool| {
-        with_file(
+        with_file_cache(
             client,
             &file_url(base, collection, cycle, target),
+            Some(cache_root),
             cancel,
             on_bytes,
             |file| {
@@ -356,6 +363,7 @@ struct Remote {
     etag: String,
     pages: Mutex<BTreeMap<u64, Vec<u8>>>,
     state: Arc<Transfer>,
+    cache: Option<(PathBuf, String)>,
 }
 
 impl Remote {
@@ -419,10 +427,17 @@ impl Remote {
             etag,
             pages: Mutex::new(BTreeMap::new()),
             state,
+            cache: None,
         })
     }
 
     fn range(&self, start: u64, end: u64) -> Result<Vec<u8>, String> {
+        if self.state.cancel.load(Ordering::Acquire) {
+            return Err("desktop operation cancelled".into());
+        }
+        if let Some(bytes) = self.cached_range(start, end) {
+            return Ok(bytes);
+        }
         let expected = format!("bytes {start}-{end}/{}", self.len);
         let mut last = String::new();
         for _ in 0..3 {
@@ -481,11 +496,92 @@ impl Remote {
                 Ok(bytes)
             })();
             match result {
-                Ok(bytes) => return Ok(bytes),
+                Ok(bytes) => {
+                    // Caching is optional: an unwritable/full cache must not fail a download.
+                    let _ = self.save_range(start, end, &bytes);
+                    return Ok(bytes);
+                }
                 Err(e) => last = e,
             }
         }
         Err(last)
+    }
+
+    fn cache_path(&self, start: u64, end: u64) -> Option<PathBuf> {
+        let (root, identity) = self.cache.as_ref()?;
+        Some(root.join(format!("{identity}-{start}-{end}.range")))
+    }
+
+    fn cached_range(&self, start: u64, end: u64) -> Option<Vec<u8>> {
+        let path = self.cache_path(start, end)?;
+        let size = end.checked_sub(start)?.checked_add(1)? as usize;
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() != size as u64 + 32 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .ok()?
+            .take(size as u64 + 33)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() != size + 32 || Sha256::digest(&bytes[..size]).as_slice() != &bytes[size..] {
+            return None;
+        }
+        bytes.truncate(size);
+        Some(bytes)
+    }
+
+    fn save_range(&self, start: u64, end: u64, bytes: &[u8]) -> Result<(), String> {
+        let Some(path) = self.cache_path(start, end) else {
+            return Ok(());
+        };
+        let root = path.parent().ok_or("missing range cache directory")?;
+        fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        if !fs::symlink_metadata(root)
+            .map_err(|e| e.to_string())?
+            .is_dir()
+        {
+            return Err("range cache must be a directory".into());
+        }
+        let _lock = crate::cache_lock::Lock::acquire(&root.join(".write.lock"), 0.5)?;
+        let mut entries = Vec::new();
+        let mut total = 0u64;
+        for entry in fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
+            if entry.path().extension().and_then(|s| s.to_str()) != Some("range") {
+                continue;
+            }
+            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            total = total.saturating_add(metadata.len());
+            entries.push((metadata.modified().ok(), entry.path(), metadata.len()));
+        }
+        entries.sort_by_key(|entry| entry.0);
+        for (_, old, size) in entries {
+            if total.saturating_add(bytes.len() as u64 + 32) <= MAX_RANGE_CACHE {
+                break;
+            }
+            if fs::remove_file(old).is_ok() {
+                total = total.saturating_sub(size);
+            }
+        }
+        if total.saturating_add(bytes.len() as u64 + 32) > MAX_RANGE_CACHE {
+            return Ok(());
+        }
+        let mut temporary = tempfile::Builder::new()
+            .prefix(".range-")
+            .tempfile_in(root)
+            .map_err(|e| e.to_string())?;
+        temporary.write_all(bytes).map_err(|e| e.to_string())?;
+        temporary
+            .write_all(&Sha256::digest(bytes))
+            .map_err(|e| e.to_string())?;
+        temporary.persist(path).map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
@@ -548,6 +644,20 @@ pub(crate) fn with_file<T>(
 where
     T: Send,
 {
+    with_file_cache(client, url, None, cancel, on_bytes, read)
+}
+
+fn with_file_cache<T>(
+    client: &Client,
+    url: &str,
+    cache_root: Option<&Path>,
+    cancel: &AtomicBool,
+    on_bytes: &impl Fn(usize) -> Result<(), String>,
+    read: impl FnOnce(hdf5_pure::File) -> Result<T, String> + Send,
+) -> Result<T, String>
+where
+    T: Send,
+{
     if cancel.load(Ordering::Acquire) {
         return Err("desktop operation cancelled".into());
     }
@@ -556,6 +666,20 @@ where
         let state_read = state.clone();
         let worker = scope.spawn(move || {
             let result = Remote::open(client, url, state_read.clone())
+                .map(|mut remote| {
+                    remote.cache = cache_root.map(|root| {
+                        let mut hash = Sha256::new();
+                        for part in [url, remote.etag.as_str(), &remote.len.to_string()] {
+                            hash.update(part.as_bytes());
+                            hash.update([0]);
+                        }
+                        (
+                            root.join(".https-ranges-v1"),
+                            hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect(),
+                        )
+                    });
+                    remote
+                })
                 .and_then(|source| hdf5_pure::File::from_source(source).map_err(|e| e.to_string()))
                 .and_then(read);
             result
@@ -594,6 +718,30 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use std::{io::Write, net::TcpListener};
+
+    #[test]
+    fn persistent_ranges_reuse_verified_bytes_and_reject_corruption() {
+        let root = tempfile::tempdir().unwrap();
+        let mut remote = Remote {
+            client: Client::new(), url: "http://127.0.0.1:1/file".into(), len: 16,
+            etag: "original".into(), pages: Mutex::new(BTreeMap::new()),
+            state: Arc::new(Transfer::default()),
+            cache: Some((root.path().to_path_buf(), "identity-a".into())),
+        };
+        remote.save_range(0, 15, b"0123456789abcdef").unwrap();
+        assert_eq!(remote.range(0, 15).unwrap(), b"0123456789abcdef");
+        assert_eq!(remote.state.bytes.load(Ordering::Acquire), 0);
+        remote.cache.as_mut().unwrap().1 = "identity-b".into();
+        assert!(remote.cached_range(0, 15).is_none());
+        remote.cache.as_mut().unwrap().1 = "identity-a".into();
+        let path = remote.cache_path(0, 15).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(path, bytes).unwrap();
+        assert!(remote.cached_range(0, 15).is_none());
+        remote.state.cancel.store(true, Ordering::Release);
+        assert!(remote.range(0, 15).is_err());
+    }
 
     #[test]
     fn archive_urls_and_partial_publication() {
