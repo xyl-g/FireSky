@@ -32,6 +32,12 @@ export function elevationSourceDescription(source: ElevationSource): string {
 export type AerosolSource = "cams" | "geos-fp";
 export const AEROSOL_SOURCE_CHOICES: readonly AerosolSource[] = ["cams", "geos-fp"];
 export const AEROSOL_SOURCE_STORAGE_KEY = "firesky.aerosolSource";
+export const AEROSOL_SOURCE_MANUAL_KEY = "firesky.aerosolSourceManual";
+
+export type EcSource = "ecmwf" | "aws" | "google";
+export const EC_SOURCE_CHOICES: readonly EcSource[] = ["ecmwf", "aws", "google"];
+export const EC_SOURCE_STORAGE_KEY = "firesky.ecSource";
+export const EC_SOURCE_MANUAL_KEY = "firesky.ecSourceManual";
 
 export function parseAerosolSource(value: unknown): AerosolSource {
   return AEROSOL_SOURCE_CHOICES.includes(value as AerosolSource) ? value as AerosolSource : "cams";
@@ -45,6 +51,76 @@ export function loadAerosolSource(storage: Pick<Storage, "getItem">): AerosolSou
 export function saveAerosolSource(storage: Pick<Storage, "setItem">, value: AerosolSource): boolean {
   try { storage.setItem(AEROSOL_SOURCE_STORAGE_KEY, parseAerosolSource(value)); return true; }
   catch { return false; }
+}
+
+export function parseEcSource(value: unknown): EcSource {
+  return EC_SOURCE_CHOICES.includes(value as EcSource) ? value as EcSource : "ecmwf";
+}
+
+export function loadEcSource(storage: Pick<Storage, "getItem">): EcSource {
+  try { return parseEcSource(storage.getItem(EC_SOURCE_STORAGE_KEY)); }
+  catch { return "ecmwf"; }
+}
+
+export function saveEcSource(storage: Pick<Storage, "setItem">, value: EcSource): boolean {
+  try { storage.setItem(EC_SOURCE_STORAGE_KEY, parseEcSource(value)); return true; }
+  catch { return false; }
+}
+
+export function isSourceManualOverride(storage: Pick<Storage, "getItem">, key: string): boolean {
+  try { return storage.getItem(key) === "1"; }
+  catch { return false; }
+}
+
+export function setSourceManualOverride(storage: Pick<Storage, "setItem" | "removeItem">, key: string, manual: boolean): boolean {
+  try {
+    if (manual) storage.setItem(key, "1");
+    else storage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface ServerSourceConfig {
+  aerosolSource: AerosolSource | null;
+  ecSource: EcSource | null;
+  camsConfigured: boolean | null;
+}
+
+/** 从服务端 data_sync_settings 与 cams_credentials 响应提取默认数据源配置。 */
+export function parseServerSourceConfig(dataSyncResponse: unknown, camsResponse?: unknown): ServerSourceConfig {
+  const settings = dataSyncResponse && typeof dataSyncResponse === "object" && "settings" in dataSyncResponse
+    ? (dataSyncResponse as { settings?: unknown }).settings
+    : null;
+  const rawAerosol = settings && typeof settings === "object"
+    ? (settings as Record<string, unknown>).aerosol_source
+    : undefined;
+  const rawEc = settings && typeof settings === "object"
+    ? (settings as Record<string, unknown>).ecmwf_source
+    : undefined;
+
+  let camsConfigured: boolean | null = null;
+  if (camsResponse) {
+    try {
+      camsConfigured = camsConfiguration(camsResponse).configured;
+    } catch {
+      camsConfigured = null;
+    }
+  }
+
+  let aerosolSource: AerosolSource | null = AEROSOL_SOURCE_CHOICES.includes(rawAerosol as AerosolSource)
+    ? rawAerosol as AerosolSource
+    : null;
+  if (aerosolSource === null && camsConfigured !== null) {
+    aerosolSource = camsConfigured ? "cams" : "geos-fp";
+  }
+
+  const ecSource: EcSource | null = EC_SOURCE_CHOICES.includes(rawEc as EcSource)
+    ? rawEc as EcSource
+    : null;
+
+  return { aerosolSource, ecSource, camsConfigured };
 }
 
 /** 按引擎响应 source 字段展示海拔来源；未知取值不展示。 */

@@ -12,9 +12,15 @@
   import type { RetryRequest } from "./lib/task-history";
   import type { PublishedForecast } from "./lib/forecast-session";
   import { parseRestoredRequest } from "./lib/workbench-restore";
-  import { loadElevationSource, saveElevationSource, loadAerosolSource, saveAerosolSource, parseAerosolSource, type AerosolSource, type ElevationSource } from "./lib/settings-state";
   import {
-    getRemoteServerConfig, hello, onDesktopAction, onEngineStatus, quitDesktop, rpcRestart, rpcStatus, RpcError, type DesktopAction, type EngineStatus,
+    AEROSOL_SOURCE_MANUAL_KEY, EC_SOURCE_MANUAL_KEY,
+    isSourceManualOverride, setSourceManualOverride, parseServerSourceConfig,
+    loadElevationSource, saveElevationSource, loadAerosolSource, saveAerosolSource,
+    loadEcSource, saveEcSource, parseAerosolSource, parseEcSource,
+    type AerosolSource, type EcSource, type ElevationSource,
+  } from "./lib/settings-state";
+  import {
+    getRemoteServerConfig, hello, onDesktopAction, onEngineStatus, quitDesktop, rpcRequest, rpcRestart, rpcStatus, RpcError, type DesktopAction, type EngineStatus,
   } from "./lib/ipc";
 
   type ViewId = ForecastKind | "data" | "history" | "settings";
@@ -54,9 +60,13 @@
   let exitDialog: HTMLDialogElement;
   let appearance = $state<"system" | "light" | "dark">(preference("firesky.appearance", ["system", "light", "dark"], "system"));
   let systemDark = $state(false);
-  let ecSource = $state(preference("firesky.ecSource", ["ecmwf", "aws", "google"], "ecmwf") as string);
+  let ecSource = $state<EcSource>(loadEcSource(localStorage));
   let aerosolSource = $state<AerosolSource>(loadAerosolSource(localStorage));
   let elevationSource = $state<ElevationSource>(loadElevationSource(localStorage));
+  let serverAerosolSource = $state<AerosolSource | null>(null);
+  let serverEcSource = $state<EcSource | null>(null);
+  let ecManualOverride = $state(isSourceManualOverride(localStorage, EC_SOURCE_MANUAL_KEY));
+  let aerosolManualOverride = $state(isSourceManualOverride(localStorage, AEROSOL_SOURCE_MANUAL_KEY));
   let engineWorkspace = $state("");
   let engineBinary = $state("");
   let showMap = $state(false);
@@ -114,6 +124,8 @@
     engineGeneration = status.generation;
     engineWorkspace = status.workspace ?? "";
     engineBinary = status.engineBinary ?? "";
+    serverAerosolSource = null;
+    serverEcSource = null;
     if (!status.running) {
       engineOk = false;
       engineDetail = status.spawnError || "引擎已退出，请重新连接。";
@@ -130,12 +142,31 @@
         engineDetail = "连接已变化，请重新连接。";
         return;
       }
-      engineOk = result.protocol === 1 && result.engine === "firesky-rust";
+      const compatible = result.protocol === 1 && result.engine === "firesky-rust";
       engineWorkspace = result.workspace;
-      regions = engineOk ? result.regions : [];
-      engineDetail = engineOk
+      regions = compatible ? result.regions : [];
+      engineDetail = compatible
         ? `protocol ${result.protocol} · workspace ${result.workspace}`
         : "协议不匹配";
+      if (compatible) {
+        engineDetail = "正在读取服务端数据源配置…";
+        const [syncSettings, camsStatus] = await Promise.all([
+          rpcRequest("data_sync_settings").catch(() => null),
+          rpcRequest("cams_credentials").catch(() => null),
+        ]);
+        if (!alive || attempt !== connectionAttempt) return;
+        const serverConfig = parseServerSourceConfig(syncSettings, camsStatus);
+        serverAerosolSource = serverConfig.aerosolSource;
+        serverEcSource = serverConfig.ecSource;
+        if (!aerosolManualOverride && serverConfig.aerosolSource) {
+          aerosolSource = serverConfig.aerosolSource;
+        }
+        if (!ecManualOverride && serverConfig.ecSource) {
+          ecSource = serverConfig.ecSource;
+        }
+      }
+      engineOk = compatible;
+      if (compatible) engineDetail = `protocol ${result.protocol} · workspace ${result.workspace}`;
     } catch (error) {
       if (!alive || attempt !== connectionAttempt) return;
       engineOk = false;
@@ -197,7 +228,7 @@
       return false;
     }
     if (["ecmwf", "aws", "google"].includes(String(request.payload.ecmwf_source))) {
-      ecSource = String(request.payload.ecmwf_source);
+      ecSource = parseEcSource(request.payload.ecmwf_source);
     }
     if (["cams", "geos-fp"].includes(String(request.payload.aerosol_source))) {
       aerosolSource = parseAerosolSource(request.payload.aerosol_source);
@@ -277,7 +308,26 @@
     document.documentElement.dataset.theme = dark ? "dark" : "light";
     try { localStorage.setItem("firesky.appearance", appearance); } catch { /* Optional preference storage. */ }
   });
-  $effect(() => { try { localStorage.setItem("firesky.ecSource", ecSource); } catch { /* Optional preference storage. */ } });
+  function handleManualEcSource(next: EcSource) {
+    ecSource = parseEcSource(next);
+    ecManualOverride = true;
+    setSourceManualOverride(localStorage, EC_SOURCE_MANUAL_KEY, true);
+  }
+  function handleManualAerosolSource(next: AerosolSource) {
+    aerosolSource = parseAerosolSource(next);
+    aerosolManualOverride = true;
+    setSourceManualOverride(localStorage, AEROSOL_SOURCE_MANUAL_KEY, true);
+  }
+  function adoptServerSources() {
+    if (serverEcSource) ecSource = serverEcSource;
+    if (serverAerosolSource) aerosolSource = serverAerosolSource;
+    ecManualOverride = false;
+    aerosolManualOverride = false;
+    setSourceManualOverride(localStorage, EC_SOURCE_MANUAL_KEY, false);
+    setSourceManualOverride(localStorage, AEROSOL_SOURCE_MANUAL_KEY, false);
+  }
+
+  $effect(() => { saveEcSource(localStorage, ecSource); });
   $effect(() => { saveAerosolSource(localStorage, aerosolSource); });
   $effect(() => { saveElevationSource(localStorage, elevationSource); });
   $effect(() => { try { localStorage.setItem("firesky.mapProvider", mapProvider); localStorage.setItem("firesky.mapBase", mapBase); } catch { /* Credentials remain in memory. */ } });
@@ -465,7 +515,7 @@
     {/if}
     {#if settingsVisited}
       <div hidden={current !== "settings"}>
-        <SettingsView bind:this={settingsView} bind:category={settingsCategory} visible={current === "settings"} onBusy={(value) => { settingsBusy = value; }} bind:provider={mapProvider} bind:tdtKey bind:base={mapBase} bind:appearance bind:ecSource bind:aerosolSource bind:elevationSource online={engineOk === true} generation={engineGeneration} {engineWorkspace} {engineBinary} onReconnect={reconnect} {reconnecting} />
+        <SettingsView bind:this={settingsView} bind:category={settingsCategory} visible={current === "settings"} onBusy={(value) => { settingsBusy = value; }} bind:provider={mapProvider} bind:tdtKey bind:base={mapBase} bind:appearance bind:ecSource bind:aerosolSource bind:elevationSource {serverAerosolSource} {serverEcSource} {ecManualOverride} {aerosolManualOverride} onManualEcSource={handleManualEcSource} onManualAerosolSource={handleManualAerosolSource} onAdoptServerSources={adoptServerSources} online={engineOk === true} generation={engineGeneration} {engineWorkspace} {engineBinary} onReconnect={reconnect} {reconnecting} />
       </div>
     {/if}
     </div>

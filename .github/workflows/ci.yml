@@ -22,6 +22,7 @@ jobs:
       tests_py: ${{ steps.filter.outputs.tests_py }}
       shared_web: ${{ steps.filter.outputs.shared_web }}
       macos: ${{ steps.filter.outputs.macos }}
+      windows: ${{ steps.filter.outputs.windows }}
       docker: ${{ steps.filter.outputs.docker }}
       android: ${{ steps.filter.outputs.android }}
       ios: ${{ steps.filter.outputs.ios }}
@@ -78,6 +79,9 @@ jobs:
               - 'apps/shared/**'
               - 'resources/**'
               - 'scripts/test_docker_contract.sh'
+            windows:
+              - 'apps/windows/**'
+              - 'apps/shared/**'
             android:
               - 'apps/mobile-android/**'
             ios:
@@ -261,6 +265,32 @@ jobs:
         run: |
           cd apps/mobile-android
           ./gradlew :app:compileDebugKotlin :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin --no-daemon
+
+  windows-build:
+    name: Windows WinUI（PR C#/XAML 编译检查）
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.windows == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+      - name: Compile WinUI x64 project
+        shell: pwsh
+        run: |
+          $stubExe = Join-Path $env:RUNNER_TEMP 'firesky-engine.exe'
+          $stubDll = Join-Path $env:RUNNER_TEMP 'firesky_engine.dll'
+          New-Item -ItemType File -Path $stubExe -Force | Out-Null
+          New-Item -ItemType File -Path $stubDll -Force | Out-Null
+          dotnet build apps/windows/FireSky/FireSky.csproj `
+            -c Release `
+            -p:Platform=x64 `
+            -r win-x64 `
+            -p:FireSkyBuildEngine=false `
+            "-p:FireSkyEngineBinary=$stubExe" `
+            "-p:FireSkyFfiBinary=$stubDll"
 
   ios-native:
     timeout-minutes: 30

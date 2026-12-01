@@ -37,17 +37,19 @@ fn global_index_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<
 }
 
 fn global_index_get(url: &str) -> Option<std::sync::Arc<Vec<IndexRecord>>> {
-    let mut cache = global_index_cache().lock().unwrap();
+    let mut cache = global_index_cache().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(position) = cache.iter().position(|(cached, _)| cached == url) {
-        let (url, records) = cache.remove(position).unwrap();
-        cache.push_back((url, records));
-        return cache.back().map(|(_, records)| std::sync::Arc::clone(records));
+        if let Some((url, records)) = cache.remove(position) {
+            let cloned = std::sync::Arc::clone(&records);
+            cache.push_back((url, records));
+            return Some(cloned);
+        }
     }
     None
 }
 
 fn global_index_put(url: &str, records: &std::sync::Arc<Vec<IndexRecord>>) {
-    let mut cache = global_index_cache().lock().unwrap();
+    let mut cache = global_index_cache().lock().unwrap_or_else(|e| e.into_inner());
     if cache.iter().any(|(cached, _)| cached == url) {
         return;
     }
@@ -904,7 +906,11 @@ fn execute_with_transfer(params: Params, mut transfer: &mut Transfer) -> Result<
                     missing.push(hour);
                 }
             }
-            if missing.is_empty() || transfer.probe(candidate, *missing.last().unwrap())? {
+            let ready = match missing.last() {
+                None => true,
+                Some(&last_hour) => transfer.probe(candidate, last_hour)?,
+            };
+            if ready {
                 found = Some(candidate);
                 break;
             }
@@ -959,12 +965,12 @@ fn execute_with_transfer(params: Params, mut transfer: &mut Transfer) -> Result<
     }
     let brackets = targets
         .iter()
-        .map(|target| {
-            let (a, b, w) = source_bracket(cycle, *target).unwrap();
-            json!({"evaluation_utc":time_contract::iso(*target),"lower":a,"upper":b,"weight":w,
-            "within_public_horizon":*target>=cycle&&*target<=cycle+Duration::hours(360)})
+        .map(|target| -> Result<Value, String> {
+            let (a, b, w) = source_bracket(cycle, *target)?;
+            Ok(json!({"evaluation_utc":time_contract::iso(*target),"lower":a,"upper":b,"weight":w,
+            "within_public_horizon":*target>=cycle&&*target<=cycle+Duration::hours(360)}))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(
         json!({"contract":"rust-ecmwf-data-v1","cycle_utc":time_contract::iso(cycle),
         "forecast_hours":requested,"brackets":brackets,"files":files,

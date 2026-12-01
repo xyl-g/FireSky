@@ -10,8 +10,11 @@ const {
   ELEVATION_SOURCE_CHOICES, ELEVATION_SOURCE_STORAGE_KEY,
   parseElevationSource, loadElevationSource, saveElevationSource,
   withElevationSource, elevationSourceDescription, metadataSourceTitle,
-  AEROSOL_SOURCE_CHOICES, AEROSOL_SOURCE_STORAGE_KEY,
+  AEROSOL_SOURCE_CHOICES, AEROSOL_SOURCE_STORAGE_KEY, AEROSOL_SOURCE_MANUAL_KEY,
+  EC_SOURCE_CHOICES, EC_SOURCE_STORAGE_KEY, EC_SOURCE_MANUAL_KEY,
   parseAerosolSource, loadAerosolSource, saveAerosolSource,
+  parseEcSource, loadEcSource, saveEcSource,
+  isSourceManualOverride, setSourceManualOverride, parseServerSourceConfig,
 } = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`);
 const status = {
   configured: true, state: "configured", path: "/fixture/.cdsapirc",
@@ -72,10 +75,37 @@ test("aerosol source accepts cams or geos-fp and defaults cleanly to cams", () =
     assert.equal(parseAerosolSource(value), "cams");
   }
   const memory = new Map();
-  const storage = { getItem: (key) => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, value) };
+  const storage = { getItem: (key) => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, value), removeItem: (key) => memory.delete(key) };
   assert.equal(loadAerosolSource(storage), "cams");
   assert.equal(saveAerosolSource(storage, "geos-fp"), true);
   assert.equal(loadAerosolSource(storage), "geos-fp");
+  assert.equal(isSourceManualOverride(storage, AEROSOL_SOURCE_MANUAL_KEY), false);
+  assert.equal(setSourceManualOverride(storage, AEROSOL_SOURCE_MANUAL_KEY, true), true);
+  assert.equal(isSourceManualOverride(storage, AEROSOL_SOURCE_MANUAL_KEY), true);
+  assert.equal(setSourceManualOverride(storage, AEROSOL_SOURCE_MANUAL_KEY, false), true);
+  assert.equal(isSourceManualOverride(storage, AEROSOL_SOURCE_MANUAL_KEY), false);
+});
+
+test("server source config adopts data_sync_settings and falls back to geos-fp when CAMS is unconfigured", () => {
+  assert.deepEqual(EC_SOURCE_CHOICES, ["ecmwf", "aws", "google"]);
+  assert.equal(parseEcSource("aws"), "aws");
+  assert.equal(parseEcSource("invalid"), "ecmwf");
+  assert.deepEqual(
+    parseServerSourceConfig({ settings: { aerosol_source: "geos-fp", ecmwf_source: "aws" } }, status),
+    { aerosolSource: "geos-fp", ecSource: "aws", camsConfigured: true },
+  );
+  assert.deepEqual(
+    parseServerSourceConfig({ settings: { aerosol_source: null, ecmwf_source: "google" } }, { ...status, configured: false, state: "missing" }),
+    { aerosolSource: "geos-fp", ecSource: "google", camsConfigured: false },
+  );
+  assert.deepEqual(
+    parseServerSourceConfig({ settings: { aerosol_source: null } }, status),
+    { aerosolSource: "cams", ecSource: null, camsConfigured: true },
+  );
+  assert.deepEqual(
+    parseServerSourceConfig(null, null),
+    { aerosolSource: null, ecSource: null, camsConfigured: null },
+  );
 });
 
 test("metadata and search params carry elevation_source without mutating the caller payload", () => {

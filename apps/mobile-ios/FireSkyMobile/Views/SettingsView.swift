@@ -381,11 +381,20 @@ struct SettingsView: View {
         let inProgress = (state["in_progress"] as? Bool ?? false)
             || status == "in_progress"
             || (store.dataSyncRunning && store.dataSyncActiveSource == name)
+        let live = (store.dataSyncRunning && store.dataSyncActiveSource == name)
+            ? (store.dataSyncProgress[name] as? JSONObject)
+            : (inProgress ? (state["live_progress"] as? JSONObject) : nil)
+        let livePercent = (live?["percent"] as? NSNumber)?.doubleValue
+        let liveMessage = live?["message"] as? String ?? ""
         let nextRetry = state["next_retry_at_utc"] as? String ?? ""
         let badge: String
         let color: Color
         if inProgress {
-            badge = L10n.text("后台同步中", "Syncing in background")
+            if let livePercent, livePercent > 0 {
+                badge = "\(L10n.text("同步中", "Syncing")) \(Int(livePercent))%"
+            } else {
+                badge = L10n.text("后台同步中", "Syncing in background")
+            }
             color = FSDesign.coolAccent(dark: scheme == .dark)
         } else {
             switch status {
@@ -397,6 +406,9 @@ struct SettingsView: View {
             }
         }
         var notes: [String] = []
+        if inProgress, !liveMessage.isEmpty {
+            notes.append(liveMessage)
+        }
         if !cycle.isEmpty { notes.append(L10n.tf("最近周期 %@", cycle)) }
         if !inProgress {
             if failures > 0 { notes.append(L10n.tf("连续失败 %d 次", failures)) }

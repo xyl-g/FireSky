@@ -32,13 +32,18 @@ apps/mobile-android/app/src/main/jniLibs/
 apps/mobile-android/app/src/main/assets/eccodes/
 .kotlin/
 
-# 视觉基线快照为本机测试数据（用户裁定不入库）；CI 用 --update-snapshots=missing 现场生成
+# 视觉基线快照与本地 Playwright 测试输出为本机测试数据，不入库
 apps/shared-web/tests/**/__screenshots__/
+apps/shared-web/test-results-*/
 # 旧 SvelteKit 前端已退役删除（2026-11-21）；本地磁盘残留不入库
 frontend/
-# 本地 macOS UI 截图图册二进制缓存（仅保留文档，不将数百 MB PNG 入库）
+# 本地 macOS UI 截图图册二进制与索引缓存（仅保留文档，不将数百 MB PNG 入库）
 docs/ui/macos/archive/
 docs/ui/macos/current/
 docs/ui/macos/interactions/
 docs/ui/macos/feedback/
 docs/ui/macos/references/
+docs/ui/macos/catalog.js
+docs/ui/macos/catalog.json
+docs/ui/macos/index.html
+docs/ui/macos/sources.json

@@ -35,6 +35,15 @@ test("dynamic request binds exact immutable source, published coordinates and UT
   assert.equal(profileRequest(published, { profile_source: { ...source, cycle_utc: "2026-11-11T00:00:00" } }, "gfs", value.valid_time_utc), null);
   assert.equal(profileRequest(published, {}, "gfs", value.valid_time_utc), null);
 });
+test("point profile request prefers snapped cross_section.observer coordinates over request payload", () => {
+  const unsnapped = { requestSnapshot: { payload: { lat: 30.2741, lon: 120.1551 } } };
+  const report = { profile_source: source, cross_section: { observer: { lat: 30.25, lon: 120.25 } } };
+  const value = profileRequest(unsnapped, report, "gfs", "2026-11-11T18:00:00+08:00");
+  assert.equal(value?.lat, 30.25);
+  assert.equal(value?.lon, 120.25);
+  const brokenObserver = { profile_source: source, cross_section: { observer: { lat: "bad", lon: 120.25 } } };
+  assert.equal(profileRequest(unsnapped, brokenObserver, "gfs", "2026-11-11T18:00:00+08:00"), null);
+});
 test("regional point request binds the selected coordinate to the same frozen source contract", () => {
   const value = profileRequestAt({ profile_source: source }, "gfs", 30.25, 120.25, "2026-11-11T18:00:00+08:00");
   assert.deepEqual(JSON.parse(JSON.stringify(value)), {
