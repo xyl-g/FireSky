@@ -329,7 +329,7 @@ func ratioSeriesLabel(_ kind: String) -> String {
     switch kind {
     case "coverage": return L10n.text("可烧云占比", "Burnable coverage")
     case "ratio": return L10n.text("可烧比例", "Burnable ratio")
-    default: return L10n.text("回程透过率", "Return trans.")
+    default: return L10n.text("气溶胶回程 T", "Aerosol T")
     }
 }
 
@@ -491,10 +491,14 @@ private struct CrossSectionData {
     let temps: [[Double?]]
     let rh: [[Double?]]
     let amounts: [[Double?]]
+    let effectiveCoverage: [[Double?]]
     let presence: [[Double?]]
     let fractions: [[Double?]]
     let familyCodes: [[Int]]
     let statuses: [[Int]]
+    let pathTransmission: [[Double?]]
+    let sunlitFractions: [[Double?]]
+    let observerTransmission: [[Double?]]
     let layerBases: [[Double?]]
     let layerTops: [[Double?]]
     let terrain: [Double]
@@ -521,10 +525,14 @@ private struct CrossSectionData {
         self.temps = grid("temperature_c")
         self.rh = grid("rh_percent")
         self.amounts = grid("cloud_amount")
+        self.effectiveCoverage = grid("cloud_effective_coverage")
         self.presence = grid("cloud_presence")
         self.fractions = grid("cloud_fraction_percent")
         self.familyCodes = ints("pressure_family_code")
         self.statuses = ints("cloud_layer_status")
+        self.pathTransmission = grid("cloud_path_transmission")
+        self.sunlitFractions = grid("cloud_sunlit_fraction")
+        self.observerTransmission = grid("observer_cloud_transmission")
         self.layerBases = grid("cloud_layer_base_asl_m")
         self.layerTops = grid("cloud_layer_top_asl_m")
         self.terrain = (section["terrain_elevation_asl_m"] as? [Any])?.compactMap(number) ?? []
@@ -580,7 +588,10 @@ struct CrossSectionFigureView: View {
         let baseASL: Double
         let topASL: Double
         let amount: Double
+        let coverage: Double
         let status: Int
+        let glowStrength: Double
+        var visualStrength: Double { glowStrength * coverage }
     }
 
     private struct CloudRunPoint {
@@ -754,11 +765,11 @@ struct CrossSectionFigureView: View {
         for i in data.distances.indices {
             for family in 1...3 {
                 guard let stratum = columnStratum(data: data, sample: i, family: family) else { continue }
-                if stratum.status == 3 {
+                if stratum.glowStrength >= 0.5 {
                     litDistances.append(data.distances[i])
                     litBasesM.append(stratum.baseASL)
                     litFamilies.insert(family)
-                } else if stratum.status == 2 {
+                } else if stratum.status == 2 || stratum.status == 3 {
                     hasOccluded = true
                 }
             }
@@ -776,20 +787,20 @@ struct CrossSectionFigureView: View {
                 ? String(format: "%.1f", minBase / 1000)
                 : String(format: "%.1f–%.1f", minBase / 1000, maxBase / 1000)
             let detail = L10n.text(
-                "约 \(distText) km 处\(familyNamesZh)云底（\(baseText) km）进入受光区且通视",
-                "\(familyNamesEn) cloud base at ~\(distText) km (\(baseText) km ASL) is sunlit & visible"
+                "约 \(distText) km 处\(familyNamesZh)云底（\(baseText) km）为受光候选；剖面路径衰减较小",
+                "\(familyNamesEn) base at ~\(distText) km (\(baseText) km ASL) is a sunlit candidate with limited sampled-path attenuation"
             )
             return TakeawaySummary(text: "\(solarPrefix) · \(detail)", status: 3)
         } else if hasOccluded {
             let detail = L10n.text(
-                "远场云层达到受光高度，但观测视线受前段云层或地形遮挡",
-                "Far-field clouds reach sunlit altitude, but sightline is occluded by foreground clouds or terrain"
+                "云底达到理论受光高度，但存在路径衰减、几何遮挡或诊断缺失，不能据此判为可见火烧云",
+                "Cloud bases reach theoretical sunlit altitude; attenuation, geometric occlusion or missing diagnostics prevent a visible fire-sky conclusion"
             )
             return TakeawaySummary(text: "\(solarPrefix) · \(detail)", status: 2)
         } else {
             let detail = L10n.text(
-                "沿太阳光路暂无同时满足受光高度与通视条件的云层",
-                "No cloud layers along the solar path meet both sunlit and line-of-sight criteria"
+                "沿太阳方向暂无达到理论受光高度的云底候选",
+                "No cloud-base candidates reach theoretical sunlit altitude along this section"
             )
             return TakeawaySummary(text: "\(solarPrefix) · \(detail)", status: 0)
         }
@@ -960,11 +971,11 @@ struct CrossSectionFigureView: View {
                 } else {
                     ForEach(presentStrata, id: \.0) { fam, stratum in
                         let statusText = stratum.status == 3
-                            ? L10n.text("受光可烧", "Sunlit & visible")
+                            ? L10n.text("理论受光候选", "Theoretical sunlit candidate")
                             : stratum.status == 2
                                 ? L10n.text("达到受光但被遮挡", "Lit but occluded")
                                 : L10n.text("地影区内", "In Earth shadow")
-                        let statusColor: Color = stratum.status == 3
+                        let statusColor: Color = stratum.glowStrength >= 0.5
                             ? Color(red: 0.96, green: 0.42, blue: 0.18)
                             : stratum.status == 2
                                 ? Color(red: 0.88, green: 0.58, blue: 0.20)
@@ -1071,8 +1082,23 @@ struct CrossSectionFigureView: View {
                 ?? Swift.max(scalar(data.presence, sample, $0) ?? 0,
                              (scalar(data.fractions, sample, $0) ?? 0) / 100)
         }.max() ?? 0.2
+        let coverage = Swift.min(1, Swift.max(0, cloudyLevels.compactMap {
+            scalar(data.effectiveCoverage, sample, $0)
+        }.max() ?? amountMax))
         let status = cloudyLevels.compactMap { integer(data.statuses, sample, $0) }.max() ?? 0
-        return ColumnStratum(baseASL: layerBase, topASL: layerTop, amount: amountMax, status: status)
+        var total = 0.0
+        var weight = 0.0
+        for level in cloudyLevels {
+            guard let lit = scalar(data.sunlitFractions, sample, level), lit > 0,
+                  let incident = scalar(data.pathTransmission, sample, level) else { continue }
+            let w = Swift.max(0.06, scalar(data.amounts, sample, level) ?? 0) * lit
+            total += incident * w
+            weight += w
+        }
+        let returning = cloudyLevels.compactMap { scalar(data.observerTransmission, sample, $0) }.min()
+        let glow = status == 3 && weight > 0 && returning != nil
+            ? Swift.min(1, Swift.max(0, total / weight * returning!)) : 0
+        return ColumnStratum(baseASL: layerBase, topASL: layerTop, amount: amountMax, coverage: coverage, status: status, glowStrength: glow)
     }
 
     private func familyShortZh(_ family: Int) -> String {
@@ -1332,40 +1358,49 @@ struct CrossSectionFigureView: View {
 
                 for run in runs {
                     let shape = cloudSilhouettePath(run: run, left: left, right: right, columnSpan: columnSpan)
-                    let avgAmount = run.map(\.stratum.amount).reduce(0, +) / Double(run.count)
-                    let alpha = Swift.min(0.86, 0.42 + avgAmount * 0.48)
-
-                    let topColor: Color
-                    let botColor: Color
-                    switch family {
-                    case 1:
-                        topColor = (scheme == .dark ? Color(red: 0.78, green: 0.88, blue: 0.97) : Color(red: 0.92, green: 0.96, blue: 1.00)).opacity(alpha)
-                        botColor = (scheme == .dark ? Color(red: 0.54, green: 0.70, blue: 0.87) : Color(red: 0.64, green: 0.78, blue: 0.92)).opacity(alpha * 0.92)
-                    case 2:
-                        topColor = (scheme == .dark ? Color(red: 0.56, green: 0.79, blue: 0.82) : Color(red: 0.68, green: 0.86, blue: 0.88)).opacity(alpha)
-                        botColor = (scheme == .dark ? Color(red: 0.36, green: 0.60, blue: 0.65) : Color(red: 0.44, green: 0.67, blue: 0.72)).opacity(alpha * 0.94)
-                    default:
-                        topColor = (scheme == .dark ? Color(red: 0.50, green: 0.55, blue: 0.61) : Color(red: 0.62, green: 0.67, blue: 0.72)).opacity(alpha)
-                        botColor = (scheme == .dark ? Color(red: 0.33, green: 0.38, blue: 0.44) : Color(red: 0.44, green: 0.49, blue: 0.54)).opacity(alpha * 0.96)
-                    }
-
                     let minTopY = run.map(\.topY).min() ?? top
                     let maxBotY = run.map(\.bottomY).max() ?? bottom
-                    layer.fill(
-                        shape.closed,
-                        with: .linearGradient(Gradient(colors: [topColor, botColor]),
-                                              startPoint: CGPoint(x: shape.leftX, y: minTopY),
-                                              endPoint: CGPoint(x: shape.leftX, y: maxBotY))
-                    )
-                    layer.stroke(shape.topEdge,
-                                 with: .color(Color.white.opacity(scheme == .dark ? 0.25 : 0.45)),
-                                 lineWidth: 1.0)
+                    for (index, point) in run.enumerated() {
+                        let alpha = point.stratum.coverage * 0.86
+                        let densityLeft = index == 0 ? shape.leftX : (run[index - 1].cx + point.cx) * 0.5
+                        let densityRight = index == run.count - 1 ? shape.rightX : (point.cx + run[index + 1].cx) * 0.5
+                        layer.drawLayer { layer in
+                            layer.clip(to: Path(CGRect(x: densityLeft, y: top, width: Swift.max(0, densityRight - densityLeft), height: bottom - top)))
+
+                            let topColor: Color
+                            let botColor: Color
+                            switch family {
+                            case 1:
+                                topColor = (scheme == .dark ? Color(red: 0.78, green: 0.88, blue: 0.97) : Color(red: 0.92, green: 0.96, blue: 1.00)).opacity(alpha)
+                                botColor = (scheme == .dark ? Color(red: 0.54, green: 0.70, blue: 0.87) : Color(red: 0.64, green: 0.78, blue: 0.92)).opacity(alpha * 0.92)
+                            case 2:
+                                topColor = (scheme == .dark ? Color(red: 0.56, green: 0.79, blue: 0.82) : Color(red: 0.68, green: 0.86, blue: 0.88)).opacity(alpha)
+                                botColor = (scheme == .dark ? Color(red: 0.36, green: 0.60, blue: 0.65) : Color(red: 0.44, green: 0.67, blue: 0.72)).opacity(alpha * 0.94)
+                            default:
+                                topColor = (scheme == .dark ? Color(red: 0.50, green: 0.55, blue: 0.61) : Color(red: 0.62, green: 0.67, blue: 0.72)).opacity(alpha)
+                                botColor = (scheme == .dark ? Color(red: 0.33, green: 0.38, blue: 0.44) : Color(red: 0.44, green: 0.49, blue: 0.54)).opacity(alpha * 0.96)
+                            }
+
+                            layer.fill(
+                                shape.closed,
+                                with: .linearGradient(Gradient(colors: [topColor, botColor]),
+                                                      startPoint: CGPoint(x: shape.leftX, y: minTopY),
+                                                      endPoint: CGPoint(x: shape.leftX, y: maxBotY))
+                            )
+                            layer.stroke(shape.topEdge,
+                                         with: .color(Color.white.opacity((scheme == .dark ? 0.25 : 0.45) * point.stratum.coverage)),
+                                         lineWidth: 1.0)
+
+                        }
+                    }
 
                     var subStart = 0
                     while subStart < run.count {
                         let st = run[subStart].stratum.status
+                        let strength = run[subStart].stratum.visualStrength
                         var subEnd = subStart
-                        while subEnd + 1 < run.count && run[subEnd + 1].stratum.status == st {
+                        while subEnd + 1 < run.count && run[subEnd + 1].stratum.status == st
+                            && abs(run[subEnd + 1].stratum.visualStrength - strength) < 0.01 {
                             subEnd += 1
                         }
                         if st == 3 || st == 2 {
@@ -1395,8 +1430,8 @@ struct CrossSectionFigureView: View {
                                 if st == 3 {
                                     let fireGlow = Gradient(stops: [
                                         .init(color: Color.clear, location: 0.0),
-                                        .init(color: Color(red: 1.0, green: 0.620, blue: 0.267).opacity(0.42), location: 0.55),
-                                        .init(color: Color(red: 0.961, green: 0.365, blue: 0.157).opacity(0.86), location: 1.0)
+                                        .init(color: Color(red: 1.0, green: 0.620, blue: 0.267).opacity(0.42 * strength), location: 0.55),
+                                        .init(color: Color(red: 0.961, green: 0.365, blue: 0.157).opacity(0.86 * strength), location: 1.0)
                                     ])
                                     cloudLayer.fill(
                                         Path(bandRect),
@@ -1407,21 +1442,21 @@ struct CrossSectionFigureView: View {
                                 } else {
                                     cloudLayer.fill(
                                         Path(bandRect),
-                                        with: .color(Color(red: 0.90, green: 0.60, blue: 0.22).opacity(0.16))
+                                        with: .color(Color.secondary.opacity(0.08))
                                     )
                                 }
                             }
 
                             if st == 3 {
                                 layer.stroke(subBotCurve,
-                                             with: .color(Color(red: 0.98, green: 0.45, blue: 0.18).opacity(0.30)),
+                                             with: .color(Color(red: 0.98, green: 0.45, blue: 0.18).opacity(0.30 * strength)),
                                              style: StrokeStyle(lineWidth: 5.0 * Swift.min(1.3, strokeScale), lineCap: .round, lineJoin: .round))
                                 layer.stroke(subBotCurve,
-                                             with: .color(Color(red: 1.0, green: 0.54, blue: 0.20)),
+                                             with: .color(Color(red: 1.0, green: 0.54, blue: 0.20).opacity(strength)),
                                              style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
                             } else {
                                 layer.stroke(subBotCurve,
-                                             with: .color(Color(red: 0.88, green: 0.58, blue: 0.20).opacity(0.88)),
+                                             with: .color(Color.secondary.opacity(0.55)),
                                              style: StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [4, 3]))
                             }
                         }
@@ -1509,8 +1544,8 @@ struct CrossSectionFigureView: View {
                 layer.stroke(Path(ellipseIn: ringInner), with: .color(.white.opacity(0.95)), lineWidth: 1.3)
 
                 let baseKM = targetFocus.baseASL / 1000
-                let targetText = Text(L10n.text(String(format: "可烧云底 %.1fkm", baseKM),
-                                                String(format: "Lit base %.1fkm", baseKM)))
+                let targetText = Text(L10n.text(String(format: "受光候选 %.1fkm", baseKM),
+                                                String(format: "Candidate %.1fkm", baseKM)))
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(.white)
                 let resolvedTarget = layer.resolve(targetText)
@@ -1611,24 +1646,17 @@ struct CrossSectionFigureView: View {
     }
 
     private func primaryBurnableFocus(data: CrossSectionData) -> BurnableTargetFocus? {
-        for target in data.targets where target["status"] as? String == "burnable" {
-            if let dist = number(target["distance_km"]),
-               let base = number(target["cloud_base_asl_m"]) {
-                return BurnableTargetFocus(distanceKM: dist, baseASL: base)
-            }
-        }
         var litPoints: [(dist: Double, base: Double, amount: Double)] = []
         for i in data.distances.indices {
             for family in 1...3 {
-                if let s = columnStratum(data: data, sample: i, family: family), s.status == 3 {
-                    litPoints.append((data.distances[i], s.baseASL, s.amount))
+                if let s = columnStratum(data: data, sample: i, family: family), s.glowStrength >= 0.5 {
+                    litPoints.append((data.distances[i], s.baseASL, s.amount * s.glowStrength))
                 }
             }
         }
         guard !litPoints.isEmpty else { return nil }
-        let sorted = litPoints.sorted { $0.dist < $1.dist }
-        let mid = sorted[sorted.count / 2]
-        return BurnableTargetFocus(distanceKM: mid.dist, baseASL: mid.base)
+        let strongest = litPoints.max { $0.amount < $1.amount }!
+        return BurnableTargetFocus(distanceKM: strongest.dist, baseASL: strongest.base)
     }
 
     // MARK: - legend & target diagnosis
@@ -1636,13 +1664,13 @@ struct CrossSectionFigureView: View {
     private var legend: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 12) {
-                legendFireBase(L10n.text("火烧云受光云底", "Lit fire-sky base"))
+                legendFireBase(L10n.text("受光候选（计路径衰减）", "Sunlit candidates (attenuated)"))
                 legendCloudStrata(L10n.text("高/中/低云层", "High/Mid/Low clouds"))
                 legendCorridor(L10n.text("受光区/地影区", "Sunlit / Shadow"))
                 legendLine(L10n.text("受光高度线", "Sunlit threshold"),
                            Color(red: 0.92, green: 0.59, blue: 0.19), dashed: true)
-                legendLine(L10n.text("受光被遮挡", "Lit but occluded"),
-                           Color(red: 0.88, green: 0.58, blue: 0.20), dashed: true)
+                legendLine(L10n.text("几何/地形遮挡", "Geometric / terrain occlusion"),
+                           Color.secondary, dashed: true)
                 legendTerrainSight(L10n.text("地形与视线", "Terrain & sightline"))
             }
             .fireSkyFont(size: 11, relativeTo: .caption2)
@@ -1714,7 +1742,7 @@ struct CrossSectionFigureView: View {
         return Group {
             if !targets.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(L10n.text("受光与几何/地形可见候选（未评估云遮挡）", "Lit & terrain-visible candidates"))
+                    Text(L10n.text("理论受光候选 · 返程云透过率来自采样剖面，非可烧云占比", "Theoretical candidates · sampled return-cloud transmission, not burnable sky coverage"))
                         .font(.caption.weight(.medium)).foregroundStyle(.primary)
                     if !burnable.isEmpty {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 6)], spacing: 6) {
@@ -1725,8 +1753,8 @@ struct CrossSectionFigureView: View {
                     } else if let diagnostic = targets.first(where: { $0["status"] as? String != "burnable" }) {
                         let reason = diagnostic["status_reason"] as? String ?? L10n.text("状态原因未提供", "Reason not provided")
                         Text(L10n.text(
-                            "当前太阳方向没有可烧目标云：\(targetFamily(diagnostic))，\(reason)",
-                            "No burnable target along sun ray: \(targetFamily(diagnostic)), \(reason)"
+                            "当前太阳方向没有受光云底候选：\(targetFamily(diagnostic))，\(reason)",
+                            "No sunlit cloud-base candidate along sun ray: \(targetFamily(diagnostic)), \(reason)"
                         ))
                         .font(.caption2).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1743,13 +1771,16 @@ struct CrossSectionFigureView: View {
         let distance = number(target["distance_km"]).map { String(format: "%.0f", $0) } ?? "—"
         let base = number(target["cloud_base_asl_m"]).map { String(format: "%.1f", $0 / 1000) } ?? "—"
         let top = number(target["cloud_top_asl_m"]).map { String(format: "%.1f", $0 / 1000) } ?? "—"
-        let text = "\(family) · \(phaseText) · \(distance) km · ASL \(base)–\(top) km"
+        let returning = number(target["observer_cloud_transmission"]).map { String(format: "%.1f%%", $0 * 100) } ?? "—"
+        let text = "\(family) · \(phaseText) · \(distance) km · ASL \(base)–\(top) km · \(L10n.text("返程云透过", "Return cloud")) \(returning)"
+        let accent: Color = (number(target["observer_cloud_transmission"]) ?? 0) >= 0.5
+            ? Color(red: 0.94, green: 0.42, blue: 0.21) : .secondary
         return Text(text)
             .font(.caption2).monospacedDigit()
             .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(Color(red: 0.94, green: 0.42, blue: 0.21).opacity(0.08),
+            .background(accent.opacity(0.08),
                         in: RoundedRectangle(cornerRadius: 6))
-            .overlay { RoundedRectangle(cornerRadius: 6).stroke(Color(red: 0.94, green: 0.42, blue: 0.21).opacity(0.42), lineWidth: 1) }
+            .overlay { RoundedRectangle(cornerRadius: 6).stroke(accent.opacity(0.42), lineWidth: 1) }
     }
 
     private func targetFamily(_ target: JSONObject) -> String {

@@ -162,7 +162,7 @@ struct WorkCurveView: View {
                 }
                 Spacer()
                 if !ratios.contains(where: { $0.kind == "transmission" }) {
-                    Text("回程透过率：后端未计算（桌面实况不发布该序列）")
+                    Text("气溶胶回程透过率：后端未计算（桌面实况不发布该序列）")
                         .font(.system(size: 9)).foregroundStyle(.tertiary)
                 }
             }

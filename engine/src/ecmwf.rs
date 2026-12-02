@@ -55,22 +55,97 @@ fn normalise_longitude(value: f32) -> f32 {
     (value + 180.0).rem_euclid(360.0) - 180.0
 }
 
-fn basic_proxy_pressure_factor(pressure_hpa: i32) -> f32 {
+fn basic_proxy_rh_bounds(pressure_hpa: i32) -> (f32, f32) {
     match pressure_hpa {
-        ..=350 => 0.55,
-        351..=400 => 0.55 + (pressure_hpa - 350) as f32 / 50.0 * (0.78 - 0.55),
-        401..=500 => 0.78 + (pressure_hpa - 400) as f32 / 100.0 * (0.95 - 0.78),
-        501..=700 => 0.95,
-        _ => 1.0,
+        ..=400 => (50.0, 92.0),
+        401..=700 => (60.0, 95.0),
+        _ => (68.0, 96.0),
     }
 }
 
-fn basic_proxy_cloud_fraction(tcc_percent: f32, rh_percent: f32, pressure_hpa: i32) -> f32 {
-    let humidity_support = ((rh_percent - 72.0) / 26.0).clamp(0.0, 1.0);
-    let cover_support = (tcc_percent / 100.0).clamp(0.0, 1.0).powf(0.75);
-    (0.55 * humidity_support + 0.45 * cover_support)
-        * basic_proxy_pressure_factor(pressure_hpa).clamp(0.0, 1.0)
-        * 100.0
+fn basic_proxy_rh_support(rh_percent: f32, pressure_hpa: i32) -> f32 {
+    if !rh_percent.is_finite() {
+        return 0.0;
+    }
+    let (low, high) = basic_proxy_rh_bounds(pressure_hpa);
+    ((rh_percent - low) / (high - low)).clamp(0.0, 1.0)
+}
+
+fn allocate_cover_across_levels(
+    cover_percent: f32,
+    levels: &[i32],
+    rh_values: &[f32],
+    fallback_level: Option<i32>,
+) -> Vec<f32> {
+    if !cover_percent.is_finite() || cover_percent <= 0.0 || levels.is_empty() {
+        return vec![0.0; levels.len()];
+    }
+    let cover = cover_percent.clamp(0.0, 100.0);
+    let supports: Vec<f32> = levels
+        .iter()
+        .zip(rh_values)
+        .map(|(&pressure, &rh)| basic_proxy_rh_support(rh, pressure))
+        .collect();
+    let max_support = supports.iter().copied().fold(0.0_f32, f32::max);
+    if max_support > 0.0 {
+        return supports
+            .into_iter()
+            .map(|support| (cover * (support / max_support)).clamp(0.0, 100.0))
+            .collect();
+    }
+    let mut best_index = 0;
+    let mut best_norm = -2.0_f32;
+    let mut best_is_fallback = false;
+    let mut best_pressure = i32::MIN;
+    for (i, (&pressure, &rh)) in levels.iter().zip(rh_values).enumerate() {
+        let (_, high) = basic_proxy_rh_bounds(pressure);
+        let norm = if rh.is_finite() { rh / high } else { -1.0 };
+        let is_fallback = fallback_level == Some(pressure);
+        let better = if (norm - best_norm).abs() > 1e-4 {
+            norm > best_norm
+        } else if is_fallback != best_is_fallback {
+            is_fallback
+        } else {
+            pressure > best_pressure
+        };
+        if i == 0 || better {
+            best_index = i;
+            best_norm = norm;
+            best_is_fallback = is_fallback;
+            best_pressure = pressure;
+        }
+    }
+    let mut allocated = vec![0.0; levels.len()];
+    allocated[best_index] = cover;
+    allocated
+}
+
+/// Allocate EC cloud cover vertically using RH gating and layer isolation.
+///
+/// When `layer_covers` (`[hcc, mcc, lcc]` %) is available, each family is
+/// allocated strictly within its own pressure band (`200..=400`, `500..=700`,
+/// `850..=925`), preventing high/low cloud from bleeding into dry middle layers
+/// and preserving shallow sub-925 hPa low cloud at 925 hPa. When only legacy
+/// `tcc` is cached, `tcc` is distributed strictly across RH-gated levels.
+fn basic_proxy_column_cloud_fractions(
+    tcc_percent: f32,
+    rh_by_level: &[f32; LEVELS.len()],
+    layer_covers: Option<[f32; 3]>,
+) -> [f32; LEVELS.len()] {
+    let mut out = [0.0_f32; LEVELS.len()];
+    if let Some([hcc, mcc, lcc]) = layer_covers {
+        let high = allocate_cover_across_levels(hcc, &LEVELS[0..4], &rh_by_level[0..4], Some(300));
+        let mid = allocate_cover_across_levels(mcc, &LEVELS[4..7], &rh_by_level[4..7], Some(600));
+        let low = allocate_cover_across_levels(lcc, &LEVELS[7..9], &rh_by_level[7..9], Some(925));
+        out[0..4].copy_from_slice(&high);
+        out[4..7].copy_from_slice(&mid);
+        out[7..9].copy_from_slice(&low);
+    } else {
+        let allocated =
+            allocate_cover_across_levels(tcc_percent, &LEVELS, rh_by_level, Some(925));
+        out.copy_from_slice(&allocated);
+    }
+    out
 }
 
 fn coordinate_bits(value: f32) -> u32 {
@@ -207,7 +282,7 @@ impl Record {
 fn conversion(name: &str, level_type: &str, units: &str) -> Option<fn(f32) -> f32> {
     if name == "z" && level_type == "isobaricInhPa" {
         Some(|value| value / GRAVITY)
-    } else if name == "tcc" && units != "%" {
+    } else if ["tcc", "hcc", "mcc", "lcc"].contains(&name) && units != "%" {
         Some(|value| value * 100.0)
     } else if name == "cc" && units == "%" {
         Some(|value| value / 100.0)
@@ -279,17 +354,56 @@ fn metadata(message: &Message<'_>, catalog: &Catalog) -> Result<Option<Metadata>
         && ["cc", "clwc", "ciwc"].contains(&name.as_str())
     {
         key("hybrid", level, &name)
-    } else if !catalog.full()
-        && level == 0
-        && name == "tcc"
-        && [
-            "entireAtmosphere",
-            "atmosphere",
-            "entireAtmosphereSingleLayer",
-        ]
-        .contains(&level_type.as_str())
-    {
-        key("entireAtmosphere", 0, "tcc")
+    } else if !catalog.full() && level == 0 {
+        match name.as_str() {
+            "tcc"
+                if [
+                    "entireAtmosphere",
+                    "atmosphere",
+                    "entireAtmosphereSingleLayer",
+                ]
+                .contains(&level_type.as_str()) =>
+            {
+                key("entireAtmosphere", 0, "tcc")
+            }
+            "hcc"
+                if [
+                    "surface",
+                    "highCloudLayer",
+                    "entireAtmosphere",
+                    "atmosphere",
+                    "entireAtmosphereSingleLayer",
+                ]
+                .contains(&level_type.as_str()) =>
+            {
+                key("highCloudLayer", 0, "hcc")
+            }
+            "mcc"
+                if [
+                    "surface",
+                    "middleCloudLayer",
+                    "entireAtmosphere",
+                    "atmosphere",
+                    "entireAtmosphereSingleLayer",
+                ]
+                .contains(&level_type.as_str()) =>
+            {
+                key("middleCloudLayer", 0, "mcc")
+            }
+            "lcc"
+                if [
+                    "surface",
+                    "lowCloudLayer",
+                    "entireAtmosphere",
+                    "atmosphere",
+                    "entireAtmosphereSingleLayer",
+                ]
+                .contains(&level_type.as_str()) =>
+            {
+                key("lowCloudLayer", 0, "lcc")
+            }
+            _ => return Ok(None),
+        }
     } else {
         return Ok(None);
     };
@@ -301,7 +415,7 @@ fn metadata(message: &Message<'_>, catalog: &Catalog) -> Result<Option<Metadata>
         "t" | "2t" | "2d" => &["K"],
         "w" => &["Pa s**-1", "Pa s-1", "Pa s^-1", "Pa/s"],
         "u" | "v" => &["m s**-1", "m s-1", "m s^-1", "m/s"],
-        "tcc" => &["%", "(0 - 1)", "0 - 1", "1"],
+        "tcc" | "hcc" | "mcc" | "lcc" => &["%", "(0 - 1)", "0 - 1", "1"],
         "cc" => &["%", "(0 - 1)", "0 - 1", "1"],
         "clwc" | "ciwc" => &["kg kg**-1", "kg kg-1", "kg/kg"],
         "lnsp" => &["Numeric", "ln(Pa)", "1"],
@@ -806,13 +920,23 @@ fn decode(
     {
         return Err("EC surface geopotential produces invalid terrain elevation".into());
     }
-    if !catalog.full()
-        && records[&key("entireAtmosphere", 0, "tcc")]
-            .values()
-            .iter()
-            .any(|v| !(0.0..=100.0).contains(v))
-    {
-        return Err("EC public tcc cloud cover is invalid".into());
+    if !catalog.full() {
+        for cloud_key in [
+            key("entireAtmosphere", 0, "tcc"),
+            key("highCloudLayer", 0, "hcc"),
+            key("middleCloudLayer", 0, "mcc"),
+            key("lowCloudLayer", 0, "lcc"),
+        ] {
+            if let Some(record) = records.get(&cloud_key) {
+                if record
+                    .values()
+                    .iter()
+                    .any(|v| !(0.0..=100.0).contains(v))
+                {
+                    return Err(format!("EC public {} cloud cover is invalid", cloud_key.2));
+                }
+            }
+        }
     }
     for &level in catalog.levels() {
         if records[&key("hybrid", level, "cc")]
@@ -859,12 +983,21 @@ fn decode(
 }
 
 impl InputTensor {
+    pub fn has_layer_cloud_cover(&self) -> bool {
+        self.model_levels.is_empty()
+            && self.records.contains_key(&key("highCloudLayer", 0, "hcc"))
+            && self.records.contains_key(&key("middleCloudLayer", 0, "mcc"))
+            && self.records.contains_key(&key("lowCloudLayer", 0, "lcc"))
+    }
+
     pub fn metadata(&self) -> Value {
+        let has_layers = self.has_layer_cloud_cover();
         let mut metadata = json!({
             "contract": "public-open-data/basic", "resolution": "0p25", "grid_type": "regular_ll",
             "cycle_utc": self.cycle.to_rfc3339_opts(SecondsFormat::Secs, false),
             "valid_time_utc": self.valid_time.to_rfc3339_opts(SecondsFormat::Secs, false),
             "forecast_hour": self.hour, "native_grid_shape": self.shape, "pressure_levels": LEVELS,
+            "layer_cloud_cover_available": has_layers,
             "raw_keys": self.records.values().map(|r| &r.raw_key).collect::<Vec<_>>(),
             "raw_units": self.records.values().map(|r| &r.units).collect::<Vec<_>>(),
             "value_diagnostics": {
@@ -872,9 +1005,14 @@ impl InputTensor {
                 "relative_humidity_above_100_count": self.humidity_high,
                 "relative_humidity_clipped_count": self.humidity_low + self.humidity_high,
             },
-            "unsupported_reasons": [
-                "unsupported_missing_model_level_cloud_fields", "public_open_data_only_total_cloud_cover",
-            ],
+            "unsupported_reasons": if has_layers {
+                vec!["unsupported_missing_model_level_cloud_fields"]
+            } else {
+                vec![
+                    "unsupported_missing_model_level_cloud_fields",
+                    "public_open_data_only_total_cloud_cover",
+                ]
+            },
         });
         if !self.model_levels.is_empty() {
             metadata["contract"] = json!("full-catalog/offline-bundle");
@@ -951,6 +1089,19 @@ impl InputTensor {
                     .iter()
                     .copied(),
             )?;
+            if self.has_layer_cloud_cover() {
+                for (name, field_key) in [
+                    ("high_cloud", key("highCloudLayer", 0, "hcc")),
+                    ("middle_cloud", key("middleCloudLayer", 0, "mcc")),
+                    ("low_cloud", key("lowCloudLayer", 0, "lcc")),
+                ] {
+                    writer.f32(
+                        name,
+                        &[cells],
+                        self.records[&field_key].values().iter().copied(),
+                    )?;
+                }
+            }
         }
         for parameter in PARAMETERS {
             writer.f32(
@@ -1049,20 +1200,40 @@ impl InputTensor {
         );
         let tcc = self.records[&key("entireAtmosphere", 0, "tcc")].values();
         fields.insert(key("surface", 0, "tcc"), ordered(tcc));
-        for level in LEVELS {
+        let layer_covers = if self.has_layer_cloud_cover() {
+            let hcc = self.records[&key("highCloudLayer", 0, "hcc")].values();
+            let mcc = self.records[&key("middleCloudLayer", 0, "mcc")].values();
+            let lcc = self.records[&key("lowCloudLayer", 0, "lcc")].values();
+            fields.insert(key("highCloudLayer", 0, "hcc"), ordered(hcc));
+            fields.insert(key("middleCloudLayer", 0, "mcc"), ordered(mcc));
+            fields.insert(key("lowCloudLayer", 0, "lcc"), ordered(lcc));
+            Some((hcc, mcc, lcc))
+        } else {
+            None
+        };
+        let rh_slices: [&[f32]; LEVELS.len()] = std::array::from_fn(|level_idx| {
+            self.records[&key("isobaricInhPa", LEVELS[level_idx], "r")].values()
+        });
+        let mut level_tcc: [Vec<f32>; LEVELS.len()] =
+            std::array::from_fn(|_| Vec::with_capacity(order.len()));
+        for &i in &order {
+            let rh_col: [f32; LEVELS.len()] = std::array::from_fn(|idx| rh_slices[idx][i]);
+            let layers = layer_covers.map(|(h, m, l)| [h[i], m[i], l[i]]);
+            let allocated = basic_proxy_column_cloud_fractions(tcc[i], &rh_col, layers);
+            for (idx, val) in allocated.into_iter().enumerate() {
+                level_tcc[idx].push(val);
+            }
+        }
+        for (level_idx, level) in LEVELS.into_iter().enumerate() {
             for parameter in PARAMETERS {
                 fields.insert(
                     key("isobaricInhPa", level, parameter),
                     ordered(self.records[&key("isobaricInhPa", level, parameter)].values()),
                 );
             }
-            let rh = self.records[&key("isobaricInhPa", level, "r")].values();
             fields.insert(
                 key("isobaricInhPa", level, "tcc"),
-                order
-                    .iter()
-                    .map(|&i| basic_proxy_cloud_fraction(tcc[i], rh[i], level))
-                    .collect(),
+                std::mem::take(&mut level_tcc[level_idx]),
             );
             for name in ["clwmr", "icmr"] {
                 fields.insert(
@@ -1138,10 +1309,19 @@ mod tests {
             assert!(conversion(name, level_type, units).is_none());
         }
         assert_eq!(conversion("cc", "hybrid", "%").unwrap()(25.0), 0.25);
-        assert_eq!(
-            conversion("tcc", "entireAtmosphere", "1").unwrap()(0.25),
-            25.0
-        );
+        for name in ["tcc", "hcc", "mcc", "lcc"] {
+            let level_type = if name == "tcc" {
+                "entireAtmosphere"
+            } else {
+                "surface"
+            };
+            assert!(conversion(name, level_type, "%").is_none());
+            assert_eq!(
+                conversion(name, level_type, "(0 - 1)").unwrap()(0.25),
+                25.0
+            );
+            assert_eq!(conversion(name, level_type, "1").unwrap()(0.75), 75.0);
+        }
         assert_eq!(
             conversion("z", "isobaricInhPa", "m**2 s**-2").unwrap()(GRAVITY),
             1.0
@@ -1163,17 +1343,210 @@ mod tests {
     }
 
     #[test]
-    fn ec_basic_cloud_proxy_uses_humidity_cover_and_pressure_support() {
-        assert_eq!(basic_proxy_cloud_fraction(0.0, 72.0, 300), 0.0);
-        assert!((basic_proxy_cloud_fraction(100.0, 98.0, 300) - 55.0).abs() < 1e-5);
-        assert!((basic_proxy_cloud_fraction(100.0, 98.0, 400) - 78.0).abs() < 1e-5);
-        assert!((basic_proxy_cloud_fraction(100.0, 98.0, 500) - 95.0).abs() < 1e-5);
-        assert!((basic_proxy_cloud_fraction(100.0, 98.0, 850) - 100.0).abs() < 1e-5);
+    fn ec_basic_proxy_never_fabricates_mid_cloud_in_dry_middle_layer() {
+        // Suzhou 2026-12-02 dawn-like column: moist high deck (300/400 hPa),
+        // bone-dry middle levels (500/600/700 hPa RH = 19/20/29% or 5/5/4%),
+        // moist/dry low levels, high TCC/HCC.
+        let rh = [34.0, 23.0, 80.0, 62.0, 19.0, 20.0, 29.0, 38.0, 57.0];
+        let legacy = basic_proxy_column_cloud_fractions(85.0, &rh, None);
+        assert_eq!(legacy[4], 0.0, "500 hPa dry level must stay clear");
+        assert_eq!(legacy[5], 0.0, "600 hPa dry level must stay clear");
+        assert_eq!(legacy[6], 0.0, "700 hPa dry level must stay clear");
+        assert!(legacy[2] > 80.0, "300 hPa moist level must receive high cover");
 
-        let humidity_only = basic_proxy_cloud_fraction(0.0, 85.0, 500);
-        let cover_only = basic_proxy_cloud_fraction(50.0, 50.0, 500);
-        assert!(humidity_only > 0.0 && humidity_only < 30.0);
-        assert!(cover_only > 0.0 && cover_only < 30.0);
+        let layered = basic_proxy_column_cloud_fractions(85.0, &rh, Some([80.0, 0.0, 0.0]));
+        assert_eq!(layered[4], 0.0);
+        assert_eq!(layered[5], 0.0);
+        assert_eq!(layered[6], 0.0);
+        assert_eq!(layered[7], 0.0);
+        assert_eq!(layered[8], 0.0);
+        assert!((layered[2] - 80.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ec_basic_proxy_pure_low_cloud_overcast_never_fabricates_upper_burnable_cloud() {
+        let rh = [15.0, 20.0, 25.0, 30.0, 25.0, 20.0, 35.0, 92.0, 95.0];
+        for layer_covers in [None, Some([0.0, 0.0, 95.0])] {
+            let out = basic_proxy_column_cloud_fractions(95.0, &rh, layer_covers);
+            for (idx, level) in LEVELS.iter().enumerate() {
+                if *level <= 700 {
+                    assert_eq!(out[idx], 0.0, "{level} hPa must stay clear under pure low cloud");
+                }
+            }
+            assert!(out[7] >= 75.0, "850 hPa low cloud should remain strong: {}", out[7]);
+            assert!((out[8] - 95.0).abs() < 1e-4, "925 hPa should retain full cover");
+        }
+    }
+
+    #[test]
+    fn ec_basic_proxy_high_cloud_never_smears_into_dry_low_layers() {
+        let rh = [40.0, 35.0, 88.0, 82.0, 20.0, 15.0, 22.0, 38.0, 57.0];
+        for layer_covers in [None, Some([85.0, 0.0, 0.0])] {
+            let out = basic_proxy_column_cloud_fractions(85.0, &rh, layer_covers);
+            assert_eq!(out[4], 0.0);
+            assert_eq!(out[5], 0.0);
+            assert_eq!(out[6], 0.0);
+            assert_eq!(out[7], 0.0, "850 hPa dry layer must not get phantom local low cloud");
+            assert_eq!(out[8], 0.0, "925 hPa dry layer must not get phantom local low cloud");
+            assert!(out[2] >= 80.0);
+        }
+    }
+
+    #[test]
+    fn ec_basic_proxy_preserves_shallow_sub_925hpa_low_cloud_under_inversion() {
+        // Shallow winter Yangtze-Delta low cloud below 925 hPa: 850 hPa dry (35%),
+        // 925 hPa sub-threshold (65%), upper levels dry (20-30%), LCC = 85%.
+        let rh = [20.0, 20.0, 25.0, 30.0, 20.0, 20.0, 25.0, 35.0, 65.0];
+        for layer_covers in [Some([0.0, 0.0, 85.0]), None] {
+            let out = basic_proxy_column_cloud_fractions(85.0, &rh, layer_covers);
+            for idx in 0..8 {
+                assert_eq!(out[idx], 0.0, "level {} should be 0", LEVELS[idx]);
+            }
+            assert!((out[8] - 85.0).abs() < 1e-4, "925 hPa must retain shallow LCC");
+        }
+    }
+
+    #[test]
+    fn ec_basic_proxy_zero_cover_always_zero_even_with_high_rh() {
+        let rh = [98.0; LEVELS.len()];
+        assert_eq!(basic_proxy_column_cloud_fractions(0.0, &rh, None), [0.0; LEVELS.len()]);
+        assert_eq!(
+            basic_proxy_column_cloud_fractions(95.0, &rh, Some([0.0, 0.0, 0.0])),
+            [0.0; LEVELS.len()]
+        );
+    }
+
+    #[test]
+    fn ec_basic_proxy_multi_deck_high_plus_low_with_dry_mid_preserves_both() {
+        // Suzhou 400 km two-deck profile: high deck at 300 hPa (95% RH) +
+        // low deck at 850/925 hPa (96/84% RH), bone-dry middle (5% RH).
+        let rh = [45.0, 40.0, 95.0, 60.0, 5.0, 5.0, 5.0, 96.0, 84.0];
+        let out = basic_proxy_column_cloud_fractions(92.0, &rh, Some([80.0, 0.0, 80.0]));
+        assert!((out[2] - 80.0).abs() < 1e-4);
+        assert_eq!(out[4], 0.0);
+        assert_eq!(out[5], 0.0);
+        assert_eq!(out[6], 0.0);
+        assert!((out[7] - 80.0).abs() < 1e-4);
+        assert!(out[8] > 40.0 && out[8] <= 80.0);
+    }
+
+    #[test]
+    fn native_grid_and_derivation_respect_ec_layer_cloud_isolation() {
+        fn build_tensor(
+            tcc: f32,
+            rh_col: [f32; LEVELS.len()],
+            layers: Option<[f32; 3]>,
+        ) -> InputTensor {
+            let lats = vec![31.0, 31.0, 31.25, 31.25];
+            let lons = vec![120.5, 120.75, 120.5, 120.75];
+            let heights = [11800.0_f32, 10400.0, 9200.0, 7200.0, 5600.0, 4200.0, 3000.0, 1500.0, 750.0];
+            let temps = [218.0_f32, 224.0, 232.0, 246.0, 258.0, 267.0, 274.0, 281.0, 285.0];
+            let mut records = BTreeMap::new();
+            let make_rec = |k: FieldKey, units: &str, v: f32| Record {
+                raw_key: k,
+                units: units.into(),
+                raw: vec![v; 4],
+                converted: None,
+            };
+            records.insert(key("surface", 0, "z"), make_rec(key("surface", 0, "z"), "m**2 s**-2", 20.0));
+            records.insert(
+                key("entireAtmosphere", 0, "tcc"),
+                make_rec(key("entireAtmosphere", 0, "tcc"), "%", tcc),
+            );
+            if let Some([hcc, mcc, lcc]) = layers {
+                records.insert(
+                    key("highCloudLayer", 0, "hcc"),
+                    make_rec(key("highCloudLayer", 0, "hcc"), "%", hcc),
+                );
+                records.insert(
+                    key("middleCloudLayer", 0, "mcc"),
+                    make_rec(key("middleCloudLayer", 0, "mcc"), "%", mcc),
+                );
+                records.insert(
+                    key("lowCloudLayer", 0, "lcc"),
+                    make_rec(key("lowCloudLayer", 0, "lcc"), "%", lcc),
+                );
+            }
+            for (idx, &level) in LEVELS.iter().enumerate() {
+                records.insert(
+                    key("isobaricInhPa", level, "gh"),
+                    make_rec(key("isobaricInhPa", level, "gh"), "gpm", heights[idx]),
+                );
+                records.insert(
+                    key("isobaricInhPa", level, "r"),
+                    make_rec(key("isobaricInhPa", level, "r"), "%", rh_col[idx]),
+                );
+                records.insert(
+                    key("isobaricInhPa", level, "t"),
+                    make_rec(key("isobaricInhPa", level, "t"), "K", temps[idx]),
+                );
+                for name in ["w", "u", "v"] {
+                    records.insert(
+                        key("isobaricInhPa", level, name),
+                        make_rec(key("isobaricInhPa", level, name), "m s**-1", 0.0),
+                    );
+                }
+            }
+            let cycle = expected_cycle("2026-12-01T12:00:00Z").unwrap();
+            InputTensor {
+                latitudes: lats.clone(),
+                longitudes: lons.clone(),
+                native_latitudes: lats,
+                native_longitudes: lons,
+                shape: [2, 2],
+                cycle,
+                valid_time: cycle + Duration::hours(9),
+                hour: 9,
+                records,
+                terrain: vec![2.0; 4],
+                humidity_low: 0,
+                humidity_high: 0,
+                model_levels: Vec::new(),
+                hybrid_pv: None,
+            }
+        }
+
+        // Case A: Suzhou-like high cloud + dry middle + dry local low
+        let tensor_a = build_tensor(
+            81.0,
+            [40.0, 88.0, 92.0, 45.0, 19.0, 20.0, 29.0, 38.0, 57.0],
+            Some([80.0, 0.0, 0.0]),
+        );
+        assert!(tensor_a.has_layer_cloud_cover());
+        assert_eq!(tensor_a.metadata()["layer_cloud_cover_available"], json!(true));
+        let (grid_a, spacing) = tensor_a.native_grid().unwrap();
+        assert!((spacing - 0.25).abs() < 1e-6);
+        assert!(grid_a.fields.contains_key(&key("highCloudLayer", 0, "hcc")));
+        assert!(grid_a.fields.contains_key(&key("middleCloudLayer", 0, "mcc")));
+        assert!(grid_a.fields.contains_key(&key("lowCloudLayer", 0, "lcc")));
+        let raw_a = crate::native::derivation::RawGrid::from_gfs(&grid_a).unwrap();
+        let derived_a = crate::native::derivation::derive(&raw_a).unwrap();
+        assert!(
+            derived_a.columns[0][0] >= 0.70,
+            "high cloud should stay strong, got {}",
+            derived_a.columns[0][0]
+        );
+        assert_eq!(derived_a.columns[0][1], 0.0, "dry mid must stay 0");
+        assert_eq!(derived_a.columns[0][2], 0.0, "dry low must stay 0");
+        for p in &derived_a.profiles[4..7] {
+            assert_eq!(p[6], 0.0, "500-700 hPa profile fraction must be 0");
+            assert_eq!(p[13], 0.0, "500-700 hPa profile presence must be 0");
+        }
+
+        // Case B: Pure low-cloud overcast (both with layer fields and legacy TCC-only)
+        for layers in [Some([0.0, 0.0, 95.0]), None] {
+            let tensor_b = build_tensor(
+                95.0,
+                [15.0, 20.0, 25.0, 30.0, 25.0, 20.0, 35.0, 92.0, 95.0],
+                layers,
+            );
+            let (grid_b, _) = tensor_b.native_grid().unwrap();
+            let raw_b = crate::native::derivation::RawGrid::from_gfs(&grid_b).unwrap();
+            let derived_b = crate::native::derivation::derive(&raw_b).unwrap();
+            assert_eq!(derived_b.columns[0][0], 0.0, "high cloud must be 0");
+            assert_eq!(derived_b.columns[0][1], 0.0, "middle cloud must be 0");
+            assert!(derived_b.columns[0][2] >= 0.85, "low cloud column amount must be >= 0.85, got {}", derived_b.columns[0][2]);
+        }
     }
     #[test]
     fn cartesian_proof_and_fallback_accept_all_scan_permutations() {

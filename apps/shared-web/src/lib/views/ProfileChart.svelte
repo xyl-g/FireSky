@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { profileCellLabel, profileData, type ProfileCell } from "../profile-data";
+  import { profileCandidateStrength, profileCellLabel, profileData, type ProfileCell } from "../profile-data";
   import type { RecordValue } from "../forecast-display";
 
   let { report, satellite = false }: { report: RecordValue | null; satellite?: boolean } = $props();
@@ -15,8 +15,9 @@
   const line = (points: { distance: number; height: number }[]) =>
     points.map((point, index) => `${index ? "L" : "M"}${x(point.distance)},${y(point.height)}`).join(" ");
   const axes = $derived(Array.from({ length: 5 }, (_, index) => index / 4));
+  const density = (cell: ProfileCell) => Math.max(0, Math.min(1, cell.effectiveCoverage ?? (cell.probability ?? 0) / 100));
   const fill = (cell: ProfileCell) => cell.probability === null ? `url(#${patternId})`
-    : `color-mix(in srgb, var(--profile-color) ${8 + cell.probability * .85}%, var(--fs-surface-strong))`;
+    : `color-mix(in srgb, var(--profile-color) ${density(cell) * 86}%, transparent)`;
   const cloudAttenuated = (cell: ProfileCell) => cell.sunlitFraction !== null && cell.sunlitFraction > 0
     && cell.pathTransmission !== null && cell.pathTransmission < .995;
   const temperatureColor = (value: number | null) => value === null ? "var(--fs-ink2)" : value < -30 ? "var(--fs-cool)" : value < 0 ? "var(--fs-chart-illumination)" : "var(--fs-accent)";
@@ -65,8 +66,8 @@
             x={x(cell.start)} y={y(cell.top)}
             width={Math.max(.2, x(cell.end) - x(cell.start))}
             height={Math.max(.2, y(cell.bottom) - y(cell.top))}
-            fill={fill(cell)} stroke={focused?.id === cell.id ? "var(--fs-ink)" : cell.status === 3 || cell.status === 2 ? "var(--fs-accent)" : "var(--fs-surface-strong)"}
-            stroke-width={focused?.id === cell.id || cell.status === 3 || cell.status === 2 ? 1.5 : .4}
+            fill={fill(cell)} stroke={focused?.id === cell.id ? "var(--fs-ink)" : cell.status === 3 ? `color-mix(in srgb, var(--fs-accent) ${profileCandidateStrength(cell) * density(cell) * 100}%, var(--fs-border))` : "var(--fs-border)"}
+            stroke-width={focused?.id === cell.id || profileCandidateStrength(cell) >= .5 || cell.status === 2 ? 1.5 : .4}
             stroke-dasharray={cell.status === 2 ? "4 3" : undefined}
             tabindex={index === activeIndex ? 0 : -1} role="button" aria-label={profileCellLabel(cell, satellite)}
             data-cell-index={index} onclick={() => { focused = cell; activeIndex = index; }} onkeydown={(event) => inspectKey(event, index)}
@@ -106,15 +107,15 @@
       {#if data.terrain.length}<span title={data.terrainSource}><i class="terrain-key"></i>地形</span>{/if}
       <span><i class="temperature-key"></i>压力 / 温度层线</span>
       {#if data.cells.some((cell) => cell.status === 3 || cell.status === 2)}
-        <span><i class="candidate-key"></i>受光且几何可见候选</span>
+        <span><i class="candidate-key"></i>理论受光候选（计路径衰减）</span>
         <span><i class="candidate-key hidden-target"></i>受光但几何不可见</span>
       {/if}
     </footer>
     {#if data.targets.length}
       <div class="targets">
-        <h3>受光与几何 / 地形可见候选</h3>
+        <h3>理论受光候选 · 返程云透过率非可烧云占比</h3>
         {#each data.targets.filter((target) => target.status === "burnable").slice(0, 8) as target}
-          <p title={target.reason}>{target.family} · {target.phase} · {target.distance?.toFixed(0) ?? "--"} km · ASL {kilometers(target.base)}–{kilometers(target.top)} km · AGL {kilometers(target.baseAGL)}–{kilometers(target.topAGL)} km</p>
+          <p title={target.reason}>{target.family} · {target.phase} · {target.distance?.toFixed(0) ?? "--"} km · ASL {kilometers(target.base)}–{kilometers(target.top)} km · AGL {kilometers(target.baseAGL)}–{kilometers(target.topAGL)} km · 返程云透过 {target.observerTransmission === null ? "未评估" : `${(target.observerTransmission * 100).toFixed(1)}%`}</p>
         {:else}<p>{data.targets.find((target) => target.reason)?.reason || "当前太阳方向没有受光且几何可见的目标云"}</p>{/each}
       </div>
     {/if}

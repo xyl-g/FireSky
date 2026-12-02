@@ -93,6 +93,33 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
     let dominant = &ec["dominant_burnable"];
     let profile = json!({"file":"cross_section_source.json","identity":profile_identity,
         "contract":"rust-cross-section-source-v1","layout":"verified-per-hour-cell-pressure-24"});
+    let has_layer_clouds = evidence["source_tensor_metadata"]
+        .as_array()
+        .is_some_and(|rows| {
+            !rows.is_empty()
+                && rows
+                    .iter()
+                    .all(|row| row["layer_cloud_cover_available"].as_bool() == Some(true))
+        });
+    let (vertical_cloud_proxy, aggregate_layer_cloud, cloud_semantics, unsupported_reasons) =
+        if has_layer_clouds {
+            (
+                "EC layer cloud cover (HCC/MCC/LCC) + pressure-level RH vertical allocation v3",
+                "EC surface HCC/MCC/LCC (%)",
+                "layer-hcc-mcc-lcc-occupancy; pressure-level-rh-vertical-allocation",
+                json!(["unsupported_missing_model_level_cloud_fields"]),
+            )
+        } else {
+            (
+                "EC pressure-level RH-gated TCC allocation v3",
+                "unavailable_in_legacy_tcc_only_bundle",
+                "tcc-horizontal-occupancy; pressure-level-rh-gated-allocation",
+                json!([
+                    "unsupported_missing_model_level_cloud_fields",
+                    "public_open_data_only_total_cloud_cover"
+                ]),
+            )
+        };
     let mut provenance = json!({
         "model_source":"ec","model":"ifs","member":provider["member"],"contract":"public-open-data/basic",
         "resolution":provider["resolution"],"source":provider["source"],"cycle_utc":z(cycle),
@@ -106,10 +133,10 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
         "native_point_core_version":8,"dominant_burnable":dominant,"native_frame_version":103,
         "cloud_source_fields":{
             "total_cloud_cover":"EC surface TCC (%)",
-            "vertical_cloud_proxy":"EC pressure-level RH/TCC proxy with pressure-family support v2",
+            "vertical_cloud_proxy":vertical_cloud_proxy,
             "cloud_liquid":"unavailable_in_public_basic_contract",
             "cloud_ice":"unavailable_in_public_basic_contract",
-            "aggregate_layer_cloud":"unavailable_in_public_basic_contract"},
+            "aggregate_layer_cloud":aggregate_layer_cloud},
         "time_interpolation":"linear_native_fields_with_native_wind_advection",
         "advection":"native-family-wind-semilagrangian-from-EC-pl-u-v",
         "domain_geometry":{"candidate_radius_km":plan["candidate_radius_km"],
@@ -120,9 +147,9 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
         "cams_files":evidence["cams_files"],"cams_source_descriptions":evidence["cams_source_descriptions"],
         "cams_valid_times_utc":optical_times,"cams_profile_validated":true,"cams_profile_consumed":true,
         "cams_profile_mode":"native-11level-vertical-extinction",
-        "cloud_semantics":"tcc-horizontal-occupancy; pressure-level-rh-conditional-proxy",
+        "cloud_semantics":cloud_semantics,
         "cloud_phase_semantics":"unknown_without_model_level_clwc_ciwc",
-        "unsupported_reasons":["unsupported_missing_model_level_cloud_fields","public_open_data_only_total_cloud_cover"],
+        "unsupported_reasons":unsupported_reasons,
         "gfs_cache_used":false,"cams_cache_used":true,"observation_used":false,
         "confidence_score":0.42,"confidence_semantics":ecmwf_point::CONFIDENCE,
         "timing":evidence["timing"],

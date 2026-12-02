@@ -71,6 +71,8 @@ fn index_entry_bytes(records: &std::sync::Arc<Vec<IndexRecord>>, url: &str) -> u
 }
 const PRESSURE: [&str; 6] = ["gh", "r", "t", "w", "u", "v"];
 const SURFACE: [&str; 3] = ["z", "2t", "2d"];
+const CLOUD_PARAMS: [&str; 4] = ["tcc", "hcc", "mcc", "lcc"];
+const LEGACY_CLOUD_PARAMS: [&str; 1] = ["tcc"];
 
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -214,14 +216,33 @@ fn sidecar(path: &Path) -> PathBuf {
         path.file_name().unwrap().to_string_lossy()
     ))
 }
-fn metadata(config: &Config, cycle: DateTime<Utc>, hour: i64) -> Value {
+fn metadata_with_cloud_params(
+    config: &Config,
+    cycle: DateTime<Utc>,
+    hour: i64,
+    cloud_params: &[&str],
+) -> Value {
     json!({"schema":"firesky-ecmwf-ifs-basic-v2","schema_version":2,
         "contract":"public-open-data/basic","model":"ifs","member":"ecmwf-ifs-basic",
         "source":config.source,"resolution":config.resolution,
         "cycle_utc":cycle.to_rfc3339_opts(chrono::SecondsFormat::Secs,true),"forecast_hour":hour,
         "valid_time_utc":(cycle+Duration::hours(hour)).to_rfc3339_opts(chrono::SecondsFormat::Secs,true),
         "pressure_levels_hpa":ecmwf::LEVELS,"pressure_params":PRESSURE,
-        "cloud_params":["tcc"],"surface_params":SURFACE,"terrain_step_hour":0})
+        "cloud_params":cloud_params,"surface_params":SURFACE,"terrain_step_hour":0})
+}
+#[cfg(test)]
+fn metadata(config: &Config, cycle: DateTime<Utc>, hour: i64) -> Value {
+    metadata_with_cloud_params(config, cycle, hour, &CLOUD_PARAMS)
+}
+fn metadata_has_layer_clouds(stored: &Value) -> bool {
+    stored
+        .get("cloud_params")
+        .and_then(Value::as_array)
+        .is_some_and(|params| {
+            ["hcc", "mcc", "lcc"]
+                .iter()
+                .all(|needle| params.iter().any(|item| item.as_str() == Some(*needle)))
+        })
 }
 fn metadata_matches(stored: &Value, config: &Config, cycle: DateTime<Utc>, hour: i64) -> bool {
     let Some(source) = stored.get("source").and_then(Value::as_str) else {
@@ -234,7 +255,8 @@ fn metadata_matches(stored: &Value, config: &Config, cycle: DateTime<Utc>, hour:
     if let Some(obj) = normalized.as_object_mut() {
         obj.insert("source".into(), json!(config.source));
     }
-    normalized == metadata(config, cycle, hour)
+    normalized == metadata_with_cloud_params(config, cycle, hour, &CLOUD_PARAMS)
+        || normalized == metadata_with_cloud_params(config, cycle, hour, &LEGACY_CLOUD_PARAMS)
 }
 fn regular(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
@@ -253,7 +275,7 @@ fn cached(
     cycle: DateTime<Utc>,
     hour: i64,
     target: &Path,
-) -> Result<Value, String> {
+) -> Result<(Value, bool), String> {
     let meta_path = sidecar(target);
     if !regular(&meta_path)? {
         return Err("EC cached basic bundle has no valid metadata sidecar".into());
@@ -264,18 +286,13 @@ fn cached(
         .take(64 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() > 64 * 1024
-        || !metadata_matches(
-            &serde_json::from_slice::<Value>(&bytes)
-                .map_err(|_| "invalid EC cache metadata JSON")?,
-            config,
-            cycle,
-            hour,
-        )
-    {
+    let stored = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|_| "invalid EC cache metadata JSON")?;
+    if bytes.len() > 64 * 1024 || !metadata_matches(&stored, config, cycle, hour) {
         return Err("EC cached basic bundle metadata does not match requested contract".into());
     }
-    ecmwf::probe_basic(codes, target, cycle, hour)
+    let has_layer_clouds = metadata_has_layer_clouds(&stored);
+    Ok((ecmwf::probe_basic(codes, target, cycle, hour)?, has_layer_clouds))
 }
 
 fn index_text<'de, D: serde::Deserializer<'de>>(
@@ -545,15 +562,16 @@ impl Transfer {
         );
         Ok(records)
     }
-    fn part(
-        &mut self,
-        cycle: DateTime<Utc>,
+    fn select_part_ranges(
+        rows: &[IndexRecord],
         hour: i64,
         kind: &str,
-        out: &mut File,
-    ) -> Result<(), String> {
-        let rows = self.index(cycle, hour)?;
+    ) -> Result<(Vec<(u64, u64)>, Vec<&'static str>), String> {
         let mut ranges = Vec::<(u64, u64)>::new();
+        let mut has_tcc = false;
+        let mut has_hcc = false;
+        let mut has_mcc = false;
+        let mut has_lcc = false;
         let hour_text = hour.to_string();
         for row in rows.iter() {
             if row.request_type.as_deref() != Some("fc") || row.step.as_deref() != Some(&hour_text)
@@ -571,7 +589,20 @@ impl Transfer {
                             .and_then(|v| v.parse::<i32>().ok())
                             .is_some_and(|v| ecmwf::LEVELS.contains(&v))
                 }
-                "cloud" => row.levtype.as_deref() == Some("sfc") && name == "tcc",
+                "cloud" => {
+                    let matched =
+                        row.levtype.as_deref() == Some("sfc") && CLOUD_PARAMS.contains(&name);
+                    if matched {
+                        match name {
+                            "tcc" => has_tcc = true,
+                            "hcc" => has_hcc = true,
+                            "mcc" => has_mcc = true,
+                            "lcc" => has_lcc = true,
+                            _ => {}
+                        }
+                    }
+                    matched
+                }
                 "surface" => row.levtype.as_deref() == Some("sfc") && SURFACE.contains(&name),
                 _ => false,
             };
@@ -589,7 +620,7 @@ impl Transfer {
             ranges.push((start, length));
         }
         ranges.sort_unstable();
-        if ranges.is_empty() {
+        if ranges.is_empty() || (kind == "cloud" && !has_tcc) {
             return Err("EC index has no matching required request fields".into());
         }
         let mut merged = Vec::<(u64, u64)>::new();
@@ -608,6 +639,27 @@ impl Transfer {
             }
             merged.push((start, len));
         }
+        let cloud_params = if kind == "cloud" {
+            if has_hcc && has_mcc && has_lcc {
+                CLOUD_PARAMS.to_vec()
+            } else {
+                LEGACY_CLOUD_PARAMS.to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok((merged, cloud_params))
+    }
+
+    fn part(
+        &mut self,
+        cycle: DateTime<Utc>,
+        hour: i64,
+        kind: &str,
+        out: &mut File,
+    ) -> Result<Vec<&'static str>, String> {
+        let rows = self.index(cycle, hour)?;
+        let (merged, cloud_params) = Self::select_part_ranges(&rows, hour, kind)?;
         let url = self.config.url(cycle, hour, "grib2")?;
         for (start, len) in merged {
             if out
@@ -620,7 +672,7 @@ impl Transfer {
             }
             self.copy_range(&url, start, len, out)?;
         }
-        Ok(())
+        Ok(cloud_params)
     }
     fn copy_range(
         &mut self,
@@ -717,6 +769,7 @@ fn download(
     cycle: DateTime<Utc>,
     hour: i64,
     allow: bool,
+    refresh_legacy: bool,
 ) -> Result<Value, String> {
     let target = path(&transfer.config.cache_dir, cycle, hour);
     fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -728,15 +781,26 @@ fn download(
         transfer.check_cancelled()
     })
     .map_err(|e| e.replace("GFS", "EC"))?;
-    let (hit, probe) = if regular(&target)? {
+    let mut upgrading_legacy = false;
+    let cached_hit = if regular(&target)? {
         let started = Instant::now();
-        let probe = cached(codes, &transfer.config, cycle, hour, &target)?;
+        let (probe, has_layer_clouds) = cached(codes, &transfer.config, cycle, hour, &target)?;
         transfer.header_probe_ms += started.elapsed().as_secs_f64() * 1000.0;
-        (true, probe)
+        if !allow || !refresh_legacy || has_layer_clouds {
+            Some(probe)
+        } else {
+            upgrading_legacy = true;
+            None
+        }
     } else {
         if !allow {
             return Err("EC public/basic raw bundle is missing; downloads disabled".into());
         }
+        None
+    };
+    let (hit, probe) = if let Some(probe) = cached_hit {
+        (true, probe)
+    } else {
         // Check metadata destination before any network work or publication.
         regular(&sidecar(&target))?;
         let parent = target.parent().unwrap();
@@ -745,7 +809,7 @@ fn download(
             .tempfile_in(parent)
             .map_err(|e| e.to_string())?;
         transfer.part(cycle, hour, "pl", temporary.as_file_mut())?;
-        transfer.part(cycle, hour, "cloud", temporary.as_file_mut())?;
+        let cloud_params = transfer.part(cycle, hour, "cloud", temporary.as_file_mut())?;
         transfer.part(cycle, 0, "surface", temporary.as_file_mut())?;
         let started = Instant::now();
         let probe = ecmwf::probe_basic(codes, temporary.path(), cycle, hour)?;
@@ -755,10 +819,13 @@ fn download(
             .prefix(".firesky-ec-meta-")
             .tempfile_in(parent)
             .map_err(|e| e.to_string())?;
-        serde_json::to_writer(&mut meta, &metadata(&transfer.config, cycle, hour))
-            .map_err(|e| e.to_string())?;
+        serde_json::to_writer(
+            &mut meta,
+            &metadata_with_cloud_params(&transfer.config, cycle, hour, &cloud_params),
+        )
+        .map_err(|e| e.to_string())?;
         meta.as_file().sync_all().map_err(|e| e.to_string())?;
-        if regular(&target)? {
+        if !upgrading_legacy && regular(&target)? {
             return Err("EC cache target appeared during download".into());
         }
         regular(&sidecar(&target))?;
@@ -952,6 +1019,7 @@ fn execute_with_transfer(params: Params, mut transfer: &mut Transfer) -> Result<
                 cycle,
                 *hour,
                 params.allow_download,
+                params.operation == "download",
             )?);
         }
     } else {
@@ -1086,6 +1154,51 @@ mod tests {
         let mut bogus = stored.clone();
         bogus["source"] = json!("noaa");
         assert!(!metadata_matches(&bogus, &ecmwf, cycle, 24));
+    }
+
+    #[test]
+    fn cached_metadata_accepts_legacy_tcc_only_and_flags_upgrade() {
+        let cycle = parse_cycle("2026-12-01T12:00:00Z").unwrap();
+        let ecmwf = Config {
+            source: "ecmwf".into(),
+            ..Default::default()
+        };
+        let upgraded = metadata(&ecmwf, cycle, 9);
+        let legacy = metadata_with_cloud_params(&ecmwf, cycle, 9, &LEGACY_CLOUD_PARAMS);
+        assert!(metadata_matches(&upgraded, &ecmwf, cycle, 9));
+        assert!(metadata_matches(&legacy, &ecmwf, cycle, 9));
+        assert!(metadata_has_layer_clouds(&upgraded));
+        assert!(!metadata_has_layer_clouds(&legacy));
+    }
+
+    #[test]
+    fn select_part_ranges_picks_layer_clouds_when_present_and_falls_back_to_tcc() {
+        let row = |param: &str, levtype: &str, offset: u64, length: u64| IndexRecord {
+            param: Some(param.into()),
+            request_type: Some("fc".into()),
+            step: Some("9".into()),
+            levtype: Some(levtype.into()),
+            levelist: None,
+            offset: Some(offset),
+            length: Some(length),
+        };
+        let full_rows = vec![
+            row("tcc", "sfc", 100, 50),
+            row("hcc", "sfc", 150, 50),
+            row("mcc", "sfc", 200, 50),
+            row("lcc", "sfc", 250, 50),
+        ];
+        let (ranges, params) = Transfer::select_part_ranges(&full_rows, 9, "cloud").unwrap();
+        assert_eq!(ranges, vec![(100, 200)]);
+        assert_eq!(params, CLOUD_PARAMS.to_vec());
+
+        let legacy_rows = vec![row("tcc", "sfc", 100, 50)];
+        let (ranges, params) = Transfer::select_part_ranges(&legacy_rows, 9, "cloud").unwrap();
+        assert_eq!(ranges, vec![(100, 50)]);
+        assert_eq!(params, LEGACY_CLOUD_PARAMS.to_vec());
+
+        let missing_tcc = vec![row("lcc", "sfc", 100, 50)];
+        assert!(Transfer::select_part_ranges(&missing_tcc, 9, "cloud").is_err());
     }
 
     #[test]

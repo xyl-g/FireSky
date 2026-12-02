@@ -1168,6 +1168,6 @@ func ratioSeriesLabel(_ kind: String) -> String {
     switch kind {
     case "coverage": return "可烧云占比"
     case "ratio": return "可烧比例"
-    default: return "回程透过率"
+    default: return "气溶胶回程 T"
     }
 }

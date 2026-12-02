@@ -69,7 +69,7 @@
         </label>
       {/each}
     </fieldset>
-    {#if nowcast && !trendSegments(samples, "transmission").length}<p class="transmission-note">回程透过率：后端未计算（桌面实况不发布该序列）</p>{/if}
+    {#if nowcast && !trendSegments(samples, "transmission").length}<p class="transmission-note">气溶胶回程透过率：后端未计算（桌面实况不发布该序列）</p>{/if}
     <div class="plots">
       <div class="ratio-plot">
         <h3>云况与光路占比</h3>

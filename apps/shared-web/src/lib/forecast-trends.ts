@@ -12,7 +12,7 @@ export const TREND_SERIES: TrendDefinition[] = [
   { key: "coverage", field: "burnable_cloud_coverage", label: "可烧云占比", color: "var(--fs-chart-coverage)", dash: "7 3" },
   { key: "burnable", field: "forward_burnable_cloud_field_amount", label: "前方可烧云量", color: "var(--fs-chart-illumination)", dash: "2 3" },
   { key: "ratio", field: "forward_burnable_cloud_ratio", label: "可烧比例", color: "var(--fs-chart-illumination)", dash: "8 3 2 3" },
-  { key: "transmission", field: "observer_return_transmission", label: "回程透过率", color: "var(--fs-chart-transmission)", dash: "" },
+  { key: "transmission", field: "observer_return_transmission", label: "气溶胶回程 T", color: "var(--fs-chart-transmission)", dash: "" },
   { key: "blocking", field: "solar_incoming_block_risk", label: "太阳入射阻挡", color: "var(--fs-error)", dash: "4 3" },
 ];
 export interface TrendSample {

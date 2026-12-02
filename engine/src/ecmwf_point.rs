@@ -139,7 +139,7 @@ pub(crate) fn materialize(
         }
         let mut reasons = vec![
             "云场来源：ECMWF IFS public Open Data basic。".to_owned(),
-            "TCC 与 PL RH 组成 EC-basic 云柱代理；HCC/MCC/LCC、model-level CC/CLWC/CIWC 保持 unavailable。".into(),
+            "EC-basic 使用公开云量（HCC/MCC/LCC 或 TCC）与气压层湿度构建垂直云柱；model-level CC/CLWC/CIWC 保持 unavailable，结果属于 EC-basic proxy。".into(),
             "事件时刻使用左右 3 小时 EC 源场线性插值；shared native scorer 对有 EC PL u/v 的云族执行 wind-aware 半拉格朗日路径采样。".into(),
             "质量来自 shared native observer-field forward scorer；未调用 legacy assess_timestep。".into(),
             "CAMS aerext532 11 层垂直 extinction profile 已由 native scorer 消费；缺失 profile 时 fail-closed。".into(),
@@ -211,7 +211,7 @@ pub(crate) fn materialize(
     let mut summary = vec![
         "ECMWF IFS basic 是独立云模式数值预测，不读取 GFS 或实况缓存。".to_owned(),
         format!("EC cycle {}，评估 {} 个事件时刻。",cycle.format("%Y-%m-%d %H:%MZ"),steps.len()),
-        "当前 public 合同使用 TCC + PL RH 云柱代理；HCC/MCC/LCC 和 model-level 云水/云冰不可用，结果属于 EC-basic proxy。".into(),
+        "EC-basic 使用公开云量（HCC/MCC/LCC 或 TCC）与气压层湿度构建垂直云柱；model-level CC/CLWC/CIWC 保持 unavailable，结果属于 EC-basic proxy。".into(),
         "EC surface z 按 geopotential m2/s2 / 9.80665 转为地形米；原始 z 和 native 网格保留在输入缓存/张量中。".into(),
         aerosol_note,
         "quality_index 来自 native forward-field scorer；本路径未调用 legacy assess_timestep。".into(),

@@ -84,6 +84,7 @@ internal static class L10n
 
     private static readonly Dictionary<string, string> Dictionary = new()
     {
+        ["气溶胶回程 T"] = "Aerosol T",
         // 导航 / 页面
         ["单点预测"] = "Point Forecast",
         ["区域预测"] = "Regional",

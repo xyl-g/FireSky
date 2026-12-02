@@ -103,7 +103,7 @@ export function qualitySections(report: RecordValue | null): DetailSection[] {
         ["quality_aod550", "有效 AOD 550"], ["incoming_aod_illumination_factor", "太阳入射因子", "factor"],
         ["observer_aod_contrast_factor", "观测回程因子", "factor"],
         ["observer_return_optical_depth_mean", "观测回程光学厚度 τ"],
-        ["observer_return_transmission_mean", "观测回程透过率 T", "percent"],
+        ["observer_return_transmission_mean", "气溶胶回程透过率 T", "percent"],
         ["solar_incoming_block_risk_at_best_cloud", "最佳云入射遮挡", "percent"],
         ["solar_incoming_block_risk_mean", "平均入射遮挡", "percent"],
         ["forward_field_radius_km", "太阳方向分析范围", "km"],
