@@ -138,6 +138,7 @@ pub(crate) fn materialize(
             }
         }
         let mut reasons = vec![
+            "EC-basic 未提供能见度与降水率，地面天气否决不可用；中性门控不代表已确认无雾或无雨。".to_owned(),
             "云场来源：ECMWF IFS public Open Data basic。".to_owned(),
             "EC-basic 使用公开云量（HCC/MCC/LCC 或 TCC）与气压层湿度构建垂直云柱；model-level CC/CLWC/CIWC 保持 unavailable，结果属于 EC-basic proxy。".into(),
             "事件时刻使用左右 3 小时 EC 源场线性插值；shared native scorer 对有 EC PL u/v 的云族执行 wind-aware 半拉格朗日路径采样。".into(),
@@ -209,6 +210,7 @@ pub(crate) fn materialize(
         "每个事件评估时刻都由 shared native scorer 使用对应 CAMS aerext532 11 层垂直 profile 的 3 小时 bracket；未找到完整 CAMS profile 会直接拒绝质量发布。".into()
     };
     let mut summary = vec![
+        "EC-basic 未提供能见度与降水率，地面天气否决不可用；中性门控不代表已确认无雾或无雨。".to_owned(),
         "ECMWF IFS basic 是独立云模式数值预测，不读取 GFS 或实况缓存。".to_owned(),
         format!("EC cycle {}，评估 {} 个事件时刻。",cycle.format("%Y-%m-%d %H:%MZ"),steps.len()),
         "EC-basic 使用公开云量（HCC/MCC/LCC 或 TCC）与气压层湿度构建垂直云柱；model-level CC/CLWC/CIWC 保持 unavailable，结果属于 EC-basic proxy。".into(),

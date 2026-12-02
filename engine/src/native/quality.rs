@@ -824,6 +824,18 @@ where
 mod tests {
     use super::*;
     #[test]
+    fn zero_incoming_aerosol_load_reports_aerosol_instead_of_material() {
+        let row = [0.8, 0.8, 0.0, 1.8, 0.0, 0.0, 1.0, 0.8, 0.0, 4.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5, 1.0];
+        let result = score(&[row], Options {
+            mode: Mode::Scalar, apply_duration: false, local_columns: false,
+            score_ceiling: false, radius_km: 200.0,
+        }, None).unwrap();
+        assert_eq!(result.index(), 0.0);
+        assert_eq!(result.limiting, 4);
+    }
+
+    #[test]
     fn widths_and_empty_events_preserve_api_differences() {
         assert_eq!(sample_widths(&[10.0, 0.0, 5.0]), [2.5, 2.5, 5.0]);
         let options = Options {

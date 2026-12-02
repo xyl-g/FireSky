@@ -146,6 +146,10 @@ fn clamp01(value: f64) -> f64 {
     py_clamp01(value)
 }
 
+pub(crate) fn humidity_support(rh: f64, floor: f64, range: f64) -> f64 {
+    if rh.is_finite() { ((rh - floor) / range).clamp(0.0, 1.0) } else { 0.0 }
+}
+
 /// `scoring.clamp(value, low, high)` semantics: `max(low, min(high, value))`.
 /// Python's `min(high, NaN)` returns `high`, so a NaN input clamps to the
 /// upper bound instead of propagating.
@@ -226,7 +230,7 @@ fn explicit_cloud_presence(feature: &[f64], condensate: Option<f64>) -> Option<f
 }
 
 fn cloud_presence(feature: &[f64]) -> f64 {
-    let rh_presence = clamp01((feature[RH] - 45.0) / 45.0);
+    let rh_presence = humidity_support(feature[RH], 45.0, 45.0);
     explicit_cloud_presence(feature, condensate_presence(feature))
         .map(clamp01)
         .unwrap_or(rh_presence)
@@ -247,7 +251,7 @@ fn source_or(feature: &[f64], field: usize, fallback: usize) -> f64 {
 }
 
 fn feature_cloud_opacity(feature: &[f64]) -> f64 {
-    let rh_opacity = clamp01((feature[RH] - 82.0) / 16.0);
+    let rh_opacity = humidity_support(feature[RH], 82.0, 16.0);
     let condensate = condensate_presence(feature);
     let explicit = if feature[CLOUD_FRACTION].is_nan() {
         condensate
@@ -272,7 +276,7 @@ fn feature_cloud_opacity(feature: &[f64]) -> f64 {
 
 fn feature_blocker_opacity(feature: &[f64]) -> f64 {
     if feature[CLOUD_FRACTION].is_nan() && condensate_presence(feature).is_none() {
-        clamp01((feature[RH] - 88.0) / 10.0)
+        humidity_support(feature[RH], 88.0, 10.0)
     } else {
         feature_cloud_opacity(feature)
     }
@@ -339,7 +343,7 @@ fn v2_feature_cloud_opacity(feature: &FeatureRowV2) -> f64 {
         if probability <= 0.0 {
             return 0.0;
         }
-        let rh_opacity = clamp01((feature[RH] - 82.0) / 16.0);
+        let rh_opacity = humidity_support(feature[RH], 82.0, 16.0);
         return clamp01(0.22 * rh_opacity + 0.78 * probability);
     }
     feature_cloud_opacity(feature)
@@ -409,7 +413,7 @@ pub fn v2_feature_metrics_row(
         None => explicit_cloud_presence(feature, condensate),
     };
     let within_radius = feature[DISTANCE] <= diagnostic_radius_km;
-    let rh_presence = clamp01((feature[RH] - 45.0) / 45.0);
+    let rh_presence = humidity_support(feature[RH], 45.0, 45.0);
     let presence = if !within_radius {
         0.0
     } else {
@@ -466,13 +470,23 @@ pub(crate) fn solar_ray_height(
     sample_distance_km: f64,
     solar_elevation_deg: f64,
 ) -> f64 {
+    solar_ray_height_in_sector(target_distance_km, target_height_m, sample_distance_km, solar_elevation_deg, 0.0)
+}
+
+fn solar_ray_height_in_sector(
+    target_distance_km: f64,
+    target_height_m: f64,
+    sample_distance_km: f64,
+    solar_elevation_deg: f64,
+    sector_delta_deg: f64,
+) -> f64 {
     // Target-local tangent frame (same as the national.rs kernel): only the
     // delta segment curves away from the ray. The observer->target tilt is
     // already inside `+ target_distance_km / EARTH_RADIUS_KM`; subtracting
     // curvature_drop_m(target) as well double-counted D*delta/R.
     let distance_delta_m = (sample_distance_km - target_distance_km) * 1000.0;
     let local_elevation = solar_illumination_elevation_deg(solar_elevation_deg).to_radians()
-        + target_distance_km / EARTH_RADIUS_KM;
+        + target_distance_km * sector_delta_deg.to_radians().cos() / EARTH_RADIUS_KM;
     target_height_m
         + local_elevation.tan() * distance_delta_m
         + distance_delta_m * distance_delta_m / (2.0 * EARTH_RADIUS_KM * 1000.0)
@@ -569,7 +583,7 @@ fn solar_inflow_aerosol_tau(
     if aod550 <= 0.0 {
         return 0.0;
     }
-    let stop_distance = (target_distance_km + 20.0).max(MAX_ANALYSIS_RADIUS_KM);
+    let stop_distance = target_distance_km + MAX_ANALYSIS_RADIUS_KM;
     let steps = (((stop_distance - target_distance_km) / 15.0) as usize).clamp(48, 180);
     // The CAMS value is the column above the local model surface: integrate
     // the incoming leg in the same observer-relative AGL coordinates as the
@@ -704,7 +718,7 @@ pub unsafe extern "C" fn firesky_feature_metrics_batch(
         let condensate = condensate_presence(feature);
         let explicit = explicit_cloud_presence(feature, condensate);
         let within_radius = feature[DISTANCE] <= diagnostic_radius_km;
-        let rh_presence = clamp01((feature[RH] - 45.0) / 45.0);
+        let rh_presence = humidity_support(feature[RH], 45.0, 45.0);
         let presence = if within_radius {
             explicit.map(clamp01).unwrap_or(rh_presence)
         } else {
@@ -1891,11 +1905,12 @@ pub unsafe extern "C" fn firesky_path_clearance_batch(
                     let solar_delta = angular_difference(blocker[BEARING], solar_azimuth_deg);
                     if target_delta <= bearing_tolerance && solar_delta <= solar_tolerance {
                         let opacity = lightpath_opacities[blocker_index];
-                        let ray_height = solar_ray_height(
+                        let ray_height = solar_ray_height_in_sector(
                             candidate[DISTANCE],
                             cloud_bases[candidate_index],
                             blocker_distance,
                             solar_elevation_deg,
+                            angular_difference(candidate[BEARING], solar_azimuth_deg),
                         );
                         let intersection = vertical_intersection(
                             ray_height,
@@ -2068,11 +2083,12 @@ pub unsafe extern "C" fn firesky_boundary_clearance_batch(
                     let solar_delta = angular_difference(blocker[BEARING], solar_azimuth_deg);
                     if target_delta <= bearing_tolerance && solar_delta <= solar_tolerance {
                         let opacity = lightpath_opacities[blocker_index];
-                        let ray_height = solar_ray_height(
+                        let ray_height = solar_ray_height_in_sector(
                             target[DISTANCE],
                             target_height,
                             blocker_distance,
                             solar_elevation_deg,
+                            angular_difference(target[BEARING], solar_azimuth_deg),
                         );
                         let intersection = vertical_intersection(
                             ray_height,
@@ -2378,6 +2394,22 @@ pub unsafe extern "C" fn firesky_aerosol_transmission_batch(
 #[cfg(test)]
 mod aerosol_tests {
     use super::*;
+
+    #[test]
+    fn off_axis_solar_rays_use_the_solar_direction_projection() {
+        let expected = 8000. + (solar_illumination_elevation_deg(-2.).to_radians()
+            + 250. / EARTH_RADIUS_KM).tan() * 100_000.
+            + 100_000.0_f64.powi(2) / (2. * EARTH_RADIUS_KM * 1000.);
+        let actual = solar_ray_height_in_sector(500., 8000., 600., -2., 60.);
+        assert!((actual - expected).abs() < 1e-8);
+        assert!(actual < solar_ray_height(500., 8000., 600., -2.));
+    }
+
+    #[test]
+    fn far_target_incoming_aerosol_includes_more_than_twenty_kilometers() {
+        let actual = solar_inflow_aerosol_tau(0.25, 1000., 1000., -9., 1800., 0.);
+        assert!(actual > 5.0, "incoming optical depth was {actual}");
+    }
 
     fn fine_solar_inflow_tau(
         aod550: f64,
@@ -3473,6 +3505,18 @@ mod national_ffi_tests {
 #[cfg(test)]
 mod feature_row_v2_tests {
     use super::*;
+
+    #[test]
+    fn missing_humidity_never_creates_a_cloud_or_an_opaque_blocker() {
+        let mut row = base_row();
+        row[RH] = f64::NAN;
+        let metrics = v2_feature_metrics_row(&row, 1000., 0.);
+        assert_eq!(&metrics[..7], &[0.; 7]);
+        row[FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY] = 0.4;
+        let metrics = v2_feature_metrics_row(&row, 1000., 0.);
+        assert_eq!(metrics[0], 0.4);
+        assert!((metrics[4] - 0.78 * 0.4).abs() < 1e-12);
+    }
 
     fn base_row() -> FeatureRowV2 {
         let mut row = [f64::NAN; FEATURE_ROW_V2_FIELD_COUNT];

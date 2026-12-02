@@ -142,12 +142,13 @@ pub fn glow_window(
             )
         }
         1 => {
-            let relative_base_m = (base - point.elevation_m).max(0.0);
-            let relative_base = relative_base_m / 1000.0;
-            let relative_top = relative_base_m.max(top - point.elevation_m) / 1000.0;
+            // Earth shadow and the cloud horizon use ASL radii, independently
+            // of the observer's altitude above the same reference sphere.
+            let base_km = base.max(0.0) / 1000.0;
+            let top_km = base.max(top).max(0.0) / 1000.0;
             let maximum = (2.0 * RADIUS * point.elevation_m.max(0.0) / 1000.0).sqrt()
-                + (2.0 * RADIUS * relative_top).sqrt();
-            if relative_top <= 0.0 || distance <= 0.0 || distance > maximum * 1.08 {
+                + (2.0 * RADIUS * top_km).sqrt();
+            if top_km <= 0.0 || top <= point.elevation_m || distance <= 0.0 || distance > maximum * 1.08 {
                 return Ok(None);
             }
             let shadow = |height: f64| {
@@ -155,8 +156,8 @@ pub fn glow_window(
             };
             (
                 maximum,
-                shadow(relative_base.max(0.001)),
-                shadow(relative_top),
+                shadow(base_km.max(0.001)),
+                shadow(top_km),
             )
         }
         _ => return Err("unknown solar window kind".into()),
@@ -355,6 +356,19 @@ mod tests {
             -1
         );
     }
+    #[test]
+    fn cloud_illumination_times_use_asl_at_high_elevation() {
+        let anchor = DateTime::from_timestamp(1718964000, 0).unwrap();
+        let low = Point { lat: 31.2, lon: 121.5, elevation_m: 0.0 };
+        let high = Point { elevation_m: 3000.0, ..low };
+        let args = [100.0, 6000.0, 8000.0, 0.0];
+        let a = glow_window(low, anchor, false, 1, args).unwrap().unwrap();
+        let b = glow_window(high, anchor, false, 1, args).unwrap().unwrap();
+        assert_eq!(a.start, b.start);
+        assert_eq!(a.end, b.end);
+        assert!(b.maximum_distance > a.maximum_distance);
+    }
+
     #[test]
     fn glow_window_target_depth_clamps_top_below_base_in_meters() {
         let point = Point {

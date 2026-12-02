@@ -10503,7 +10503,7 @@ impl Batch<'_> {
                     } else {
                         !observer_path.terrain_blocked && cloud.base_m > obs_elevation_m
                     };
-                    if layer == LOW && (!target_eligible || !external_light.geometry_reachable) {
+                    if !target_eligible || (layer == LOW && !external_light.geometry_reachable) {
                         // A low cloud may still block the incoming path and
                         // therefore remains in the projection/ledger. Its
                         // own burn contribution is independently ineligible.
@@ -10623,14 +10623,17 @@ impl Batch<'_> {
                 continue;
             }
             let first_geometry = buffers.observer_geometry[row_geometry.start];
+            let observer_col = observer_cell.checked_sub(first_geometry.cell)
+                .filter(|&offset| offset < row_geometry.end - row_geometry.start)
+                .map(|offset| row_geometry.first_col + offset);
             let east_scale = 111.320 * ((obs_lat + first_geometry.lat) * 0.5).to_radians().cos();
             let (candidate_col_min, candidate_col_max) = if east_scale.abs() <= 1e-6 {
-                if first_geometry.north_km * az_cos < -forward_boundary_margin_km {
+                if observer_col.is_none() && first_geometry.north_km * az_cos < -forward_boundary_margin_km {
                     continue;
                 }
                 (row_geometry.first_col, self.cols.saturating_sub(1))
             } else if az_sin.abs() <= 1e-5 {
-                if first_geometry.north_km * az_cos < -forward_boundary_margin_km {
+                if observer_col.is_none() && first_geometry.north_km * az_cos < -forward_boundary_margin_km {
                     continue;
                 }
                 (row_geometry.first_col, self.cols.saturating_sub(1))
@@ -10660,8 +10663,8 @@ impl Batch<'_> {
                     .end
                     .saturating_sub(row_geometry.start)
                     .saturating_sub(1);
-            let col_min = candidate_col_min.max(row_geometry.first_col);
-            let col_max = candidate_col_max.min(row_col_max);
+            let col_min = candidate_col_min.min(observer_col.unwrap_or(candidate_col_min)).max(row_geometry.first_col);
+            let col_max = candidate_col_max.max(observer_col.unwrap_or(candidate_col_max)).min(row_col_max);
             if col_min > col_max {
                 continue;
             }
@@ -10696,9 +10699,8 @@ impl Batch<'_> {
                 area_total += geometry.area_weight;
                 if distance < nearest_distance {
                     nearest_distance = distance;
-                    let visibility =
-                        finite(self.interpolated(left, right, weight, cell, VISIBILITY));
-                    if visibility > 0.0 {
+                    let visibility = self.interpolated(left, right, weight, cell, VISIBILITY);
+                    if visibility.is_finite() && visibility >= 0.0 {
                         nearest_visibility = visibility;
                     }
                     nearest_precipitation =
@@ -11385,11 +11387,7 @@ impl Batch<'_> {
         let ground_view = clamp01(ground_view_sum / area_total);
         let ground_burn = clamp01(ground_burn_sum / area_total);
         let ground_load = (ground_load_sum / area_total).clamp(0.0, 2.5);
-        let visibility_gate = if nearest_visibility > 0.0 {
-            smooth_gate(nearest_visibility, 1500.0, 8000.0)
-        } else {
-            1.0
-        };
+        let visibility_gate = smooth_gate(nearest_visibility, 1500.0, 8000.0);
         let precipitation_mm_h = nearest_precipitation.max(0.0) * 3600.0;
         let precipitation_gate = 1.0 - smooth_gate(precipitation_mm_h, 0.05, 1.0);
         let surface_weather_gate = clamp01(visibility_gate.min(precipitation_gate));
@@ -16367,6 +16365,39 @@ mod tests {
     }
 
     #[test]
+    fn off_center_observer_survives_forward_row_and_column_pruning() {
+        let mut grid = vec![0.0f32; 4 * GRID_FIELDS];
+        grid[HIGH] = 0.8;
+        grid[HIGH_MATERIAL] = 1.0;
+        grid[HIGH_BASE] = 8_000.0;
+        grid[HIGH_TOP] = 10_000.0;
+        grid[HIGH_BLOCKER_OPACITY] = 0.2;
+        grid[VISIBILITY] = 0.0;
+        for cell in 1..4 {
+            let (previous, remaining) = grid.split_at_mut(cell * GRID_FIELDS);
+            remaining[..GRID_FIELDS].copy_from_slice(&previous[..GRID_FIELDS]);
+        }
+        for azimuth in [0.0, 90.0] {
+            let observers = [0.1f32, 0.1, 0.0];
+            let mut samples = [0.0f32; SAMPLE_FIELDS];
+            samples[0] = 1.0;
+            samples[1] = azimuth;
+            samples[SAMPLE_VALID] = 1.0;
+            let batch = Batch {
+                grid: &grid, aerosol_profiles: &[], time_count: 1, cell_count: 4,
+                observers: &observers, samples: &samples, step_count: 1,
+                rows: 2, cols: 2, lat0: 0.0, lon0: 0.0, spacing: 0.25,
+                radius_km: 200.0, observer_geometry_templates: None,
+            };
+            let mut buffers = SkyBuffers::new();
+            let mut output = vec![0.0f32; OUTPUT_FIELDS];
+            batch.assess_observer_sky_v2(0, &mut output, &mut buffers);
+            assert!(output[VIEW_DIAGNOSTIC_OFFSET + 11] > 0.0, "lost observer cloud for azimuth {azimuth}");
+            assert_eq!(output[5], 0.0, "zero visibility must veto surface weather");
+        }
+    }
+
+    #[test]
     fn candidate_ledger_keeps_a_cloud_removed_by_observer_terrain() {
         let mut grid = vec![0.0f32; 3 * GRID_FIELDS];
         let target = 2 * GRID_FIELDS;
@@ -16405,6 +16436,8 @@ mod tests {
         assert!(output[VETO_CANDIDATE_OFFSET] >= output[VIEW_DIAGNOSTIC_OFFSET]);
         assert_eq!(output[VIEW_DIAGNOSTIC_OFFSET], 0.0);
         assert_eq!(output[VIEW_DIAGNOSTIC_OFFSET + 1], 0.0);
+        assert_eq!(output[VIEW_DIAGNOSTIC_OFFSET + 15], 0.0);
+        assert_eq!(output[VIEW_DIAGNOSTIC_OFFSET + 16], 0.0);
         assert_eq!(output[VETO_UNOCCLUDED_BURN_UPPER_OFFSET], 0.0);
 
         // The sidecar must keep the candidate-only terrain projection paired

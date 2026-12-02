@@ -458,7 +458,7 @@ fn nearest_pixel(frame: &HsdFrame, target: Point) -> Option<usize> {
         let lower = bucket_latitude_lower_bound(target.lat, bucket);
         let lower_distance = lower * lower;
         if finite(best_distance) && lower_distance > best_distance {
-            break;
+            continue;
         }
         let indices = &index.buckets[&bucket];
         for &candidate in indices {
@@ -517,6 +517,7 @@ fn prior_value(value: &Value) -> Result<Prior, String> {
             .get("target_lon")
             .and_then(Value::as_f64)
             .ok_or("native GFS prior longitude is missing")?,
+        surface_temperature_k: value.get("surface_temperature_k").and_then(Value::as_f64),
         levels,
     })
 }
@@ -1110,6 +1111,12 @@ pub fn execute(params: Params) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearest_pixel_searches_both_sides_before_pruning_buckets() {
+        let frame = frame_at(vec![9.99, 9.85, 10.05], vec![120.10, 120., 120.]);
+        assert_eq!(nearest_pixel(&frame, Point { lat: 9.99, lon: 120. }), Some(2));
+    }
 
     fn frame_at(latitudes: Vec<f32>, longitudes: Vec<f32>) -> HsdFrame {
         let indices = PixelIndex::new(&latitudes, &longitudes);

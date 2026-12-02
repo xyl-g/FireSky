@@ -8,6 +8,17 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.6.2 (2026-12-02)
+
+- **EC/GFS 云柱与观测点修复**：保留 EC fraction-only 高云的云量和未知凝结物语义，修正卷云分类及湿度厚度代理；300 hPa 稀疏支持改为逐格判断；前半球裁剪保留偏心观测点，零能见度正确触发地面天气否决，地形不可见云不再计入地面可烧诊断。
+  **Cloud columns and observer diagnostics**: preserves authoritative EC cloud fractions and missing condensates, fixes isolated cirrus classification and humidity-based opacity, isolates sparse support by cell, retains off-center observer cells, and honors zero visibility and terrain eligibility.
+- **卫星临近预报**：将诊断入射遮挡写入质量账本；近场低云惩罚按单柱、低层条件概率与覆盖面积计算；3.9 µm 低云证据区分昼夜；可用时读取 GFS 地表皮温，夜间缺皮温的低云反演要求独立证据；修复 FFT 负相关峰、平流边缘像元、最近像元搜索和周期边界微小负时间。
+  **Satellite nowcasts**: connects incoming blockage to scoring, conditions low-cloud penalties on vertical probability and footprint area, separates day/night shortwave-IR evidence, uses available skin temperature with conservative nocturnal retrieval, and fixes motion, sampling, and time-boundary errors.
+- **照明、剖面和数据边界**：修正太阳方位投影、远云气溶胶积分、地平线下直射透射率与缺湿度处理；剖面增加分云族风场平流及部分受照判定；光谱按球面指数大气积分并识别地影和零质量；修复日界线边缘、UTC+13/+14 太阳正午日期、高原 ASL 云体照明、历史 EC scda 流、预报时效 2t/2d 下载和 GEOS-FP 全零消光低层兜底。
+  **Illumination, profiles and boundaries**: corrects directional solar rays, aerosol integration, missing humidity, advected cross-sections, partial illumination, spherical spectral paths, antimeridian edges, local solar dates, high-altitude ASL windows, historical EC streams, forecast surface fields, and the GEOS-FP fallback level.
+- **已知数据限制**：EC Basic 不提供能见度和降水率，报告明确标注地面天气否决不可用；湿度厚度、夜间证据与光谱色彩仍属于代理诊断，未宣称完成观测精度标定。审计处理及验证范围见 [ENGINE_AUDIT_FIXES_2026-12-02.zh-CN.md](docs/ENGINE_AUDIT_FIXES_2026-12-02.zh-CN.md)。
+  **Data limitations**: EC Basic surface-weather veto inputs remain unavailable and are explicitly reported. Proxy optics and satellite evidence are not observational calibration claims.
+
 ## v2.6.1 (2026-12-02)
 
 - **ECMWF 分层云量（`hcc`/`mcc`/`lcc`）接入与 RH 门控垂直分配**：[ecmwf_data.rs](engine/src/ecmwf_data.rs) 扩展云场下载至 `tcc/hcc/mcc/lcc` 并保持对旧版仅 `tcc` 缓存离线兼容（[desktop_prepare.rs](engine/src/desktop_prepare.rs) 预检准备使用 `resolve` 避免强升离线缓存）；[ecmwf.rs](engine/src/ecmwf.rs) 移除旧加法涂抹公式，改为分层隔离与 RH 门控分配，消除干中层假云和本点假低云并保留 925 hPa 以下浅薄低云，补充回归测试并同步更新 [assessment.rs](engine/src/assessment.rs)、[ecmwf_service.rs](engine/src/ecmwf_service.rs) 与 [ecmwf_point.rs](engine/src/ecmwf_point.rs) 溯源说明。

@@ -496,12 +496,12 @@ fn sample_hsd_bands(
 }
 
 fn surface_temperature_k(prior: &Prior) -> Option<f64> {
-    prior
+    prior.surface_temperature_k.or_else(|| prior
         .levels
         .iter()
         .filter(|level| level.temperature_k.is_some() && level.height_asl_m >= prior.terrain_asl_m)
         .min_by(|a, b| a.height_asl_m.total_cmp(&b.height_asl_m))
-        .and_then(|level| level.temperature_k)
+        .and_then(|level| level.temperature_k))
 }
 
 fn level_prior_support(level: &Level, rh_floor: f64) -> f64 {
@@ -633,8 +633,15 @@ fn refine_multispectral_sample(
         .iter()
         .map(|level| level_prior_support(level, 60.0))
         .fold(0.0, f64::max);
-    let night_fog_signal = ((-btd_swir - 1.5) / 2.5).clamp(0.0, 1.0);
-    let day_stratus_signal = if (sfc_temp - b13) >= -1.0 {
+    let solar_elevation = time_contract::parse_utc(&prior.valid_time_utc)
+        .map(|time| crate::astronomy::position(crate::astronomy::Point {
+            lat: prior.target_lat, lon: prior.target_lon, elevation_m: terrain,
+        }, time)[0])
+        .unwrap_or(f64::NAN);
+    let night_fog_signal = if solar_elevation <= -3.0 {
+        ((-btd_swir - 1.5) / 2.5).clamp(0.0, 1.0)
+    } else { 0.0 };
+    let day_stratus_signal = if solar_elevation >= 10.0 && (sfc_temp - b13) >= -1.0 {
         ((btd_swir - 4.0) / 6.0).clamp(0.0, 1.0)
     } else {
         0.0
@@ -1748,6 +1755,7 @@ mod tests {
 
     fn test_prior(valid_time: DateTime<Utc>) -> Prior {
         Prior {
+            surface_temperature_k: None,
             valid_time_utc: time_contract::iso(valid_time),
             source: "gfs-interpolated-vertical-prior".into(),
             identity: "gfs-prior:fixture".into(),
@@ -2260,6 +2268,7 @@ mod tests {
     fn multispectral_refinement_recovers_thin_cirrus_and_warm_low_cloud_profile() {
         let valid_time = parse_utc("2026-11-10T08:00:00Z", "valid").unwrap();
         let prior = Prior {
+            surface_temperature_k: None,
             valid_time_utc: time_contract::iso(valid_time),
             source: "gfs-interpolated-vertical-prior".into(),
             identity: "gfs-prior:multispectral".into(),
@@ -2330,8 +2339,10 @@ mod tests {
         );
 
         // Case B: Warm nighttime fog/low stratus with B07 - B13 = -3.2 K and moist 925 hPa prior.
+        let mut fog_prior = prior.clone();
+        fog_prior.valid_time_utc = "2026-11-10T20:00:00Z".into();
         let mut fog_col = OutputColumn::unknown(
-            valid_time,
+            time_contract::parse_utc(&fog_prior.valid_time_utc).unwrap(),
             30.2741,
             120.1551,
             30.0,
@@ -2347,7 +2358,7 @@ mod tests {
         let (updated_fog, _, _, usable_fog) = refine_multispectral_sample(
             &mut [&mut fog_col],
             &mut fog_features,
-            &prior,
+            &fog_prior,
             [283.8, 287.0, 286.6], // B07 - B13 = -3.2 K, B13 - B15 = +0.4 K
             (15.0, 15.0, 50.0),
         );
@@ -2364,5 +2375,16 @@ mod tests {
                 && f.cloud_fraction_percent.is_some_and(|v| v > 25.0)),
             "expected synchronized 925 hPa low-cloud feature record"
         );
+        for time in ["2026-11-10T20:00:00Z", "2026-11-10T09:00:00Z"] {
+            let mut twilight_prior = prior.clone();
+            twilight_prior.valid_time_utc = time.into();
+            let mut column = OutputColumn::unknown(time_contract::parse_utc(time).unwrap(),
+                prior.target_lat, prior.target_lon, 30.0, 25.0, Some(10.0),
+                "noaa-himawari9-hsd-calibrated:fixture", &prior.identity, &prior.source, 0.0, 0.0);
+            let mut features = Vec::new();
+            refine_multispectral_sample(&mut [&mut column], &mut features, &twilight_prior,
+                [295.0, 287.0, 286.6], (15.0, 15.0, 50.0));
+            assert!(!features.iter().any(|f| f.pressure_hpa >= 750), "false low cloud at {time}");
+        }
     }
 }

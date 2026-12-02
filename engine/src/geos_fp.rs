@@ -1328,7 +1328,7 @@ pub fn assemble_step_tensors(
     // Preserve downstream normalization invariant: positive AOD cannot pair with an all-zero profile.
     for cell in 0..cells {
         if aod[cell] > 0.0 && (0..LEVELS.len()).all(|l| extinction[l * cells + cell] <= 0.0) {
-            extinction[10 * cells + cell] = 1e-9;
+            extinction[cell] = 1e-9;
         }
     }
 
@@ -1833,6 +1833,7 @@ mod tests {
                         std::thread::sleep(StdDuration::from_millis(5));
                         continue;
                     };
+                    socket.set_nonblocking(false).unwrap();
                     socket.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
                     let mut reader = BufReader::new(socket.try_clone().unwrap());
                     let mut request = String::new();
@@ -1907,6 +1908,7 @@ mod tests {
                         std::thread::sleep(StdDuration::from_millis(5));
                         continue;
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut line = String::new();
@@ -1959,6 +1961,7 @@ mod tests {
                         std::thread::sleep(StdDuration::from_millis(5));
                         continue;
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut line = String::new();
@@ -2187,6 +2190,16 @@ mod tests {
         // 500 hPa (LEVELS[8]) was 1e-5 * 7 = 7e-5 on main grid, 2e-5 * 7 = 1.4e-4 on seam
         assert!((extinction[8 * cells] - 7.0e-5).abs() < 1e-9);
         assert!((extinction[8 * cells + n_lon_main] - 1.4e-4).abs() < 1e-9);
+
+        let mut zero_species = grids_3d.clone();
+        let mut zero_seam = grids_3d_seam.clone();
+        for grid in zero_species.iter_mut().chain(&mut zero_seam) {
+            grid.values.fill(0.0);
+        }
+        let (_, _, _, fallback_extinction) = assemble_step_tensors(&subset, &g2d, Some(&g2d_seam),
+            &zero_species, Some(&zero_seam)).unwrap();
+        assert!(fallback_extinction[..cells].iter().all(|&v| v > 0.0));
+        assert!(fallback_extinction[cells..].iter().all(|&v| v == 0.0));
 
         // Roundtrip FSOPT + SHA-256 tamper check
         let dir = tempfile::tempdir().unwrap();

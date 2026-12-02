@@ -30,8 +30,11 @@ pub fn optics(rh: f32, fraction: f32, liquid: f32, ice: f32) -> [f32; 2] {
     let rh_opacity = ((nan_to_num(rh) - 82.0) / 16.0).clamp(0.0, 1.0);
     if fraction.is_finite() {
         let presence = (fraction / 100.0).clamp(0.0, 1.0);
+        // With no condensate product, humidity is a thickness proxy only;
+        // occupancy still comes exclusively from the explicit cloud fraction.
+        let thickness = if has_condensate { condensate } else { rh_opacity };
         let opacity = if fraction > 0.0 {
-            (0.22 * rh_opacity + 0.78 * (0.35 + 0.65 * condensate).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            (0.22 * rh_opacity + 0.78 * (0.35 + 0.65 * thickness).clamp(0.0, 1.0)).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -124,6 +127,16 @@ pub unsafe extern "C" fn firesky_cloud_effective_profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_condensate_is_not_an_explicit_zero_thickness_measurement() {
+        let unknown = optics(100., 80., f32::NAN, f32::NAN);
+        let zero = optics(100., 80., 0., 0.);
+        assert_eq!(unknown[0], zero[0]);
+        assert_eq!(unknown[1], 1.0);
+        assert!(zero[1] < 0.5);
+        assert_eq!(optics(100., 0., f32::NAN, f32::NAN), [0.; 2]);
+    }
 
     #[test]
     fn humidity_is_not_a_cloud_and_explicit_zero_is_authoritative() {

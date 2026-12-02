@@ -28,6 +28,17 @@ fn round_coordinate(value: f32) -> f32 {
     (value * 10000.0).round_ties_even() / 10000.0
 }
 
+/// Both representations of the antimeridian belong to either closed edge.
+pub fn longitude_in_bounds(lon: f64, west: f64, east: f64) -> bool {
+    if west <= east {
+        (lon >= west && lon <= east)
+            || (lon == -180.0 && east == 180.0)
+            || (lon == 180.0 && west == -180.0)
+    } else {
+        lon >= west || lon <= east
+    }
+}
+
 pub fn coordinates(latitudes: &[f64], longitudes: &[f64]) -> Result<(Vec<f32>, Vec<f32>), String> {
     if latitudes.len() != longitudes.len()
         || latitudes.is_empty()
@@ -239,6 +250,10 @@ mod tests {
 
     #[test]
     fn coordinate_normalization_and_dateline_selection() {
+        assert!(longitude_in_bounds(-180.0, 170.0, 180.0));
+        assert!(longitude_in_bounds(180.0, -180.0, -170.0));
+        assert!(longitude_in_bounds(-180.0, 170.0, -170.0));
+        assert!(!longitude_in_bounds(-179.75, 170.0, 180.0));
         let (lat, lon) = coordinates(&[0.0, 0.0], &[179.0, 181.0]).unwrap();
         assert_eq!(lon, vec![179.0, -179.0]);
         let mut grid = GfsGrid::new(lat, lon);

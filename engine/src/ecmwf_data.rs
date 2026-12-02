@@ -603,7 +603,8 @@ impl Transfer {
                     }
                     matched
                 }
-                "surface" => row.levtype.as_deref() == Some("sfc") && SURFACE.contains(&name),
+                "surface" => row.levtype.as_deref() == Some("sfc") && ["2t", "2d"].contains(&name),
+                "terrain" => row.levtype.as_deref() == Some("sfc") && name == "z",
                 _ => false,
             };
             if !selected {
@@ -810,7 +811,8 @@ fn download(
             .map_err(|e| e.to_string())?;
         transfer.part(cycle, hour, "pl", temporary.as_file_mut())?;
         let cloud_params = transfer.part(cycle, hour, "cloud", temporary.as_file_mut())?;
-        transfer.part(cycle, 0, "surface", temporary.as_file_mut())?;
+        transfer.part(cycle, hour, "surface", temporary.as_file_mut())?;
+        transfer.part(cycle, 0, "terrain", temporary.as_file_mut())?;
         let started = Instant::now();
         let probe = ecmwf::probe_basic(codes, temporary.path(), cycle, hour)?;
         transfer.header_probe_ms += started.elapsed().as_secs_f64() * 1000.0;
@@ -1028,7 +1030,8 @@ fn execute_with_transfer(params: Params, mut transfer: &mut Transfer) -> Result<
             files.push(json!({"forecast_hour":hour,"path":target,"present_nonempty":regular(&target)?,
                 "cache_contract_validated":false,"index_url":transfer.config.url(cycle,*hour,"index")?.to_string(),
                 "data_url":transfer.config.url(cycle,*hour,"grib2")?.to_string(),
-                "surface_index_url":transfer.config.url(cycle,0,"index")?.to_string()}));
+                "surface_index_url":transfer.config.url(cycle,*hour,"index")?.to_string(),
+                "terrain_index_url":transfer.config.url(cycle,0,"index")?.to_string()}));
         }
     }
     let brackets = targets
@@ -1199,6 +1202,13 @@ mod tests {
 
         let missing_tcc = vec![row("lcc", "sfc", 100, 50)];
         assert!(Transfer::select_part_ranges(&missing_tcc, 9, "cloud").is_err());
+
+        let surface = vec![row("2t", "sfc", 100, 50), row("2d", "sfc", 150, 50), row("z", "sfc", 300, 50)];
+        assert_eq!(Transfer::select_part_ranges(&surface, 9, "surface").unwrap().0, vec![(100, 100)]);
+        assert!(Transfer::select_part_ranges(&surface, 0, "surface").is_err());
+        let mut terrain = row("z", "sfc", 300, 50);
+        terrain.step = Some("0".into());
+        assert_eq!(Transfer::select_part_ranges(&[terrain], 0, "terrain").unwrap().0, vec![(300, 50)]);
     }
 
     #[test]
