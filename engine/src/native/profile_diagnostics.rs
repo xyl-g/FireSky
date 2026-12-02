@@ -95,6 +95,18 @@ impl Stencil {
         &self,
         weight: f32,
         output: &mut [f32],
+        fetch: impl FnMut(bool, usize, usize) -> f32,
+    ) -> Result<(), String> {
+        self.sample_with_missing(weight, output, 0.0, fetch)
+    }
+
+    /// Optional profile products (fraction, condensates) must stay unknown
+    /// when neither time frame has finite support.
+    pub fn sample_with_missing(
+        &self,
+        weight: f32,
+        output: &mut [f32],
+        missing: f32,
         mut fetch: impl FnMut(bool, usize, usize) -> f32,
     ) -> Result<(), String> {
         if !weight.is_finite() {
@@ -115,7 +127,7 @@ impl Stencil {
         for (field, value) in output.iter_mut().enumerate() {
             if let Some(corner) = self.one_hot {
                 let v = temporal(self.cells[corner], field);
-                *value = if v.is_finite() { v } else { 0.0 };
+                *value = if v.is_finite() { v } else { missing };
             } else {
                 let mut numerator = 0.0_f32;
                 let mut denominator = 0.0_f32;
@@ -128,7 +140,7 @@ impl Stencil {
                 *value = if denominator > 0.0 {
                     numerator / denominator
                 } else {
-                    0.0
+                    missing
                 };
             }
         }
@@ -355,9 +367,10 @@ impl FramePair<'_> {
         let initialize = || (vec![[0.0; 24]; levels], Scratch::new(levels));
         let calculate = |scratch: &mut (Vec<[f32; 24]>, Scratch), sample: &SelectedSample| {
             let (profile, diagnostic_scratch) = scratch;
-            sample.stencil.sample_with(
+            sample.stencil.sample_with_missing(
                 sample.time_weight,
                 profile.as_flattened_mut(),
+                f32::NAN,
                 |second, cell, field| {
                     self.profiles[usize::from(second)][cell * levels * 24 + field]
                 },
@@ -402,6 +415,19 @@ impl FramePair<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_profile_fields_remain_missing_without_finite_support() {
+        for point in [[0.0, 0.0], [0.5, 0.5]] {
+            let stencil = Stencil::new(point, [0.0, 0.0], 1.0, 2, 2).unwrap();
+            let mut profile = [0.0; 24];
+            stencil.sample_with_missing(0.5, &mut profile, f32::NAN, |_, _, field| {
+                if [6, 11, 12].contains(&field) { f32::NAN } else { 90.0 }
+            }).unwrap();
+            assert!([6, 11, 12].into_iter().all(|field| profile[field].is_nan()));
+            assert_eq!(profile[0], 90.0);
+        }
+    }
 
     #[test]
     fn unwrapped_longitude_axis_samples_equivalent_dateline_points_identically() {

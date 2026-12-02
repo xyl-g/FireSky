@@ -540,7 +540,7 @@ fn feature_cloud_presence_score(feature: &Feature<'_>) -> f64 {
     let explicit = explicit_cloud_presence_opt(feature);
     match explicit {
         Some(value) => clamp(value),
-        None => clamp((feature.rh_percent() - 45.0) / 45.0),
+        None => crate::native::humidity_support(feature.rh_percent(), 45.0, 45.0),
     }
 }
 
@@ -2393,7 +2393,11 @@ fn build_result(request: AssessmentRequest) -> Result<AssessmentOutput, String> 
         };
         valid_mask.push(valid);
         scan_material.push(scan.satellite_material_evidence);
-        scan_block_risk.push(scan.solar_incoming_block_risk);
+        scan_block_risk.push(
+            scan.solar_incoming_block_risk
+                .max(solar_inflow_blockage.as_ref().map_or(0.0, |v| v.score))
+                .max(cross_section.blocking_risk),
+        );
         scan_load_overrides.push((
             scan.forward_burnable_cloud_load,
             scan.forward_burnable_cloud_material_load,
@@ -2530,6 +2534,42 @@ mod tests {
             row[index] = value;
         }
         row
+    }
+
+    #[test]
+    fn incoming_blockage_enters_the_quality_ledger() {
+        let feature = row([(4, 850.0), (5, 1500.0), (6, 100.0), (11, 100.0), (12, 0.001),
+            (2, 25.0), (3, 150.0)]);
+        let values = feature.into_iter().map(|v| v.is_finite().then_some(v)).collect();
+        let mut scan = empty_scan(vec![values]);
+        scan.solar_elevation_deg = -1.0;
+        let result = build_result(batch_request(vec![scan])).unwrap();
+        let AssessmentScanOutput::Full(step) = &result.scans[0] else { panic!("full scan"); };
+        let diagnosed = step.solar_inflow_blockage.as_ref().map_or(0.0, |v| v.score)
+            .max(step.cross_section.blocking_risk);
+        assert!(diagnosed > 0.0);
+        assert!((result.rows[0][5] - diagnosed).abs() < 1e-6);
+    }
+
+    #[test]
+    fn low_cloud_penalty_conditions_column_occupancy_on_low_layer_probability() {
+        let missing = row([(6, f64::NAN)]);
+        let metrics = [0.0; METRIC_COUNT];
+        let unknown = Feature { row: &missing, metrics: &metrics };
+        assert_eq!(feature_blocker_opacity_standalone(&unknown), 0.0);
+        assert_eq!(feature_cloud_opacity_standalone(&unknown), 0.0);
+        let evaluate = |conditional| {
+            let low = row([(4, 850.0), (FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY, 0.95),
+                (FEATURE_ROW_V2_CLOUD_PROBABILITY_GIVEN_CLOUD, conditional)]);
+            let high = row([(4, 300.0), (FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY, 0.95)]);
+            let mut metrics = [0.0; METRIC_COUNT];
+            metrics[0] = 0.95;
+            metrics[5] = 0.95;
+            let features = [Feature { row: &low, metrics: &metrics }, Feature { row: &high, metrics: &metrics }];
+            low_cloud_penalty(&features, &SpatialIndex::build(&features), 45.0)
+        };
+        assert!(evaluate(0.08) < 0.08);
+        assert!(evaluate(1.0) > 0.90);
     }
 
     #[test]
@@ -2888,7 +2928,7 @@ fn feature_cloud_opacity_standalone(feature: &Feature<'_>) -> f64 {
         }
         return probability;
     }
-    let rh_opacity = clamp((feature.rh_percent() - 82.0) / 16.0);
+    let rh_opacity = crate::native::humidity_support(feature.rh_percent(), 82.0, 16.0);
     let condensate = condensate_presence_opt(feature);
     let explicit = match cloud_fraction_opt(feature) {
         Some(fraction) => {
@@ -2922,7 +2962,7 @@ fn feature_blocker_opacity_standalone(feature: &Feature<'_>) -> f64 {
         && feature.cloud_fraction_percent().is_none()
         && condensate_presence_opt(feature).is_none()
     {
-        return clamp((feature.rh_percent() - 88.0) / 10.0);
+        return crate::native::humidity_support(feature.rh_percent(), 88.0, 10.0);
     }
     explicit_opacity
 }
@@ -4418,18 +4458,17 @@ fn diagnose_solar_inflow_blockage(
     })
 }
 
-/// `low_cloud_penalty` (scoring.py:1018-1043), index-based variant.
+/// Near-field low-cloud coverage, counted once per sampled column. Satellite
+/// horizontal occupancy must be conditioned on the probability of a low layer.
 fn low_cloud_penalty(
     features: &[Feature<'_>],
     index: &SpatialIndex,
     solar_azimuth_deg: f64,
 ) -> f64 {
-    let mut penalties: Vec<f64> = Vec::new();
-    for position in index.query(&[(solar_azimuth_deg, 70.0)], 0.0, 120.0, true) {
+    let mut penalties: HashMap<ColumnKey, (f64, f64)> = HashMap::new();
+    let mut has_footprints = true;
+    for position in index.query(&[(solar_azimuth_deg, 70.0)], 0.0, 120.0, false) {
         let feature = &features[position];
-        if feature.pressure_hpa() < 750 {
-            continue;
-        }
         if feature.distance_km() > 120.0 {
             continue;
         }
@@ -4437,12 +4476,39 @@ fn low_cloud_penalty(
         if sector_delta > 70.0 {
             continue;
         }
-        penalties.push(feature_blocker_opacity_standalone(feature));
+        let weight = match (
+            feature.footprint_azimuth_width_deg(),
+            feature.footprint_near_distance_km(),
+            feature.footprint_far_distance_km(),
+        ) {
+            (Some(width), Some(near), Some(far)) => {
+                let half_width = width * 0.5;
+                let offset = (feature.bearing_deg() - solar_azimuth_deg + 180.0).rem_euclid(360.0) - 180.0;
+                let angle = (offset + half_width).min(70.0)
+                    - (offset - half_width).max(-70.0);
+                angle.max(0.0) * (far.min(120.0).powi(2) - near.max(0.0).min(120.0).powi(2)).max(0.0)
+            }
+            _ => {
+                has_footprints = false;
+                1.0
+            }
+        };
+        let penalty = if feature.pressure_hpa() >= 750 {
+            feature_blocker_opacity_standalone(feature)
+                * feature.cloud_probability_given_cloud().map_or(1.0, clamp)
+        } else {
+            0.0
+        };
+        let entry = penalties.entry(column_key(feature)).or_insert((0.0, weight));
+        entry.0 = entry.0.max(penalty);
     }
     if penalties.is_empty() {
         return 0.0;
     }
-    clamp(statistics_mean(&penalties))
+    let covered_area: f64 = penalties.values().map(|(_, weight)| weight).sum();
+    let area = if has_footprints { covered_area.max(140.0 * 120.0_f64.powi(2)) } else { covered_area };
+    if area <= 0.0 { return 0.0; }
+    clamp(penalties.values().map(|(penalty, weight)| penalty * weight).sum::<f64>() / area)
 }
 
 #[derive(Serialize, Clone)]

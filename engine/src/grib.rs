@@ -101,11 +101,14 @@ fn subset_area_bounds(
     let mut west = f64::INFINITY;
     let mut east = f64::NEG_INFINITY;
     for (&lat, &raw_lon) in lats.iter().zip(lons) {
-        let lon = (raw_lon + 180.0).rem_euclid(360.0) - 180.0;
+        let mut lon = (raw_lon + 180.0).rem_euclid(360.0) - 180.0;
         if bbox.is_some_and(|[w, e, n, s]| {
-            lat < s || lat > n || if w <= e { lon < w || lon > e } else { lon < w && lon > e }
+            lat < s || lat > n || !gfs::longitude_in_bounds(lon, w, e)
         }) {
             continue;
+        }
+        if lon == -180.0 && bbox.is_some_and(|[w, e, _, _]| w > -180.0 && e == 180.0) {
+            lon = 180.0;
         }
         north = north.max(lat);
         south = south.min(lat);
@@ -746,11 +749,7 @@ impl EcCodes {
                     .filter_map(|(i, (&lat, &lon))| {
                         (lat <= north as f32
                             && lat >= south as f32
-                            && if west <= east {
-                                lon >= west as f32 && lon <= east as f32
-                            } else {
-                                lon >= west as f32 || lon <= east as f32
-                            })
+                            && gfs::longitude_in_bounds(lon.into(), west, east))
                         .then_some(i)
                     })
                     .collect();

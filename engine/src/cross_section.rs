@@ -269,6 +269,87 @@ struct Geometry {
     lon0: f32,
     spacing: f32,
 }
+
+fn family(level: f32) -> usize {
+    if level <= 400.0 { 0 } else if level <= 700.0 { 1 } else { 2 }
+}
+
+fn profile_wind(profile: &[[f32; 24]], levels: &[f32], cloud_family: usize) -> [f32; 2] {
+    let mut cloud = [0.0; 3];
+    let mut fallback = [0.0; 3];
+    for (row, &level) in profile.iter().zip(levels) {
+        if family(level) != cloud_family || !row[4].is_finite() || !row[5].is_finite() { continue; }
+        let amount = crate::native::cloud::effective_profile(row)[0];
+        let weight = if amount.is_finite() { amount.max(0.0) } else { 0.0 };
+        let rh = if row[0].is_finite() { (row[0] / 100.).clamp(0., 1.) } else { 0.0 };
+        let fallback_weight = amount.max(rh).max(1e-6);
+        for (sum, w) in [(&mut cloud, weight), (&mut fallback, fallback_weight)] {
+            sum[0] += row[4] * w;
+            sum[1] += row[5] * w;
+            sum[2] += w;
+        }
+    }
+    let sum = if cloud[2] > 0. { cloud } else { fallback };
+    if sum[2] > 0. { [sum[0] / sum[2], sum[1] / sum[2]] } else { [0.; 2] }
+}
+
+fn displaced_stencil(
+    geometry: &Geometry, point: [f32; 2], wind: [f32; 2], seconds: f32,
+) -> Result<Stencil, String> {
+    let lat = (point[0] + (wind[1] * seconds / (RADIUS_KM as f32 * 1000.)).to_degrees()).clamp(-89.9, 89.9);
+    let lon = point[1] + (wind[0] * seconds / (RADIUS_KM as f32 * 1000.
+        * point[0].to_radians().cos().abs().max(0.2))).to_degrees();
+    Stencil::new([lat, lon], [geometry.lat0, geometry.lon0], geometry.spacing, geometry.rows, geometry.cols)
+}
+
+fn sample_profiles(tensor: &ProfileTensor, stencils: &[Stencil], levels: usize) -> Result<Vec<Vec<[f32; 24]>>, String> {
+    let mut selected: Vec<_> = stencils.iter().flat_map(Stencil::cells).collect();
+    selected.sort_unstable();
+    selected.dedup();
+    let values = tensor.load_cells(&selected)?;
+    stencils.iter().map(|stencil| {
+        let stencil = stencil.remapped(|cell| selected.binary_search(&cell).unwrap());
+        let mut profile = vec![[f32::NAN; 24]; levels];
+        stencil.sample_with_missing(0., profile.as_flattened_mut(), f32::NAN, |_, cell, field| values[cell * levels * 24 + field])?;
+        Ok(profile)
+    }).collect()
+}
+
+fn advected_profiles(
+    tensor: &ProfileTensor, geometry: &Geometry, points: &[[f32; 2]], levels: &[f32],
+    stationary: Vec<Vec<[f32; 24]>>, seconds: f32,
+) -> Result<Vec<Vec<[f32; 24]>>, String> {
+    if seconds == 0.0 { return Ok(stationary); }
+    let mut midpoints = Vec::with_capacity(points.len() * 3);
+    for (point, profile) in points.iter().zip(&stationary) {
+        for cloud_family in 0..3 {
+            midpoints.push(displaced_stencil(geometry, *point, profile_wind(profile, levels, cloud_family), seconds * 0.5)?);
+        }
+    }
+    let midpoint_profiles = sample_profiles(tensor, &midpoints, levels.len())?;
+    let mut departures = Vec::with_capacity(midpoints.len());
+    for (i, point) in points.iter().enumerate() {
+        for cloud_family in 0..3 {
+            departures.push(displaced_stencil(geometry, *point,
+                profile_wind(&midpoint_profiles[i * 3 + cloud_family], levels, cloud_family), seconds)?);
+        }
+    }
+    let sampled = sample_profiles(tensor, &departures, levels.len())?;
+    Ok(stationary.into_iter().enumerate().map(|(i, mut profile)| {
+        for (j, &level) in levels.iter().enumerate() {
+            let terrain = profile[j][23];
+            profile[j] = sampled[i * 3 + family(level)][j];
+            profile[j][23] = terrain;
+            for cloud_family in 0..3 {
+                profile[j][[7, 15, 16][cloud_family]] = mean(&sampled[i * 3 + cloud_family], [7, 15, 16][cloud_family]) as f32;
+                for field in 17 + cloud_family * 2..19 + cloud_family * 2 {
+                    profile[j][field] = mean(&sampled[i * 3 + cloud_family], field) as f32;
+                }
+            }
+        }
+        profile
+    }).collect())
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Frame {
@@ -436,6 +517,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
         .map(|i| i as f32 * params.distance_step_km as f32)
         .collect();
     let mut stencils = Vec::with_capacity(count);
+    let mut coordinates = Vec::with_capacity(count);
     for &distance in &distances {
         let (lat, lon) = crate::native::destination_point(
             point.lat,
@@ -443,6 +525,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
             f64::from(sample[1]),
             f64::from(distance),
         );
+        coordinates.push([lat as f32, lon as f32]);
         stencils.push(Stencil::new(
             [lat as f32, lon as f32],
             [geometry.lat0, geometry.lon0],
@@ -469,12 +552,24 @@ pub fn execute(params: Params) -> Result<Value, String> {
         &first_values[..],
         second_values.as_deref().unwrap_or(&first_values),
     ];
+    let mut side_profiles = Vec::with_capacity(2);
+    for (side, tensor) in [&first, second.as_ref().unwrap_or(&first)].into_iter().enumerate() {
+        let stationary = stencils.iter().map(|stencil| {
+            let stencil = stencil.remapped(|cell| selected.binary_search(&cell).unwrap());
+            let mut profile = vec![[f32::NAN; 24]; levels.len()];
+            stencil.sample_with_missing(0., profile.as_flattened_mut(), f32::NAN,
+                |_, cell, field| frames[side][cell * levels.len() * 24 + field])?;
+            Ok(profile)
+        }).collect::<Result<Vec<_>, String>>()?;
+        let seconds = if side == 0 { -sample[7].max(0.) } else { sample[8].max(0.) };
+        side_profiles.push(advected_profiles(tensor, geometry, &coordinates, levels, stationary, seconds)?);
+    }
     let mut values = Vec::with_capacity(count);
     let mut terrain = Vec::with_capacity(count);
     for (index, stencil) in stencils.into_iter().enumerate() {
         let stencil = stencil.remapped(|cell| selected.binary_search(&cell).unwrap());
         let mut profile = vec![[0.0; 24]; levels.len()];
-        stencil.sample_with(weight, profile.as_flattened_mut(), |second, cell, field| {
+        stencil.sample_with_missing(weight, profile.as_flattened_mut(), f32::NAN, |second, cell, field| {
             frames[usize::from(second)][cell * levels.len() * 24 + field]
         })?;
         let supported = stencil.has_finite_support(levels.len(), |second, cell, level| {
@@ -496,6 +591,14 @@ pub fn execute(params: Params) -> Result<Value, String> {
         } else {
             height
         });
+        for (level, row) in profile.iter_mut().enumerate() {
+            for field in 0..23 {
+                let a = side_profiles[0][index][level][field];
+                let b = side_profiles[1][index][level][field];
+                row[field] = if a.is_finite() && b.is_finite() { a + (b-a)*weight }
+                    else if a.is_finite() { a } else { b };
+            }
+        }
         values.push(profile);
     }
     let result = assemble(
@@ -732,13 +835,15 @@ fn assemble(
             decks[distance_index].push(ObserverCloudDeck {
                 family: code, base_m: base, top_m: top, coverage,
             });
-            let lit = base >= f64::from(shadow[distance_index]);
-            let horizon = horizon_margin(observer.elevation_m, base, distance);
+            let lit_base = base.max(f64::from(shadow[distance_index]));
+            let lit = top > lit_base;
+            let visible_height = if lit { 0.5 * (lit_base + top) } else { top };
+            let horizon = horizon_margin(observer.elevation_m, visible_height, distance);
             let clearance = (1..=distance_index)
                 .map(|i| {
                     sight_height(
                         observer.elevation_m,
-                        base,
+                        visible_height,
                         distance,
                         f64::from(distances[i]),
                     ) - terrain[i]
@@ -755,9 +860,9 @@ fn assemble(
                 3
             };
             let reason = if status == 3 {
-                "云底高于理论照明阈值，且高于几何地平线；此候选状态未评估云体遮挡"
+                "云体至少部分高于理论照明阈值，且受照段高于几何地平线；此候选状态未评估云体遮挡"
             } else if !lit {
-                "云底未达到理论照明高度"
+                "云体未达到理论照明高度"
             } else if horizon <= 0.0 && blocked {
                 "已高于理论照明阈值，但低于几何地平线且回程地形阻挡"
             } else if horizon <= 0.0 {
@@ -933,6 +1038,44 @@ fn sight_height(observer: f64, target: f64, distance: f64, sample: f64) -> f64 {
 mod tests {
     use super::{cloud_path_diagnostics, nearest_evaluation_index, observer_cloud_transmission,
         sight_height, sight_height_range, ObserverCloudDeck};
+
+    #[test]
+    fn profile_advection_moves_each_family_and_keeps_local_terrain() {
+        use crate::tensor_bundle::{BundleWriter, source_identity, ProfileTensor};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"advection-fixture").unwrap();
+        let levels = [300.0, 850.0];
+        let mut values = Vec::new();
+        for cell in 0..3 {
+            for (j, pressure) in levels.into_iter().enumerate() {
+                let mut row = [0.0; 24];
+                row[1] = if j == 0 { 9000.0 } else { 1500.0 };
+                row[4] = if j == 0 { 30.88748 } else { -30.88748 };
+                row[6] = cell as f32 * 40.0;
+                row[11] = f32::NAN;
+                row[12] = f32::NAN;
+                row[14] = pressure;
+                row[23] = cell as f32 * 100.0;
+                values.extend(row);
+            }
+        }
+        let mut writer = BundleWriter::create(&dir.path().join("bundle"), "regional-profiles-v1",
+            source_identity(&source).unwrap(), serde_json::json!({
+                "frame_index":0,"hour":0,"pressure_levels":levels,"profile_fields":24,
+            })).unwrap();
+        writer.f32("profiles", &[3, 2, 24], values).unwrap();
+        let path = writer.commit(&source).unwrap();
+        let tensor = ProfileTensor::open(&path, source_identity(&path).unwrap(), 3, 2).unwrap();
+        let geometry = super::Geometry { rows: 1, cols: 3, lat0: 0.0, lon0: 0.0, spacing: 1.0 };
+        let stencil = super::Stencil::new([0.0, 1.0], [0.0, 0.0], 1.0, 1, 3).unwrap();
+        let stationary = super::sample_profiles(&tensor, &[stencil], 2).unwrap();
+        let moved = super::advected_profiles(&tensor, &geometry, &[[0.0, 1.0]], &levels, stationary, -3600.0).unwrap();
+        assert!(moved[0][0][6] < 0.01);
+        assert!(moved[0][1][6] > 79.99);
+        assert_eq!(moved[0][0][23], 100.0);
+        assert!(moved[0][0][11].is_nan());
+    }
 
     fn deck(family: u8, base_m: f64, top_m: f64, coverage: f32) -> ObserverCloudDeck {
         ObserverCloudDeck { family, base_m, top_m, coverage }
@@ -1251,7 +1394,7 @@ pub(crate) fn azimuth_radar(
         for (bearing_idx, ring_idx, stencil) in valid_stencils {
             let remapped = stencil.remapped(|cell| selected.binary_search(&cell).unwrap());
             let mut profile = vec![[0.0; 24]; levels.len()];
-            remapped.sample_with(weight, profile.as_flattened_mut(), |second, cell, field| {
+            remapped.sample_with_missing(weight, profile.as_flattened_mut(), f32::NAN, |second, cell, field| {
                 frames[usize::from(second)][cell * levels.len() * 24 + field]
             })?;
             let mut mid_high = 0.0_f32;

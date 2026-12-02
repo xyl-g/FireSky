@@ -217,10 +217,15 @@ pub fn events(params: EventsParams) -> Result<Value, String> {
     let hour = hours.trunc();
     let minute = ((hours - hour) * 60.0).trunc();
     let second = ((((hours - hour) * 60.0) - minute) * 60.0).trunc();
-    let noon = add(
+    let mut noon = add(
         Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).ok_or("invalid solar date")?),
         Duration::seconds((hour * 3600.0 + minute * 60.0 + second) as i64),
     )?;
+    let date_shift = date.signed_duration_since(noon.with_timezone(&tz).date_naive());
+    noon = add(noon, date_shift)?;
+    if noon.with_timezone(&tz).date_naive() != date {
+        return Err("unable to find solar noon on the specified local date".into());
+    }
     let anchor = match params.phenomenon {
         Phenomenon::Dawn => sunrise,
         Phenomenon::Dusk => sunset,
@@ -415,6 +420,17 @@ pub fn glow_window(params: GlowParams) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn solar_noon_stays_on_requested_date_east_of_dateline() {
+        for (timezone_name, lat, lon) in [("Pacific/Kiritimati", 1.87, -157.4), ("Pacific/Apia", -13.83, -171.75)] {
+            let payload = events(EventsParams {
+                point: Point { lat, lon, elevation_m: 0.0 }, date: "2026-12-02".into(),
+                timezone_name: timezone_name.into(), phenomenon: Phenomenon::Dusk,
+            }).unwrap();
+            assert!(payload["events"]["noon"].as_str().unwrap().starts_with("2026-12-02T"));
+        }
+    }
+
     #[test]
     fn polar_and_calendar_failures_are_explicit() {
         assert!(events(EventsParams {

@@ -207,7 +207,8 @@ pub fn classify(
         if row[4].is_finite() {
             lift = lift.min(row[4]);
         }
-        explicit |= row[5] != 0.0;
+        // Explicit fraction establishes occupancy, not a measured ice/liquid phase.
+        explicit |= state.amount[i] > ACTIVE && row[5] != 0.0 && (row[2].is_finite() || row[3].is_finite());
         strongest_high |= state.active[i][0] && state.structure[i] >= 0.45;
     }
     if !lift.is_finite() {
@@ -262,8 +263,8 @@ pub fn classify(
                         [
                             state.amount[i],
                             row[1],
-                            clean(row[2]).max(0.0),
-                            clean(row[3]).max(0.0),
+                            row[2],
+                            row[3],
                             row[4],
                             row[5],
                         ]

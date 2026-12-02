@@ -130,6 +130,10 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
         "native_derived_cache":evidence["native_derived_cache"],
         "native_core":"national_assess_batch+build_national_frame_payloads",
         "legacy_assess_timestep_used":false,"native_quality_index":quality["quality_index"],
+        "surface_weather_gate":{
+            "status":"unavailable", "visibility_available":false, "precipitation_available":false,
+            "neutral_gate_is_not_clear_weather_evidence":true
+        },
         "native_point_core_version":8,"dominant_burnable":dominant,"native_frame_version":103,
         "cloud_source_fields":{
             "total_cloud_cover":"EC surface TCC (%)",

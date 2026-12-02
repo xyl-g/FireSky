@@ -435,6 +435,18 @@ pub(crate) fn terrain_at(grid: &DecodedGrid, geometry: &Geometry) -> Result<f64,
     Ok(value)
 }
 
+fn surface_temperature_at(grid: &DecodedGrid, geometry: &Geometry) -> Option<f64> {
+    let values = grid.keys.get(&("surface".into(), 0, "t".into()))
+        .and_then(|&index| grid.fields.get(index))?;
+    geometry.indices.iter().zip(&geometry.distance_km)
+        .filter_map(|(&index, &distance)| {
+            let value = f64::from(values[index]);
+            (distance.is_finite() && value.is_finite() && (150.0..=350.0).contains(&value))
+                .then_some((distance, value))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, value)| value)
+}
+
 fn field<'a>(
     grid: &'a DecodedGrid,
     level_type: &str,
@@ -978,7 +990,7 @@ pub fn execute_decoded_batch(params: DecodedBatchParams) -> Result<Value, String
             request.target_lat,
             request.target_lon
         );
-        results.push(build_prior(
+        let mut prior = build_prior(
             &PriorContext {
                 valid_time,
                 cycle_time,
@@ -992,7 +1004,14 @@ pub fn execute_decoded_batch(params: DecodedBatchParams) -> Result<Value, String
             right_terrain,
             request.target_lat,
             request.target_lon,
-        )?);
+        )?;
+        let a = surface_temperature_at(&left, &left_geometry);
+        let b = right.as_ref().and_then(|grid| surface_temperature_at(grid, &left_geometry)).or(a);
+        prior["surface_temperature_k"] = json!(match (a, b) {
+            (Some(a), Some(b)) => Some(a + params.fraction * (b - a)),
+            (a, b) => a.or(b),
+        });
+        results.push(prior);
     }
     Ok(json!({
         "contract": "rust-desktop-nowcast-gfs-prior-decoded-batch-v1",
@@ -1008,6 +1027,19 @@ pub fn execute_decoded_batch(params: DecodedBatchParams) -> Result<Value, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_skin_temperature_uses_nearest_valid_surface_product() {
+        let mut grid = DecodedGrid {
+            latitudes: vec![30.0; 3], longitudes: vec![120.0; 3],
+            fields: vec![vec![f32::NAN, 282.0, 288.0]],
+            keys: BTreeMap::from([(("surface".into(), 0, "t".into()), 0)]),
+        };
+        let geometry = Geometry { indices: vec![0, 1, 2], distance_km: vec![0.0, 1.0, 2.0] };
+        assert_eq!(surface_temperature_at(&grid, &geometry), Some(282.0));
+        grid.keys.clear();
+        assert_eq!(surface_temperature_at(&grid, &geometry), None);
+    }
 
     fn feature(lat: f64, lon: f64, pressure_hpa: i64, height: f64) -> Feature {
         Feature {

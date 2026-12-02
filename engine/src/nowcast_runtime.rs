@@ -595,6 +595,7 @@ fn ordinary_payload(
             if elapsed < -1e-6 {
                 return Err("HSD observation precedes GFS prior cycle".into());
             }
+            let elapsed = elapsed.max(0.0);
             let left = elapsed.floor().max(0.0) as u32;
             let right = if (elapsed - left as f64).abs() < 1e-6 {
                 left

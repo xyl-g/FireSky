@@ -223,7 +223,7 @@ fn subpixel_offset(
     peak_y: usize,
     peak_x: usize,
 ) -> (f64, f64) {
-    let magnitude = |y: usize, x: usize| map[y * width + x].norm();
+    let magnitude = |y: usize, x: usize| map[y * width + x].re;
     let axis = |left: f64, center: f64, right: f64| {
         let denominator = left - 2.0 * center + right;
         if !denominator.is_finite() || denominator >= 0.0 {
@@ -470,7 +470,7 @@ fn pair_motion(
     let mut peak_index = 0usize;
     let mut peak_value = f64::NEG_INFINITY;
     for (index, value) in correlation_map.iter().enumerate() {
-        let magnitude = value.norm();
+        let magnitude = value.re;
         if magnitude > peak_value {
             peak_value = magnitude;
             peak_index = index;
@@ -723,7 +723,7 @@ fn block_shift(
     let mut peak_index = 0usize;
     let mut peak_value = f64::NEG_INFINITY;
     for (index, value) in correlation_map.iter().enumerate() {
-        let magnitude = value.norm();
+        let magnitude = value.re;
         if magnitude > peak_value {
             peak_value = magnitude;
             peak_index = index;
@@ -1377,6 +1377,15 @@ mod tests {
         assert!(x.abs() < 1e-9 && y.abs() < 1e-9);
         assert_eq!(result["quality"], "strong");
         assert!(result["correlation"].as_f64().unwrap() > 0.999);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn anticorrelated_frames_cannot_produce_confident_zero_motion() {
+        let previous = noise_field(7);
+        let latest = previous.iter().map(|v| 500.0 - v).collect();
+        let (result, directory) = estimate(previous, latest);
+        assert_eq!(result["quality"], "unknown");
         fs::remove_dir_all(directory).unwrap();
     }
 

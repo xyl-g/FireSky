@@ -106,9 +106,10 @@ pub fn execute(params: Params) -> Result<Value, String> {
         let left = frame_index(sample[2], frames);
         let right = frame_index(sample[3], frames);
         let mut profile = vec![[0.0; 24]; levels];
-        stencil.sample_with(
+        stencil.sample_with_missing(
             sample[4],
             profile.as_flattened_mut(),
+            f32::NAN,
             |second, cell, field| {
                 profiles[if second { right } else { left }][cell * levels + field / 24][field % 24]
             },

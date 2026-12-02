@@ -176,10 +176,12 @@ pub fn middle_layer(
 }
 
 pub fn relative_airmass(elevation: f64) -> f64 {
-    if !elevation.is_finite() || elevation <= -5.0 {
+    // Kasten-Young describes a direct beam above the horizon. Its negative
+    // elevation extrapolation turns over and is not a twilight light path.
+    if !elevation.is_finite() || elevation < 0.0 {
         return f64::INFINITY;
     }
-    let e = elevation.clamp(-5.0, 90.0);
+    let e = elevation.min(90.0);
     1.0 / (e.to_radians().sin() + 0.50572 * (e + 6.079).powf(-1.6364))
 }
 
@@ -377,6 +379,14 @@ pub unsafe extern "C" fn firesky_spectral_normalize_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_beam_does_not_reappear_below_the_horizon() {
+        assert!(relative_airmass(0.) > relative_airmass(1.));
+        for elevation in [-0.01, -1., -2., -3., -4., -4.9, -5., -6.] {
+            assert_eq!(relative_airmass(elevation), f64::INFINITY);
+            assert_eq!(direct_transmission(0.1, elevation), 0.);
+        }
+    }
     #[test]
     fn log_interpolation_and_phase_are_physical_not_scores() {
         let points = [(400., 0.4), (800., 0.2)];

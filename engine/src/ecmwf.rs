@@ -437,16 +437,17 @@ fn metadata(message: &Message<'_>, catalog: &Catalog) -> Result<Option<Metadata>
     {
         return Err("EC step must be nonnegative integer hours".into());
     }
+    let stream = message.string(b"marsStream\0").or_else(|_| message.string(b"stream\0"))?;
+    let legacy_scda = stream == "scda"
+        && cycle.date_naive() < chrono::NaiveDate::from_ymd_opt(2026, 5, 12).unwrap()
+        && [6, 18].contains(&chrono::Timelike::hour(&cycle));
     if message
         .string(b"marsType\0")
         .or_else(|_| message.string(b"type\0"))?
         != "fc"
-        || message
-            .string(b"marsStream\0")
-            .or_else(|_| message.string(b"stream\0"))?
-            != "oper"
+        || (stream != "oper" && !legacy_scda)
     {
-        return Err("EC messages must have type=fc and stream=oper".into());
+        return Err("EC messages must have type=fc and stream=oper (legacy 06/18Z scda accepted)".into());
     }
     let ni = message.long(b"Ni\0")?;
     let nj = message.long(b"Nj\0")?;
@@ -659,11 +660,7 @@ pub fn decode_basic_terrain(
                     let lon = normalise_longitude(longitudes[i]);
                     latitudes[i] >= south
                         && latitudes[i] <= north
-                        && if west <= east {
-                            lon >= west && lon <= east
-                        } else {
-                            lon >= west || lon <= east
-                        }
+                        && crate::native::gfs::longitude_in_bounds(lon.into(), west.into(), east.into())
                 })
             })
             .collect();
@@ -820,11 +817,7 @@ fn decode(
                         let lon = normalise_longitude(longitudes[i]);
                         latitudes[i] >= south
                             && latitudes[i] <= north
-                            && if west <= east {
-                                lon >= west && lon <= east
-                            } else {
-                                lon >= west || lon <= east
-                            }
+                            && crate::native::gfs::longitude_in_bounds(lon.into(), west.into(), east.into())
                     })
                 })
                 .collect();
@@ -1149,9 +1142,12 @@ impl InputTensor {
             return Err("EC proxy requires a complete rectangular grid".into());
         }
         let mut spacing: Option<f64> = None;
-        for axis in [&lat_axis, &lon_axis] {
+        for (axis, circular) in [(&lat_axis, false), (&lon_axis, true)] {
             if axis.len() > 1 {
-                let delta = axis[1] as f64 - axis[0] as f64;
+                let mut delta = axis.windows(2).map(|v| f64::from(v[1] - v[0])).fold(f64::INFINITY, f64::min);
+                if circular {
+                    delta = delta.min(f64::from(lon_axis[0]) + 360.0 - f64::from(*lon_axis.last().unwrap()));
+                }
                 if delta <= 0.0 || spacing.is_some_and(|spacing| (spacing - delta).abs() > 1e-4) {
                     return Err("EC proxy requires equally spaced latitude/longitude axes".into());
                 }
@@ -1513,6 +1509,12 @@ mod tests {
             Some([80.0, 0.0, 0.0]),
         );
         assert!(tensor_a.has_layer_cloud_cover());
+        for lons in [[179.75, -180.0, 179.75, -180.0], [-180.0, -179.75, -180.0, -179.75]] {
+            let mut seam = build_tensor(80.0, [70.0; LEVELS.len()], Some([80.0, 0.0, 0.0]));
+            seam.longitudes = lons.to_vec();
+            seam.native_longitudes = lons.to_vec();
+            assert!((seam.native_grid().unwrap().1 - 0.25).abs() < 1e-6);
+        }
         assert_eq!(tensor_a.metadata()["layer_cloud_cover_available"], json!(true));
         let (grid_a, spacing) = tensor_a.native_grid().unwrap();
         assert!((spacing - 0.25).abs() < 1e-6);

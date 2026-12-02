@@ -18,7 +18,6 @@ const RAYLEIGH_TAU_550: f64 = 0.098;
 const AEROSOL_ANGSTROM: f64 = 1.3;
 const AEROSOL_SCALE_HEIGHT_KM: f64 = 1.4;
 const RAYLEIGH_SCALE_HEIGHT_KM: f64 = 7.5;
-const AEROSOL_AIRMASS_GAIN: f64 = 12.0;
 const SUN_TEMP_K: f64 = 5778.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -75,18 +74,33 @@ fn gamma_srgb(c: f64) -> u8 {
 }
 
 fn airmass(sun_elev_deg: f64, cloud_base_km: f64) -> (f64, f64) {
-    let h = cloud_base_km.clamp(0.5, 18.0);
-    let tangent_ray = 38.0 * (-h / RAYLEIGH_SCALE_HEIGHT_KM).exp();
-    let tangent_aer = AEROSOL_AIRMASS_GAIN * (-h / AEROSOL_SCALE_HEIGHT_KM).exp();
-    if sun_elev_deg >= 0.0 {
-        let s = sun_elev_deg.to_radians().sin().max(0.005);
-        return (tangent_ray.min(1.0 / s), tangent_aer.min(0.75 / s));
+    if !sun_elev_deg.is_finite() || !cloud_base_km.is_finite() {
+        return (f64::INFINITY, f64::INFINITY);
     }
-    let alpha = (-sun_elev_deg).to_radians();
-    let h_t = (h - R_EARTH_KM * alpha * alpha / 2.0).max(0.0);
-    let m_ray = 38.0 * (-h_t / RAYLEIGH_SCALE_HEIGHT_KM).exp();
-    let m_aer = AEROSOL_AIRMASS_GAIN * (-h_t / AEROSOL_SCALE_HEIGHT_KM).exp();
-    (m_ray, m_aer)
+    let h = cloud_base_km.clamp(0.0, 18.0);
+    let radius = R_EARTH_KM + h;
+    let elevation = sun_elev_deg.clamp(-90.0, 90.0).to_radians();
+    if elevation < 0.0 && radius * elevation.cos() <= R_EARTH_KM {
+        return (f64::INFINITY, f64::INFINITY);
+    }
+    // Integrate exponential density along the spherical incoming ray. Each
+    // integral is normalized by its vertical sea-level column scale height.
+    let mut mass = [0.0; 2];
+    let mut previous_distance = 0.0;
+    let mut previous_density = [(-h / RAYLEIGH_SCALE_HEIGHT_KM).exp(), (-h / AEROSOL_SCALE_HEIGHT_KM).exp()];
+    for i in 1..=512 {
+        let distance = 2000.0 * (i as f64 / 512.0).powi(2);
+        let path_radius = (radius * radius + distance * distance
+            + 2.0 * radius * distance * elevation.sin()).sqrt();
+        let altitude = h + distance * (distance + 2.0 * radius * elevation.sin()) / (path_radius + radius);
+        for (j, scale) in [RAYLEIGH_SCALE_HEIGHT_KM, AEROSOL_SCALE_HEIGHT_KM].into_iter().enumerate() {
+            let density = (-altitude / scale).exp();
+            mass[j] += 0.5 * (previous_density[j] + density) * (distance - previous_distance) / scale;
+            previous_density[j] = density;
+        }
+        previous_distance = distance;
+    }
+    (mass[0], mass[1])
 }
 
 fn classify_glow(r: u8, g: u8, b: u8, sun_elev_deg: f64) -> (&'static str, &'static str) {
@@ -146,8 +160,7 @@ pub(crate) fn compute_color(sun_elev_deg: f64, aod550: f64, cloud_base_km: f64) 
     let lin_b = (0.0557 * x_sum - 0.2040 * y_sum + 1.0570 * z_sum).max(0.0);
 
     let max_chan = lin_r.max(lin_g).max(lin_b).max(1e-12);
-    // Normalize chroma so sunset hue stays vivid while subtle twilight attenuation still registers.
-    let brightness = (0.48 + 0.52 * lum.sqrt()).clamp(0.32, 1.0);
+    let brightness = lum.sqrt();
     let r = gamma_srgb(lin_r / max_chan * brightness);
     let g = gamma_srgb(lin_g / max_chan * brightness);
     let b = gamma_srgb(lin_b / max_chan * brightness);
@@ -193,8 +206,10 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
     if steps.is_empty() {
         return;
     }
-    let cloud_base_km = result["dominant_burnable_cloud_base_agl_mean_m"]
+    let cloud_base_km = result["dominant_burnable_cloud_base_asl_mean_m"]
         .as_f64()
+        .or_else(|| result["dominant_burnable_cloud_base_agl_mean_m"].as_f64()
+            .map(|height| height + result["observer_elevation_asl_m"].as_f64().unwrap_or(0.0)))
         .filter(|v| v.is_finite() && *v > 100.0)
         .map(|m| m / 1000.0)
         .unwrap_or(5.0);
@@ -214,8 +229,14 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
             .as_f64()
             .filter(|v| v.is_finite())
             .unwrap_or(default_aod);
-        let sample = compute_color(elev, aod, cloud_base_km);
+        let mut sample = compute_color(elev, aod, cloud_base_km);
         let q = step["instant_quality_index"].as_f64().unwrap_or(0.0);
+        if q <= 0.0 || sample.luminance <= 0.0 {
+            sample = SpectralSample {
+                r: 28, g: 32, b: 44, luminance: 0.0,
+                label_zh: "无可见霞光", label_en: "No Visible Glow",
+            };
+        }
         if q > best_q {
             best_q = q;
             best_idx = idx;
@@ -284,9 +305,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn earth_shadow_removes_direct_illumination_and_altitude_reduces_airmass() {
+        let overhead = airmass(90., 0.);
+        assert!((overhead.0 - 1.).abs() < 0.01 && (overhead.1 - 1.).abs() < 0.01);
+        assert_eq!(airmass(-5., 2.), (f64::INFINITY, f64::INFINITY));
+        let dark = compute_color(-5., 0.2, 2.);
+        assert_eq!(dark.luminance, 0.);
+        assert_eq!((dark.r, dark.g, dark.b), (0, 0, 0));
+        assert!(airmass(30., 9.).0 < airmass(30., 1.).0 * 0.5);
+    }
+
+    #[test]
+    fn zero_quality_report_has_no_glowing_color_label() {
+        let mut payload = json!({"steps":[{"solar_elevation_deg":-1.,"instant_quality_index":0.}]});
+        enrich_point_report(&mut payload);
+        assert_eq!(payload["spectral_color"]["peak_label_en"], "No Visible Glow");
+        assert_eq!(payload["spectral_color"]["steps"][0]["luminance"], 0.);
+    }
+
+    #[test]
     fn negative_solar_elevation_reddens_spectrum_more_than_high_sun() {
-        let high = compute_color(8.0, 0.20, 6.0);
-        let low = compute_color(-2.0, 0.45, 6.0);
+        let high = compute_color(8.0, 0.05, 10.0);
+        let low = compute_color(-2.0, 0.05, 10.0);
         assert!(high.r >= high.b);
         assert!(low.r > low.g, "expected warm shift at -2 deg: {low:?}");
         assert!(low.g < high.g || low.b < high.b);

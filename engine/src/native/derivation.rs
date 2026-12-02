@@ -497,7 +497,6 @@ fn derive_cell(
     semantics: [u8; 3],
     sparse: f32,
     raw_sparse: f32,
-    any_sparse: bool,
 ) -> Result<([f32; COLUMN_FIELDS], Vec<[f32; PROFILE_FIELDS]>), String> {
     let surface = clean(extra[0]);
     let bounds = boundaries(levels, raw, extra, false);
@@ -572,7 +571,7 @@ fn derive_cell(
         } else {
             fallback
         };
-        if level == 300 && any_sparse {
+        if level == 300 && sparse > 0.0 {
             fraction = clean(fraction).max(sparse);
         }
         fractions[i] = fraction;
@@ -640,6 +639,13 @@ fn derive_cell(
             let mut deck = peak;
             if family == 0 {
                 let backed = sparse > 0.0 && members.iter().any(|&j| levels[j] == 300);
+                // Fraction-only providers cannot supply the condensate evidence
+                // used to discount isolated pressure-level cloud detections.
+                let fraction_only = members.iter().all(|&j| {
+                    fractions[j].is_finite()
+                        && !raw[j][2].is_finite()
+                        && !raw[j][3].is_finite()
+                });
                 let supported: Vec<_> = members
                     .iter()
                     .copied()
@@ -667,7 +673,7 @@ fn derive_cell(
                 };
                 deck = if backed {
                     deck.max(sparse / 100.0)
-                } else if pressure <= 300 {
+                } else if pressure <= 300 && !fraction_only {
                     deck * confidence
                 } else {
                     deck
@@ -929,7 +935,6 @@ pub fn derive_with_parallelism(raw: &RawGrid, parallel: bool) -> Result<DerivedG
         })
         .collect();
     let sparse = coherent_support(&raw_sparse, &raw.latitudes, &raw.longitudes);
-    let any_sparse = sparse.iter().any(|&v| v > 0.0);
     let mut columns = vec![[0.0; COLUMN_FIELDS]; cells];
     let mut profiles = vec![[0.0; PROFILE_FIELDS]; cells * levels];
     let derive_row = |cell: usize,
@@ -943,7 +948,6 @@ pub fn derive_with_parallelism(raw: &RawGrid, parallel: bool) -> Result<DerivedG
             raw.semantics,
             sparse[cell],
             raw_sparse[cell],
-            any_sparse,
         )?;
         *output = column;
         output_profile.copy_from_slice(&profile);
@@ -1035,6 +1039,39 @@ pub unsafe extern "C" fn firesky_derive_grid_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fraction_only_high_cloud_preserves_cover_and_cirrus_material() {
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = 0.0;
+        let rows = [[80., 60., f32::NAN, f32::NAN, 9500., 230., 0., 0., 0.]];
+        let (column, profile) = derive_cell(&[300], &rows, &extra, [0; 3], 0., 0.).unwrap();
+        assert!((column[0] - 0.8).abs() < 1e-6);
+        assert!(column[4] > 0.90, "cirrus material quality was {}", column[4]);
+        assert_eq!(profile[0][6], 80.0);
+        assert!(profile[0][11].is_nan() && profile[0][12].is_nan());
+    }
+
+    #[test]
+    fn sparse_support_in_another_cell_cannot_erase_condensate_clouds() {
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = 0.;
+        let dry = [0., 20., 0., 0., 11000., 225., 0., 0., 0.];
+        let cloud = [f32::NAN, 95., 0., 4e-6, 9500., 230., 0., 0., 0.];
+        let mut raw = RawGrid {
+            levels: vec![250, 300], latitudes: vec![30., 30.], longitudes: vec![120., 121.],
+            rows: vec![dry, cloud, dry, cloud], extras: vec![extra; 2], semantics: [1, 0, 0],
+        };
+        let before = derive(&raw).unwrap();
+        raw.rows[3][0] = 20.;
+        raw.extras[1][3] = 80.;
+        assert!(sparse_support(&raw.levels, &raw.rows[2..], 80.) > 0.);
+        let after = derive(&raw).unwrap();
+        assert!(before.columns[0][0] > 0.);
+        for (a, b) in before.columns[0].iter().zip(after.columns[0]) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
 
     #[test]
     fn prebound_fields_preserve_alias_and_missing_semantics() {
