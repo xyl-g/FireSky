@@ -44,7 +44,7 @@ test("quality sections preserve the original Web detail units and unavailable va
   assert.equal(rows.get("前方可烧云量"), "0%");
   assert.equal(rows.get("持续时间修正"), "-0.250");
   assert.equal(rows.get("太阳入射因子"), "×0.000");
-  assert.equal(rows.get("观测回程透过率 T"), "50%");
+  assert.equal(rows.get("气溶胶回程透过率 T"), "50%");
   assert.equal(rows.get("最终质量分 / 2.5"), "0.000");
   assert.equal(rows.get("本地 AOD 550"), "0.000");
   assert.equal(rows.get("前方总云场量"), "--");

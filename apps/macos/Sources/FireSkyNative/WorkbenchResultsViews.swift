@@ -1335,8 +1335,8 @@ private struct WorkQualityBreakdownView: View {
                         Text(model.uppercased())
                             .fireSkyFont(size: 10, weight: .semibold).foregroundStyle(modelColor(model))
                             .frame(width: 28, alignment: .leading)
-                        Text(L10n.text("原始分 \(format(c["raw_quality_index"], digits: 3)) · \(src) · 观测回程 τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))",
-                                       "Raw \(format(c["raw_quality_index"], digits: 3)) · \(src) · Return τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))"))
+                        Text(L10n.text("原始分 \(format(c["raw_quality_index"], digits: 3)) · \(src) · 气溶胶回程 τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))",
+                                       "Raw \(format(c["raw_quality_index"], digits: 3)) · \(src) · Aerosol return τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))"))
                             .fireSkyFont(size: 10, relativeTo: .caption).foregroundStyle(.secondary).monospacedDigit()
                             .lineLimit(1).minimumScaleFactor(0.8)
                     }
@@ -1706,8 +1706,8 @@ struct WorkComparisonCurveView: View {
                         }
                     }
             }
-            .accessibilityLabel(L10n.text("可烧云占比、可烧比例与回程透过率趋势，占比轴固定 0 到 100%",
-                                         "Burnable cloud coverage, burnable ratio, and return transmission trends (0–100%)"))
+            .accessibilityLabel(L10n.text("可烧云占比、可烧比例与气溶胶回程透过率趋势，占比轴固定 0 到 100%",
+                                         "Burnable cloud coverage, burnable ratio, and aerosol return transmission trends (0–100%)"))
         }
     }
 
@@ -2018,7 +2018,8 @@ struct WorkLedgerView: View {
             Text(L10n.t("云层 AGL")).frame(width: 112, alignment: .leading)
             Text(L10n.t("亮度颜色")).frame(width: 68, alignment: .leading)
             Text(L10n.t("可烧比例")).frame(width: 68, alignment: .leading)
-            Text(L10n.t("回程透过率")).frame(width: 76, alignment: .leading)
+            Text(L10n.t("气溶胶回程 T")).frame(width: 76, alignment: .leading)
+                .help(L10n.text("仅气溶胶消光；云遮挡已计入可见云量和可烧云量", "Aerosol extinction only; cloud occlusion is included in visible and burnable cloud coverage"))
             Text(L10n.t("入射阻挡")).frame(width: 72, alignment: .leading)
             Text("AOD 550").frame(width: 72, alignment: .leading)
             Text(L10n.t("太阳仰角")).frame(width: 78, alignment: .leading)

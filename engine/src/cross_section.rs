@@ -10,8 +10,75 @@ use std::path::{Component, Path, PathBuf};
 
 const CONTRACT: &str = "rust-cross-section-source-v1";
 const RADIUS_KM: f64 = 6371.0;
+const OBSERVER_RADIUS_KM: f64 = RADIUS_KM * 7.0 / 6.0;
 const MIN_PATH_CLOUD_AMOUNT: f32 = 0.06;
 const PATH_LAYER_EDGE_SOFTNESS_M: f64 = 200.0;
+
+#[derive(Clone, Copy)]
+struct ObserverCloudDeck {
+    family: u8,
+    base_m: f64,
+    top_m: f64,
+    coverage: f32,
+}
+
+/// Sampled-section visibility, not the national angular-area integral. Each
+/// column owns its midpoint interval; correlated clouds of one family use max
+/// coverage, so extra pressure levels or distance samples do not darken a deck.
+fn observer_cloud_transmission(
+    distances: &[f32],
+    decks: &[Vec<ObserverCloudDeck>],
+    observer_m: f64,
+    target: usize,
+    target_family: u8,
+    target_m: f64,
+) -> f32 {
+    let distance = f64::from(distances[target]);
+    let mut blocking = [0.0_f32; 3];
+    for column in 0..=target {
+        let left = if column == 0 {
+            0.0
+        } else {
+            f64::from(distances[column - 1] + distances[column]) * 0.5
+        };
+        let right = if column == target {
+            distance
+        } else {
+            f64::from(distances[column] + distances[column + 1]) * 0.5
+        };
+        let (low, high) = if distance <= 1e-6 {
+            (observer_m.min(target_m), observer_m.max(target_m))
+        } else {
+            sight_height_range(observer_m, target_m, distance, left, right)
+        };
+        for deck in &decks[column] {
+            if column == target && deck.family == target_family {
+                continue;
+            }
+            if high > deck.base_m && low < deck.top_m {
+                let family = usize::from(deck.family - 1);
+                blocking[family] = blocking[family].max(deck.coverage);
+            }
+        }
+    }
+    blocking.iter().map(|&amount| 1.0 - amount).product()
+}
+
+fn sight_height_range(observer: f64, target: f64, distance: f64, left: f64, right: f64) -> (f64, f64) {
+    let a = sight_height(observer, target, distance, left);
+    let b = sight_height(observer, target, distance, right);
+    let mut low = a.min(b);
+    // The chord can pass below both endpoints within a wide sampled interval.
+    let radius = OBSERVER_RADIUS_KM * 1000.0;
+    let angle = distance / OBSERVER_RADIUS_KM;
+    let slope = ((radius + target) * angle.cos() - (radius + observer))
+        / ((radius + target) * angle.sin());
+    let minimum_distance = (-slope).atan() * OBSERVER_RADIUS_KM;
+    if minimum_distance > left && minimum_distance < right {
+        low = low.min(sight_height(observer, target, distance, minimum_distance));
+    }
+    (low, a.max(b))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -574,6 +641,8 @@ fn assemble(
     let mut family_rows = Vec::new();
     let mut base_rows = Vec::new();
     let mut top_rows = Vec::new();
+    let mut decks = vec![Vec::new(); profiles.len()];
+    let mut target_indices = Vec::new();
     for (distance_index, profile) in profiles.iter().enumerate() {
         let amount: Vec<_> = profile
             .iter()
@@ -656,6 +725,13 @@ fn assemble(
             if !base.is_finite() || !top.is_finite() {
                 continue;
             }
+            let coverage = cloudy.iter().map(|&i| {
+                let optics = crate::native::cloud::effective_profile(&profile[i]);
+                (optics[0] * optics[2]).clamp(0.0, 1.0)
+            }).fold(0.0_f32, f32::max);
+            decks[distance_index].push(ObserverCloudDeck {
+                family: code, base_m: base, top_m: top, coverage,
+            });
             let lit = base >= f64::from(shadow[distance_index]);
             let horizon = horizon_margin(observer.elevation_m, base, distance);
             let clearance = (1..=distance_index)
@@ -729,6 +805,7 @@ fn assemble(
                 "status":if status==3 {"burnable"} else if status==2 {"illuminated_not_visible"} else {"not_burnable"},
                 "status_reason":reason,
             }));
+            target_indices.push((distance_index, code, base));
         }
         amounts.push(
             amount
@@ -741,6 +818,28 @@ fn assemble(
         base_rows.push(bases);
         top_rows.push(tops);
     }
+    let mut observer_transmission = vec![vec![Value::Null; levels.len()]; profiles.len()];
+    for (target, &(column, family, base)) in targets.iter_mut().zip(&target_indices) {
+        let transmission = observer_cloud_transmission(
+            distances, &decks, observer.elevation_m, column, family, base,
+        );
+        target["observer_cloud_transmission"] = rounded(f64::from(transmission), 4);
+        target["cloud_effective_coverage"] = rounded(f64::from(
+            decks[column].iter().find(|deck| deck.family == family).unwrap().coverage,
+        ), 4);
+        target["status_scope"] = json!("illumination-and-terrain-only");
+        if target["status"] == "burnable" {
+            target["status_reason"] = json!(format!(
+                "云底达到理论受光高度且通过几何/地形检查；剖面返程云透过率约 {:.1}%，仍需结合入射消光和角度积分判断可见火烧云",
+                transmission * 100.0,
+            ));
+        }
+        for (row, &code) in family_rows[column].iter().enumerate() {
+            if code == family && !base_rows[column][row].is_null() {
+                observer_transmission[column][row] = rounded(f64::from(transmission), 4);
+            }
+        }
+    }
     let matrix = |field: usize, offset: f32| -> Vec<Vec<Value>> {
         profiles
             .iter()
@@ -751,6 +850,17 @@ fn assemble(
             })
             .collect()
     };
+    // Reuse the exact family coverage used by the return-path diagnostic.
+    let effective_coverage: Vec<Vec<Value>> = family_rows.iter().enumerate().map(|(column, families)| {
+        families.iter().enumerate().map(|(row, &family)| {
+            if base_rows[column][row].is_null() {
+                Value::Null
+            } else {
+                decks[column].iter().find(|deck| deck.family == family)
+                    .map(|deck| rounded(f64::from(deck.coverage), 4)).unwrap_or(Value::Null)
+            }
+        }).collect()
+    }).collect();
     json!({
         "model_source":source.model_source,"terrain_source":source.terrain_source,
         "observer":{"lat":observer.lat,"lon":observer.lon,"elevation_asl_m":observer.elevation_m},
@@ -762,6 +872,7 @@ fn assemble(
         "required_illumination_base_asl_m":shadow.iter().map(|&h| f64::from(h)).collect::<Vec<_>>(),
         "required_illumination_base_agl_m":shadow.iter().zip(terrain).map(|(&h,&t)| rounded(f64::from(h)-t,2)).collect::<Vec<_>>(),
         "cloud_path_diagnostic":{"method":"sampled-profile-beer-lambert-v1","solar_direction":"increasing-distance","radius_limit_km":radius,"peak_blocking_weight":0.72},
+        "observer_cloud_diagnostic":{"method":"sampled-family-envelope-max-coverage-v1","scope":"cross-section-only-not-angular-coverage","effective_earth_radius_km":OBSERVER_RADIUS_KM,"includes_observer_column":true},
         "theoretical_targets":targets,
         "fields":{
             "geopotential_height_asl_m":matrix(1,0.0),"temperature_c":matrix(2,-273.15),
@@ -770,6 +881,8 @@ fn assemble(
             "omega_pa_s":matrix(3,0.0),"u_wind_ms":matrix(4,0.0),"v_wind_ms":matrix(5,0.0),
             "cloud_layer_status":status_rows,"pressure_family_code":family_rows,
             "cloud_layer_base_asl_m":base_rows,"cloud_layer_top_asl_m":top_rows,
+            "observer_cloud_transmission":observer_transmission,
+            "cloud_effective_coverage":effective_coverage,
             "cloud_path_transmission":path_transmission.iter().map(|column| column.iter().map(|value| value.map(|v| rounded(f64::from(v),4)).unwrap_or(Value::Null)).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "cloud_sunlit_fraction":sunlit_fraction.iter().map(|column| column.iter().map(|value| value.map(|v| rounded(f64::from(v),4)).unwrap_or(Value::Null)).collect::<Vec<_>>()).collect::<Vec<_>>(),
         },
@@ -780,10 +893,10 @@ fn horizon_margin(observer: f64, target: f64, distance: f64) -> f64 {
     if distance <= 1e-6 {
         return target - observer;
     }
-    let radius = RADIUS_KM * 1000.0;
+    let radius = OBSERVER_RADIUS_KM * 1000.0;
     let horizon_radius = radius.max(radius + observer);
     let depression = -(radius / horizon_radius).min(1.0).acos();
-    let angle = distance / RADIUS_KM;
+    let angle = distance / OBSERVER_RADIUS_KM;
     let denominator = angle.cos() - depression.tan() * angle.sin();
     if denominator <= 1e-9 {
         f64::NEG_INFINITY
@@ -800,11 +913,11 @@ fn sight_height(observer: f64, target: f64, distance: f64, sample: f64) -> f64 {
     if sample >= distance - 1e-6 {
         return target;
     }
-    let radius = RADIUS_KM * 1000.0;
+    let radius = OBSERVER_RADIUS_KM * 1000.0;
     let origin = radius + observer;
     let target_radius = radius + target;
-    let angle = distance / RADIUS_KM;
-    let tangent = (sample / RADIUS_KM).tan();
+    let angle = distance / OBSERVER_RADIUS_KM;
+    let tangent = (sample / OBSERVER_RADIUS_KM).tan();
     let denominator =
         target_radius * angle.sin() - tangent * (target_radius * angle.cos() - origin);
     if denominator.abs() <= 1e-9 {
@@ -818,7 +931,99 @@ fn sight_height(observer: f64, target: f64, distance: f64, sample: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{cloud_path_diagnostics, nearest_evaluation_index};
+    use super::{cloud_path_diagnostics, nearest_evaluation_index, observer_cloud_transmission,
+        sight_height, sight_height_range, ObserverCloudDeck};
+
+    fn deck(family: u8, base_m: f64, top_m: f64, coverage: f32) -> ObserverCloudDeck {
+        ObserverCloudDeck { family, base_m, top_m, coverage }
+    }
+
+    #[test]
+    fn observer_vertical_target_is_blocked_by_local_low_cloud_not_itself() {
+        let high = deck(1, 9000.0, 12000.0, 1.0);
+        let low = deck(3, 100.0, 2000.0, 1.0);
+        assert_eq!(observer_cloud_transmission(&[0.0], &[vec![high]], 20.0, 0, 1, 9000.0), 1.0);
+        assert_eq!(observer_cloud_transmission(&[0.0], &[vec![high, low]], 20.0, 0, 1, 9000.0), 0.0);
+        // A cloud below a mountain observer does not block the upward ray.
+        assert_eq!(observer_cloud_transmission(&[0.0], &[vec![high, low]], 3000.0, 0, 1, 9000.0), 1.0);
+    }
+
+    #[test]
+    fn observer_partial_cover_combines_families_once() {
+        let decks = vec![vec![deck(3, 100.0, 2000.0, 0.75), deck(2, 3000.0, 6000.0, 0.5)]];
+        assert_eq!(observer_cloud_transmission(&[0.0], &decks, 20.0, 0, 1, 9000.0), 0.125);
+    }
+
+    #[test]
+    fn gfs_and_ec_profiles_publish_the_same_optics_used_for_return_occlusion() {
+        for model in ["gfs", "ec"] {
+            let source: super::Source = serde_json::from_value(serde_json::json!({
+                "contract": super::CONTRACT, "model_source": model, "terrain_source": null,
+                "target_date": "2026-12-02", "phenomenon": "dusk", "cycle_utc": "2026-12-02T00:00:00Z",
+                "hours": [0.0], "pressure_levels": [300.0, 850.0, 925.0],
+                "geometry": {"rows": 1, "cols": 1, "lat0": 30.0, "lon0": 120.0, "spacing": 0.25},
+                "profile_bundles": []
+            })).unwrap();
+            let profile = |height: f32, amount: f32| {
+                let mut row = [0.0; 24];
+                row[0] = 95.0;
+                row[1] = height;
+                row[6] = amount * 100.0;
+                row[11] = 1e-3;
+                row[13] = amount;
+                row[14] = 300.0;
+                row
+            };
+            let high = profile(9000.0, 0.8);
+            let low = profile(1000.0, 0.1);
+            let thick_low = profile(1000.0, 1.0);
+            let section = super::assemble(&source,
+                super::Point {lat: 30.0, lon: 120.0, elevation_m: 20.0, timezone: chrono_tz::Asia::Shanghai}, 25.0,
+                &[0.0, 25.0], &[0.0, 0.0],
+                &[vec![high, low, low], vec![high, thick_low, thick_low]],
+                1.0, 245.0, 0, "2026-12-02T16:58:00+08:00".into());
+            let fields = &section["fields"];
+            let coverage = fields["cloud_effective_coverage"][0][1].as_f64().unwrap();
+            assert!(coverage > 0.0 && coverage <= 0.1);
+            assert_eq!(fields["cloud_effective_coverage"][0][1], fields["cloud_effective_coverage"][0][2]);
+            assert!(fields["cloud_effective_coverage"][1][1].as_f64().unwrap() > coverage * 5.0);
+            let returning = fields["observer_cloud_transmission"][0][0].as_f64().unwrap();
+            assert!((returning - (1.0 - coverage)).abs() <= 0.00011);
+            let target = section["theoretical_targets"].as_array().unwrap().iter()
+                .find(|t| t["distance_km"] == 0.0 && t["pressure_family"] == "low").unwrap();
+            assert_eq!(target["cloud_effective_coverage"], fields["cloud_effective_coverage"][0][1]);
+        }
+    }
+
+    #[test]
+    fn observer_cloud_intersection_includes_origin_interval_and_excludes_far_cloud() {
+        // At the 25-km node the ray is already above this low deck; the ray
+        // crosses it inside the observer's 0..12.5-km column interval.
+        let decks = vec![vec![deck(3, 100.0, 500.0, 1.0)], vec![], vec![], vec![deck(2, 0.0, 15000.0, 1.0)]];
+        assert_eq!(observer_cloud_transmission(&[0.0, 25.0, 50.0, 75.0], &decks, 20.0, 2, 1, 9000.0), 0.0);
+        let decks = vec![vec![], vec![deck(3, 100.0, 500.0, 1.0)], vec![], vec![deck(2, 0.0, 15000.0, 1.0)]];
+        assert_eq!(observer_cloud_transmission(&[0.0, 25.0, 50.0, 75.0], &decks, 20.0, 2, 1, 9000.0), 1.0);
+    }
+
+    #[test]
+    fn observer_same_family_coverage_does_not_depend_on_repeated_samples() {
+        let low = deck(3, 0.0, 10000.0, 0.6);
+        let sparse = observer_cloud_transmission(&[0.0, 50.0], &[vec![low], vec![low]], 20.0, 1, 1, 9000.0);
+        let dense = observer_cloud_transmission(&[0.0, 25.0, 50.0], &[vec![low], vec![low, low], vec![low]], 20.0, 2, 1, 9000.0);
+        assert_eq!(sparse, dense);
+        assert!((dense - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn observer_segment_checks_chord_minimum_between_nodes() {
+        let (low, high) = sight_height_range(5000.0, 5000.0, 400.0, 0.0, 400.0);
+        let center = sight_height(5000.0, 5000.0, 400.0, 200.0);
+        assert!((low - center).abs() < 1e-6);
+        assert_eq!(high, 5000.0);
+        assert!(low < 3000.0);
+        let decks = vec![vec![deck(3, 0.0, 3000.0, 1.0)], vec![deck(3, 0.0, 3000.0, 1.0)]];
+        assert_eq!(observer_cloud_transmission(&[0.0, 400.0], &decks, 5000.0, 1, 1, 5000.0), 0.0);
+    }
 
     #[test]
     fn offset_snaps_to_nearest_event_grid_step() {

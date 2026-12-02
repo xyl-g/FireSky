@@ -21,10 +21,12 @@ export interface ProfileCell {
   bottom: number;
   top: number;
   probability: number | null;
+  effectiveCoverage: number | null;
   temperature: number | null;
   humidity: number | null;
   status: number | null;
   pathTransmission: number | null;
+  observerTransmission: number | null;
   sunlitFraction: number | null;
   family: "high" | "mid" | "low";
 }
@@ -32,10 +34,12 @@ interface ProfileLevel {
   height: number;
   pressure: number | null;
   probability: number | null;
+  effectiveCoverage: number | null;
   temperature: number | null;
   humidity: number | null;
   status: number | null;
   pathTransmission: number | null;
+  observerTransmission: number | null;
   sunlitFraction: number | null;
 }
 interface ProfileSample { distance: number; levels: ProfileLevel[] }
@@ -65,6 +69,7 @@ export interface ProfileTarget {
   phase: string;
   status: string;
   reason: string;
+  observerTransmission: number | null;
   base: number | null;
   top: number | null;
   baseAGL: number | null;
@@ -132,10 +137,12 @@ function satelliteSamples(profile: RecordValue, bearing: number | null): Profile
         pressure: number(level.pressure_hpa),
         probability: sample.status === "retrieved" && level.status !== "unknown"
           ? percentage(level.hsd_posterior_percent ?? level.cloud_probability_percent) : null,
+        effectiveCoverage: null,
         temperature: number(level.temperature_c),
         humidity: percentage(level.rh_percent),
         status: null,
         pathTransmission: null,
+        observerTransmission: null,
         sunlitFraction: null,
       }];
     }),
@@ -159,10 +166,12 @@ function modelSamples(section: RecordValue): ProfileSample[] {
           height,
           pressure: number(rawPressure),
           probability: fraction ?? (amount !== null && amount >= 0 && amount <= 1 ? amount * 100 : null),
+          effectiveCoverage: number(field("cloud_effective_coverage", column, row)),
           temperature: number(field("temperature_c", column, row)),
           humidity: percentage(field("rh_percent", column, row)),
           status: number(field("cloud_layer_status", column, row)),
           pathTransmission: number(field("cloud_path_transmission", column, row)),
+          observerTransmission: number(field("observer_cloud_transmission", column, row)),
           sunlitFraction: number(field("cloud_sunlit_fraction", column, row)),
         }];
       }),
@@ -187,7 +196,7 @@ export function profileData(report: RecordValue | null, satellite = false): Prof
     ? satelliteBands.includes("CLOUD_MASK")
       ? "HCAI 官方云掩膜、云相、云顶高度和 COT 产品；GFS 温湿度与高度为模式先验。缺测不代表晴空。"
       : "HSD B07/B13/B15 云概率代理，不发布 COT、云相或官方云高真值；GFS 温湿度与高度为模式先验。缺测不代表晴空。"
-    : "云层候选状态只表示受光与几何/地形可见；斜线与 T_c 估算已采样剖面内的太阳路径消光，剖面范围外云体未知。";
+    : "理论受光候选；入射与返程云透过率来自采样剖面，非可烧云占比。缺失诊断不表示无遮挡，剖面范围外云体未知。";
   const pressureLines = [...new Set(cells.map((cell) => cell.pressure).filter((value): value is number => value !== null))]
     .sort((a, b) => b - a).map((pressure) => {
       const levels = samples.map((sample) => sample.levels.find((level) => level.pressure === pressure));
@@ -204,6 +213,7 @@ export function profileData(report: RecordValue | null, satellite = false): Prof
     phase: ({ ice: "冰相", water: "水相", mixed: "混合相", unknown: "未知" } as Record<string, string>)[text(record(target.cloud_phase).label)] ?? "未知",
     status: text(target.status),
     reason: text(target.status_reason),
+    observerTransmission: number(target.observer_cloud_transmission),
     base: number(target.cloud_base_asl_m),
     top: number(target.cloud_top_asl_m),
     baseAGL: number(target.cloud_base_agl_m),
@@ -239,5 +249,11 @@ export function profileCellLabel(cell: ProfileCell, satellite: boolean): string 
   const format = (value: number | null, digits = 0) => value === null ? "--" : value.toFixed(digits);
   const path = !satellite && cell.sunlitFraction !== null && cell.sunlitFraction > 0 && cell.pathTransmission !== null
     ? ` · T_c ${format(cell.pathTransmission * 100)}%` : "";
-  return `${cell.distance.toFixed(1)} km · 高度 ${(cell.height / 1000).toFixed(2)} km · ${format(cell.pressure)} hPa · ${satellite ? "云层后验概率" : "模式云量"} ${cell.probability === null ? "缺测" : `${format(cell.probability)}%`} · 温度 ${format(cell.temperature, 1)}°C · 相对湿度 ${format(cell.humidity)}%${path}`;
+  const returning = satellite ? "" : cell.observerTransmission === null ? " · 返程云遮挡未评估" : ` · 返程云透过 ${format(cell.observerTransmission * 100)}%`;
+  return `${cell.distance.toFixed(1)} km · 高度 ${(cell.height / 1000).toFixed(2)} km · ${format(cell.pressure)} hPa · ${satellite ? "云层后验概率" : "模式云量"} ${cell.probability === null ? "缺测" : `${format(cell.probability)}%`} · 温度 ${format(cell.temperature, 1)}°C · 相对湿度 ${format(cell.humidity)}%${path}${returning}`;
+}
+
+export function profileCandidateStrength(cell: ProfileCell): number {
+  if (cell.status !== 3 || cell.pathTransmission === null || cell.observerTransmission === null) return 0;
+  return Math.max(0, Math.min(1, cell.pathTransmission * cell.observerTransmission));
 }

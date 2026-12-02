@@ -399,7 +399,7 @@ enum L10n {
         "云层 AGL": "Layer AGL",
         "亮度颜色": "Brightness",
         "可烧比例": "Burn ratio",
-        "回程透过率": "Return trans.",
+        "气溶胶回程 T": "Aerosol T",
         "入射阻挡": "Solar block",
         "太阳仰角": "Solar elev.",
         "场景": "Regime",

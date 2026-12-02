@@ -1641,8 +1641,8 @@ private struct WorkQualityBreakdownView: View {
                             .font(.caption2.weight(.semibold)).foregroundStyle(modelColor(model))
                             .frame(width: 28, alignment: .leading)
                         Text(L10n.text(
-                            "原始分 \(format(c["raw_quality_index"], digits: 3)) · \(src) · 观测回程 τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))",
-                            "Raw \(format(c["raw_quality_index"], digits: 3)) · \(src) · Return τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))"
+                            "原始分 \(format(c["raw_quality_index"], digits: 3)) · \(src) · 气溶胶回程 τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))",
+                            "Raw \(format(c["raw_quality_index"], digits: 3)) · \(src) · Aerosol return τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))"
                         ))
                         .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                         .fixedSize(horizontal: false, vertical: true)
@@ -1965,7 +1965,7 @@ struct WorkLedgerView: View {
             Text(L10n.t("云层 AGL")).frame(width: 106, alignment: .leading)
             Text(L10n.t("亮度颜色")).frame(width: 68, alignment: .leading)
             Text(L10n.t("可烧比例")).frame(width: 68, alignment: .leading)
-            Text(L10n.t("回程透过率")).frame(width: 76, alignment: .leading)
+            Text(L10n.t("气溶胶回程 T")).frame(width: 76, alignment: .leading)
             Text(L10n.t("入射阻挡")).frame(width: 68, alignment: .leading)
             Text("AOD 550").frame(width: 68, alignment: .leading)
             Text(L10n.t("太阳仰角")).frame(width: 74, alignment: .leading)

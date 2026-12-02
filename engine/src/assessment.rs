@@ -1333,12 +1333,16 @@ fn run_input(
                 proxy_coverage.push(coverage);
             }
             if with_service {
+                let layer_cloud_cover_available = data.derived.profiles.first().is_some_and(|p| {
+                    p[7].is_finite() && p[15].is_finite() && p[16].is_finite()
+                });
                 ec_source_metadata.push(json!({
                     "file":source.path.canonicalize().map_err(|e|e.to_string())?,
                     "valid_time_utc":(cycle+chrono::Duration::hours(i64::from(frame.hour))).to_rfc3339_opts(chrono::SecondsFormat::Secs,true),
                     "forecast_hour":frame.hour,"native_grid_shape":data.ec_native_grid_shape,
                     "selected_cell_count":data.latitudes.len(),"grid_spacing_deg":f64::from(geom.spacing),
                     "surface_geopotential_units":"m2 s-2","terrain_units":"m","tcc_units":"%",
+                    "layer_cloud_cover_available":layer_cloud_cover_available,
                     "model_level_cloud_fields":"unavailable_in_public_basic_contract",
                 }));
             }

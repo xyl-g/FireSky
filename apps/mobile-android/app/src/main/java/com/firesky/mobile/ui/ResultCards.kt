@@ -87,6 +87,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
@@ -2222,10 +2223,14 @@ private class CrossSectionData(
     val temps: List<List<Double?>>,
     val rh: List<List<Double?>>,
     val amounts: List<List<Double?>>,
+    val effectiveCoverage: List<List<Double?>>,
     val presence: List<List<Double?>>,
     val fractions: List<List<Double?>>,
     val familyCodes: List<List<Int>>,
     val statuses: List<List<Int>>,
+    val pathTransmission: List<List<Double?>>,
+    val sunlitFractions: List<List<Double?>>,
+    val observerTransmission: List<List<Double?>>,
     val layerBases: List<List<Double?>>,
     val layerTops: List<List<Double?>>,
     val terrain: List<Double>,
@@ -2268,10 +2273,14 @@ private class CrossSectionData(
                 temps = doubleGrid("temperature_c"),
                 rh = doubleGrid("rh_percent"),
                 amounts = doubleGrid("cloud_amount"),
+                effectiveCoverage = doubleGrid("cloud_effective_coverage"),
                 presence = doubleGrid("cloud_presence"),
                 fractions = doubleGrid("cloud_fraction_percent"),
                 familyCodes = intGrid("pressure_family_code"),
                 statuses = intGrid("cloud_layer_status"),
+                pathTransmission = doubleGrid("cloud_path_transmission"),
+                sunlitFractions = doubleGrid("cloud_sunlit_fraction"),
+                observerTransmission = doubleGrid("observer_cloud_transmission"),
                 layerBases = doubleGrid("cloud_layer_base_asl_m"),
                 layerTops = doubleGrid("cloud_layer_top_asl_m"),
                 terrain = section.optJSONArray("terrain_elevation_asl_m")?.toDoubleList() ?: emptyList(),
@@ -2387,7 +2396,11 @@ private data class ColumnStratum(
     val topASL: Double,
     val amount: Double,
     val status: Int,
-)
+    val glowStrength: Double,
+    val coverage: Double,
+) {
+    val visualStrength: Double get() = glowStrength * coverage
+}
 
 private data class CloudRunPoint(
     val sampleIndex: Int,
@@ -2431,33 +2444,36 @@ private fun columnStratum(data: CrossSectionData, sample: Int, family: Int): Col
         gridScalar(data.amounts, sample, it)
             ?: max(gridScalar(data.presence, sample, it) ?: 0.0, (gridScalar(data.fractions, sample, it) ?: 0.0) / 100.0)
     }.maxOrNull() ?: 0.2
+    val coverage = (cloudyLevels.mapNotNull { gridScalar(data.effectiveCoverage, sample, it) }.maxOrNull() ?: amountMax).coerceIn(0.0, 1.0)
     val status = cloudyLevels.mapNotNull { gridInt(data.statuses, sample, it) }.maxOrNull() ?: 0
-    return ColumnStratum(baseASL = layerBase, topASL = layerTop, amount = amountMax, status = status)
+    var total = 0.0
+    var weight = 0.0
+    for (level in cloudyLevels) {
+        val lit = gridScalar(data.sunlitFractions, sample, level) ?: continue
+        val incident = gridScalar(data.pathTransmission, sample, level) ?: continue
+        if (lit <= 0.0) continue
+        val w = max(0.06, gridScalar(data.amounts, sample, level) ?: 0.0) * lit
+        total += incident * w
+        weight += w
+    }
+    val returning = cloudyLevels.mapNotNull { gridScalar(data.observerTransmission, sample, it) }.minOrNull()
+    val glow = if (status == 3 && weight > 0 && returning != null) (total / weight * returning).coerceIn(0.0, 1.0) else 0.0
+    return ColumnStratum(baseASL = layerBase, topASL = layerTop, amount = amountMax, status = status, glowStrength = glow, coverage = coverage)
 }
 
 private fun primaryBurnableFocus(data: CrossSectionData): BurnableTargetFocus? {
-    for (target in data.targets) {
-        if (target.optString("status") == "burnable") {
-            val dist = target.optNum("distance_km")
-            val base = target.optNum("cloud_base_asl_m")
-            if (dist != null && base != null) {
-                return BurnableTargetFocus(distanceKM = dist, baseASL = base)
-            }
-        }
-    }
     val litPoints = mutableListOf<Triple<Double, Double, Double>>()
     for (i in data.distances.indices) {
         for (family in 1..3) {
             val s = columnStratum(data, i, family)
-            if (s != null && s.status == 3) {
-                litPoints.add(Triple(data.distances[i], s.baseASL, s.amount))
+            if (s != null && s.glowStrength >= 0.5) {
+                litPoints.add(Triple(data.distances[i], s.baseASL, s.amount * s.glowStrength))
             }
         }
     }
     if (litPoints.isEmpty()) return null
-    val sorted = litPoints.sortedBy { it.first }
-    val mid = sorted[sorted.size / 2]
-    return BurnableTargetFocus(distanceKM = mid.first, baseASL = mid.second)
+    val strongest = litPoints.maxBy { it.third }
+    return BurnableTargetFocus(distanceKM = strongest.first, baseASL = strongest.second)
 }
 
 private data class CloudSilhouette(
@@ -2515,11 +2531,11 @@ private fun buildTakeaway(section: JSONObject, data: CrossSectionData): CrossSec
     for (i in data.distances.indices) {
         for (family in 1..3) {
             val s = columnStratum(data, i, family) ?: continue
-            if (s.status == 3) {
+            if (s.glowStrength >= 0.5) {
                 litDistances.add(data.distances[i])
                 litBasesM.add(s.baseASL)
                 litFamilies.add(family)
-            } else if (s.status == 2) {
+            } else if (s.status == 2 || s.status == 3) {
                 hasOccluded = true
             }
         }
@@ -3116,43 +3132,51 @@ private fun DrawScope.drawCrossSectionV3(
 
             for (run in runs) {
                 val shape = buildCloudSilhouette(run, left, right, columnSpan)
-                val avgAmount = run.map { it.stratum.amount }.average()
-                val alpha = min(0.86f, (0.42 + avgAmount * 0.48).toFloat())
-                val (topColor, botColor) = when (family) {
-                    1 -> {
-                        val t = (if (dark) Color(0xFFC7E0F7) else Color(0xFFEBF5FF)).copy(alpha = alpha)
-                        val b = (if (dark) Color(0xFF8AB3DE) else Color(0xFFA3C7EB)).copy(alpha = alpha * 0.92f)
-                        t to b
-                    }
-                    2 -> {
-                        val t = (if (dark) Color(0xFF8FC9D1) else Color(0xFFADDBE0)).copy(alpha = alpha)
-                        val b = (if (dark) Color(0xFF5C99A6) else Color(0xFF70ABB8)).copy(alpha = alpha * 0.94f)
-                        t to b
-                    }
-                    else -> {
-                        val t = (if (dark) Color(0xFF808C9C) else Color(0xFF9EABB8)).copy(alpha = alpha)
-                        val b = (if (dark) Color(0xFF546170) else Color(0xFF707D8A)).copy(alpha = alpha * 0.96f)
-                        t to b
-                    }
-                }
                 val minTopY = run.minOf { it.topY }
                 val maxBotY = run.maxOf { it.bottomY }
-                drawPath(
-                    shape.closed,
-                    Brush.verticalGradient(listOf(topColor, botColor), startY = minTopY, endY = maxBotY),
-                )
-                drawPath(
-                    shape.topEdge,
-                    Color.White.copy(alpha = if (dark) 0.25f else 0.45f),
-                    style = Stroke(width = 1.dp.toPx()),
-                )
+                for ((index, point) in run.withIndex()) {
+                    val alpha = (point.stratum.coverage * 0.86).toFloat()
+                    val densityLeft = if (index == 0) shape.leftX else (run[index - 1].cx + point.cx) * 0.5f
+                    val densityRight = if (index == run.size - 1) shape.rightX else (point.cx + run[index + 1].cx) * 0.5f
+                    clipRect(left = densityLeft, top = top, right = densityRight, bottom = bottom) {
+                        val (topColor, botColor) = when (family) {
+                            1 -> {
+                                val t = (if (dark) Color(0xFFC7E0F7) else Color(0xFFEBF5FF)).copy(alpha = alpha)
+                                val b = (if (dark) Color(0xFF8AB3DE) else Color(0xFFA3C7EB)).copy(alpha = alpha * 0.92f)
+                                t to b
+                            }
+                            2 -> {
+                                val t = (if (dark) Color(0xFF8FC9D1) else Color(0xFFADDBE0)).copy(alpha = alpha)
+                                val b = (if (dark) Color(0xFF5C99A6) else Color(0xFF70ABB8)).copy(alpha = alpha * 0.94f)
+                                t to b
+                            }
+                            else -> {
+                                val t = (if (dark) Color(0xFF808C9C) else Color(0xFF9EABB8)).copy(alpha = alpha)
+                                val b = (if (dark) Color(0xFF546170) else Color(0xFF707D8A)).copy(alpha = alpha * 0.96f)
+                                t to b
+                            }
+                        }
+                        drawPath(
+                            shape.closed,
+                            Brush.verticalGradient(listOf(topColor, botColor), startY = minTopY, endY = maxBotY),
+                        )
+                        drawPath(
+                            shape.topEdge,
+                            Color.White.copy(alpha = (if (dark) 0.25f else 0.45f) * point.stratum.coverage.toFloat()),
+                            style = Stroke(width = 1.dp.toPx()),
+                        )
+
+                    }
+                }
 
                 // Status 3 fire-sky underside glow & status 2 occluded dashed underside
                 var subStart = 0
                 while (subStart < run.size) {
                     val st = run[subStart].stratum.status
+                    val strength = run[subStart].stratum.visualStrength.toFloat()
                     var subEnd = subStart
-                    while (subEnd + 1 < run.size && run[subEnd + 1].stratum.status == st) {
+                    while (subEnd + 1 < run.size && run[subEnd + 1].stratum.status == st &&
+                        abs(run[subEnd + 1].stratum.visualStrength - strength) < 0.01) {
                         subEnd += 1
                     }
                     if (st == 3 || st == 2) {
@@ -3183,8 +3207,8 @@ private fun DrawScope.drawCrossSectionV3(
                                 drawRect(
                                     brush = Brush.verticalGradient(
                                         0.0f to Color.Transparent,
-                                        0.55f to Color(0xFFFF9E44).copy(alpha = 0.42f),
-                                        1.0f to Color(0xFFF55D28).copy(alpha = 0.86f),
+                                        0.55f to Color(0xFFFF9E44).copy(alpha = 0.42f * strength),
+                                        1.0f to Color(0xFFF55D28).copy(alpha = 0.86f * strength),
                                         startY = subMinTop,
                                         endY = subMaxBot,
                                     ),
@@ -3193,7 +3217,7 @@ private fun DrawScope.drawCrossSectionV3(
                                 )
                             } else {
                                 drawRect(
-                                    color = Color(0xFFE69938).copy(alpha = 0.16f),
+                                    color = Color.Gray.copy(alpha = 0.08f),
                                     topLeft = Offset(subLeft, top),
                                     size = Size(bandW, bottom - top),
                                 )
@@ -3203,18 +3227,18 @@ private fun DrawScope.drawCrossSectionV3(
                         if (st == 3) {
                             drawPath(
                                 subBotCurve,
-                                Color(0xFFFA732E).copy(alpha = 0.30f),
+                                Color(0xFFFA732E).copy(alpha = 0.30f * strength),
                                 style = Stroke(width = 4.5.dp.toPx() * strokeScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
                             )
                             drawPath(
                                 subBotCurve,
-                                Color(0xFFFF8A33),
+                                Color(0xFFFF8A33).copy(alpha = strength),
                                 style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
                             )
                         } else {
                             drawPath(
                                 subBotCurve,
-                                Color(0xFFE09433).copy(alpha = 0.88f),
+                                Color.Gray.copy(alpha = 0.55f),
                                 style = Stroke(
                                     width = 1.2.dp.toPx(),
                                     cap = StrokeCap.Round,
@@ -3599,13 +3623,15 @@ private fun TargetStrip(targets: List<JSONObject>) {
                     val dist = target.optNum("distance_km")?.let { "%.0f".format(it) } ?: "—"
                     val base = target.optNum("cloud_base_asl_m")?.let { "%.1f".format(it / 1000.0) } ?: "—"
                     val top = target.optNum("cloud_top_asl_m")?.let { "%.1f".format(it / 1000.0) } ?: "—"
+                    val returning = target.optNum("observer_cloud_transmission")?.let { "%.1f%%".format(it * 100) } ?: "—"
+                    val accent = if ((target.optNum("observer_cloud_transmission") ?: 0.0) >= 0.5) Color(0xFFF06B35) else Color.Gray
                     Surface(
                         shape = CircleShape,
-                        color = Color(0xFFF06B35).copy(alpha = 0.09f),
-                        border = BorderStroke(0.75.dp, Color(0xFFF06B35).copy(alpha = 0.36f)),
+                        color = accent.copy(alpha = 0.09f),
+                        border = BorderStroke(0.75.dp, accent.copy(alpha = 0.36f)),
                     ) {
                         Text(
-                            "$family · $phase · $dist km · ASL $base–$top km",
+                            "$family · $phase · $dist km · ASL $base–$top km · ${stringResource(R.string.profile_return_cloud)} $returning",
                             fontSize = 10.sp,
                             style = TextStyle(fontFeatureSettings = "tnum"),
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),

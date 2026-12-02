@@ -64,14 +64,34 @@ test("model section reads real pressure-level matrices without converting null t
       geopotential_height_asl_m: [[1000, 5000], [1100, 5200]],
       cloud_fraction_percent: [[0, null], [40, null]],
       cloud_amount: [[.7, null], [.7, .2]],
+      cloud_effective_coverage: [[0, null], [.08, .15]],
       temperature_c: [[0, -20], [null, -22]], rh_percent: [[0, 80], [null, 70]],
     },
   } });
   assert.deepEqual(plain(data.cells.map((cell) => cell.probability)), [0, null, 40, 20]);
+  assert.deepEqual(plain(data.cells.map((cell) => cell.effectiveCoverage)), [0, null, .08, .15]);
   assert.equal(data.cells[0].temperature, 0);
   assert.equal(data.cells[0].humidity, 0);
   assert.equal(data.cells[2].temperature, null);
   assert.match(data.source, /ECMWF/);
+});
+
+test("theoretical sunlight does not highlight clouds blocked on the observer path or lacking diagnostics", () => {
+  const section = {
+    distances_km: [0, 25, 50], pressure_levels_hpa: [300],
+    fields: {
+      geopotential_height_asl_m: [[9000], [9000], [9000]],
+      cloud_amount: [[1], [1], [1]], cloud_layer_status: [[3], [3], [3]],
+      cloud_sunlit_fraction: [[1], [1], [1]], cloud_path_transmission: [[1], [1], [1]],
+      observer_cloud_transmission: [[0], [null], [1]],
+    },
+    theoretical_targets: [{ status: "burnable", observer_cloud_transmission: 0 }],
+  };
+  const data = exports.profileData({ cross_section: section });
+  assert.deepEqual(plain(data.cells.map(exports.profileCandidateStrength)), [0, 0, 1]);
+  assert.match(exports.profileCellLabel(data.cells[0], false), /返程云透过 0%/);
+  assert.match(exports.profileCellLabel(data.cells[1], false), /返程云遮挡未评估/);
+  assert.equal(data.targets[0].observerTransmission, 0);
 });
 
 test("invalid probabilities remain unknown and zero pressure-level heights remain valid", () => {

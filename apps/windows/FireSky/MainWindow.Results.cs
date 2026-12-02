@@ -1764,7 +1764,7 @@ public sealed partial class MainWindow
             });
             line.Children.Add(new TextBlock
             {
-                Text = $"原始分 {QualityText(c["raw_quality_index"], 3)} · {src} · 观测回程 τ {QualityText(c["observer_return_optical_depth_mean"], 3)} · T {QualityText(c["observer_return_transmission_mean"], 3)}",
+                Text = $"原始分 {QualityText(c["raw_quality_index"], 3)} · {src} · 气溶胶回程 τ {QualityText(c["observer_return_optical_depth_mean"], 3)} · T {QualityText(c["observer_return_transmission_mean"], 3)}",
                 FontSize = 10.5,
                 Opacity = .72,
                 TextWrapping = TextWrapping.Wrap,
@@ -2154,7 +2154,7 @@ public sealed partial class MainWindow
                 : RatioText(item["brightness_color"])),
             new(L10n.T("可烧比例"), 68, item => !IsStepValid(item) ? "—"
                 : RatioText(item["forward_burnable_cloud_ratio"])),
-            new(L10n.T("回程透过率"), 76, item => !IsStepValid(item) ? "—"
+            new(L10n.T("气溶胶回程 T"), 76, item => !IsStepValid(item) ? "—"
                 : RatioText(item["observer_return_transmission"])),
             new(L10n.T("入射阻挡"), 72, item => !IsStepValid(item) ? "—"
                 : RatioText(item["solar_incoming_block_risk"])),
@@ -2535,17 +2535,24 @@ public sealed partial class MainWindow
         double?[][] Temps,
         double?[][] Rh,
         double?[][] Amounts,
+        double?[][] EffectiveCoverage,
         double?[][] Presence,
         double?[][] Fractions,
         int[][] FamilyCodes,
         int[][] Statuses,
+        double?[][] PathTransmission,
+        double?[][] SunlitFractions,
+        double?[][] ObserverTransmission,
         double?[][] LayerBases,
         double?[][] LayerTops,
         double[] Terrain,
         double[] RequiredAsl,
         List<JsonObject> Targets);
 
-    private sealed record ColumnStratum(double BaseAsl, double TopAsl, double Amount, int Status);
+    private sealed record ColumnStratum(double BaseAsl, double TopAsl, double Amount, int Status, double GlowStrength, double Coverage)
+    {
+        public double VisualStrength => GlowStrength * Coverage;
+    }
 
     private sealed record CloudRunPoint(int SampleIndex, double Cx, double TopY, double BottomY, ColumnStratum Stratum);
 
@@ -2580,10 +2587,14 @@ public sealed partial class MainWindow
             Grid("temperature_c"),
             Grid("rh_percent"),
             Grid("cloud_amount"),
+            Grid("cloud_effective_coverage"),
             Grid("cloud_presence"),
             Grid("cloud_fraction_percent"),
             IntGrid("pressure_family_code"),
             IntGrid("cloud_layer_status"),
+            Grid("cloud_path_transmission"),
+            Grid("cloud_sunlit_fraction"),
+            Grid("observer_cloud_transmission"),
             Grid("cloud_layer_base_asl_m"),
             Grid("cloud_layer_top_asl_m"),
             terrain, required, targets);
@@ -2619,8 +2630,21 @@ public sealed partial class MainWindow
         var amountMax = cloudyLevels.Select(l =>
             ScalarAt(data.Amounts, sample, l)
             ?? Math.Max(ScalarAt(data.Presence, sample, l) ?? 0, (ScalarAt(data.Fractions, sample, l) ?? 0) / 100.0)).Max();
+        var coverage = Math.Clamp(cloudyLevels.Select(l => ScalarAt(data.EffectiveCoverage, sample, l)).Max() ?? amountMax, 0, 1);
         var status = cloudyLevels.Select(l => IntAt(data.Statuses, sample, l)).Max();
-        return new ColumnStratum(b, t, Math.Max(0.06, amountMax), status);
+        double total = 0, weight = 0;
+        foreach (var level in cloudyLevels)
+        {
+            if (ScalarAt(data.SunlitFractions, sample, level) is not { } lit || lit <= 0
+                || ScalarAt(data.PathTransmission, sample, level) is not { } incident) continue;
+            var w = Math.Max(0.06, ScalarAt(data.Amounts, sample, level) ?? 0) * lit;
+            total += incident * w;
+            weight += w;
+        }
+        var returning = cloudyLevels.Select(l => ScalarAt(data.ObserverTransmission, sample, l)).Min();
+        var glow = status == 3 && weight > 0 && returning.HasValue
+            ? Math.Clamp(total / weight * returning.Value, 0, 1) : 0;
+        return new ColumnStratum(b, t, Math.Max(0.06, amountMax), status, glow, coverage);
     }
 
     private void ResetCrossSectionVisuals()
@@ -2837,13 +2861,13 @@ public sealed partial class MainWindow
             for (var fam = 1; fam <= 3; fam++)
             {
                 if (ColumnStratumAt(data, i, fam) is not { } stratum) continue;
-                if (stratum.Status == 3)
+                if (stratum.GlowStrength >= 0.5)
                 {
                     litDistances.Add(data.Distances[i]);
                     litBases.Add(stratum.BaseAsl);
                     litFamilies.Add(fam);
                 }
-                else if (stratum.Status == 2)
+                else if (stratum.Status is 2 or 3)
                 {
                     hasOccluded = true;
                 }
@@ -2860,20 +2884,20 @@ public sealed partial class MainWindow
             var distText = Math.Abs(maxD - minD) < 1 ? $"{minD:0}" : $"{minD:0}–{maxD:0}";
             var baseText = Math.Abs(maxB - minB) < 150 ? $"{minB / 1000:0.0}" : $"{minB / 1000:0.0}–{maxB / 1000:0.0}";
             var detail = L10n.IsEnglish
-                ? $"{fams} cloud base at ~{distText} km ({baseText} km ASL) is sunlit & visible"
-                : $"约 {distText} km 处{fams}云底（{baseText} km）进入受光区且通视";
+                ? $"{fams} base at ~{distText} km ({baseText} km ASL) is a sunlit candidate with limited sampled-path attenuation"
+                : $"约 {distText} km 处{fams}云底（{baseText} km）为受光候选；剖面路径衰减较小";
             return ($"{prefix} · {detail}", 3);
         }
         if (hasOccluded)
         {
             var detail = L10n.IsEnglish
-                ? "Far-field clouds reach sunlit altitude, but sightline is occluded by foreground clouds or terrain"
-                : "远场云层达到受光高度，但观测视线受前段云层或地形遮挡";
+                ? "Cloud bases reach theoretical sunlit altitude; attenuation, geometric occlusion or missing diagnostics prevent a visible fire-sky conclusion"
+                : "云底达到理论受光高度，但存在路径衰减、几何遮挡或诊断缺失，不能据此判为可见火烧云";
             return ($"{prefix} · {detail}", 2);
         }
         var noneDetail = L10n.IsEnglish
-            ? "No cloud layers along the solar path meet both sunlit and line-of-sight criteria"
-            : "沿太阳光路暂无同时满足受光高度与通视条件的云层";
+            ? "No cloud-base candidates reach theoretical sunlit altitude along this section"
+            : "沿太阳方向暂无达到理论受光高度的云底候选";
         return ($"{prefix} · {noneDetail}", 0);
     }
 
@@ -2900,7 +2924,7 @@ public sealed partial class MainWindow
         fireGrad.GradientStops.Add(new GradientStop { Color = ColorFrom(0xB8, 0xD6, 0xF0), Offset = 0 });
         fireGrad.GradientStops.Add(new GradientStop { Color = ColorFrom(0xF5, 0x5D, 0x28), Offset = 1 });
         AddItem(new Border { Width = 14, Height = 8, CornerRadius = new CornerRadius(2), Background = fireGrad },
-            L10n.T("火烧云受光云底"));
+            L10n.IsEnglish ? "Sunlit candidates (attenuated)" : "受光候选（计路径衰减）");
 
         // 高/中/低云层
         var strataSwatch = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
@@ -2923,8 +2947,8 @@ public sealed partial class MainWindow
         // 受光高度线 / 受光被遮挡
         AddItem(new Line { X1 = 0, X2 = 14, Y1 = 4, Y2 = 4, Width = 14, Height = 8, StrokeThickness = 1.6, Stroke = new SolidColorBrush(ColorFrom(0xEB, 0x96, 0x30)), StrokeDashArray = [3.5, 2.5] },
             L10n.T("受光高度线"));
-        AddItem(new Line { X1 = 0, X2 = 14, Y1 = 4, Y2 = 4, Width = 14, Height = 8, StrokeThickness = 1.4, Stroke = new SolidColorBrush(ColorFrom(0xE0, 0x94, 0x33)), StrokeDashArray = [2.5, 2] },
-            L10n.T("受光被遮挡"));
+        AddItem(new Line { X1 = 0, X2 = 14, Y1 = 4, Y2 = 4, Width = 14, Height = 8, StrokeThickness = 1.4, Stroke = new SolidColorBrush(Colors.Gray), StrokeDashArray = [2.5, 2] },
+            L10n.IsEnglish ? "Geometric / terrain occlusion" : "几何/地形遮挡");
 
         // 地形与视线
         var terrainSwatch = new Grid { Width = 14, Height = 8 };
@@ -2947,8 +2971,8 @@ public sealed partial class MainWindow
         PointTargetsHost.Children.Add(new TextBlock
         {
             Text = L10n.IsEnglish
-                ? "Sunlit & terrain-visible candidates (cloud occlusion not evaluated)"
-                : "受光与几何/地形可见候选（未评估云遮挡）",
+                ? "Theoretical candidates · sampled return-cloud transmission, not burnable sky coverage"
+                : "理论受光候选 · 返程云透过率来自采样剖面，非可烧云占比",
             FontSize = 10.5,
             FontWeight = Microsoft.UI.Text.FontWeights.Medium,
         });
@@ -2965,14 +2989,18 @@ public sealed partial class MainWindow
                 var dist = NumText(target["distance_km"], 0, " km");
                 var baseKm = DoubleValue(target["cloud_base_asl_m"]) is { } b ? $"{b / 1000:0.0}" : "—";
                 var topKm = DoubleValue(target["cloud_top_asl_m"]) is { } t ? $"{t / 1000:0.0}" : "—";
+                var returning = DoubleValue(target["observer_cloud_transmission"]) is { } tr ? $"{tr * 100:0.0}%" : "—";
+                var returnLabel = L10n.IsEnglish ? "Return cloud" : "返程云透过";
+                var accent = (DoubleValue(target["observer_cloud_transmission"]) ?? 0) >= 0.5
+                    ? ColorFrom(240, 107, 54) : Colors.Gray;
                 row.Children.Add(new Border
                 {
                     Padding = new Thickness(7, 3, 7, 3),
                     CornerRadius = new CornerRadius(5),
-                    Background = new SolidColorBrush(Windows.UI.Color.FromArgb(20, 240, 107, 54)),
-                    BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(105, 240, 107, 54)),
+                    Background = new SolidColorBrush(Windows.UI.Color.FromArgb(20, accent.R, accent.G, accent.B)),
+                    BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(105, accent.R, accent.G, accent.B)),
                     BorderThickness = new Thickness(1),
-                    Child = new TextBlock { Text = $"{fam} · {dist} · ASL {baseKm}–{topKm} km", FontSize = 10 },
+                    Child = new TextBlock { Text = $"{fam} · {dist} · ASL {baseKm}–{topKm} km · {returnLabel} {returning}", FontSize = 10 },
                 });
             }
             PointTargetsHost.Children.Add(new ScrollViewer
@@ -2987,7 +3015,7 @@ public sealed partial class MainWindow
             var reason = Text(diag, "status_reason") is { Length: > 0 } r ? r : L10n.T("状态原因未提供");
             PointTargetsHost.Children.Add(new TextBlock
             {
-                Text = $"当前太阳方向没有可烧目标云：{reason}",
+                Text = L10n.IsEnglish ? $"No sunlit cloud-base candidate: {reason}" : $"当前太阳方向没有受光云底候选：{reason}",
                 FontSize = 10, Opacity = .7, TextWrapping = TextWrapping.Wrap,
             });
         }
@@ -3149,9 +3177,9 @@ public sealed partial class MainWindow
                 ? (fam == 1 ? "High" : fam == 2 ? "Mid" : "Low")
                 : (fam == 1 ? "高" : fam == 2 ? "中" : "低");
             var stText = stratum.Status == 3
-                ? L10n.T("受光可烧")
+                ? (L10n.IsEnglish ? "Theoretical sunlit candidate" : "理论受光候选")
                 : stratum.Status == 2 ? L10n.T("达到受光但被遮挡") : L10n.T("地影区内");
-            var stColor = stratum.Status == 3
+            var stColor = stratum.GlowStrength >= 0.5
                 ? ColorFrom(0xF5, 0x6B, 0x2E)
                 : stratum.Status == 2 ? ColorFrom(0xE0, 0x94, 0x33) : ColorFrom(0x8A, 0x94, 0xA6);
             var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
@@ -3574,53 +3602,67 @@ public sealed partial class MainWindow
                 for (var r = run.Count - 1; r >= 0; r--) botPtsRev.Add(new(run[r].Cx, run[r].BottomY));
                 botPtsRev.Add(new(leftX, leftMidY));
 
-                var avgAmount = run.Average(p => p.Stratum.Amount);
-                var alpha = Math.Min(0.86, 0.42 + avgAmount * 0.48);
-                var aTop = (byte)Math.Clamp(alpha * 255, 0, 255);
-                var aBot = (byte)Math.Clamp(alpha * 0.94 * 255, 0, 255);
-                Windows.UI.Color topColor, botColor;
-                switch (family)
+                for (var index = 0; index < run.Count; index++)
                 {
-                    case 1:
-                        topColor = isDark ? Windows.UI.Color.FromArgb(aTop, 199, 224, 247) : Windows.UI.Color.FromArgb(aTop, 235, 245, 255);
-                        botColor = isDark ? Windows.UI.Color.FromArgb(aBot, 138, 178, 222) : Windows.UI.Color.FromArgb(aBot, 163, 199, 235);
-                        break;
-                    case 2:
-                        topColor = isDark ? Windows.UI.Color.FromArgb(aTop, 143, 201, 209) : Windows.UI.Color.FromArgb(aTop, 173, 219, 224);
-                        botColor = isDark ? Windows.UI.Color.FromArgb(aBot, 92, 153, 166) : Windows.UI.Color.FromArgb(aBot, 112, 171, 184);
-                        break;
-                    default:
-                        topColor = isDark ? Windows.UI.Color.FromArgb(aTop, 128, 140, 156) : Windows.UI.Color.FromArgb(aTop, 158, 171, 184);
-                        botColor = isDark ? Windows.UI.Color.FromArgb(aBot, 84, 97, 112) : Windows.UI.Color.FromArgb(aBot, 112, 125, 138);
-                        break;
-                }
-                var cloudGrad = new LinearGradientBrush
-                {
-                    StartPoint = new Windows.Foundation.Point(0, 0),
-                    EndPoint = new Windows.Foundation.Point(0, 1),
-                };
-                cloudGrad.GradientStops.Add(new GradientStop { Color = topColor, Offset = 0.0 });
-                cloudGrad.GradientStops.Add(new GradientStop { Color = botColor, Offset = 1.0 });
+                    var point = run[index];
+                    var alpha = point.Stratum.Coverage * 0.86;
+                    var densityLeft = index == 0 ? leftX : (run[index - 1].Cx + point.Cx) * 0.5;
+                    var densityRight = index == run.Count - 1 ? rightX : (point.Cx + run[index + 1].Cx) * 0.5;
+                    var densityLayer = new Canvas
+                    {
+                        Width = width, Height = height,
+                        Clip = new RectangleGeometry { Rect = new Windows.Foundation.Rect(densityLeft, top, Math.Max(0, densityRight - densityLeft), bottom - top) },
+                    };
+                    var aTop = (byte)Math.Clamp(alpha * 255, 0, 255);
+                    var aBot = (byte)Math.Clamp(alpha * 0.94 * 255, 0, 255);
+                    Windows.UI.Color topColor, botColor;
+                    switch (family)
+                    {
+                        case 1:
+                            topColor = isDark ? Windows.UI.Color.FromArgb(aTop, 199, 224, 247) : Windows.UI.Color.FromArgb(aTop, 235, 245, 255);
+                            botColor = isDark ? Windows.UI.Color.FromArgb(aBot, 138, 178, 222) : Windows.UI.Color.FromArgb(aBot, 163, 199, 235);
+                            break;
+                        case 2:
+                            topColor = isDark ? Windows.UI.Color.FromArgb(aTop, 143, 201, 209) : Windows.UI.Color.FromArgb(aTop, 173, 219, 224);
+                            botColor = isDark ? Windows.UI.Color.FromArgb(aBot, 92, 153, 166) : Windows.UI.Color.FromArgb(aBot, 112, 171, 184);
+                            break;
+                        default:
+                            topColor = isDark ? Windows.UI.Color.FromArgb(aTop, 128, 140, 156) : Windows.UI.Color.FromArgb(aTop, 158, 171, 184);
+                            botColor = isDark ? Windows.UI.Color.FromArgb(aBot, 84, 97, 112) : Windows.UI.Color.FromArgb(aBot, 112, 125, 138);
+                            break;
+                    }
+                    var cloudGrad = new LinearGradientBrush
+                    {
+                        StartPoint = new Windows.Foundation.Point(0, 0),
+                        EndPoint = new Windows.Foundation.Point(0, 1),
+                    };
+                    cloudGrad.GradientStops.Add(new GradientStop { Color = topColor, Offset = 0.0 });
+                    cloudGrad.GradientStops.Add(new GradientStop { Color = botColor, Offset = 1.0 });
 
-                plotLayer.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
-                {
-                    Data = SmoothClosedBandGeometry(topPts, botPtsRev),
-                    Fill = cloudGrad,
-                });
-                plotLayer.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
-                {
-                    Data = SmoothOpenGeometry(topPts),
-                    Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb((byte)(isDark ? 64 : 115), 255, 255, 255)),
-                    StrokeThickness = 1.0,
-                });
+                    densityLayer.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
+                    {
+                        Data = SmoothClosedBandGeometry(topPts, botPtsRev),
+                        Fill = cloudGrad,
+                    });
+                    densityLayer.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
+                    {
+                        Data = SmoothOpenGeometry(topPts),
+                        Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb((byte)((isDark ? 64 : 115) * point.Stratum.Coverage), 255, 255, 255)),
+                        StrokeThickness = 1.0,
+                    });
+
+                    plotLayer.Children.Add(densityLayer);
+                }
 
                 // Fire-sky illuminated base underglow (status == 3) & lit-but-occluded (status == 2)
                 var subStart = 0;
                 while (subStart < run.Count)
                 {
                     var st = run[subStart].Stratum.Status;
+                    var strength = run[subStart].Stratum.VisualStrength;
                     var subEnd = subStart;
-                    while (subEnd + 1 < run.Count && run[subEnd + 1].Stratum.Status == st)
+                    while (subEnd + 1 < run.Count && run[subEnd + 1].Stratum.Status == st
+                        && Math.Abs(run[subEnd + 1].Stratum.VisualStrength - strength) < 0.01)
                         subEnd++;
                     if (st == 3 || st == 2)
                     {
@@ -3673,8 +3715,8 @@ public sealed partial class MainWindow
                                 EndPoint = new Windows.Foundation.Point(0, 1),
                             };
                             glowFill.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(0, 255, 158, 68), Offset = 0.0 });
-                            glowFill.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(115, 255, 158, 68), Offset = 0.45 });
-                            glowFill.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(220, 245, 93, 40), Offset = 1.0 });
+                            glowFill.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb((byte)(115 * strength), 255, 158, 68), Offset = 0.45 });
+                            glowFill.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb((byte)(220 * strength), 245, 93, 40), Offset = 1.0 });
                             plotLayer.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
                             {
                                 Data = SmoothClosedBandGeometry(subTopPts, revSubBot),
@@ -3684,7 +3726,7 @@ public sealed partial class MainWindow
                             plotLayer.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
                             {
                                 Data = subBotCurve,
-                                Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb(76, 250, 115, 46)),
+                                Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb((byte)(76 * strength), 250, 115, 46)),
                                 StrokeThickness = 5.0,
                                 StrokeStartLineCap = PenLineCap.Round,
                                 StrokeEndLineCap = PenLineCap.Round,
@@ -3693,7 +3735,7 @@ public sealed partial class MainWindow
                             plotLayer.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
                             {
                                 Data = SmoothOpenGeometry(subBotPts),
-                                Stroke = new SolidColorBrush(ColorFrom(0xFF, 0x8A, 0x33)),
+                                Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb((byte)(255 * strength), 255, 138, 51)),
                                 StrokeThickness = 2.2,
                                 StrokeStartLineCap = PenLineCap.Round,
                                 StrokeEndLineCap = PenLineCap.Round,
@@ -3705,12 +3747,12 @@ public sealed partial class MainWindow
                             plotLayer.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
                             {
                                 Data = SmoothClosedBandGeometry(subTopPts, revSubBot),
-                                Fill = new SolidColorBrush(Windows.UI.Color.FromArgb(40, 230, 153, 56)),
+                                Fill = new SolidColorBrush(Windows.UI.Color.FromArgb(20, 128, 128, 128)),
                             });
                             plotLayer.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
                             {
                                 Data = SmoothOpenGeometry(subBotPts),
-                                Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb(225, 224, 148, 51)),
+                                Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb(140, 128, 128, 128)),
                                 StrokeThickness = 1.2,
                                 StrokeDashArray = [4, 3],
                                 StrokeStartLineCap = PenLineCap.Round,
@@ -3843,7 +3885,7 @@ public sealed partial class MainWindow
                 Background = new SolidColorBrush(Windows.UI.Color.FromArgb(224, 235, 92, 41)),
                 Child = new TextBlock
                 {
-                    Text = L10n.IsEnglish ? $"Lit base {baseKm:0.0}km" : $"可烧云底 {baseKm:0.0}km",
+                    Text = L10n.IsEnglish ? $"Candidate {baseKm:0.0}km" : $"受光候选 {baseKm:0.0}km",
                     FontSize = 9.5,
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                     Foreground = new SolidColorBrush(Colors.White),
@@ -3963,23 +4005,17 @@ public sealed partial class MainWindow
 
     private static (double DistanceKm, double BaseAsl)? PrimaryBurnableFocus(CrossSectionParsed data)
     {
-        foreach (var target in data.Targets)
-        {
-            if (Text(target, "status") != "burnable") continue;
-            if (DoubleValue(target["distance_km"]) is { } dist && DoubleValue(target["cloud_base_asl_m"]) is { } b)
-                return (dist, b);
-        }
-        var lit = new List<(double Dist, double Base)>();
+        var lit = new List<(double Dist, double Base, double Weight)>();
         for (var i = 0; i < data.Distances.Length; i++)
         {
             for (var fam = 1; fam <= 3; fam++)
             {
-                if (ColumnStratumAt(data, i, fam) is { Status: 3 } s)
-                    lit.Add((data.Distances[i], s.BaseAsl));
+                if (ColumnStratumAt(data, i, fam) is { GlowStrength: >= 0.5 } s)
+                    lit.Add((data.Distances[i], s.BaseAsl, s.Amount * s.GlowStrength));
             }
         }
         if (lit.Count == 0) return null;
-        lit.Sort((a, b) => a.Dist.CompareTo(b.Dist));
-        return lit[lit.Count / 2];
+        var strongest = lit.MaxBy(point => point.Weight);
+        return (strongest.Dist, strongest.Base);
     }
 }

@@ -7,7 +7,7 @@
   } = $props();
   const standardFields: Array<[string, string, "percent" | "number"]> = [
     ["burnable_cloud_coverage", "天空占比", "percent"], ["brightness_color", "亮度颜色", "percent"],
-    ["forward_burnable_cloud_ratio", "可烧比例", "percent"], ["observer_return_transmission", "观测回程透过率", "percent"],
+    ["forward_burnable_cloud_ratio", "可烧比例", "percent"], ["observer_return_transmission", "气溶胶回程透过率", "percent"],
     ["solar_incoming_block_risk", "太阳入射阻挡", "percent"], ["quality_aod550", "有效 AOD", "number"],
   ];
   const regionalFields: Array<[string, string, "percent" | "number"]> = [
@@ -16,7 +16,7 @@
     ["forward_burnable_cloud_field_amount", "前方可烧云量", "percent"],
     ["forward_burnable_cloud_ratio", "可烧比例", "percent"],
     ["solar_incoming_block_risk", "太阳入射阻挡", "percent"],
-    ["observer_return_transmission", "观测回程透过率", "percent"],
+    ["observer_return_transmission", "气溶胶回程透过率", "percent"],
     ["local_aod550", "本地 AOD550", "number"],
   ];
   const regional = $derived(report?.regional === true);

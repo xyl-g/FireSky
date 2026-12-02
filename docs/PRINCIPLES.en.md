@@ -170,7 +170,7 @@ different jobs:
 
 ### 4.1 Solar-inflow leg (target → sun)
 
-Marching from the target cell **back along the solar azimuth**, deciding whether
+Marching from the target cell **along the solar azimuth toward the sun**, deciding whether
 sunlight reaches the cloud base.
 
 **Node spacing** (`national.rs:8438`):
@@ -183,19 +183,24 @@ $$\Delta s=\mathrm{clamp}\left(0.25°\times111\ {\rm km}, 8, 35\right)=27.75\ {\
 $$z(\ell)=z_b+\ell\tan\theta_{\rm loc}+\frac{\ell^{2}}{2R},\qquad \theta_{\rm loc}=\theta_{\rm ill}+\frac{d_t\cos\Delta{\rm az}}{R}$$
 
 $d_t$ is the target-to-observer distance. The curvature term uses **pure
-geometry** $R=6371$ km. The $7/6$ effective radius appears only in the sight-line
-elevation `apparent_elevation` (`national.rs:3489-3492`), never in the solar path.
+geometry** $R=6371$ km. The $7/6$ effective radius is used for observer projection
+and return-ray height, never for the solar path.
 
 **Two different earth-shadow criteria — do not conflate them**:
 
 | Purpose | Criterion | Location |
 |---|---|---|
-| Fast veto (scoring) | $z\le\min\left(z_{\rm terrain},0\right)+25$ m ⇒ blocked by Earth | `national.rs:8556-8564` |
+| In-domain terrain (scoring) | Traverse every nearest terrain cell crossed by the great circle; check $z_{\min}\le z_{\rm terrain}+25$ m within its interval | `solar_terrain_required_base_m` |
+| Outside-domain Earth floor (scoring) | After domain exit, check the reference surface at $\min(z_{\rm target\ terrain},0)+25$ m | `solar_terrain_required_base_m` |
 | Diagnostic illumination floor | $z_{\min}=z_o+R\left(\sec\alpha-1\right),\ \alpha=\min\left(20°,-\theta_{\rm loc}\right)$ | `geometry.py:339-355` |
 
-The fast veto floors at $\min\left(z_{\rm terrain},0\right)$ rather than the
-target cell's terrain, so an upslope never kills a ray that is still climbing;
-below-sea-level basins keep the target's own floor.
+Terrain checks are independent of the fixed cloud/aerosol node spacing and do
+not skip narrow high-latitude cells. Ray height is a convex quadratic: evaluate
+its minimum at $\ell_*=-R\tan\theta_{\rm loc}$ clamped to each cell interval,
+including a terrain hit between nodes. In-domain signed terrain is used directly;
+neither the target ridge nor sea level replaces a remote basin. Outside the
+weather domain, only the reference Earth/basin floor is known. Cloud and aerosol
+integration stops on the first departure from that domain.
 
 **Per-node cloud sampling** gives the blocking factor and the optical-depth
 increment (`national.rs:515, 558-565`):
@@ -207,6 +212,9 @@ $$b_{\rm node}=\mathrm{clamp}_{01}\left(A o i \sigma\right),\qquad \Delta\tau_c=
 - $\sigma$ is the same-layer self-shield factor (§4.1.1);
 - the $1.35$ exponent expresses that a half-transparent deck does not pass half
   the light.
+- Every segment uses its actual $\Delta s=s_i-s_{i-1}$, including a shortened
+  last segment. Repeated nodes within one cell still accumulate optical depth;
+  only deck connectivity and cell diagnostics update on a newly visited cell.
 
 **Peak correction** (`national.rs:528, 547-555`):
 
@@ -227,11 +235,24 @@ $$\sigma(d)=\begin{cases} 0.20, & d\le60\ {\rm km}\\\\[2pt] 0.20+0.80 \dfrac{d-6
 Distant same-layer cells are the surrounding field, not the target's own deck, so
 they return to full blocking.
 
-The exemption only applies when the **sun is already below the horizon**
-($\theta_s\le0$), the deck is judged connected, and the deck is neither thick nor
-dense (`national.rs:235-243, 381-389`):
+The exemption requires a connected deck that is neither thick nor dense:
 
 $$z_t-z_b\le6.5\ {\rm km},\qquad o\le0.60,\qquad r_{\rm deep} \lt 0.20$$
+
+Use the refracted incoming solar angle at the target, including its displacement
+toward the sun along the Earth's surface. In target-local coordinates the ray's
+height above the cloud base is $h(x)=sx+x^2/(2R)$, with $s$ the incoming slope.
+Intersect this ray with $0\le h(x)\le z_t-z_b$ to obtain its in-cloud path
+fraction $f$. Target-body transmission is $T_{\rm body}=\exp(-2.4of)$ over the
+existing integration length of twice the cell radius. Unresolved deep-cloud
+self shielding enters the same incoming optical depth, shared by scoring and
+audit output.
+
+For connected deck extensions, compute the corresponding fraction $f_d$ over
+distance $d$ and use $\sigma_{\rm eff}(d)=\sigma(d)+(1-\sigma(d))f_d$.
+A ray crossing the cloud body restores full blocking; illumination from below
+gradually gains the exemption. Neither term switches at an observer solar
+elevation of zero.
 
 The connection latch carries a **3-cell hysteresis**
 (`national.rs:417-423, 9306-9320`):
@@ -271,13 +292,31 @@ included).
 The same optical integration from the observer's height
 (`national.rs:7040-7160`):
 
-1. The sight-line height follows **spherical great-circle geometry** $z(\ell)$
-   (not a parabolic approximation), with a per-node terrain veto
-   (`national.rs:7110-7120`):
+1. Geographic positions follow a great circle on the real Earth. Return-ray
+   heights and cloud projections share the effective-curvature approximation
+   $R_{\rm eff}=6371\times7/6$ km:
+   $$z(\ell)=z_o+(z_t-z_o)\ell/d-1000\ell(d-\ell)/(2R_{\rm eff})$$
+   Traverse every nearest-neighbor terrain cell crossed by the great circle,
+   checking interval endpoints and any interior elevation-angle maximum.
+   This avoids skipping narrow longitude cells at high latitudes. Anchor the
+   observer cell at station height; retain 25 m clearance for remote terrain:
    $$z(\ell)\le z_{\rm terrain}+25\ {\rm m} \Longrightarrow \text{terrain blocked}$$
-2. Aerosol optical depth uses the §3.3 path integral. For cloud nodes beyond the
-   target body it accumulates $\tau_c$ and $b_{\max}$, giving $T_{\rm obs}$ and
-   $\tau_{\rm ret}$.
+2. Aerosol optical depth uses the §3.3 path integral to obtain return transmission
+   and contrast. Terrain blockage is not encoded as infinite optical depth.
+   When the base is hidden or below the observer, diagnose visible-cloud aerosol
+   using a representative ray to the height midpoint of the cloud segment above
+   the terrain horizon on the center bearing. If only the near edge is visible,
+   use the visible segment at that edge instead. This does not restore base burn
+   eligibility; a base below the station also contributes no observer-facing
+   burn area. Zero aerosol still gives optical depth 0 and transmission 1.
+   Foreground cloud extinction is applied once in §4.3.
+3. Clip the visible cloud projection at the highest sampled terrain elevation
+   angle, retaining the cloud above the ridge. Terrain and clouds use the same
+   apparent-angle formula with the existing 25 m clearance. A blocked base ray
+   gives zero observer-facing burn contribution: seeing the cloud top does not
+   establish base illumination or visibility. Terrain is still sampled along the
+   cell-center bearing; this does not resolve subcell peaks or terrain at the
+   azimuth edges of the cloud footprint.
 
 **Observer visibility gate**: near-to-far sky compositing yields a visibility
 field that folds into one surface-weather gate
@@ -303,19 +342,35 @@ Any view field $X_{a,e}$ reduces to "azimuth average + elevation weighting"
 
 $$F=\frac{1}{36}\sum_{a=0}^{35}\sum_{e=0}^{89}w_e \mathrm{clamp}_{01}\left(X_{a,e}\right)$$
 
-Bin 0 extends down to **−1.5°** (`national.rs:3501`): clouds below the geometric
-horizon still occlude the **refracted** sun disk (at sunset the sun appears
-~0.83° below the horizon).
+Visible-sky bin 0 covers exactly **0° to 1°**. Footprint geometry may retain a
+sub-horizon apron down to -1.5°, but negative elevations neither enter the sky
+integral nor fold into bin 0 to occlude clouds above the horizon. A crossing
+footprint contributes only its above-horizon portion. Solar refraction and
+incoming occlusion are handled by the independent solar ray.
 
-**Near-to-far, family-deduplicated visible share** (`national.rs:10113-10160`).
-Each angular cell keeps a total occupancy $V$ and a per-family maximum
-$C^{\rm fam}$ (multiple projections of one family are not double-counted):
+**Near-to-far, family-deduplicated optical visible share** (`cloud_compositor.rs`).
+Effective coverage is $\alpha_k=\mathrm{clamp}_{01}(A_k o_k)$, where $A_k$ is cloud
+amount and $o_k$ is in-cloud opacity. Boundary cells are partitioned at actual
+azimuth and elevation edges: disjoint footprints in one bin do not occlude each
+other. Each subregion keeps total occupancy $V$ and a per-family maximum
+$C^{\rm fam}$:
 
-$$C^{\rm fam}\leftarrow\max\left(C^{\rm fam}_{\rm prev},  \mathrm{clamp}_{01}\left(A_k\omega_k\right)\right)$$
+$$C^{\rm fam}\leftarrow\max\left(C^{\rm fam}_{\rm prev},\alpha_k\right)$$
 
-$$\kappa_k=\frac{C^{\rm fam}-C^{\rm fam}_{\rm prev}}{1-C^{\rm fam}_{\rm prev}},\qquad v_k=\left(1-V_{ \lt k}\right)\kappa_k,\qquad V_{ \lt k+1}=V_{ \lt k}+v_k$$
+$$\kappa_k=\frac{C^{\rm fam}-C^{\rm fam}_{\rm prev}}{1-C^{\rm fam}_{\rm prev}},\qquad \Delta V_k=\left(1-V_{ \lt k}\right)\kappa_k,\qquad V_{ \lt k+1}=V_{ \lt k}+\Delta V_k$$
 
-$v_k$ is that cloud's visible share in this cell. Burnable area and loads
+An already saturated family contributes zero. The cell's visible share is
+$v_k=\sum_r\omega_r\Delta V_{k,r}$, integrated over subregion area fractions
+$\omega_r$. Projections of a continuous deck still use the same-family maximum.
+Visible amount therefore means optical effective coverage; a thin cloud's own
+visible amount and associated scores also vary with opacity.
+
+Foreground cloud extinction is applied only here. The cloud-to-observer path
+separately accounts for terrain and aerosol extinction, without multiplying
+cloud extinction again. $b_k$ contains incoming illumination and target self
+shielding only; foreground loss is not attributed to target self shielding.
+Half-cover opaque low cloud leaves 50% of the overlapping middle/high cloud;
+full-cover low cloud with opacity 0.3 leaves 70%. Burnable area and loads
 accumulate as $v_kb_k$, then reduce over all cells:
 
 $$A_{\rm burn}=F\left[\sum_k v_kb_k\right],\qquad L_M=2.5 F\left[\sum_k v_kb_k m_k\right],\qquad L_I=2.5 F\left[\sum_k v_kb_k m_k\iota_k\right],\qquad L=2.5 F\left[\sum_k v_kb_k m_k\iota_kc_k\right]$$
