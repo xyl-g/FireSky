@@ -1,8 +1,11 @@
 <script lang="ts">
   import { format, numeric, percent, record, steps, type RecordValue } from "../forecast-display";
+  import { ecProvenance, ecSourceRows } from "../ec-provenance";
   import { azimuthRadar, displayTime, familyLabels, genusLabels, label, nowcastSections, qualitySections, range, spectralColor, summaryLines } from "../web-report-display";
   let { report, timezone, mode = "overview" }: { report: RecordValue | null; timezone: string; mode?: "overview" | "diagnostics" } = $props();
   const spectral = $derived(spectralColor(report));
+  const provenance = $derived(ecProvenance(report));
+  const ecRows = $derived(ecSourceRows(report));
   const radar = $derived(azimuthRadar(report));
   const boundary = $derived(record(report?.boundary_uncertainty));
   const phase = $derived(record(report?.dominant_burnable_cloud_phase));
@@ -157,10 +160,15 @@
         <h2>评分物理口径</h2>
         <p class="methodology">太阳方向全量云场逐视线合成，近处低云会遮挡后方云体；可烧量只统计同时受光且能被地面观测者看见的云底面积。绝对可烧面积决定 0–2.5 基础分，几何遮挡已计入，不重复扣分；持续时间与 AOD 各修正一次。摄影焦段、Top-K、代表云和云边界不进入主评分。</p>
       </section>
-      {#if Object.keys(record(report.data_provenance ?? report.ecmwf_provenance)).length}
+      {#if report.model_source === 'ec' || report.ecmwf_provenance}
+        <section aria-label="EC 数据来源与限制"><h2>EC 数据来源与限制</h2><dl class="detail-grid">
+          {#each ecRows as row}<div><dt>{row.label}</dt><dd>{row.value}</dd></div>{/each}
+        </dl></section>
+      {/if}
+      {#if Object.keys(provenance).length}
         <section aria-label="数据来源"><h2>数据来源</h2><dl class="detail-grid">
-          {#each Object.entries(record(report.data_provenance ?? report.ecmwf_provenance)).filter(([, value]) => typeof value === "string" || typeof value === "boolean") as [key, value]}
-            <div><dt>{key}</dt><dd>{typeof value === "boolean" ? value ? "是" : "否" : String(value)}</dd></div>
+          {#each Object.entries(provenance).filter(([, value]) => typeof value === "string" || typeof value === "boolean" || Array.isArray(value) && value.every((item) => typeof item === 'string')) as [key, value]}
+            <div><dt>{key}</dt><dd>{typeof value === "boolean" ? value ? "是" : "否" : Array.isArray(value) ? value.join(' · ') : String(value)}</dd></div>
           {/each}
         </dl></section>
       {/if}

@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		EC2026120300000000000001 /* ECReportProvenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC2026120300000000000002 /* ECReportProvenance.swift */; };
 		00E1E39F26737DBE101F7F77 /* RemoteHttpTransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA17F045258BA0753FAB78CF /* RemoteHttpTransportTests.swift */; };
 		0FEF9C69BB160C56A5839D53 /* MapZoom.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4058C36876785CBDCC9A297 /* MapZoom.swift */; };
 		10801C0ECC2E05D6571E122B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = EC80A282A8C6939A18715435 /* Assets.xcassets */; };
@@ -63,6 +64,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		EC2026120300000000000002 /* ECReportProvenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ECReportProvenance.swift; sourceTree = "<group>"; };
 		034A534DBF30F40E15147FF3 /* MockTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockTransport.swift; sourceTree = "<group>"; };
 		060010B0B36632D961BDF447 /* MapViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapViews.swift; sourceTree = "<group>"; };
 		25AB1BD1383B8739239E4CCF /* ForecastComparison.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForecastComparison.swift; sourceTree = "<group>"; };
@@ -109,6 +111,7 @@
 		2FFFC2C5CE6A3D4F1176BA3F /* Model */ = {
 			isa = PBXGroup;
 			children = (
+				EC2026120300000000000002 /* ECReportProvenance.swift */,
 				691AAE099A4E47B63348E095 /* DownloadProbeRow.swift */,
 				68E4A315BBFDEE0525D2FCF9 /* ElevationSourceSetting.swift */,
 				25AB1BD1383B8739239E4CCF /* ForecastComparison.swift */,
@@ -358,6 +361,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				EC2026120300000000000001 /* ECReportProvenance.swift in Sources */,
 				A9A5B3858EDFE7E9DE20BA51 /* BrandMark.swift in Sources */,
 				F22A32EC57A8D58A4229B916 /* DesignSystem.swift in Sources */,
 				5632280517EBDDEE10F590EE /* DownloadProbeRow.swift in Sources */,

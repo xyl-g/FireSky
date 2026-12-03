@@ -17,6 +17,49 @@ use std::{
     time::Instant,
 };
 
+fn response_provenance(provenance: &serde_json::Value) -> serde_json::Value {
+    json!({
+        "model_source":"ec","contract":provenance["contract"],"cycle_utc":provenance["cycle_utc"],
+        "files":provenance["files"],"gfs_cache_used":false,"cams_cache_used":true,"observation_used":false,
+        "confidence_semantics":ecmwf_point::CONFIDENCE,"cams_files":provenance["cams_files"],
+        "cams_valid_times_utc":provenance["cams_valid_times_utc"],
+        "cloud_semantics":provenance["cloud_semantics"],
+        "cloud_phase_semantics":provenance["cloud_phase_semantics"],
+        "unsupported_reasons":provenance["unsupported_reasons"],
+        "cloud_source_fields":provenance["cloud_source_fields"],
+        "surface_weather_gate":provenance["surface_weather_gate"],
+    })
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    #[test]
+    fn public_response_preserves_layered_and_legacy_ec_limitations() {
+        for semantics in ["layer-hcc-mcc-lcc-occupancy", "tcc-horizontal-occupancy"] {
+            let original = json!({
+                "cloud_semantics": semantics,
+                "cloud_phase_semantics": "unknown_without_model_level_clwc_ciwc",
+                "unsupported_reasons": ["unsupported_missing_model_level_cloud_fields", "future_reason"],
+                "cloud_source_fields": {"cloud_ice": "unavailable_in_public_basic_contract"},
+                "surface_weather_gate": {"status": "unavailable", "visibility_available": false},
+            });
+            let public = response_provenance(&original);
+            for key in [
+                "cloud_semantics",
+                "cloud_phase_semantics",
+                "unsupported_reasons",
+                "cloud_source_fields",
+                "surface_weather_gate",
+            ] {
+                assert_eq!(public[key], original[key], "public EC field {key}");
+            }
+            assert_eq!(public["observation_used"], false);
+        }
+    }
+}
+
 pub(crate) struct Context<'a> {
     pub output: &'a Path,
     pub plan: &'a Value,
@@ -200,12 +243,7 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
     response["diagnostic_source"] = json!("ec-native-regional-cloud-and-solar-profile");
     response["geometry_window"] = Value::Null;
     response["boundary_uncertainty"] = Value::Null;
-    response["data_provenance"] = json!({
-        "model_source":"ec","contract":provenance["contract"],"cycle_utc":provenance["cycle_utc"],
-        "files":provenance["files"],"gfs_cache_used":false,"cams_cache_used":true,"observation_used":false,
-        "confidence_semantics":ecmwf_point::CONFIDENCE,"cams_files":provenance["cams_files"],
-        "cams_valid_times_utc":provenance["cams_valid_times_utc"],
-    });
+    response["data_provenance"] = response_provenance(&provenance);
     let identity_input = json!({"contract":"rust-ecmwf-service-profile-v1",
         "profile_source":profile,"point":{"lat":point.lat,"lon":point.lon,"elevation_m":point.elevation_m,
             "timezone_name":point.timezone_name},

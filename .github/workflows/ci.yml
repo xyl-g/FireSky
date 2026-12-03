@@ -45,6 +45,7 @@ jobs:
               - '.github/workflows/**'
             engine:
               - 'engine/**'
+              - 'engine-mobile/**'
               - 'resources/**'
               - 'deny.toml'
               - 'scripts/build_rust_engine.sh'
@@ -66,6 +67,7 @@ jobs:
               - 'engine/**'
               - 'resources/**'
               - 'scripts/build_macos_native.sh'
+              - 'scripts/prune_cargo_debug_residue.*'
               - 'scripts/bundle_macos_eccodes.sh'
               - 'scripts/prune_eccodes_definitions.sh'
               - 'scripts/test_macos_native.sh'
@@ -84,8 +86,12 @@ jobs:
               - 'apps/shared/**'
             android:
               - 'apps/mobile-android/**'
+              - 'engine-mobile/**'
+              - 'engine/**'
             ios:
               - 'apps/mobile-ios/**'
+              - 'engine-mobile/**'
+              - 'engine/**'
 
   contracts:
     name: Native resource & FFI contracts
@@ -111,6 +117,23 @@ jobs:
       - name: Verify Windows FFI adapter contract
         run: bash scripts/test_windows_ffi_contract.sh
       - run: node --test apps/shared-web/scripts/*.test.mjs
+
+  debug-cleanup:
+    name: Cargo debug cleanup fixtures
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: python3 -m unittest discover -s scripts -p 'test_prune_cargo_debug_residue.py'
+      - run: bash -n scripts/build_macos_native.sh
+      - name: Swift EC provenance fixtures
+        if: runner.os == 'macOS'
+        run: bash scripts/test_ec_provenance.sh
 
   native-contracts:
     name: pytest（现架构契约：Rust IPC + Swift UI）
@@ -160,6 +183,8 @@ jobs:
           ECCODES_DEFINITION_PATH: /usr/share/eccodes/definitions
           ECCODES_SAMPLES_PATH: /usr/share/eccodes/samples
         run: cargo test --manifest-path engine/Cargo.toml --locked
+      - name: Check mobile Rust adapter
+        run: cargo check --manifest-path engine-mobile/Cargo.toml --locked
 
   cargo-deny:
     # 依赖供应链审计：RustSec 公告 / 重复与封禁 crate / 许可 / 来源。

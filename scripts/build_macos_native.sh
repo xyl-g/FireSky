@@ -171,55 +171,12 @@ if [ "${FIRESKY_BUILD_DMG:-1}" = "1" ]; then
     printf '%s\n' "$DMG"
 fi
 
-# Repeated builds leave superseded crate artifacts (same crate name, older
-# metadata hash) and incremental sessions behind. Move that residue to the
-# Trash after a successful bundle so the shared target dir stays bounded.
-# Set FIRESKY_BUILD_CLEAN=0 to keep everything for debugging.
+# Prune only superseded debug generations after a successful bundle.
+# Cleanup is best-effort; FIRESKY_BUILD_CLEAN=0 preserves all generations.
 if [ "${FIRESKY_BUILD_CLEAN:-1}" = "1" ]; then
-    python3 - "$CARGO_TARGET_ROOT" <<'PY'
-import os, re, shutil, sys, time
-root = sys.argv[1]
-trash = os.path.expanduser("~/.Trash")
-stamp = time.strftime("%Y%m%d-%H%M%S")
-moved = 0
-def to_trash(path):
-    global moved
-    dest = os.path.join(trash, f"firesky-build-residue-{stamp}-{os.path.basename(path)}")
-    try:
-        shutil.move(path, dest)
-        moved += 1
-    except OSError:
-        pass
-for dirpath, dirnames, filenames in os.walk(root):
-    if os.path.basename(dirpath) == "incremental":
-        for name in list(dirnames):
-            to_trash(os.path.join(dirpath, name))
-        dirnames[:] = []
-        continue
-    if os.path.basename(dirpath) != "deps":
-        continue
-    groups = {}
-    for name in filenames:
-        match = re.match(r"^(lib)?([A-Za-z0-9_]+)-[0-9a-f]{16}(\..+)?$", name)
-        if match:
-            # Codegen objects carry a unique CGU id in their extension; group
-            # them by crate so superseded generations are actually pruned.
-            ext = ".rcgu.o" if name.endswith(".rcgu.o") else (match.group(3) or "")
-            groups.setdefault((match.group(2), ext), []).append(name)
-    for names in groups.values():
-        if len(names) < 3:
-            continue
-        names.sort(key=lambda n: os.path.getmtime(os.path.join(dirpath, n)), reverse=True)
-        # Keep the two newest hashes: the fresh bundle and the previously
-        # running app may hardlink different generations.
-        for name in names[2:]:
-            to_trash(os.path.join(dirpath, name))
-    # Codegen intermediates are regenerable; later builds reuse the linked
-    # binaries/rlibs, not the per-CGU objects. Drop them after every bundle.
-    for name in filenames:
-        if name.endswith(".rcgu.o"):
-            to_trash(os.path.join(dirpath, name))
-print(f"build residue: moved {moved} superseded artifacts to Trash")
-PY
+    if ! bash "$ROOT/scripts/prune_cargo_debug_residue.sh" \
+        "$CARGO_TARGET_ROOT" "$ROOT/engine-mobile/target"; then
+        printf '%s\n' 'warning: build completed, debug cleanup failed' >&2
+    fi
 fi
 printf '%s\n' "$APP"

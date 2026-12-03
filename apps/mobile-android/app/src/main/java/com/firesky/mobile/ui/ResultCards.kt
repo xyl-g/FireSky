@@ -515,11 +515,21 @@ private fun HeroSummary(result: JSONObject, model: String, modifier: Modifier = 
             }
         }
         Text(
-            modelSourceNote(model),
+            modelSourceNote(model, report),
             fontSize = 11.sp,
             color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.56f),
             lineHeight = 14.sp,
         )
+        if (model == MODEL_EC && report != null) {
+            SelectionContainer {
+                Text(
+                    ecSourceRows(report).drop(1).joinToString("\n") { "${it.first}: ${it.second}" },
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f),
+                )
+            }
+        }
         if (error != null) {
             SelectionContainer {
                 Text(error, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)

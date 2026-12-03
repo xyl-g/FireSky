@@ -1328,10 +1328,8 @@ private struct WorkQualityBreakdownView: View {
             ForEach(ForecastComparison.models, id: \.self) { model in
                 if let r = comparison.report(model) {
                     let c = r["quality_components"] as? JSONObject ?? [:]
-                    let layered = ((r["ecmwf_provenance"] as? JSONObject)?["cloud_semantics"] as? String)?
-                        .hasPrefix("layer-hcc-mcc-lcc") == true
                     let src = (r["model_source"] as? String ?? model) == "ec"
-                        ? (layered ? "EC HCC/MCC/LCC + RH" : L10n.text("EC TCC + RH（分层缺失）", "EC TCC + RH (layers unavailable)"))
+                        ? "EC · " + ECReportProvenance.rows(r, text: { L10n.text($0, $1) })[0].1
                         : L10n.text("GFS 全量云场", "GFS full cloud field")
                     HStack(spacing: 8) {
                         Text(model.uppercased())
@@ -1340,7 +1338,7 @@ private struct WorkQualityBreakdownView: View {
                         Text(L10n.text("原始分 \(format(c["raw_quality_index"], digits: 3)) · \(src) · 气溶胶回程 τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))",
                                        "Raw \(format(c["raw_quality_index"], digits: 3)) · \(src) · Aerosol return τ \(format(c["observer_return_optical_depth_mean"], digits: 3)) · T \(format(c["observer_return_transmission_mean"], digits: 3))"))
                             .fireSkyFont(size: 10, relativeTo: .caption).foregroundStyle(.secondary).monospacedDigit()
-                            .lineLimit(1).minimumScaleFactor(0.8)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -2258,6 +2256,17 @@ struct WorkDiagnosticView: View {
                         }
                     }
                 }
+                if (report["model_source"] as? String) == "ec" || report["ecmwf_provenance"] != nil {
+                    WorkDiagnosticGroup(title: L10n.text("EC 数据来源与限制", "EC sources & limitations")) {
+                        ForEach(ECReportProvenance.rows(report, text: { L10n.text($0, $1) }), id: \.0) { row in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(row.0).foregroundStyle(.secondary)
+                                Text(row.1).textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }.font(.system(size: 10)).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
                 HStack(spacing: 10) {
                     if let path = report["html_report_path"] as? String, !path.isEmpty {
                         Button("完整报告", systemImage: "doc.text") {
@@ -2566,13 +2575,8 @@ private func modelSourceNote(_ model: String, report: JSONObject? = nil, usesGeo
     let aerosolSource = aerosolData?["source"] as? String
     let geosFP = aerosolSource.map { $0.lowercased().hasPrefix("geos-fp") } ?? usesGeosFP
     if model == "ec" {
-        let provenance = report?["ecmwf_provenance"] as? JSONObject
-        let layered = (provenance?["cloud_semantics"] as? String)?.hasPrefix("layer-hcc-mcc-lcc") == true
-        let clouds = layered ? "HCC/MCC/LCC + RH" : "TCC + RH（分层云量缺失）"
-        let cloudsEN = layered ? "HCC/MCC/LCC + RH" : "TCC + RH (layer cloud cover unavailable)"
-        let aerosol = geosFP ? "GEOS-FP" : "CAMS"
-        return L10n.text("EC 公共 Open Data · \(clouds) 云柱代理 · \(aerosol) 气溶胶",
-                         "EC public Open Data · \(cloudsEN) column proxy · \(aerosol) aerosol")
+        let rows = ECReportProvenance.rows(report ?? [:], text: { L10n.text($0, $1) })
+        return "EC Open Data · \(rows[0].1) · \(rows[4].1)"
     }
     if geosFP {
         return L10n.text("GFS 0.25° 全量云场评分 · GEOS-FP 气溶胶",

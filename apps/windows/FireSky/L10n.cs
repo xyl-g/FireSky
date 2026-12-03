@@ -488,5 +488,18 @@ internal static class L10n
         ["混合相"] = "Mixed phase",
         ["数值模式"] = "Numerical model",
         ["卫星观测"] = "Satellite observation",
+        ["EC 数据来源与限制"] = "EC sources & limitations",
+        ["未记录"] = "Not recorded",
+        ["HCC/MCC/LCC + RH 垂直分配代理"] = "HCC/MCC/LCC + RH vertical allocation proxy",
+        ["TCC + RH 代理（分层云量缺失）"] = "TCC + RH proxy (layer cloud cover unavailable)",
+        ["缺少模型层云字段"] = "Model-level cloud fields unavailable",
+        ["旧缓存仅含总云量"] = "Legacy cache contains total cloud cover only",
+        ["未知：缺少模型层液水和冰含量"] = "Unknown: model-level liquid/ice fields unavailable",
+        ["不可用：缺少能见度和降水率；不代表晴空"] = "Unavailable: no visibility/precipitation rate; not evidence of clear weather",
+        ["云场来源"] = "Cloud source",
+        ["云相限制"] = "Cloud phase limitation",
+        ["地面天气否决"] = "Surface-weather veto",
+        ["数据限制"] = "Data limitations",
+        ["气溶胶来源"] = "Aerosol source",
     };
 }
