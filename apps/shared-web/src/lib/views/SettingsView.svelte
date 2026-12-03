@@ -505,7 +505,7 @@
   .category-bar {
     display: flex;
     justify-content: center;
-    padding: 14px 24px 6px;
+    padding: 12px 24px 8px;
   }
   .category-capsule {
     display: inline-flex;
@@ -559,20 +559,21 @@
     width: 100%;
     max-width: 820px;
     margin: 0 auto;
-    padding: 12px 24px 36px;
+    padding: 16px 24px 36px;
   }
-  .section-intro h2 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: 0; }
+  .section-intro h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: 0; }
   .section-intro p { margin: 4px 0 0; font-size: 12px; color: var(--fs-ink2); }
   .group-label { font-size: 11.5px; font-weight: 600; color: var(--fs-ink2); padding: 4px 4px 0; margin-bottom: -6px; }
   .card {
     padding: 16px 18px;
-    border: 1px solid var(--fs-border);
+    border: 1px solid var(--fs-content-border);
     border-radius: var(--fs-radius-card, 16px);
-    background: var(--fs-glass);
-    backdrop-filter: var(--fs-glass-filter);
-    -webkit-backdrop-filter: var(--fs-glass-filter);
-    box-shadow: var(--fs-panel-shadow);
+    background: var(--fs-content-surface);
+    backdrop-filter: var(--fs-content-filter);
+    -webkit-backdrop-filter: var(--fs-content-filter);
+    box-shadow: inset 0 1px 0 var(--fs-content-highlight), var(--fs-content-shadow);
   }
+  .summary-card { padding: 14px; }
   .card.featured { border-color: color-mix(in srgb, var(--fs-accent) 28%, var(--fs-border)); }
   .card.grouped-rows { padding: 4px 16px; }
 
@@ -585,7 +586,7 @@
     padding: 9px 12px;
     border-radius: 10px;
     border: 1px solid var(--fs-border);
-    background: var(--fs-grouped, var(--fs-hover));
+    background: var(--fs-content-muted);
   }
   .status-tile span { display: block; font-size: 10.5px; color: var(--fs-ink2); margin-bottom: 5px; }
   .status-tile > div { display: flex; align-items: center; gap: 6px; }

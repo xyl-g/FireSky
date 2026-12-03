@@ -26,12 +26,13 @@ export const metrics = [
   ["burnable", "有效可烧云量", "前向可烧云占视野比例"],
   ["material", "云质厚度", "云体材质负载"],
   ["brightness", "亮度色彩", "霞光亮度与色彩评分"],
+  ["cloud_layer", "主要云层", "云底–云顶 AGL"],
   ["aod", "AOD 550", "事件时刻 · 气溶胶光学厚度"],
   ["incoming", "入射受光", "太阳入射照亮云体的因子"],
   ["contrast", "返程对比度", "观测者视线大气对比因子"],
   ["duration", "持续时长", "核心观赏窗口 · 分钟"],
   ["confidence", "输入支持度", "数据与输入支持情况，非命中概率"],
-  ["disagreement", "模式分歧", "多模式结论分歧度"],
+  ["convective", "对流风险", "模式对流风险指标 · 非事件概率"],
 ];
 export const nowcastMetrics = [
   ["near_cloud_ratio", "近场云量", "观测点附近卫星云覆盖"],
@@ -64,15 +65,45 @@ export function metricValue(key: string, report: RecordValue | null, nowcast = f
   }
   switch (key) {
     case "burnable": return percent(components.burnable_cloud_coverage_effective ?? report.burnable_cloud_coverage_effective);
-    case "material": return format(components.cloud_material);
-    case "brightness": return format(components.brightness_color);
+    case "material": return percent(components.cloud_material);
+    case "brightness": return percent(components.brightness_color);
+    case "cloud_layer": return cloudLayerMetricValue(report);
     case "incoming": return format(components.incoming_aod_illumination_factor);
     case "contrast": return format(components.observer_aod_contrast_factor);
     case "duration": return format(report.duration_minutes ?? components.duration_minutes, 0);
     case "confidence": return percent(report.confidence_score);
+    case "convective": return format(report.convective_risk);
     case "disagreement": return format(report.model_disagreement_score);
     default: return "--";
   }
+}
+
+function cloudLayerMetricValue(report: RecordValue): string {
+  const base = numeric(report.dominant_burnable_cloud_base_agl_mean_m);
+  const top = numeric(report.dominant_burnable_cloud_top_agl_mean_m);
+  return base === null || top === null || top < base ? "--" : `${(base / 1000).toFixed(1)}–${(top / 1000).toFixed(1)} km`;
+}
+
+export type AodReading = { source: string; value: string; available: boolean };
+
+/** Read the shared environmental AOD range without averaging model reports. */
+export function aodReading(reports: Array<RecordValue | null>): AodReading {
+  const values: number[] = [];
+  const sources: string[] = [];
+  for (const report of reports) {
+    const aerosol = record(report?.aerosol);
+    const value = numeric(aerosol.aod550);
+    if (value === null || value < 0) continue;
+    values.push(value);
+    const source = String(aerosol.source ?? aerosol.quality ?? "").toLowerCase();
+    sources.push(source.startsWith("geos") || source.includes("geos") ? "GEOS-FP" : source.includes("cams") ? "CAMS" : "其他来源");
+  }
+  if (!values.length) return { source: "暂无来源", value: "--", available: false };
+  const source = sources.every((value) => value === "CAMS") ? "CAMS"
+    : sources.every((value) => value === "GEOS-FP") ? "GEOS-FP"
+    : sources.every((value) => value !== "CAMS" && value !== "GEOS-FP") ? "其他来源" : "混合来源";
+  const low = Math.min(...values), high = Math.max(...values);
+  return { source, value: low === high ? low.toFixed(2) : `${low.toFixed(2)} – ${high.toFixed(2)}`, available: true };
 }
 export function steps(report: RecordValue | null): RecordValue[] {
   return Array.isArray(report?.steps) ? report.steps.map(record) : [];

@@ -458,19 +458,24 @@ fn color(step: &Map<String, Value>, valid: bool, instant: f64) -> Result<(), Str
         text(&p["source"], "phase source")?;
     }
     if let Some(g) = step.get("cloud_genus_proxy").filter(|g| !g.is_null()) {
-        let g=object(g,"label status confidence scoring_effect candidate_scores compatible_genera source model_source evidence","","genus proxy")?;
+        let g=object(g,"label status confidence scoring_effect compatible_genera source model_source evidence","candidate_scores reason","genus proxy")?;
         ensure(
-            g["status"] == "proxy" && g["scoring_effect"] == false,
+            (g["status"] == "proxy" || g["status"] == "compatible-only") && g["scoring_effect"] == false,
             "display-only genus proxy",
         )?;
         text(&g["label"], "genus label")?;
         range(&g["confidence"], "genus confidence", 0.0, 1.0)?;
-        let scores = g["candidate_scores"]
-            .as_object()
-            .ok_or("genus scores must be an object")?;
-        for (k, v) in scores {
-            ensure(!k.trim().is_empty(), "genus name")?;
-            range(v, "genus score", 0.0, 1.0)?;
+        if g["status"] == "compatible-only" {
+            ensure(g["label"] == "unknown" && g["confidence"].as_f64() == Some(0.0)
+                && !g.contains_key("candidate_scores"), "unresolved genus cannot rank candidates")?;
+            text(&g["reason"], "unresolved genus reason")?;
+        } else {
+            let scores = g.get("candidate_scores").and_then(Value::as_object)
+                .ok_or("genus scores must be an object")?;
+            for (k, v) in scores {
+                ensure(!k.trim().is_empty(), "genus name")?;
+                range(v, "genus score", 0.0, 1.0)?;
+            }
         }
         ensure(g["compatible_genera"].is_array(), "compatible genera array")?;
         text(&g["source"], "genus source")?;

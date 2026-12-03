@@ -40,6 +40,12 @@
   --fs-glass: rgba(252, 253, 255, 0.82);
   --fs-glass-strong: rgba(255, 255, 255, 0.94);
   --fs-glass-filter: blur(20px) saturate(135%);
+  --fs-content-surface: rgba(252, 253, 255, 0.92);
+  --fs-content-border: rgba(201, 213, 225, 0.72);
+  --fs-content-highlight: rgba(255, 255, 255, 0.78);
+  --fs-content-muted: rgba(42, 60, 88, 0.035);
+  --fs-content-shadow: 0 5px 14px rgba(42, 60, 88, 0.07);
+  --fs-content-filter: blur(18px) saturate(125%);
   --fs-grouped: #f3f6fa;
   --fs-sidebar: rgba(245, 247, 250, 0.86);
   --fs-toolbar: rgba(247, 249, 252, 0.86);
@@ -92,6 +98,12 @@
   --fs-glass: rgba(24, 33, 50, 0.76);
   --fs-glass-strong: rgba(32, 42, 61, 0.92);
   --fs-glass-filter: blur(22px) saturate(140%);
+  --fs-content-surface: rgba(27, 36, 53, 0.92);
+  --fs-content-border: rgba(75, 93, 120, 0.5);
+  --fs-content-highlight: rgba(255, 255, 255, 0.08);
+  --fs-content-muted: rgba(255, 255, 255, 0.045);
+  --fs-content-shadow: 0 5px 14px rgba(0, 0, 0, 0.26);
+  --fs-content-filter: blur(18px) saturate(125%);
   --fs-grouped: #1a2436;
   --fs-sidebar: rgba(17, 24, 38, 0.88);
   --fs-toolbar: rgba(17, 24, 38, 0.84);
@@ -133,6 +145,9 @@ input::placeholder { color: var(--fs-ink2); opacity: .8; }
     --fs-surface: var(--fs-surface-strong);
     --fs-glass: var(--fs-surface-strong);
     --fs-glass-strong: var(--fs-surface-strong);
+    --fs-content-surface: var(--fs-surface-strong);
+    --fs-content-highlight: transparent;
+    --fs-content-filter: none;
     --fs-sidebar: var(--fs-bg-strong);
     --fs-toolbar: var(--fs-bg-strong);
     --fs-glass-filter: none;
@@ -144,6 +159,9 @@ input::placeholder { color: var(--fs-ink2); opacity: .8; }
     --fs-surface: var(--fs-surface-strong);
     --fs-glass: var(--fs-surface-strong);
     --fs-glass-strong: var(--fs-surface-strong);
+    --fs-content-surface: var(--fs-surface-strong);
+    --fs-content-highlight: transparent;
+    --fs-content-filter: none;
     --fs-sidebar: var(--fs-bg-strong);
     --fs-toolbar: var(--fs-bg-strong);
     --fs-glass-filter: none;

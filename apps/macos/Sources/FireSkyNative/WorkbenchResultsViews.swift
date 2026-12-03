@@ -652,14 +652,14 @@ struct WorkHeroView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .help(modelSourceNote(model, usesGeosFP: store.usesGeosFP))
+        .help(modelSourceNote(model, report: comparison.report(model), usesGeosFP: store.usesGeosFP))
         .accessibilityElement(children: .combine)
     }
 
     private func summary(_ model: String) -> some View {
         let report = comparison.report(model)
         let quality = comparison.peak(model)
-        let sourceNote = modelSourceNote(model, usesGeosFP: store.usesGeosFP)
+        let sourceNote = modelSourceNote(model, report: report, usesGeosFP: store.usesGeosFP)
         return VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Circle().fill(modelColor(model)).frame(width: 6, height: 6)
@@ -770,8 +770,8 @@ private func cloudGenusBrief(_ proxy: JSONObject?) -> String? {
     if label != "unknown", !label.isEmpty {
         return "\(genusLabel(label))（代理\(pct)）"
     }
-    if let compatible = proxy["compatible_genera"] as? [String], let first = compatible.first, !first.isEmpty {
-        return "\(genusLabel(first))等（代理）"
+    if let compatible = proxy["compatible_genera"] as? [String], !compatible.isEmpty {
+        return L10n.text("云属未定", "Cloud genus unresolved")
     }
     return nil
 }
@@ -1328,8 +1328,10 @@ private struct WorkQualityBreakdownView: View {
             ForEach(ForecastComparison.models, id: \.self) { model in
                 if let r = comparison.report(model) {
                     let c = r["quality_components"] as? JSONObject ?? [:]
+                    let layered = ((r["ecmwf_provenance"] as? JSONObject)?["cloud_semantics"] as? String)?
+                        .hasPrefix("layer-hcc-mcc-lcc") == true
                     let src = (r["model_source"] as? String ?? model) == "ec"
-                        ? L10n.text("EC TCC + PL-RH 代理", "EC TCC + PL-RH proxy")
+                        ? (layered ? "EC HCC/MCC/LCC + RH" : L10n.text("EC TCC + RH（分层缺失）", "EC TCC + RH (layers unavailable)"))
                         : L10n.text("GFS 全量云场", "GFS full cloud field")
                     HStack(spacing: 8) {
                         Text(model.uppercased())
@@ -2559,17 +2561,23 @@ private func cycleLabel(_ model: String, _ report: JSONObject?) -> String? {
 }
 
 /// One-line model source note, mirroring the Web source description.
-private func modelSourceNote(_ model: String, usesGeosFP: Bool = false) -> String {
-    if usesGeosFP {
-        return model == "ec"
-            ? L10n.text("EC 公共 Open Data · TCC + 压力层 RH 云柱代理 · 不含 GFS 云场 · GEOS-FP 气溶胶",
-                        "EC public Open Data · TCC + pressure-level RH cloud-column proxy · no GFS cloud field · GEOS-FP aerosol")
-            : L10n.text("GFS 0.25° 全量云场评分 · GEOS-FP 气溶胶",
+private func modelSourceNote(_ model: String, report: JSONObject? = nil, usesGeosFP: Bool = false) -> String {
+    let aerosolData = report?["aerosol"] as? JSONObject
+    let aerosolSource = aerosolData?["source"] as? String
+    let geosFP = aerosolSource.map { $0.lowercased().hasPrefix("geos-fp") } ?? usesGeosFP
+    if model == "ec" {
+        let provenance = report?["ecmwf_provenance"] as? JSONObject
+        let layered = (provenance?["cloud_semantics"] as? String)?.hasPrefix("layer-hcc-mcc-lcc") == true
+        let clouds = layered ? "HCC/MCC/LCC + RH" : "TCC + RH（分层云量缺失）"
+        let cloudsEN = layered ? "HCC/MCC/LCC + RH" : "TCC + RH (layer cloud cover unavailable)"
+        let aerosol = geosFP ? "GEOS-FP" : "CAMS"
+        return L10n.text("EC 公共 Open Data · \(clouds) 云柱代理 · \(aerosol) 气溶胶",
+                         "EC public Open Data · \(cloudsEN) column proxy · \(aerosol) aerosol")
+    }
+    if geosFP {
+        return L10n.text("GFS 0.25° 全量云场评分 · GEOS-FP 气溶胶",
                         "GFS 0.25° full cloud-field scoring · GEOS-FP aerosol")
     }
-    return model == "ec"
-        ? L10n.text("EC 公共 Open Data · TCC + 压力层 RH 云柱代理 · 不含 GFS 云场 · CAMS 气溶胶",
-                    "EC public Open Data · TCC + pressure-level RH cloud-column proxy · no GFS cloud field · CAMS aerosol")
-        : L10n.text("GFS 0.25° 全量云场评分 · CAMS 气溶胶",
+    return L10n.text("GFS 0.25° 全量云场评分 · CAMS 气溶胶",
                     "GFS 0.25° full cloud-field scoring · CAMS aerosol")
 }

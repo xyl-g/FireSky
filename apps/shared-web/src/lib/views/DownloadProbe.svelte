@@ -102,7 +102,7 @@
 </section>
 
 <style>
-  section { padding: 16px 18px; border: 1px solid var(--fs-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: var(--fs-panel-shadow); }
+  section { padding: 16px 18px; border: 1px solid var(--fs-content-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-content-surface); backdrop-filter: var(--fs-content-filter); -webkit-backdrop-filter: var(--fs-content-filter); box-shadow: inset 0 1px 0 var(--fs-content-highlight), var(--fs-content-shadow); }
   header, h2, button { display: flex; align-items: center; gap: 8px; }
   header { justify-content: space-between; flex-wrap: wrap; }
   h2 { font-size: 13px; margin: 0; } h2 :global(svg) { color: var(--fs-accent); }

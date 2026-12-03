@@ -548,7 +548,7 @@
 </dialog>
 
 <style>
-  .workbench { display: grid; grid-template-columns: 310px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; align-items: stretch; gap: 16px; padding: 14px 16px 16px; height: 100%; min-height: 0; }
+  .workbench { display: grid; grid-template-columns: 310px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; align-items: stretch; gap: 12px; padding: 10px 14px 12px; height: 100%; min-height: 0; }
   .control-rail { display: flex; flex-direction: column; gap: 14px; min-width: 0; min-height: 0; }
   .control-scroll { display: flex; flex: 1; min-height: 0; overflow-y: auto; flex-direction: column; gap: 14px; padding: 0 0 4px; scrollbar-width: thin; }
   .results-column { min-width: 0; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
@@ -556,7 +556,7 @@
   .report-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 12px; margin-bottom: 8px; }
   .report-actions time { align-self: center; margin-right: auto; color: var(--fs-ink2); font-size: 10px; overflow-wrap: anywhere; }
   fieldset { margin: 0; border: 0; min-width: 0; }
-  .location-panel, .parameter-panel { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fs-edge); border-radius: 16px; background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: var(--fs-panel-shadow); }
+  .location-panel, .parameter-panel { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fs-content-border); border-radius: 16px; background: var(--fs-content-surface); backdrop-filter: var(--fs-content-filter); -webkit-backdrop-filter: var(--fs-content-filter); box-shadow: inset 0 1px 0 var(--fs-content-highlight), var(--fs-content-shadow); }
   .parameter-panel { gap: 16px; }
   .parameter-group { display: flex; flex-direction: column; gap: 8px; }
   .control-scroll > fieldset { flex-shrink: 0; }
