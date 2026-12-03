@@ -110,10 +110,10 @@
     padding: 16px 18px;
     border: 1px solid var(--fs-border);
     border-radius: var(--fs-radius-card, 16px);
-    background: var(--fs-glass);
-    backdrop-filter: var(--fs-glass-filter);
-    -webkit-backdrop-filter: var(--fs-glass-filter);
-    box-shadow: var(--fs-panel-shadow);
+    background: var(--fs-content-surface);
+    backdrop-filter: var(--fs-content-filter);
+    -webkit-backdrop-filter: var(--fs-content-filter);
+    box-shadow: inset 0 1px 0 var(--fs-content-highlight), var(--fs-content-shadow);
   }
   header, h3 { display: flex; align-items: center; gap: 8px; }
   header { justify-content: space-between; }

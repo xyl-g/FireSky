@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
-  import { curveSegments, format, metricValue, metrics, modelError, modelReport, nowcastMetrics, numeric, record, timeLabel, windowLabel, type RecordValue } from "../forecast-display";
+  import { aodReading, curveSegments, format, metricValue, metrics, modelError, modelReport, nowcastMetrics, numeric, record, timeLabel, windowLabel, type RecordValue } from "../forecast-display";
   import ProfileChart from "./ProfileChart.svelte";
   import WebReportDetails from "./WebReportDetails.svelte";
   import WebHourlyLedger from "./WebHourlyLedger.svelte";
@@ -77,6 +77,7 @@
   const selectedReport = $derived(reportFor(model));
   const resultTimes = $derived(forecastTimes(selectedReport));
   const selectedUtc = $derived(resultTimes.some((row) => row.utc === selectedTimes[selectedModel]) ? selectedTimes[selectedModel] : defaultForecastTime(selectedReport));
+  const sharedAod = $derived(aodReading([reportFor("gfs"), reportFor("ec")]));
   const request = $derived(profileRequest(publication, selectedReport, selectedModel, selectedUtc));
   const profileContext = $derived(`${publication?.requestId ?? ""}:${generation}:${selectedModel}`);
   const currentProfile = $derived(request && profile.key === `${profileContext}:${profileRequestKey(request)}` ? profile : null);
@@ -298,12 +299,18 @@
       <!-- 第一组：云况与色彩（通栏 3 列） -->
       <section class="glass-card metric-group" aria-label={groups[0]}>
         <h2>{groups[0]}</h2>
-        <div class="metrics">
+        <div class="metrics cloud-metrics">
           {#each (activeFirst.length ? activeFirst : allFirst) as spec}
             <article class="metric">
               <h3>{spec[1]}</h3>
               <div class="metric-values">
-                {#each models as id}<div><span class:ec={id === "ec"}>{nowcast ? "" : id.toUpperCase()}</span><strong>{metricValue(spec[0], reportFor(id), nowcast)}</strong></div>{/each}
+                {#each models as id}
+                  {#if spec[0] === "aod"}
+                    <div class="shared-reading"><span>{sharedAod.source}</span><strong>{sharedAod.value}</strong></div>
+                  {:else}
+                    <div><span class:ec={id === "ec"}>{nowcast ? "" : id.toUpperCase()}</span><strong class:compact-value={spec[0] === "cloud_layer"}>{metricValue(spec[0], reportFor(id), nowcast)}</strong></div>
+                  {/if}
+                {/each}
               </div>
               <p>{spec[2]}</p>
             </article>
@@ -317,7 +324,13 @@
                 <article class="metric">
                   <h3>{spec[1]}</h3>
                   <div class="metric-values">
-                    {#each models as id}<div><span class:ec={id === "ec"}>{nowcast ? "" : id.toUpperCase()}</span><strong>{metricValue(spec[0], reportFor(id), nowcast)}</strong></div>{/each}
+                    {#each models as id}
+                      {#if spec[0] === "aod"}
+                        <div class="shared-reading"><span>{sharedAod.source}</span><strong>{sharedAod.value}</strong></div>
+                      {:else}
+                        <div><span class:ec={id === "ec"}>{nowcast ? "" : id.toUpperCase()}</span><strong class:compact-value={spec[0] === "cloud_layer"}>{metricValue(spec[0], reportFor(id), nowcast)}</strong></div>
+                      {/if}
+                    {/each}
                   </div>
                   <p>{spec[2]}</p>
                 </article>
@@ -338,7 +351,13 @@
                 <article class="metric">
                   <h3>{spec[1]}</h3>
                   <div class="metric-values">
-                    {#each models as id}<div><span class:ec={id === "ec"}>{nowcast ? "" : id.toUpperCase()}</span><strong>{metricValue(spec[0], reportFor(id), nowcast)}</strong></div>{/each}
+                    {#each models as id}
+                      {#if spec[0] === "aod"}
+                        <div class="shared-reading"><span>{sharedAod.source}</span><strong>{sharedAod.value}</strong></div>
+                      {:else}
+                        <div><span class:ec={id === "ec"}>{nowcast ? "" : id.toUpperCase()}</span><strong class:compact-value={spec[0] === "cloud_layer"}>{metricValue(spec[0], reportFor(id), nowcast)}</strong></div>
+                      {/if}
+                    {/each}
                   </div>
                   <p>{nowcast && spec[0] === "geometric_path_blocking_risk" ? typeof observation.geometric_path_samples === "number" ? `太阳入射路径 · 基于 ${observation.geometric_path_samples} 个光路样本` : "光路样本数未提供" : spec[2]}</p>
                 </article>
@@ -496,22 +515,24 @@
     .nowcast .metric-group > .metrics .metric:nth-child(n + 3) { border-top: 1px solid var(--fs-border); }
   }
   .nowcast :global(.plots) { grid-template-columns: minmax(0, 1fr); }
-  .forecast-results { display: flex; flex-direction: column; min-width: 0; gap: 12px; padding-bottom: 18px; }
+  .forecast-results { display: flex; flex-direction: column; min-width: 0; gap: 10px; padding-bottom: 18px; }
   .glass-card {
     padding: 15px 18px;
-    border: 1px solid var(--fs-border);
+    border: 1px solid var(--fs-content-border);
     border-radius: var(--fs-radius-card, 16px);
-    background: var(--fs-glass);
-    backdrop-filter: var(--fs-glass-filter);
-    -webkit-backdrop-filter: var(--fs-glass-filter);
-    box-shadow: var(--fs-panel-shadow);
+    background: var(--fs-content-surface);
+    backdrop-filter: var(--fs-content-filter);
+    -webkit-backdrop-filter: var(--fs-content-filter);
+    box-shadow: inset 0 1px 0 var(--fs-content-highlight), var(--fs-content-shadow);
   }
   .result-time { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 6px 0; color: var(--fs-ink2); font-size: 10.5px; }
   .result-time label { display: flex; align-items: center; gap: 8px; }
   .result-time select { min-height: 30px; max-width: 100%; border: 1px solid var(--fs-control-border); border-radius: 8px; padding: 4px 10px; color: var(--fs-ink); background: var(--fs-control); font: inherit; }
   .result-time time { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-  .profile-status { padding: 12px 14px; border-radius: 10px; background: var(--fs-glass); border: 1px solid var(--fs-border); color: var(--fs-ink2); font-size: 11px; overflow-wrap: anywhere; }
+  .profile-status { padding: 12px 14px; border-radius: 10px; background: var(--fs-content-surface); border: 1px solid var(--fs-content-border); color: var(--fs-ink2); font-size: 11px; overflow-wrap: anywhere; }
   .action-summary { border-color: color-mix(in srgb, var(--fs-accent) 28%, var(--fs-border)); }
+  .action-summary { padding: 9px 12px; }
+  .forecast-hero { padding: 11px; }
   .action-heading { display: flex; align-items: center; gap: 8px; }
   .action-pill {
     padding: 2px 7px;
@@ -540,9 +561,9 @@
   .hero-header { display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px; }
   .hero-header strong { font-size: 12.5px; font-weight: 650; }
   .context { font-size: 11px; color: var(--fs-ink2); }
-  .model-summaries { display: flex; gap: 18px; }
+  .model-summaries { display: flex; gap: 14px; }
   .model-summary { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
-  .model-summary + .model-summary { padding-left: 18px; border-left: 1px solid var(--fs-border); }
+  .model-summary + .model-summary { padding-left: 14px; border-left: 1px solid var(--fs-content-border); }
   .model-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .model-heading strong { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 650; }
   .status-tag { font-size: 10px; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--fs-border); background: var(--fs-hover); color: var(--fs-ink2); font-weight: 500; }
@@ -554,7 +575,7 @@
   .score-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
   .score-block { flex: 1; min-width: 0; }
   .score { display: flex; align-items: baseline; gap: 5px; white-space: nowrap; }
-  .score b { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 32px; font-weight: 600; line-height: 1.1; color: var(--fs-ink); font-variant-numeric: tabular-nums; }
+  .score b { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 26px; font-weight: 600; line-height: 1.1; color: var(--fs-ink); font-variant-numeric: tabular-nums; }
   .score span { font-size: 10.5px; color: var(--fs-ink2); }
   .missing b { color: var(--fs-ink2) !important; }
   .quality-meter { height: 4px; width: 100%; max-width: 140px; margin: 5px 0 4px; border-radius: 999px; background: var(--fs-segment); overflow: hidden; }
@@ -563,7 +584,7 @@
   .satellite .quality-meter span { background: var(--fs-success); }
   .best-time { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
   .best-time span { font-size: 10px; color: var(--fs-ink2); }
-  .best-time strong { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .best-time strong { font-size: 18px; font-weight: 650; font-variant-numeric: tabular-nums; }
   .sky-timeline { display: flex; flex-direction: column; gap: 4px; }
   .sky-track { position: relative; height: 7px; border-radius: 999px; background: var(--fs-segment); overflow: visible; }
   .sky-fill { position: absolute; inset: 0; border-radius: 999px; background: var(--fs-accent-gradient); opacity: 0.9; }
@@ -626,19 +647,25 @@
   .analysis-tabs button:hover { color: var(--fs-ink); }
   .analysis-tabs button.active { color: var(--fs-ink); background: var(--fs-control); box-shadow: var(--fs-segment-shadow); font-weight: 600; }
 
-  .result-body { display: flex; flex-direction: column; gap: 12px; }
+  .result-body { display: flex; flex-direction: column; gap: 10px; }
   h2 { margin: 0; font-size: 13px; font-weight: 650; }
-  .metric-group > h2 { margin-bottom: 10px; color: var(--fs-ink2); font-size: 11px; font-weight: 600; }
-  .metric-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
-  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-  .compact-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-  .metric { min-height: 98px; padding: 11px 12px; background: var(--fs-grouped, var(--fs-surface)); border: 1px solid var(--fs-border); border-radius: 10px; }
+  .metric-group { padding: 11px; }
+  .metric-group > h2 { margin-bottom: 8px; color: var(--fs-ink2); font-size: 10.5px; font-weight: 600; }
+  .metric-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
+  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; }
+  .forecast-results:not(.nowcast) .cloud-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .compact-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; }
+  .metric { min-height: 78px; padding: 0 10px; background: transparent; border: 0; border-left: 1px solid var(--fs-content-border); border-radius: 0; }
+  .metric:first-child { padding-left: 0; border-left: 0; }
+  .metric:last-child { padding-right: 0; }
   h3 { margin: 0 0 7px; font-size: 11px; font-weight: 550; color: var(--fs-ink); }
   .metric-values { display: flex; gap: 8px; margin-bottom: 6px; }
   .metric-values > div { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: 2px; }
   .metric-values span { color: var(--fs-accent); font-size: 10px; font-weight: 600; }
   .metric-values span.ec { color: var(--fs-cool); }
   .metric-values strong { font-size: 16.5px; line-height: 1.25; font-weight: 650; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .metric-values strong.compact-value { font-size: 13px; }
+  .shared-reading span { color: var(--fs-cool) !important; }
   .metric p { font-size: 10px; color: var(--fs-ink2); }
   .curve-title { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
   .curve-title span { font-size: 10.5px; color: var(--fs-ink2); display: inline-flex; align-items: center; gap: 6px; }
@@ -697,7 +724,13 @@
   .diag-close:hover { color: var(--fs-ink); background: var(--fs-hover); }
   .diag-body { flex: 1; overflow-y: auto; padding: 0 18px 18px; }
 
-  @media (max-width: 1180px) { .metric-pair { grid-template-columns: 1fr; } }
+  @media (max-width: 1180px) {
+    .metric-pair { grid-template-columns: 1fr; }
+    .forecast-results:not(.nowcast) .cloud-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .forecast-results:not(.nowcast) .cloud-metrics .metric:nth-child(odd) { padding-left: 0; border-left: 0; }
+    .forecast-results:not(.nowcast) .cloud-metrics .metric:nth-child(even) { padding-right: 0; border-left: 1px solid var(--fs-content-border); }
+    .forecast-results:not(.nowcast) .cloud-metrics .metric:nth-child(n + 3) { padding-top: 10px; border-top: 1px solid var(--fs-content-border); }
+  }
   @media (max-width: 1200px) and (min-width: 901px) { .score-row { flex-direction: column; } .best-time { align-items: flex-start; flex-direction: row; gap: 8px; } }
   @media (max-width: 720px) {
     .analysis-bar { grid-template-columns: 1fr auto; }
@@ -710,6 +743,18 @@
     .model-summary + .model-summary { padding-left: 0; padding-top: 14px; border-left: 0; border-top: 1px solid var(--fs-border); }
     .analysis-tabs button { padding: 4px 10px; font-size: 11px; min-height: 36px; }
     .metrics, .compact-metrics { grid-template-columns: 1fr; gap: 8px; }
+    .metrics .metric, .compact-metrics .metric,
+    .forecast-results:not(.nowcast) .cloud-metrics .metric {
+      min-height: 72px;
+      padding: 8px 0;
+      border-top: 1px solid var(--fs-content-border);
+      border-left: 0;
+    }
+    .metrics .metric:first-child, .compact-metrics .metric:first-child,
+    .forecast-results:not(.nowcast) .cloud-metrics .metric:first-child {
+      padding-top: 0;
+      border-top: 0;
+    }
     .metric { min-height: 92px; }
     .metric-values strong { font-size: 19px; }
   }

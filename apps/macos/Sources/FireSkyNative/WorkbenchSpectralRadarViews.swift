@@ -179,6 +179,9 @@ private struct SpectralColorBannerView: View {
                         }
 
                         spectralTelemetryFooter(spectral: spectral)
+                        Text(L10n.text("云端入射光谱示意，不代表地面可见性",
+                                       "Illustrative incident spectrum at cloud height; not observer visibility"))
+                            .font(.system(size: 9.5)).foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -340,7 +343,7 @@ private struct AzimuthRadarView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center, spacing: 8) {
-                    Text(L10n.text("16 方位火烧云观测雷达", "16-Direction Azimuth Glow Radar"))
+                    Text(L10n.text("16 方位云场参考", "16-Direction Cloud-Field Reference"))
                         .fireSkyFont(size: 12.5, weight: .semibold)
                     Spacer()
                     InlineModelSwitcher(
@@ -356,12 +359,12 @@ private struct AzimuthRadarView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
                             Label {
-                                Text(String(format: L10n.text("推荐 %@ (%.0f°)", "Best %@ (%.0f°)"), bestDir, bestAz))
+                                Text(String(format: L10n.text("参考 %@ (%.0f°)", "Reference %@ (%.0f°)"), bestDir, bestAz))
                                     .fireSkyFont(size: 12.5, weight: .semibold).monospacedDigit()
                             } icon: {
                                 Circle().fill(Color(red: 0.88, green: 0.31, blue: 0.15)).frame(width: 7, height: 7)
                             }
-                            Text(String(format: "%.0f%%", bestScore * 100.0))
+                            Text(String(format: L10n.text("指数 %.0f", "Index %.0f"), bestScore * 100.0))
                                 .fireSkyFont(size: 10.5, weight: .semibold, relativeTo: .caption).monospacedDigit()
                                 .foregroundStyle(.orange)
                                 .padding(.horizontal, 6).padding(.vertical, 1.5)
@@ -510,7 +513,7 @@ private struct AzimuthRadarView: View {
                             }
                         }
                         .frame(minWidth: 72, maxWidth: 136, minHeight: 5, maxHeight: 5)
-                        Text(String(format: "%.0f%%", item.score * 100.0))
+                        Text(String(format: "%.0f", item.score * 100.0))
                             .fireSkyFont(size: 11, weight: .medium, relativeTo: .caption)
                             .monospacedDigit()
                             .frame(width: 34, alignment: .trailing)

@@ -37,12 +37,12 @@
     flex-direction: column;
     gap: 16px;
     padding: 18px 20px;
-    background: var(--fs-glass);
-    border: 1px solid color-mix(in srgb, var(--fs-accent) 28%, var(--fs-edge));
+    background: var(--fs-content-surface);
+    border: 1px solid color-mix(in srgb, var(--fs-accent) 28%, var(--fs-content-border));
     border-radius: var(--fs-radius-card, 16px);
-    box-shadow: var(--fs-panel-shadow);
-    backdrop-filter: var(--fs-glass-filter);
-    -webkit-backdrop-filter: var(--fs-glass-filter);
+    box-shadow: inset 0 1px 0 var(--fs-content-highlight), var(--fs-content-shadow);
+    backdrop-filter: var(--fs-content-filter);
+    -webkit-backdrop-filter: var(--fs-content-filter);
   }
   .hero { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   .hero-copy { flex: 1; min-width: 200px; }

@@ -125,7 +125,7 @@
   {/if}
 </div>
 <style>
-  .data-view { padding: 30px; display: flex; flex-direction: column; gap: 24px; min-width: 0; }
+  .data-view { padding: 20px; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
   .data-header, .header-actions, .section-header, .terrain-actions, .cycle-row, .category-row, .dir-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .directory { flex: 1; min-width: 0; }
   .dir-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
@@ -135,10 +135,10 @@
   h2 { font-size: 13px; font-weight: 600; margin: 0; }
   .section-header > :global(svg) { color: var(--fs-ink2); flex-shrink: 0; }
   .section-title { margin-right: auto; }
-  .native-glass { padding: 16px; border: 1px solid var(--fs-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: inset 0 1px 0 var(--fs-edge), var(--fs-panel-shadow); }
+  .native-glass { padding: 16px; border: 1px solid var(--fs-content-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-content-surface); backdrop-filter: var(--fs-content-filter); -webkit-backdrop-filter: var(--fs-content-filter); box-shadow: inset 0 1px 0 var(--fs-content-highlight), var(--fs-content-shadow); }
   .terrain { padding: 18px; }
   .terrain-actions { flex-wrap: wrap; justify-content: flex-end; }
-  .inventory-list { display: flex; flex-direction: column; gap: 24px; }
+  .inventory-list { display: flex; flex-direction: column; gap: 16px; }
   .spacer { flex: 1; }
   .muted { color: var(--fs-ink2); }
   .number { font-variant-numeric: tabular-nums; }

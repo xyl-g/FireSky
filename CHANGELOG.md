@@ -8,6 +8,13 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.6.3 (2026-12-03)
+
+- 修复单压力层高云在剖面中厚度为零、漏画及受光判定错误；返程云透过率使用受照部分代表高度。
+- EC 当前预测预检识别旧 TCC-only 缓存，准备流程补齐 HCC/MCC/LCC；历史缓存仍支持带限制说明的离线回放。
+- 未知相态不再固定猜测云属；保留极弱正光谱信号，并明确光谱、方位云场参考与地面可见性的区别。macOS 来源说明读取实际报告溯源。真实杭州数据复现和验证见 [EC_HANGZHOU_2026-12-03.zh-CN.md](docs/EC_HANGZHOU_2026-12-03.zh-CN.md)。
+- **Web 与 macOS UI 对齐**：网页端统一稳定内容表面、工作台间距和页面卡片层级，补回主要云层与对流风险指标，并将云质、色彩和共享 AOD 的展示口径对齐桌面端。
+
 ## v2.6.2 (2026-12-02)
 
 - **EC/GFS 云柱与观测点修复**：保留 EC fraction-only 高云的云量和未知凝结物语义，修正卷云分类及湿度厚度代理；300 hPa 稀疏支持改为逐格判断；前半球裁剪保留偏心观测点，零能见度正确触发地面天气否决，地形不可见云不再计入地面可烧诊断。

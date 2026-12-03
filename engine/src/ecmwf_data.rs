@@ -276,6 +276,18 @@ fn cached(
     hour: i64,
     target: &Path,
 ) -> Result<(Value, bool), String> {
+    let has_layer_clouds = cached_layer_clouds(config, cycle, hour, target)?;
+    Ok((ecmwf::probe_basic(codes, target, cycle, hour)?, has_layer_clouds))
+}
+
+/// Metadata-only admission for desktop preflight; full GRIB validation still
+/// happens during resolution. Legacy TCC-only bundles need a layer upgrade.
+pub(crate) fn cached_layer_clouds(
+    config: &Config,
+    cycle: DateTime<Utc>,
+    hour: i64,
+    target: &Path,
+) -> Result<bool, String> {
     let meta_path = sidecar(target);
     if !regular(&meta_path)? {
         return Err("EC cached basic bundle has no valid metadata sidecar".into());
@@ -291,8 +303,7 @@ fn cached(
     if bytes.len() > 64 * 1024 || !metadata_matches(&stored, config, cycle, hour) {
         return Err("EC cached basic bundle metadata does not match requested contract".into());
     }
-    let has_layer_clouds = metadata_has_layer_clouds(&stored);
-    Ok((ecmwf::probe_basic(codes, target, cycle, hour)?, has_layer_clouds))
+    Ok(metadata_has_layer_clouds(&stored))
 }
 
 fn index_text<'de, D: serde::Deserializer<'de>>(

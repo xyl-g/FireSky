@@ -195,6 +195,13 @@ fn genus_proxy(
     };
     let phase = phase.filter(|p| !p.is_empty()).unwrap_or("unknown");
     let convective = clamp(convective);
+    // Without target phase, fixed fallback scores always picked the same
+    // genus (e.g. cirrostratus at 43.5% for every EC high layer). Pressure
+    // family and a thickness proxy support compatible genera, not a ranking.
+    if phase == "unknown" && ["high", "middle", "low"].contains(&family) {
+        return genus(Some(family), Some(phase), base, top, convective, model)
+            .expect("validated cloud pressure family");
+    }
     let thickness = base.zip(top).filter(|(b, t)| t >= b).map(|(b, t)| t - b);
     let ice_like = matches!(phase, "ice" | "mixed");
     let water_like = matches!(phase, "water" | "mixed");
@@ -310,6 +317,25 @@ fn genus_proxy(
         "candidate_scores":map,"compatible_genera":genera,"source":"pressure-family+phase+geometry-proxy-v2",
         "model_source":model,"evidence":{"pressure_family":family,"cloud_phase":phase,"cloud_base_agl_m":base,
         "cloud_top_agl_m":top,"convective_risk":convective}})
+}
+
+#[cfg(test)]
+mod genus_proxy_tests {
+    use super::*;
+
+    #[test]
+    fn missing_target_phase_does_not_fabricate_a_ranked_cloud_genus() {
+        for model in ["ec", "gfs"] {
+            let proxy = genus_proxy(Some("high"), Some("unknown"), Some(10084.), Some(10740.), 0.12, model);
+            assert_eq!(proxy["label"], "unknown");
+            assert_eq!(proxy["status"], "compatible-only");
+            assert_eq!(proxy["confidence"], 0.);
+            assert!(proxy.get("candidate_scores").is_none());
+            assert_eq!(proxy["compatible_genera"].as_array().unwrap().len(), 3);
+        }
+        let ice = genus_proxy(Some("high"), Some("ice"), Some(9000.), Some(10000.), 0., "gfs");
+        assert_eq!(ice["status"], "proxy");
+    }
 }
 fn color(
     strength: f64,

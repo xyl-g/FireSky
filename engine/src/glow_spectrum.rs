@@ -170,7 +170,9 @@ pub(crate) fn compute_color(sun_elev_deg: f64, aod550: f64, cloud_base_km: f64) 
         r,
         g,
         b,
-        luminance: (lum * 1000.0).round() / 1000.0,
+        // Keep the physical signal until presentation. Rounding to 0.001
+        // previously turned faint positive light into an absence verdict.
+        luminance: lum,
         label_zh,
         label_en,
     }
@@ -231,11 +233,17 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
             .unwrap_or(default_aod);
         let mut sample = compute_color(elev, aod, cloud_base_km);
         let q = step["instant_quality_index"].as_f64().unwrap_or(0.0);
-        if q <= 0.0 || sample.luminance <= 0.0 {
+        if q <= 0.0 {
             sample = SpectralSample {
                 r: 28, g: 32, b: 44, luminance: 0.0,
                 label_zh: "无可见霞光", label_en: "No Visible Glow",
             };
+        } else if sample.luminance < 0.0005 {
+            // This idealized incoming spectrum uses one representative height
+            // and the observer's solar angle; it is not the scorer's spatially
+            // integrated target/return-path visibility calculation.
+            sample.label_zh = "入射光谱极弱";
+            sample.label_en = "Very Weak Incident Spectrum";
         }
         if q > best_q {
             best_q = q;
@@ -287,6 +295,7 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
 
     result["spectral_color"] = json!({
         "contract": "firesky-spectral-color-v1",
+        "scope": "representative-cloud-incoming-spectrum-not-observer-visibility",
         "peak_hex": peak_sample.hex(),
         "peak_label_zh": peak_sample.label_zh,
         "peak_label_en": peak_sample.label_en,
@@ -303,6 +312,20 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faint_hangzhou_ec_spectrum_is_not_an_observer_visibility_veto() {
+        let sample = compute_color(-2.891433, 1.14308, 10.15277);
+        assert!(sample.luminance > 0.0 && sample.luminance < 0.0005);
+        let mut payload = json!({
+            "dominant_burnable_cloud_base_asl_mean_m": 10152.77,
+            "aerosol": {"aod550": 1.14308},
+            "steps": [{"solar_elevation_deg": -2.891433, "instant_quality_index": 0.25014}]
+        });
+        enrich_point_report(&mut payload);
+        assert_eq!(payload["spectral_color"]["peak_label_zh"], "入射光谱极弱");
+        assert!(payload["spectral_color"]["steps"][0]["luminance"].as_f64().unwrap() > 0.0);
+    }
 
     #[test]
     fn earth_shadow_removes_direct_illumination_and_altitude_reduces_airmass() {

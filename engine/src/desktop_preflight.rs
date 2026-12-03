@@ -395,6 +395,7 @@ fn report(
     };
     let cycle_label = plan.cycle.format("%Y-%m-%d %HZ").to_string();
     let mut missing = Vec::new();
+    let mut upgrade_hours = Vec::new();
     let hours: BTreeSet<_> = plan.input.hours.iter().copied().collect();
     if source == "gfs" {
         check(cancel)?;
@@ -428,6 +429,20 @@ fn report(
                     .is_some_and(|a| a.iter().any(|h| h.as_u64() == Some(u64::from(hour))))
             }) {
                 missing.push(hour);
+            } else {
+                let config = crate::ecmwf_data::Config {
+                    cache_dir: config.ecmwf_cache_dir.clone(),
+                    ..Default::default()
+                };
+                let target = crate::ecmwf_data::path(&config.cache_dir, plan.cycle, i64::from(hour));
+                if !crate::ecmwf_data::cached_layer_clouds(&config, plan.cycle, i64::from(hour), &target)
+                    .unwrap_or(false)
+                {
+                    upgrade_hours.push(hour);
+                    if !past {
+                        missing.push(hour);
+                    }
+                }
             }
         }
     }
@@ -481,6 +496,7 @@ fn report(
             "missing_valid_times":if key=="cams" {missing_cams.iter().map(|t|iso(*t)).collect::<Vec<_>>()} else {vec![]},
             "missing_keys":if key=="cams" {missing_cams_keys.iter().cloned().collect::<Vec<_>>()} else {vec![]},
             "ready":missing_count==0,
+            "layer_cloud_upgrade_hours":if key=="ecmwf" {upgrade_hours.clone()} else {vec![]},
             "aerosol_source": if key == "cams" { Some(plan.aerosol_source.as_str()) } else { None },
         }));
     }
@@ -489,12 +505,20 @@ fn report(
         .filter(|p| p.verified)
         .and_then(|p| p.cycle.as_deref());
     check(cancel)?;
+    let mut notes = plan.input.notes.clone();
+    if !upgrade_hours.is_empty() {
+        notes.push(if past {
+            "EC 历史缓存只有总云量 TCC，缺少高/中/低云量；垂直云量与可见性属于受限代理。".into()
+        } else {
+            "EC 缓存缺少高/中/低云量，请准备数据以补齐 HCC/MCC/LCC 后重新计算。".into()
+        });
+    }
     Ok(json!({
         "ready":datasets.iter().all(|v|v["ready"]==true),"datasets":datasets,
         "checked_at":iso(DateTime::<Utc>::from(SystemTime::now())),
         "point_count":plan.input.point_count,"terrain_pending":plan.input.terrain_pending,
         "bbox":plan.input.bbox,"model_cycle":iso(plan.cycle),"model_source":plan.input.model_source,
-        "cams_update_cycle":cams_cycle,"notes":plan.input.notes,"event_start":iso(plan.event_start),
+        "cams_update_cycle":cams_cycle,"notes":notes,"event_start":iso(plan.event_start),
     }))
 }
 fn strings<'a>(row: &'a Value, field: &str) -> impl Iterator<Item = String> + 'a {
@@ -699,6 +723,47 @@ pub(crate) fn execute_cancellable(params: Params, cancel: &AtomicBool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_ec_tcc_only_cache_requires_layer_upgrade_but_historical_replay_remains_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = desktop_inventory::Config {
+            ecmwf_cache_dir: temp.path().join("ecmwf"),
+            ..Default::default()
+        };
+        let cycle = time_contract::parse_utc("2026-12-02T12:00:00Z").unwrap();
+        let target = crate::ecmwf_data::path(&config.ecmwf_cache_dir, cycle, 21);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let sidecar = target.with_file_name(format!("{}.json", target.file_name().unwrap().to_str().unwrap()));
+        let mut meta = json!({
+            "schema":"firesky-ecmwf-ifs-basic-v2", "schema_version":2,
+            "contract":"public-open-data/basic", "model":"ifs", "member":"ecmwf-ifs-basic",
+            "source":"ecmwf", "resolution":"0p25", "cycle_utc":"2026-12-02T12:00:00Z",
+            "forecast_hour":21, "valid_time_utc":"2026-12-03T09:00:00Z",
+            "pressure_levels_hpa":crate::ecmwf::LEVELS, "pressure_params":["gh","r","t","w","u","v"],
+            "cloud_params":["tcc"], "surface_params":["z","2t","2d"], "terrain_step_hour":0
+        });
+        let plan = ResolvedPlan::new(serde_json::from_value(json!({
+            "model_source":"ec", "cycle_utc":"2026-12-02T12:00:00Z", "event_start":"2026-12-03T09:00:00Z",
+            "bbox":[119.,121.,31.,29.], "area":[31.,119.,29.,121.], "hours":[21],
+            "cams_valid_times":["2026-12-03T09:00:00Z"], "point_count":1, "terrain_pending":false
+        })).unwrap()).unwrap();
+        let local = BTreeMap::from([
+            ("ecmwf".into(), json!({"file_count":1,"cycles":{"cycle":{"label":"2026-12-02 12Z","hours":[21]}}})),
+            ("cams".into(), json!({"file_count":0})),
+        ]);
+        for (layers, policy, ready) in [(false,"in-window",false),(false,"past",true),(true,"in-window",true)] {
+            meta["cloud_params"] = if layers {json!(["tcc","hcc","mcc","lcc"])} else {json!(["tcc"])};
+            fs::write(&sidecar, serde_json::to_vec(&meta).unwrap()).unwrap();
+            let result = report(&plan, &config, &local, &mut CamsCatalog::new(vec![]),
+                &BTreeMap::new(), true, &AtomicBool::new(false), Some(policy)).unwrap();
+            assert_eq!(result["datasets"][0]["ready"], ready, "{result}");
+            if !layers {
+                assert_eq!(result["datasets"][0]["layer_cloud_upgrade_hours"], json!([21]));
+                assert!(!result["notes"].as_array().unwrap().is_empty());
+            }
+        }
+    }
 
     #[test]
     fn nowcast_dateline_preflight_uses_the_context_frozen_split() {

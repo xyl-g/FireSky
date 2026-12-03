@@ -307,7 +307,7 @@
   .master-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; flex: 1; min-height: 0; align-items: stretch; }
   .master-detail.has-detail { grid-template-columns: minmax(0, 1fr) 360px; }
   .task-list { min-height: 0; overflow-y: auto; }
-  .events { min-height: 0; overflow-y: auto; padding: 18px; border-left: 1px solid var(--fs-border); background: var(--fs-glass); backdrop-filter: var(--fs-glass-filter); }
+  .events { min-height: 0; overflow-y: auto; padding: 18px; border-left: 1px solid var(--fs-content-border); background: var(--fs-content-surface); backdrop-filter: var(--fs-content-filter); }
   .task-row { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 0; border-bottom: 1px solid var(--fs-border); transition: background 0.15s; }
   .task-row:last-child { border-bottom: 0; }
   .task-row:hover { background: var(--fs-hover); }

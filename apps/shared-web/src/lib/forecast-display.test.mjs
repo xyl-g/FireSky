@@ -18,6 +18,19 @@ test("presentation preserves zero, absence and partial model failure", () => {
   assert.equal(exports.modelReport({ model_results: { gfs: { peak_quality_index: 1 } }, model_errors: { gfs: "failed" } }, "gfs"), null);
   assert.equal(exports.metricValue("aod", { aerosol: { aod550: 0 }, quality_aod550: 1 }), "0.00");
 });
+test("desktop presentation metrics preserve range and shared AOD semantics", () => {
+  assert.equal(exports.metricValue("material", { quality_components: { cloud_material: 0.59 } }), "59%");
+  assert.equal(exports.metricValue("brightness", { quality_components: { brightness_color: 0.84 } }), "84%");
+  assert.equal(exports.metricValue("cloud_layer", {
+    dominant_burnable_cloud_base_agl_mean_m: 4200,
+    dominant_burnable_cloud_top_agl_mean_m: 6800,
+  }), "4.2–6.8 km");
+  assert.equal(exports.metricValue("convective", { convective_risk: 0.12 }), "0.12");
+  assert.deepEqual(plain(exports.aodReading([
+    { aerosol: { aod550: 0.21, source: "CAMS" } },
+    { aerosol: { aod550: 0.18, source: "CAMS" } },
+  ])), { source: "CAMS", value: "0.18 – 0.21", available: true });
+});
 test("nowcast low-cloud labels use the engine's actual detected/clear/unknown enum", () => {
   for (const [value, expected] of [["detected", "检测到低云"], ["clear", "无低云"], ["unknown", "未知"]]) {
     assert.equal(exports.metricValue("satellite_low_cloud_state", { nowcast: { satellite_low_cloud_state: value } }, true), expected);

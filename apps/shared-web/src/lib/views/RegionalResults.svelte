@@ -407,7 +407,7 @@
 
 <style>
   .regional-results { display: flex; flex-direction: column; gap: 12px; width: 100%; min-width: 0; min-height: 0; height: 100%; }
-  .regional-summaries { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; padding: 12px 14px; border: 1px solid var(--fs-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-surface); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: inset 0 1px 0 var(--fs-edge); }
+  .regional-summaries { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; padding: 12px 14px; border: 1px solid var(--fs-content-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-content-surface); backdrop-filter: var(--fs-content-filter); -webkit-backdrop-filter: var(--fs-content-filter); box-shadow: inset 0 1px 0 var(--fs-content-highlight), var(--fs-content-shadow); }
   .regional-metadata { display: flex; flex-wrap: wrap; align-content: center; gap: 6px 12px; border-left: 1px solid var(--fs-border); padding-left: 16px; font-size: 10px; color: var(--fs-ink2); }
   .regional-metadata strong { width: 100%; color: var(--fs-ink); }
   .model-summary { display: flex; align-items: center; gap: 18px; min-width: 0; padding-right: 16px; }
@@ -456,7 +456,7 @@
   .color-scale { display: block; width: 100%; height: 6px; border-radius: 3px; background: linear-gradient(90deg, #fde6dc, #fbb07a 20%, #f57c66 45%, #ed5b82 70%, #c93c91); }
   .legend-spacer { flex: 1; }
   .no-data { width: 9px; height: 9px; border: 1px dashed var(--fs-ink2); }
-  .inspector { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow-y: auto; padding: 12px; border: 1px solid var(--fs-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-surface); backdrop-filter: var(--fs-glass-filter); -webkit-backdrop-filter: var(--fs-glass-filter); box-shadow: inset 0 1px 0 var(--fs-edge); }
+  .inspector { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow-y: auto; padding: 12px; border: 1px solid var(--fs-content-border); border-radius: var(--fs-radius-card, 16px); background: var(--fs-content-surface); backdrop-filter: var(--fs-content-filter); -webkit-backdrop-filter: var(--fs-content-filter); box-shadow: inset 0 1px 0 var(--fs-content-highlight), var(--fs-content-shadow); }
   .inspector-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; }
   h3 { margin: 0; font-size: 12px; font-weight: 600; }
   .inspector-heading-actions > span { font-size: 10px; color: var(--fs-ink2); }

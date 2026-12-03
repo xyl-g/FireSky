@@ -806,8 +806,12 @@ fn assemble(
             }
             let mut base = cloudy
                 .iter()
-                .map(|&i| profile[i][1])
-                .fold(f32::NAN, f32::min) as f64;
+                // A lone cloudy pressure level still represents a layer. Use
+                // its lower pressure-cell edge instead of collapsing base and
+                // top to the same height (which also hides it in native UIs).
+                .filter_map(|&i| layer_bounds(profile, i, terrain[distance_index]))
+                .map(|(bottom, _)| bottom)
+                .fold(f64::INFINITY, f64::min);
             let mut top = cloudy
                 .iter()
                 .map(|&i| profile[i][1])
@@ -910,7 +914,7 @@ fn assemble(
                 "status":if status==3 {"burnable"} else if status==2 {"illuminated_not_visible"} else {"not_burnable"},
                 "status_reason":reason,
             }));
-            target_indices.push((distance_index, code, base));
+            target_indices.push((distance_index, code, visible_height));
         }
         amounts.push(
             amount
@@ -924,9 +928,9 @@ fn assemble(
         top_rows.push(tops);
     }
     let mut observer_transmission = vec![vec![Value::Null; levels.len()]; profiles.len()];
-    for (target, &(column, family, base)) in targets.iter_mut().zip(&target_indices) {
+    for (target, &(column, family, visible_height)) in targets.iter_mut().zip(&target_indices) {
         let transmission = observer_cloud_transmission(
-            distances, &decks, observer.elevation_m, column, family, base,
+            distances, &decks, observer.elevation_m, column, family, visible_height,
         );
         target["observer_cloud_transmission"] = rounded(f64::from(transmission), 4);
         target["cloud_effective_coverage"] = rounded(f64::from(
@@ -935,7 +939,7 @@ fn assemble(
         target["status_scope"] = json!("illumination-and-terrain-only");
         if target["status"] == "burnable" {
             target["status_reason"] = json!(format!(
-                "云底达到理论受光高度且通过几何/地形检查；剖面返程云透过率约 {:.1}%，仍需结合入射消光和角度积分判断可见火烧云",
+                "云体至少部分达到理论受光高度且通过几何/地形检查；剖面返程云透过率约 {:.1}%，仍需结合入射消光和角度积分判断可见火烧云",
                 transmission * 100.0,
             ));
         }
@@ -1095,6 +1099,36 @@ mod tests {
     fn observer_partial_cover_combines_families_once() {
         let decks = vec![vec![deck(3, 100.0, 2000.0, 0.75), deck(2, 3000.0, 6000.0, 0.5)]];
         assert_eq!(observer_cloud_transmission(&[0.0], &decks, 20.0, 0, 1, 9000.0), 0.125);
+    }
+
+    #[test]
+    fn isolated_ec_high_pressure_level_has_visible_depth_and_correct_illumination() {
+        let source: super::Source = serde_json::from_value(serde_json::json!({
+            "contract": super::CONTRACT, "model_source": "ec", "terrain_source": null,
+            "target_date": "2026-12-03", "phenomenon": "dusk", "cycle_utc": "2026-12-02T12:00:00Z",
+            "hours": [21.0], "pressure_levels": [200.0, 250.0, 300.0, 850.0, 925.0],
+            "geometry": {"rows": 1, "cols": 1, "lat0": 30.25, "lon0": 120.25, "spacing": 0.25},
+            "profile_bundles": []
+        })).unwrap();
+        let profile: Vec<_> = [(200., 12230., 0.), (250., 10775., 78.), (300., 9534., 0.),
+            (850., 1572., 48.), (925., 865., 64.)].into_iter().map(|(pressure, height, fraction)| {
+                let mut row = [f32::NAN; 24];
+                row[0] = 95.; row[1] = height; row[6] = fraction;
+                row[13] = fraction / 100.; row[14] = pressure;
+                row
+            }).collect();
+        let section = super::assemble(&source,
+            super::Point {lat: 30.25, lon: 120.25, elevation_m: 14., timezone: chrono_tz::Asia::Shanghai},
+            25., &[0., 25.], &[14., 14.], &[profile.clone(), profile],
+            -2.89, 246., 10, "2026-12-03T17:08:51+08:00".into());
+        let high = &section["theoretical_targets"][0];
+        assert_eq!(high["pressure_family"], "high");
+        assert_eq!(high["status"], "burnable");
+        assert!((high["cloud_base_asl_m"].as_f64().unwrap() - 10154.5).abs() < 0.1);
+        assert_eq!(high["cloud_top_asl_m"], 10775.);
+        assert!(high["observer_cloud_transmission"].as_f64().unwrap() < 0.6,
+            "local low cloud must still attenuate the high layer");
+        assert_eq!(section["theoretical_targets"][1]["status"], "not_burnable");
     }
 
     #[test]
@@ -1485,8 +1519,9 @@ fn compute_radar_payload(solar_azimuth_deg: f64, samples: &[Option<(f32, f32)>; 
         "best_direction_zh": best_zh,
         "best_direction_en": best_en,
         "best_score": (best_score.max(0.0) * 1000.0).round() / 1000.0,
-        "recommendation_zh": format!("建议面向{best_zh}（{best_deg:.0}°）拍摄，中高云画布条件最佳，{block_hint_zh}"),
-        "recommendation_en": format!("Best view toward {best_en} ({best_deg:.0}°): optimal mid/high canvas with {block_hint_en}"),
+        "score_semantics": "relative-cloud-canvas-index-not-glow-probability-or-path-visibility",
+        "recommendation_zh": format!("云场参考方向：{best_zh}（{best_deg:.0}°），{block_hint_zh}；受光与可见性请结合评分和剖面"),
+        "recommendation_en": format!("Cloud-field reference: {best_en} ({best_deg:.0}°), {block_hint_en}; consult the score and section for illumination and visibility"),
         "bearings": bearings,
     })
 }

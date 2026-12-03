@@ -309,20 +309,20 @@ struct CrossSectionFigureView: View {
                 ? String(format: "%.1f", minBase / 1000)
                 : String(format: "%.1f–%.1f", minBase / 1000, maxBase / 1000)
             let detail = L10n.text(
-                "约 \(distText) km 处\(familyNamesZh)云底（\(baseText) km）为受光候选；剖面路径衰减较小",
+                "约 \(distText) km 处\(familyNamesZh)云体为受光候选（云底 \(baseText) km）；剖面路径衰减较小",
                 "\(familyNamesEn) base at ~\(distText) km (\(baseText) km ASL) is a sunlit candidate with limited sampled-path attenuation"
             )
             return TakeawaySummary(text: "\(solarPrefix) · \(detail)", status: 3)
         } else if hasOccluded {
             let detail = L10n.text(
-                "云底达到理论受光高度，但存在路径衰减、几何遮挡或诊断缺失，不能据此判为可见火烧云",
-                "Cloud bases reach theoretical sunlit altitude; attenuation, geometric occlusion or missing diagnostics prevent a visible fire-sky conclusion"
+                "云体至少部分达到理论受光高度，但存在路径衰减、几何遮挡或诊断缺失，不能据此判为可见火烧云",
+                "Clouds partly reach theoretical sunlit altitude; attenuation, geometric occlusion or missing diagnostics prevent a visible fire-sky conclusion"
             )
             return TakeawaySummary(text: "\(solarPrefix) · \(detail)", status: 2)
         } else {
             let detail = L10n.text(
-                "沿太阳方向暂无达到理论受光高度的云底候选",
-                "No cloud-base candidates reach theoretical sunlit altitude along this section"
+                "沿太阳方向暂无达到理论受光高度的云体候选",
+                "No cloud candidates reach theoretical sunlit altitude along this section"
             )
             return TakeawaySummary(text: "\(solarPrefix) · \(detail)", status: 0)
         }
@@ -510,7 +510,7 @@ struct CrossSectionFigureView: View {
                 if label != "unknown" {
                     Text("\(genusLabel(label))\(confText)").font(.system(size: 10, weight: .semibold))
                 } else {
-                    Text(compatible.isEmpty ? "未定" : "兼容：\(compatible)")
+                    Text(compatible.isEmpty ? "云属未定" : "云属未定 · 兼容：\(compatible)")
                         .font(.system(size: 10, weight: .medium))
                 }
                 if let candidates {
@@ -1345,7 +1345,7 @@ struct CrossSectionFigureView: View {
                             }
                         }
                     } else if let diagnostic = targets.first(where: { $0["status"] as? String != "burnable" }) {
-                        Text("当前太阳方向没有受光云底候选：\(targetFamily(diagnostic))，\(diagnostic["status_reason"] as? String ?? "状态原因未提供")")
+                        Text("当前太阳方向没有受光云体候选：\(targetFamily(diagnostic))，\(diagnostic["status_reason"] as? String ?? "状态原因未提供")")
                             .font(.system(size: 9)).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }

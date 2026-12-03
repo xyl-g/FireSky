@@ -210,8 +210,9 @@ fn download_ec(
         |hour| {
             let mut value = ecmwf_data::execute_cancellable(
                 ecmwf_data::Params {
-                    // Forecast preparation fills gaps without upgrading valid legacy bundles.
-                    operation: "resolve".into(),
+                    // Current forecasts require layer cloud fields. Past-date
+                    // preparation exits cache-only before reaching this path.
+                    operation: "download".into(),
                     config: ec_config(input),
                     cycle_utc: Some(time_contract::iso(cycle)),
                     forecast_hour: None,
