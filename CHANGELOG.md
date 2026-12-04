@@ -8,6 +8,15 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.6.4 (2026-12-04)
+
+- **GEOS-FP 下载重试**：OPeNDAP 周期发现、下载与网络检测遇到临时错误时总共尝试 3 次，重试前分别等待 2 秒、5 秒，仍失败再回退同周期 HTTPS 文件归档；明确的 404 与取消保留原有行为。
+  **GEOS-FP retries**: retries transient OPeNDAP request failures up to three attempts with 2s/5s backoff before same-cycle HTTPS archive fallback; preserves immediate unavailable-dataset handling and cancellation.
+- **五端 EC 来源披露**：macOS、Windows、Web、iOS、Android 按报告实际来源区分分层云与旧 TCC 代理，完整展示凝结物、相态、地面天气否决等能力限制；缺失信息显示未记录，并保留实际气溶胶来源。
+  **EC provenance across clients**: distinguishes layered clouds from legacy TCC proxies, preserves aerosol provenance, and exposes missing condensates, unknown phase and unavailable surface-weather veto inputs without inferring missing evidence.
+- **构建残留清理**：增加持锁 Cargo debug 旧代次清理工具、预览与保留数量配置，保留代次内对象文件；采用行号级调试信息并补充清理及来源展示 CI。
+  **Build cleanup**: adds lock-aware Cargo debug generation cleanup with dry-run and retention controls, preserves retained object files, uses line-table debug information, and adds cleanup/provenance CI coverage.
+
 ## v2.6.3 (2026-12-03)
 
 - 修复单压力层高云在剖面中厚度为零、漏画及受光判定错误；返程云透过率使用受照部分代表高度。
