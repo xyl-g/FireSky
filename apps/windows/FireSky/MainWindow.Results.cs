@@ -301,17 +301,47 @@ public sealed partial class MainWindow
         return null;
     }
 
+    private static (string, string)[] ECSourceRows(JsonObject report)
+    {
+        var p = report["ecmwf_provenance"] as JsonObject;
+        var data = report["data_provenance"] as JsonObject;
+        JsonNode? Field(string key) => p?[key] ?? data?[key];
+        string Value(string key) => Field(key)?.ToString() ?? L10n.T("未记录");
+        var semantics = Value("cloud_semantics");
+        var clouds = semantics.StartsWith("layer-hcc-mcc-lcc", StringComparison.Ordinal)
+            ? L10n.T("HCC/MCC/LCC + RH 垂直分配代理")
+            : semantics.StartsWith("tcc-horizontal", StringComparison.Ordinal)
+                ? L10n.T("TCC + RH 代理（分层云量缺失）") : L10n.T("未记录");
+        var reasons = Field("unsupported_reasons") is JsonArray array && array.Count > 0
+            ? string.Join(" · ", array.Select(reason => reason?.ToString() switch
+            {
+                "unsupported_missing_model_level_cloud_fields" => L10n.T("缺少模型层云字段"),
+                "public_open_data_only_total_cloud_cover" => L10n.T("旧缓存仅含总云量"),
+                var value => value ?? L10n.T("未记录"),
+            })) : L10n.T("未记录");
+        var aerosol = report["aerosol"]?["source"]?.ToString()
+            ?? (Field("cams_cache_used")?.ToString() is "true" or "True" ? "CAMS" : L10n.T("未记录"));
+        return [
+            (L10n.T("云场来源"), clouds),
+            (L10n.T("云相限制"), Value("cloud_phase_semantics") == "unknown_without_model_level_clwc_ciwc"
+                ? L10n.T("未知：缺少模型层液水和冰含量") : Value("cloud_phase_semantics")),
+            (L10n.T("地面天气否决"), Field("surface_weather_gate")?["status"]?.ToString() == "unavailable"
+                ? L10n.T("不可用：缺少能见度和降水率；不代表晴空") : L10n.T("未记录")),
+            (L10n.T("数据限制"), reasons),
+            (L10n.T("气溶胶来源"), aerosol),
+        ];
+    }
+
     private string ModelSourceNote(string model)
     {
         var report = ModelReport(model);
         if (report == null) return model == "ec" ? L10n.T("EC：未预测") : L10n.T("GFS：未预测");
         var source = Text(report, "model_source");
+        if (string.IsNullOrEmpty(source)) source = model;
         var isGeos = PointAod.Source == "GEOS-FP" || aerosolSource == "geos-fp";
         return source switch
         {
-            "ec" => isGeos
-                ? L10n.T("EC：TCC 总云 + PL-RH 云柱代理；气溶胶来自 GEOS-FP 环境读数")
-                : L10n.T("EC：TCC 总云 + PL-RH 云柱代理；气溶胶来自 CAMS 环境读数"),
+            "ec" => "EC Open Data · " + ECSourceRows(report)[0].Item2 + " · " + ECSourceRows(report)[4].Item2,
             _ => isGeos
                 ? L10n.T("GFS：全量云场与可烧量来源；气溶胶来自 GEOS-FP 环境读数")
                 : L10n.T("GFS：全量云场与可烧量来源；气溶胶来自 CAMS 环境读数"),
@@ -1751,7 +1781,7 @@ public sealed partial class MainWindow
             if (ModelReport(model) is not { } rep) continue;
             var c = rep["quality_components"] as JsonObject ?? new JsonObject();
             var src = (Text(rep, "model_source") is { Length: > 0 } s ? s : model) == "ec"
-                ? L10n.T("EC TCC + PL-RH 云柱代理")
+                ? "EC · " + ECSourceRows(rep)[0].Item2
                 : L10n.T("GFS 全量云场");
             var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             line.Children.Add(new TextBlock
@@ -2498,6 +2528,8 @@ public sealed partial class MainWindow
                 (L10n.T("原因"), available ? "—" : DiagnosticText(profileSource["reason"])),
                 (L10n.T("冻结源有效期"), DiagnosticText(profileSource["expires_at_utc"])));
         }
+        if (Text(report, "model_source") == "ec" || report["ecmwf_provenance"] is JsonObject)
+            Group(L10n.T("EC 数据来源与限制"), ECSourceRows(report));
         if (report["data_provenance"] is JsonObject provenance
             && (provenance as IDictionary<string, JsonNode?>).Count > 0)
         {

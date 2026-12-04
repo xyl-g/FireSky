@@ -16,3 +16,7 @@ serde_json = { version = "1", features = ["float_roundtrip", "arbitrary_precisio
 lto = true
 codegen-units = 1
 strip = true
+
+# Keep host/mobile debug builds consistent; override with CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"

@@ -302,18 +302,16 @@ func cycleLabel(_ model: String, _ report: JSONObject?) -> String? {
     return value.contains("+00:00") || value.hasSuffix("Z") ? text + "Z" : text
 }
 
-func modelSourceNote(_ model: String, usesGeosFP: Bool = false) -> String {
+func modelSourceNote(_ model: String, report: JSONObject? = nil, usesGeosFP: Bool = false) -> String {
+    if model == "ec" {
+        let rows = ECReportProvenance.rows(report ?? [:], text: { L10n.text($0, $1) })
+        return "EC Open Data · \(rows[0].1) · \(rows[4].1)"
+    }
     if usesGeosFP {
-        return model == "ec"
-            ? L10n.text("EC 公共 Open Data · TCC + 压力层 RH 云柱代理 · GEOS-FP 气溶胶",
-                        "EC public Open Data · TCC + pressure-level RH proxy · GEOS-FP aerosol")
-            : L10n.text("GFS 0.25° 全量云场评分 · GEOS-FP 气溶胶",
+        return L10n.text("GFS 0.25° 全量云场评分 · GEOS-FP 气溶胶",
                         "GFS 0.25° full cloud-field scoring · GEOS-FP aerosol")
     }
-    return model == "ec"
-        ? L10n.text("EC 公共 Open Data · TCC + 压力层 RH 云柱代理 · CAMS 气溶胶",
-                    "EC public Open Data · TCC + pressure-level RH proxy · CAMS aerosol")
-        : L10n.text("GFS 0.25° 全量云场评分 · CAMS 气溶胶",
+    return L10n.text("GFS 0.25° 全量云场评分 · CAMS 气溶胶",
                     "GFS 0.25° full cloud-field scoring · CAMS aerosol")
 }
 
@@ -2003,6 +2001,17 @@ struct WorkSharedDiagnosis: View {
     let report: JSONObject
 
     var body: some View {
+        if (report["model_source"] as? String) == "ec" || report["ecmwf_provenance"] != nil {
+            WorkDiagnosticGroup(title: L10n.text("EC 数据来源与限制", "EC sources & limitations")) {
+                ForEach(ECReportProvenance.rows(report, text: { L10n.text($0, $1) }), id: \.0) { row in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(row.0).foregroundStyle(.secondary)
+                        Text(row.1).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }.font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
         if let evolution = report["cloud_evolution"] as? JSONObject {
             WorkDiagnosticGroup(title: L10n.text("云体演化", "Cloud evolution")) {
                 diagnosticRow(L10n.text("趋势", "Trend"), evolution["trend"])

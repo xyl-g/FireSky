@@ -753,4 +753,16 @@
     <string name="anchor_probe">Probe</string>
     <string name="anchor_elevation">Elevation</string>
     <string name="cd_refresh_sync">Refresh sync status</string>
+    <string name="ec_not_recorded">Not recorded</string>
+    <string name="ec_cloud_layered">HCC/MCC/LCC + RH vertical allocation proxy</string>
+    <string name="ec_cloud_legacy">TCC + RH proxy (layer cloud cover unavailable)</string>
+    <string name="ec_missing_model_cloud">Model-level cloud fields unavailable</string>
+    <string name="ec_legacy_cache">Legacy cache contains total cloud cover only</string>
+    <string name="ec_phase_unknown">Unknown: model-level liquid/ice fields unavailable</string>
+    <string name="ec_weather_unavailable">Unavailable: no visibility/precipitation rate; not evidence of clear weather</string>
+    <string name="ec_cloud_source">Cloud source</string>
+    <string name="ec_phase_limit">Cloud phase limitation</string>
+    <string name="ec_weather_gate">Surface-weather veto</string>
+    <string name="ec_data_limits">Data limitations</string>
+    <string name="ec_aerosol_source">Aerosol source</string>
 </resources>

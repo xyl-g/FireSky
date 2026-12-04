@@ -15,6 +15,10 @@ FIRESKY_DOCKER_PLATFORMS ?= linux/amd64,linux/arm64
 FIRESKY_PUSH ?= 0
 
 .DEFAULT_GOAL := help
+.PHONY: prune-build
+
+prune-build:
+	@bash scripts/prune_cargo_debug_residue.sh engine/target engine-mobile/target
 .PHONY: help install engine frontend build serve serve-frontend test test-rust check health contract docker-build docker-buildx docker-contract up down prune clean desktop-macos desktop-linux-ffi
 
 help:
@@ -36,6 +40,7 @@ help:
 	@echo "  make docker-build / docker-buildx / docker-contract / up / down / prune"
 	@echo "    docker-buildx 默认 amd64+arm64；多架构发布需 FIRESKY_PUSH=1，单架构本地加载可覆盖 FIRESKY_DOCKER_PLATFORMS"
 	@echo "  make clean      清理构建产物（保留缓存）"
+	@echo "  make prune-build  回收旧 Cargo debug 代次（预览：FIRESKY_BUILD_RESIDUE_DRY=1）"
 
 # ── 安装 ─────────────────────────────────────────────────────────────────────
 install: build

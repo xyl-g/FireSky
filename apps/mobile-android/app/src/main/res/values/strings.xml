@@ -753,4 +753,16 @@
     <string name="anchor_probe">连通性</string>
     <string name="anchor_elevation">海拔</string>
     <string name="cd_refresh_sync">刷新同步状态</string>
+    <string name="ec_not_recorded">未记录</string>
+    <string name="ec_cloud_layered">HCC/MCC/LCC + RH 垂直分配代理</string>
+    <string name="ec_cloud_legacy">TCC + RH 代理（分层云量缺失）</string>
+    <string name="ec_missing_model_cloud">缺少模型层云字段</string>
+    <string name="ec_legacy_cache">旧缓存仅含总云量</string>
+    <string name="ec_phase_unknown">未知：缺少模型层液水和冰含量</string>
+    <string name="ec_weather_unavailable">不可用：缺少能见度和降水率；不代表晴空</string>
+    <string name="ec_cloud_source">云场来源</string>
+    <string name="ec_phase_limit">云相限制</string>
+    <string name="ec_weather_gate">地面天气否决</string>
+    <string name="ec_data_limits">数据限制</string>
+    <string name="ec_aerosol_source">气溶胶来源</string>
 </resources>

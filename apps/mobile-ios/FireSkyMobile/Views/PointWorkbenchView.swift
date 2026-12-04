@@ -1634,7 +1634,7 @@ private struct WorkQualityBreakdownView: View {
                 if let r = comparison.report(model) {
                     let c = r["quality_components"] as? JSONObject ?? [:]
                     let src = (r["model_source"] as? String ?? model) == "ec"
-                        ? L10n.text("EC TCC + PL-RH 代理", "EC TCC + PL-RH proxy")
+                        ? "EC · " + ECReportProvenance.rows(r, text: { L10n.text($0, $1) })[0].1
                         : L10n.text("GFS 全量云场", "GFS full cloud field")
                     HStack(spacing: 6) {
                         Text(model.uppercased())

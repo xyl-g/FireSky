@@ -218,9 +218,46 @@ fun phaseDisplayName(value: String?): String = when (value) {
 }
 
 @Composable
-fun modelSourceNote(model: String): String =
-    if (model == MODEL_EC) stringResource(R.string.model_source_ec)
+fun modelSourceNote(model: String, report: JSONObject? = null): String =
+    if (model == MODEL_EC) ecSourceRows(report).let { "EC Open Data · ${it[0].second} · ${it[4].second}" }
     else stringResource(R.string.model_source_gfs)
+
+@Composable
+fun ecSourceRows(report: JSONObject?): List<Pair<String, String>> {
+    val p = report?.optJSONObject("ecmwf_provenance")
+    val data = report?.optJSONObject("data_provenance")
+    fun field(key: String): Any? = p?.opt(key)?.takeUnless { it == JSONObject.NULL }
+        ?: data?.opt(key)?.takeUnless { it == JSONObject.NULL }
+    val missing = stringResource(R.string.ec_not_recorded)
+    val semantics = field("cloud_semantics")?.toString().orEmpty()
+    val clouds = when {
+        semantics.startsWith("layer-hcc-mcc-lcc") -> stringResource(R.string.ec_cloud_layered)
+        semantics.startsWith("tcc-horizontal") -> stringResource(R.string.ec_cloud_legacy)
+        else -> missing
+    }
+    val reasons = field("unsupported_reasons") as? org.json.JSONArray
+    val reasonLabels = mapOf(
+        "unsupported_missing_model_level_cloud_fields" to stringResource(R.string.ec_missing_model_cloud),
+        "public_open_data_only_total_cloud_cover" to stringResource(R.string.ec_legacy_cache),
+    )
+    val limits = reasons?.let { array -> (0 until array.length()).map { array.optString(it) }
+        .filter { it.isNotBlank() }.joinToString(" · ") { reasonLabels[it] ?: it } }
+        ?.takeIf { it.isNotEmpty() } ?: missing
+    val phase = field("cloud_phase_semantics")?.toString()?.let {
+        if (it == "unknown_without_model_level_clwc_ciwc") stringResource(R.string.ec_phase_unknown) else it
+    } ?: missing
+    val gate = field("surface_weather_gate") as? JSONObject
+    val weather = if (gate?.optString("status") == "unavailable") stringResource(R.string.ec_weather_unavailable) else missing
+    val aerosol = report?.optJSONObject("aerosol")?.optString("source")?.takeIf { it.isNotBlank() }
+        ?: if (field("cams_cache_used") == true) "CAMS" else missing
+    return listOf(
+        stringResource(R.string.ec_cloud_source) to clouds,
+        stringResource(R.string.ec_phase_limit) to phase,
+        stringResource(R.string.ec_weather_gate) to weather,
+        stringResource(R.string.ec_data_limits) to limits,
+        stringResource(R.string.ec_aerosol_source) to aerosol,
+    )
+}
 
 /** 经纬度按正负号区分 N/S、E/W，避免南/西半球显示为负值加 N/E。 */
 fun formatLatLon(lat: Double, lon: Double, digits: Int = 4): String {

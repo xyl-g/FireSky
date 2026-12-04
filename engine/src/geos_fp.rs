@@ -51,6 +51,7 @@ const EXT_SPECIES: [&str; 7] = [
 const CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(15);
 const READ_TIMEOUT: StdDuration = StdDuration::from_secs(180);
 const DOWNLOAD_WORKERS: usize = 2;
+const REQUEST_ATTEMPTS: u32 = 3;
 
 pub fn base_url() -> String {
     std::env::var("FIRESKY_GEOS_FP_BASE_URL")
@@ -1052,7 +1053,7 @@ fn latest_publication_cycle_with_base(
     let cancel = AtomicBool::new(false);
     let candidates = candidate_cycles(now, 6)?;
     for cycle in candidates {
-        match load_cycle_axes(&client, base, cycle, 1, &cancel) {
+        match load_cycle_axes(&client, base, cycle, REQUEST_ATTEMPTS, &cancel) {
             Ok(Some(axes)) if axes_cover_horizon(&axes, PUBLICATION_MIN_LEAD_HOURS) => {
                 return Ok(cycle);
             }
@@ -1133,7 +1134,7 @@ fn choose_runs_for_targets(
         if cycle > max_target {
             continue;
         }
-        match load_cycle_axes(client, base, cycle, 2, cancel) {
+        match load_cycle_axes(client, base, cycle, REQUEST_ATTEMPTS, cancel) {
             Ok(Some(axes)) => {
                 loaded.push(axes);
                 if targets.iter().all(|&t| {
@@ -1418,7 +1419,7 @@ fn fetch_step_to_fsopt(
             );
             let url_2d = dods_url(base, COL_2D_AOD, step.axes.cycle, &q2d);
             let bytes_2d =
-                fetch_bytes(client, &url_2d, 2, cancel, &on_bytes).map_err(String::from)?;
+                fetch_bytes(client, &url_2d, REQUEST_ATTEMPTS, cancel, &on_bytes).map_err(String::from)?;
             let grids_2d = parse_dods_grids(&bytes_2d, &[3])?;
 
             let grid_2d_seam = if subset.seam {
@@ -1428,7 +1429,7 @@ fn fetch_step_to_fsopt(
                 );
                 let url_seam = dods_url(base, COL_2D_AOD, step.axes.cycle, &q_seam);
                 let b =
-                    fetch_bytes(client, &url_seam, 2, cancel, &on_bytes).map_err(String::from)?;
+                    fetch_bytes(client, &url_seam, REQUEST_ATTEMPTS, cancel, &on_bytes).map_err(String::from)?;
                 Some(
                     parse_dods_grids(&b, &[3])?
                         .into_iter()
@@ -1459,7 +1460,7 @@ fn fetch_step_to_fsopt(
                 .join(",");
             let url_3d = dods_url(base, COL_3D_EXT, step.axes.cycle, &q3d);
             let bytes_3d =
-                fetch_bytes(client, &url_3d, 2, cancel, &on_bytes).map_err(String::from)?;
+                fetch_bytes(client, &url_3d, REQUEST_ATTEMPTS, cancel, &on_bytes).map_err(String::from)?;
             let dims_3d = [4usize; EXT_SPECIES.len()];
             let grids_3d = parse_dods_grids(&bytes_3d, &dims_3d)?;
 
@@ -1481,7 +1482,7 @@ fn fetch_step_to_fsopt(
                     .join(",");
                 let url_seam = dods_url(base, COL_3D_EXT, step.axes.cycle, &q3d_seam);
                 let b =
-                    fetch_bytes(client, &url_seam, 2, cancel, &on_bytes).map_err(String::from)?;
+                    fetch_bytes(client, &url_seam, REQUEST_ATTEMPTS, cancel, &on_bytes).map_err(String::from)?;
                 Some(parse_dods_grids(&b, &dims_3d)?)
             } else {
                 None
@@ -1760,7 +1761,7 @@ fn probe_sample_from_source(
         if cancel.load(Ordering::Acquire) {
             return Err("desktop operation cancelled".into());
         }
-        match load_cycle_axes_from_source(&client, base, cycle, 1, cancel, on_bytes) {
+        match load_cycle_axes_from_source(&client, base, cycle, REQUEST_ATTEMPTS, cancel, on_bytes) {
             Ok(Some(axes)) => {
                 chosen = Some(axes);
                 break;
@@ -1788,7 +1789,7 @@ fn probe_sample_from_source(
         return Ok(format!("GEOS-FP HTTPS 样本已下载并校验（周期 {}，550nm AOD + 3D 消光）", axes.cycle.format("%Y-%m-%d %HZ")));
     }
     let url_2d = dods_url(&base, COL_2D_AOD, axes.cycle, "totexttau[2:2][480:481][960:961]");
-    let b2d = fetch_bytes(&client, &url_2d, 1, cancel, on_bytes).map_err(String::from)?;
+    let b2d = fetch_bytes(&client, &url_2d, REQUEST_ATTEMPTS, cancel, on_bytes).map_err(String::from)?;
     let g2d = parse_dods_grids(&b2d, &[3])?;
     let url_3d = dods_url(
         &base,
@@ -1796,7 +1797,7 @@ fn probe_sample_from_source(
         axes.cycle,
         "duext[0:0][0:1][480:481][960:961],suext[0:0][0:1][480:481][960:961]",
     );
-    let b3d = fetch_bytes(&client, &url_3d, 1, cancel, on_bytes).map_err(String::from)?;
+    let b3d = fetch_bytes(&client, &url_3d, REQUEST_ATTEMPTS, cancel, on_bytes).map_err(String::from)?;
     let g3d = parse_dods_grids(&b3d, &[4, 4])?;
     if g2d[0].values.iter().any(|&v| !v.is_finite() || v >= 1e14)
         || g3d.iter().flat_map(|g| &g.values).any(|&v| !v.is_finite())
@@ -1816,7 +1817,10 @@ mod tests {
     #[test]
     fn metadata_prefers_opendap_and_falls_back_without_changing_cycle() {
         use std::io::{BufRead, BufReader, Write};
-        for (status, reject_progress) in [(200, false), (503, false), (404, false), (200, true)] {
+        for (status, reject_progress, transient_failures) in [
+            (200, false, 0), (200, false, 2), (503, false, 0),
+            (404, false, 0), (200, true, 0),
+        ] {
             let cycle = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -1824,6 +1828,8 @@ mod tests {
             let fallback = format!("http://{}/forecast", listener.local_addr().unwrap());
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let archive_hits = std::sync::Arc::new(AtomicUsize::new(0));
+            let primary_hits = std::sync::Arc::new(AtomicUsize::new(0));
+            let requests = primary_hits.clone();
             let server_stop = stop.clone();
             let hits = archive_hits.clone();
             let listing = mock_archive_listing(cycle, 120, None);
@@ -1847,17 +1853,23 @@ mod tests {
                         hits.fetch_add(1, Ordering::AcqRel);
                         (200, listing.clone())
                     } else {
+                        let attempt = requests.fetch_add(1, Ordering::AcqRel);
                         let step = if request.contains(COL_2D_AOD) { 60 } else { 180 };
-                        (status, format!("Attributes {{\n time {{\n String grads_size \"243\";\n String grads_min \"12z30nov2026\";\n String grads_step \"{step}mn\";\n }}\n}}\n"))
+                        let code = if attempt < transient_failures { 503 } else { status };
+                        (code, format!("Attributes {{\n time {{\n String grads_size \"243\";\n String grads_min \"12z30nov2026\";\n String grads_step \"{step}mn\";\n }}\n}}\n"))
                     };
                     let _ = write!(socket, "HTTP/1.1 {code} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 }
             });
             let client = Client::builder().no_proxy().timeout(StdDuration::from_secs(2)).build().unwrap();
-            let result = load_cycle_axes_with_sources(&client, &primary, Some(&fallback), cycle, 1,
+            let result = load_cycle_axes_with_sources(&client, &primary, Some(&fallback), cycle, REQUEST_ATTEMPTS,
                 &AtomicBool::new(false), &|_| if reject_progress { Err("stop".into()) } else { Ok(()) });
             stop.store(true, Ordering::Release);
             worker.join().unwrap();
+            let expected_requests = if reject_progress || status == 404 { 1 }
+                else if status == 503 { REQUEST_ATTEMPTS as usize }
+                else { transient_failures + 2 };
+            assert_eq!(primary_hits.load(Ordering::Acquire), expected_requests);
             if reject_progress {
                 assert!(result.is_err());
                 assert_eq!(archive_hits.load(Ordering::Acquire), 0);
