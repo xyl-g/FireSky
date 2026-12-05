@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "2.6.4"
-    CURRENT_PROJECT_VERSION: "43"
+    MARKETING_VERSION: "2.6.5"
+    CURRENT_PROJECT_VERSION: "44"
     CODE_SIGN_STYLE: Automatic
     CODE_SIGNING_ALLOWED: "NO"
 targets:
