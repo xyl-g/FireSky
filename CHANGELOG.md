@@ -8,6 +8,11 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.6.6 (2026-12-05)
+
+- **预测审查修复正式版本**：将经过审查和修复的预测链路以 v2.6.6 发布，包含全天候候选与云遮挡评分、云柱/时间采样一致性、GEOS-FP 周期时效及预检状态修正。该版本源码与已发布 v2.6.5 一致，仅版本号与移动端构建号递增，不含额外预测行为改动。
+  **Prediction review fixes release**: publishes the reviewed forecast corrections covering all-sky candidates and cloud-blockage scoring, cloud-column and time-sampling consistency, GEOS-FP cycle validity, and preflight readiness. The source tree matches published v2.6.5; this release only increments version metadata and mobile build numbers, with no additional forecast behavior changes.
+
 ## v2.6.5 (2026-12-05)
 
 - **预测评分与云柱一致性**：修复全天入射遮挡重复扣分，恢复完整 360° 候选范围，并统一时间插值、压层云柱边界、剖面采样与评分诊断口径；缺失压层高度不再被当作海平面。
