@@ -209,6 +209,7 @@ public sealed partial class MainWindow
             cancellingProbe = false;
             RenderProbeRows();
             UpdateProbeControls();
+            ApplyUpdaterUi();
         }
     }
 
@@ -670,6 +671,7 @@ public sealed partial class MainWindow
         catch (Exception) { /* 状态刷新失败保留旧状态 */ }
         RenderSyncStatusRows();
         UpdateSyncControls();
+        ApplyUpdaterUi();
         return (response, roundError);
     }
 

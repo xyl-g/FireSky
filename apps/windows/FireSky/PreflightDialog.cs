@@ -194,9 +194,7 @@ public sealed class PreflightDialog : ContentDialog
                 return;
             }
             e.Cancel = true;
-            if (!ready || working || session == null) return;
-            // B6 基准：数据已就绪但有未核验/非最新发布的周期时，先弹确认。
-            if (NeedsCycleAgeConfirmation) { ShowCycleAgeConfirm(); return; }
+            if (!ready || working || session == null || !HasConfirmedUpdate) return;
             var deferral = e.GetDeferral();
             try { await Prepare(); }
             finally { deferral.Complete(); }
@@ -434,6 +432,7 @@ public sealed class PreflightDialog : ContentDialog
     {
         if (session == null || working || mode != "preflight") return;
         revision++; ready = false; quickSwitchAerosol.Visibility = Visibility.Collapsed;
+        publicationsPending.Visibility = Visibility.Collapsed;
         operation = new(); Busy(true); state.Text = L10n.T("正在准备数据");
         var shouldAutoStart = autoStartCheck.IsChecked == true;
         try

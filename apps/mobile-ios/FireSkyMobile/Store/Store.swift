@@ -332,6 +332,10 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     @Published var taskResultLoading = false
     @Published var taskResultError = ""
     var taskResultCache: [String: JSONObject] = [:]
+    var taskHistoryTask: Task<Void, Never>?
+    var taskHistoryRequestID = UUID()
+    var taskEventsTask: Task<Void, Never>?
+    var taskResultTask: Task<Void, Never>?
     @Published var pendingForgetTaskID: String?
     @Published var restoringTaskID: String?
 

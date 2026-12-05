@@ -717,6 +717,195 @@ pub fn execute_cancellable(
     }))
 }
 
+/// Cache-only resolution for regional `forecast`: resolves already-prepared GFS/EC
+/// and CAMS/GEOS-FP cache paths without downloading, skipping past-date downloads,
+/// or running retention cleanup during compute.
+pub(crate) fn resolve_cached_cancellable(
+    params: Params,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    check(cancel)?;
+    let started = Instant::now();
+    let (input, _) = request_file::read::<Input>(&params.path, MAX_JSON)?;
+    if input.fast {
+        return Err("native desktop cache resolution requires a non-fast context".into());
+    }
+    if !input.payload.is_object() {
+        return Err("desktop cache resolution payload must be an object".into());
+    }
+    let context = desktop_context::resolve_path(&params.path)?;
+    if context["terrain_pending"] == true {
+        return Err("regional forecast requires prepared terrain inputs before compute".into());
+    }
+    let cycle = utc(&context, "cycle")?;
+    let requested = hours(&context)?;
+    let model = context["common"]["model_source"]
+        .as_str()
+        .ok_or("desktop context model source is missing")?;
+    let model_result = match model {
+        "gfs" => {
+            let bbox = array4(&context, "bbox")?;
+            let files = crate::cancel_scope::with_shared_cancel(cancel, |shared| {
+                let client = gfs_client(&input, &context, shared)?;
+                requested
+                    .iter()
+                    .map(|&hour| {
+                        check(cancel)?;
+                        let rows = client.resolve_parts(cycle, hour, Some(bbox), false, false)?;
+                        if rows.is_empty() {
+                            return Err(format!("GFS f{hour:03} cache is missing"));
+                        }
+                        let mut parts = Vec::new();
+                        for row in rows {
+                            let path = row["path"]
+                                .as_str()
+                                .ok_or("GFS resolve response has no path")?;
+                            parts.push(json!({
+                                "forecast_hour": hour,
+                                "path": path,
+                                "status": row["status"].as_str().unwrap_or("cached"),
+                                "bytes": 0,
+                            }));
+                        }
+                        let mut primary = parts.remove(0);
+                        if !parts.is_empty() {
+                            primary["parts"] = json!(parts);
+                        }
+                        Ok(primary)
+                    })
+                    .collect::<Result<Vec<Value>, String>>()
+            })?;
+            json!({"source": "gfs", "files": files})
+        }
+        "ec" => {
+            let ec_hours: Vec<i64> = requested.iter().map(|v| i64::from(*v)).collect();
+            let resolution = ecmwf_data::execute_cancellable(
+                ecmwf_data::Params {
+                    operation: "resolve".into(),
+                    config: ec_config(&input),
+                    cycle_utc: Some(time_contract::iso(cycle)),
+                    forecast_hour: None,
+                    forecast_hours: Some(ec_hours),
+                    reference_utc: None,
+                    now_utc: None,
+                    evaluation_utcs: Vec::new(),
+                    max_cycles: 8,
+                    allow_download: false,
+                    use_cache_for_cycle: true,
+                },
+                cancel,
+            )?;
+            json!({"source": "ecmwf", "resolution": resolution})
+        }
+        _ => return Err("desktop context model source is invalid".into()),
+    };
+    check(cancel)?;
+    let cache_dir = input
+        .config
+        .cams_cache_dir
+        .clone()
+        .ok_or("native desktop cache resolution requires a CAMS cache directory")?;
+    let areas = cams_areas(&context)?;
+    let targets = cams_targets(&context)?;
+    let aerosol_source = input.payload["aerosol_source"].as_str().unwrap_or("cams");
+    let parsed_source = crate::cams_cache::AerosolSource::parse(Some(aerosol_source))?;
+    let mut parts = Vec::with_capacity(areas.len());
+    for area in &areas {
+        check(cancel)?;
+        let result = cams_data::execute_cancellable(
+            cams_data::Params {
+                operation: "resolve".into(),
+                cache_dir: cache_dir.clone(),
+                area: json!(area),
+                target_utcs: targets.iter().copied().map(time_contract::iso).collect(),
+                target_utc: None,
+                config: ads::Config::default(),
+                allow_download: false,
+                require_exact_valid_time: true,
+                refresh_before_cycle: None,
+                all_leads: false,
+                model_bbox: Some(array4(&context, "bbox")?),
+                aerosol_source: Some(parsed_source.as_str().to_owned()),
+            },
+            cancel,
+            None,
+        )?;
+        let missing = result["missing_valid_times"]
+            .as_array()
+            .ok_or("aerosol response is missing missing_valid_times")?;
+        if !missing.is_empty() {
+            return Err(format!(
+                "{} cache is incomplete: {result}",
+                parsed_source.display_name()
+            ));
+        }
+        parts.push(result);
+    }
+    let cams_result = if parts.len() == 1 {
+        parts.pop().unwrap()
+    } else {
+        let mut grouped = BTreeMap::<String, Vec<Value>>::new();
+        for part in &parts {
+            for row in part["files"]
+                .as_array()
+                .ok_or("aerosol response is missing files")?
+            {
+                let key = row["requested_valid_time"]
+                    .as_str()
+                    .ok_or("aerosol response contains an invalid requested time")?
+                    .to_owned();
+                grouped.entry(key).or_default().push(row.clone());
+            }
+        }
+        let files = grouped
+            .into_iter()
+            .map(|(_, rows)| {
+                let mut row = rows
+                    .first()
+                    .cloned()
+                    .ok_or("aerosol response contains an empty file group")?;
+                let paths = rows
+                    .iter()
+                    .flat_map(|value| {
+                        value
+                            .get("paths")
+                            .and_then(Value::as_array)
+                            .map(|extra| {
+                                let mut all = vec![value["path"].clone()];
+                                all.extend(extra.iter().cloned());
+                                all
+                            })
+                            .unwrap_or_else(|| vec![value["path"].clone()])
+                    })
+                    .collect::<Vec<_>>();
+                row["paths"] = Value::Array(paths.into_iter().skip(1).collect());
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        json!({
+            "contract": "rust-cams-data-v1",
+            "files": files,
+            "missing_valid_times": [],
+            "areas": areas,
+            "parts": parts,
+            "wrapped": true,
+        })
+    };
+    Ok(json!({
+        "contract": "rust-desktop-prepare-v1",
+        "runtime_python_used": false,
+        "status": "ready",
+        "model_source": model,
+        "cycle": time_contract::iso(cycle),
+        "hours": requested,
+        "terrain_passes": 0,
+        "terrain_pending": false,
+        "model": model_result,
+        "cams": cams_result,
+        "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
 #[cfg(test)]
 mod date_policy_tests {
     use super::*;

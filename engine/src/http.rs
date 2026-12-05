@@ -786,23 +786,32 @@ async fn list_jobs(
         .get("offset")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    let history = app
-        .runtime
-        .task_history_list(100, params.get("before").map(|s| s.as_str()))
-        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let runtime = app.runtime.clone();
+    let before = params.get("before").cloned();
+    let history_before = before.clone();
+    let history = tokio::task::spawn_blocking(move || {
+        runtime.task_history_forecast_jobs(history_before.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let mut merged = BTreeMap::<String, Value>::new();
-    if let Some(tasks) = history["tasks"].as_array() {
-        for task in tasks {
-            if let Some(snapshot) = history_job_snapshot(task) {
-                let id = snapshot["job_id"].as_str().unwrap_or_default().to_owned();
-                merged.insert(id, snapshot);
-            }
+    for task in &history {
+        if let Some(snapshot) = history_job_snapshot(task) {
+            let id = snapshot["job_id"].as_str().unwrap_or_default().to_owned();
+            merged.insert(id, snapshot);
         }
     }
     {
         let jobs = app.lock_jobs();
         for (id, job) in jobs.iter() {
-            merged.insert(id.clone(), job.snapshot(id));
+            let snapshot = job.snapshot(id);
+            if before
+                .as_deref()
+                .is_none_or(|cursor| job_is_before_cursor(&snapshot, cursor))
+            {
+                merged.insert(id.clone(), snapshot);
+            }
         }
     }
     let mut filtered: Vec<_> = merged
@@ -825,6 +834,17 @@ async fn list_jobs(
         json!({"items":rows,"jobs":rows,"total":total,"limit":limit,"offset":offset}),
     ))
 }
+
+fn job_is_before_cursor(job: &Value, cursor: &str) -> bool {
+    let (cursor_time, cursor_id) = cursor.split_once('|').unwrap_or((cursor, ""));
+    match job["created_at"].as_str().cmp(&Some(cursor_time)) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => {
+            !cursor_id.is_empty() && job["job_id"].as_str().is_some_and(|id| id < cursor_id)
+        }
+        std::cmp::Ordering::Greater => false,
+    }
+}
 fn missing_job() -> ApiError {
     ApiError(
         StatusCode::NOT_FOUND,
@@ -838,9 +858,11 @@ async fn job_detail(State(app): State<App>, Path(id): Path<String>) -> ApiResult
     } {
         return Ok(Json(snapshot));
     }
-    let record = app
-        .runtime
-        .task_history_detail(&id)
+    let runtime = app.runtime.clone();
+    let lookup_id = id.clone();
+    let record = tokio::task::spawn_blocking(move || runtime.task_history_detail(&lookup_id))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|_| missing_job())?;
     history_job_snapshot(&record)
         .map(Json)
@@ -860,9 +882,11 @@ async fn job_result(State(app): State<App>, Path(id): Path<String>) -> ApiResult
     } {
         return Ok(Json(result));
     }
-    let record = app
-        .runtime
-        .task_history_detail(&id)
+    let runtime = app.runtime.clone();
+    let lookup_id = id.clone();
+    let record = tokio::task::spawn_blocking(move || runtime.task_history_detail(&lookup_id))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|_| missing_job())?;
     let snapshot = history_job_snapshot(&record).ok_or_else(missing_job)?;
     match snapshot["status"].as_str().unwrap_or("unknown") {
@@ -907,20 +931,27 @@ async fn job_result(State(app): State<App>, Path(id): Path<String>) -> ApiResult
     }
 }
 async fn cancel_job(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
-    let mut jobs = app.lock_jobs();
-    let job = jobs.get_mut(&id).ok_or_else(missing_job)?;
-    if job.completed_at.is_some() {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "forecast job already finished".into(),
-        ));
-    }
-    app.runtime
-        .cancel_history(&job.request_id)
+    let (request_id, status) = {
+        let mut jobs = app.lock_jobs();
+        let job = jobs.get_mut(&id).ok_or_else(missing_job)?;
+        if job.completed_at.is_some() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "forecast job already finished".into(),
+            ));
+        }
+        // Set the cooperative cancel flag before dropping the lock and performing
+        // blocking history I/O so cancellation always takes effect immediately.
+        job.cancel.store(true, Ordering::Release);
+        (job.request_id.clone(), job.status)
+    };
+    let runtime = app.runtime.clone();
+    tokio::task::spawn_blocking(move || runtime.cancel_history(&request_id))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    job.cancel.store(true, Ordering::Release);
     Ok(Json(
-        json!({"job_id":id,"status":job.status,"cancel_requested":true}),
+        json!({"job_id":id,"status":status,"cancel_requested":true}),
     ))
 }
 
@@ -968,7 +999,15 @@ async fn history_events(app: App, id: String, after: u64) -> Result<Response, Ap
                 return None;
             }
             loop {
-                let page = match app.runtime.task_history_events(&id, cursor) {
+                let runtime = app.runtime.clone();
+                let lookup_id = id.clone();
+                let fetched = tokio::task::spawn_blocking(move || {
+                    runtime.task_history_events(&lookup_id, cursor)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|res| res);
+                let page = match fetched {
                     Ok(value) => value,
                     Err(error) => {
                         let event = Event::default().event("failed").data(
@@ -1020,9 +1059,18 @@ async fn events(
         })
         .transpose()?
         .unwrap_or(0);
-    if app.runtime.task_history_detail(&id).is_ok() {
-        app.runtime
-            .task_history_events(&id, after)
+    let runtime = app.runtime.clone();
+    let lookup_id = id.clone();
+    let has_history =
+        tokio::task::spawn_blocking(move || runtime.task_history_detail(&lookup_id).is_ok())
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if has_history {
+        let runtime = app.runtime.clone();
+        let lookup_id = id.clone();
+        tokio::task::spawn_blocking(move || runtime.task_history_events(&lookup_id, after))
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
         return history_events(app, id, after).await;
     }
@@ -1473,6 +1521,64 @@ mod tests {
         assert_eq!(finished["status"], "cancelled");
         assert!(finished["result_ref"].is_null());
         assert!(cancel_job(State(app), Path("test".into())).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn list_jobs_offset_pages_include_all_durable_forecasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Runtime::new(dir.path()).unwrap());
+        for index in 0..205 {
+            let task = runtime
+                .begin_task(
+                    &format!("fixture-{index}"),
+                    "forecast",
+                    &json!({"kind":"point","payload":{"lat":30.0,"lon":120.0}}),
+                )
+                .unwrap()
+                .unwrap();
+            task.finish(&Err("fixture failure".into()), false).unwrap();
+        }
+        let app = App {
+            runtime,
+            workspace: Arc::new(dir.path().to_owned()),
+            slots: Arc::new(Semaphore::new(1)),
+            jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            desktop_jobs: Arc::new(desktop::Registry::new()),
+        };
+
+        let page = |offset: usize| {
+            list_jobs(
+                State(app.clone()),
+                Query(BTreeMap::from([
+                    ("limit".into(), "100".into()),
+                    ("offset".into(), offset.to_string()),
+                ])),
+            )
+        };
+        let first = page(0).await.unwrap().0;
+        let second = page(100).await.unwrap().0;
+        let third = page(200).await.unwrap().0;
+        assert_eq!(first["total"], 205);
+        assert_eq!(second["total"], 205);
+        assert_eq!(third["total"], 205);
+        assert_eq!(first["items"].as_array().unwrap().len(), 100);
+        assert_eq!(second["items"].as_array().unwrap().len(), 100);
+        assert_eq!(third["items"].as_array().unwrap().len(), 5);
+        let ids = |value: &Value| {
+            value["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|job| job["job_id"].as_str().unwrap().to_owned())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let first_ids = ids(&first);
+        let second_ids = ids(&second);
+        let third_ids = ids(&third);
+        assert!(first_ids.is_disjoint(&second_ids));
+        assert!(first_ids.is_disjoint(&third_ids));
+        assert!(second_ids.is_disjoint(&third_ids));
+        assert_eq!(first_ids.len() + second_ids.len() + third_ids.len(), 205);
     }
 
     #[tokio::test]

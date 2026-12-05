@@ -676,8 +676,8 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
             let writer = if method == "decode_ecmwf_basic_to_files" {
                 tensor.write(Path::new(&params.output_dir), source)?
             } else {
-                if tensor.latitudes.len() > derivation::MAX_CELLS {
-                    return Err("EC canonical derivation limit exceeded (500000 cells)".into());
+                if tensor.latitudes.len() > derivation::MAX_WRAPPED_CELLS {
+                    return Err("EC canonical derivation limit exceeded (1000000 cells)".into());
                 }
                 let (grid, spacing) = tensor.native_grid()?;
                 let raw = derivation::RawGrid::from_gfs(&grid)?;

@@ -19,6 +19,13 @@ use std::{
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_RETENTION: usize = 10_000;
 
+pub(crate) fn acquire_prune_lock(workspace: &Path) -> Result<crate::cache_lock::Lock, String> {
+    let state_dir =
+        crate::paths::resolve(workspace, "FIRESKY_STATE_DIR", ".firesky/state", "state");
+    fs::create_dir_all(&state_dir).map_err(|error| error.to_string())?;
+    crate::cache_lock::Lock::acquire(&state_dir.join("cache-prune.lock"), 5.0)
+}
+
 #[derive(Clone, Debug)]
 struct Policy {
     gfs_cycles: Option<usize>,
@@ -258,6 +265,33 @@ fn lock_file_held(candidate: &Path) -> bool {
 /// file itself stays on disk — lock/lease files are never unlinked so flock
 /// mutual exclusion keeps working for in-flight holders.
 pub(crate) fn download_lock_held(path: &Path) -> bool {
+    download_lock_held_except(path, None)
+}
+
+fn cams_bundle_lock_path(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name
+        .strip_suffix(".grib")
+        .or_else(|| name.strip_suffix(".fsopt"))?;
+    let remainder = stem
+        .strip_prefix("cams-optics-v2-")
+        .or_else(|| stem.strip_prefix("geosfp-optics-v1-"))?;
+    let fields: Vec<_> = remainder.split('-').collect();
+    if fields.len() != 6
+        || fields[3].len() != 4
+        || !fields[3].bytes().all(|byte| byte.is_ascii_digit())
+        || fields[5].len() != 12
+        || !fields[5].bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(
+        path.parent()?
+            .join(format!(".cams-{}-{}.lock", fields[3], fields[5])),
+    )
+}
+
+fn download_lock_held_except(path: &Path, ignored: Option<&Path>) -> bool {
     if PathBuf::from(format!("{}.part", path.display())).exists() {
         return true;
     }
@@ -265,15 +299,16 @@ pub(crate) fn download_lock_held(path: &Path) -> bool {
         PathBuf::from(format!("{}.lock", path.display())),
         PathBuf::from(format!("{}.decode.lock", path.display())),
     ] {
-        if lock_file_held(&candidate) {
+        if Some(candidate.as_path()) != ignored && lock_file_held(&candidate) {
+            return true;
+        }
+    }
+    if let Some(lock) = cams_bundle_lock_path(path) {
+        if Some(lock.as_path()) != ignored && lock_file_held(&lock) {
             return true;
         }
     }
     false
-}
-
-fn prune_lock_held(path: &Path) -> bool {
-    lock_file_held(&path.with_file_name(".prune.lock"))
 }
 
 fn tree_has_active_lock(path: &Path) -> bool {
@@ -297,7 +332,7 @@ fn tree_has_active_lock(path: &Path) -> bool {
 }
 
 fn remove_file(path: &Path, summary: &mut ResultSummary) {
-    if download_lock_held(path) || prune_lock_held(path) {
+    if download_lock_held(path) {
         summary.add_deferred(path);
         return;
     }
@@ -315,8 +350,31 @@ fn remove_file(path: &Path, summary: &mut ResultSummary) {
     }
 }
 
+fn remove_file_with_lock_held(path: &Path, summary: &mut ResultSummary) {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            let bytes = metadata.len();
+            match fs::remove_file(path) {
+                Ok(()) => summary.add_removed(path, bytes),
+                Err(error) => summary.add_failed(path, error),
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => summary.add_failed(path, error),
+    }
+}
+
+fn model_cycle_lock_path(path: &Path, source: &str) -> Option<PathBuf> {
+    if source == "cams" {
+        return cams_bundle_lock_path(path);
+    }
+    let name = path.file_name()?.to_str()?;
+    Some(path.with_file_name(format!("{name}.lock")))
+}
+
 fn remove_tree(path: &Path, summary: &mut ResultSummary) {
-    if download_lock_held(path) || prune_lock_held(path) || tree_has_active_lock(path) {
+    if download_lock_held(path) || tree_has_active_lock(path) {
         summary.add_deferred(path);
         return;
     }
@@ -394,7 +452,7 @@ pub(crate) fn related_files(path: &Path, source: &str, all: &[PathBuf]) -> Vec<P
             name.starts_with(prefix)
                 && matches!(
                     candidate.extension().and_then(|v| v.to_str()),
-                    Some("json" | "idx" | "part")
+                    Some("json" | "idx")
                 )
         })
         .cloned()
@@ -427,9 +485,27 @@ fn model_cycles(root: &Path, source: &str, keep: usize) -> Result<ResultSummary,
             continue;
         }
         for data in data_files {
+            let Some(lock_path) = model_cycle_lock_path(&data, source) else {
+                if seen.insert(data.clone()) {
+                    summary.add_deferred(&data);
+                }
+                continue;
+            };
+            let Ok(_lock) = crate::cache_lock::Lock::acquire(&lock_path, 0.0) else {
+                if seen.insert(data.clone()) {
+                    summary.add_deferred(&data);
+                }
+                continue;
+            };
+            if download_lock_held_except(&data, Some(&lock_path)) {
+                if seen.insert(data.clone()) {
+                    summary.add_deferred(&data);
+                }
+                continue;
+            }
             for related in related_files(&data, source, &files) {
                 if seen.insert(related.clone()) {
-                    remove_file(&related, &mut summary);
+                    remove_file_with_lock_held(&related, &mut summary);
                 }
             }
         }
@@ -721,6 +797,7 @@ pub fn apply(workspace: &Path, payload: &Value) -> Result<Value, String> {
     {
         return Err("retention policy does not configure any retention rule".into());
     }
+    let _prune_lock = acquire_prune_lock(workspace)?;
     let mut summary = ResultSummary::default();
     if let Some(keep) = policy.gfs_cycles {
         summary.merge(model_cycles(
@@ -743,12 +820,17 @@ pub fn apply(workspace: &Path, payload: &Value) -> Result<Value, String> {
             keep,
         )?);
     }
+    let satellite_root = if std::env::var_os("FIRESKY_HSD_CACHE_DIR").is_some() {
+        roots(workspace, "FIRESKY_HSD_CACHE_DIR", ".cache/himawari-hsd")
+    } else {
+        roots(
+            workspace,
+            "FIRESKY_SATELLITE_CACHE_DIR",
+            ".cache/himawari-hsd",
+        )
+    };
     if let Some(days) = policy.satellite_days {
-        summary.merge(satellite(
-            &roots(workspace, "FIRESKY_HSD_CACHE_DIR", ".cache/himawari-hsd"),
-            days,
-            policy.now,
-        )?);
+        summary.merge(satellite(&satellite_root, days, policy.now)?);
     }
     let report_root = roots(workspace, "FIRESKY_REPORT_DIR", "reports/web");
     let map_root = roots(workspace, "FIRESKY_MAP_CACHE_DIR", ".cache/map-frames");
@@ -788,8 +870,8 @@ pub fn apply(workspace: &Path, payload: &Value) -> Result<Value, String> {
     for intermediate in [
         roots(workspace, "FIRESKY_GFS_CACHE_DIR", ".cache/gfs").join("derived"),
         roots(workspace, "FIRESKY_ECMWF_CACHE_DIR", ".cache/ecmwf").join("derived"),
-        roots(workspace, "FIRESKY_HSD_CACHE_DIR", ".cache/himawari-hsd").join(".rust-bundles"),
-        roots(workspace, "FIRESKY_HSD_CACHE_DIR", ".cache/himawari-hsd").join(".rust-advection"),
+        satellite_root.join(".rust-bundles"),
+        satellite_root.join(".rust-advection"),
     ] {
         if intermediate.is_dir() && !tree_has_active_lock(&intermediate) {
             let bytes = tree_bytes(&intermediate).unwrap_or(0);
@@ -809,7 +891,7 @@ pub fn apply(workspace: &Path, payload: &Value) -> Result<Value, String> {
         "gfs":roots(workspace,"FIRESKY_GFS_CACHE_DIR",".cache/gfs"),
         "ecmwf":roots(workspace,"FIRESKY_ECMWF_CACHE_DIR",".cache/ecmwf"),
         "cams":roots(workspace,"FIRESKY_CAMS_CACHE_DIR",".cache/cams"),
-        "satellite":roots(workspace,"FIRESKY_HSD_CACHE_DIR",".cache/himawari-hsd"),
+        "satellite":satellite_root,
         "reports":report_root,"maps":map_root,"snapshots":snapshot_root,
     });
     Ok(result)
@@ -1148,6 +1230,27 @@ mod tests {
     }
 
     #[test]
+    fn cams_retention_defers_while_bundle_lock_is_held() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cams");
+        fs::create_dir_all(&cache).unwrap();
+        let old = cache.join("cams-optics-v2-2026-11-21-1200-084-abcdef123456.grib");
+        let new = cache.join("cams-optics-v2-2026-11-22-0000-084-abcdef123456.grib");
+        fs::write(&old, b"old-grib").unwrap();
+        fs::write(&new, b"new-grib").unwrap();
+        let lock_path = cache.join(".cams-1200-abcdef123456.lock");
+        let held = crate::cache_lock::Lock::acquire(&lock_path, 0.0).unwrap();
+
+        let result = model_cycles(&cache, "cams", 1).unwrap();
+        assert!(result
+            .deferred
+            .iter()
+            .any(|path| path == &old.display().to_string()));
+        assert!(old.exists());
+        drop(held);
+    }
+
+    #[test]
     fn apply_removes_legacy_intermediate_directories() {
         let workspace = tempfile::tempdir().unwrap();
         let gfs_derived = workspace.path().join(".cache/gfs/derived");
@@ -1198,5 +1301,34 @@ mod tests {
         assert_eq!(summary.removed.len(), 1);
         assert!(!old_npz.exists());
         assert!(old_lock.exists());
+    }
+
+    #[test]
+    fn locked_or_in_flight_model_cycle_preserves_sidecar_and_part_file() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old.grib2");
+        let old_json = root.path().join("old.grib2.json");
+        let old_part = root.path().join("old.grib2.part");
+        let newer = root.path().join("new.grib2");
+        let newer_json = root.path().join("new.grib2.json");
+        fs::write(&old, b"old").unwrap();
+        fs::write(
+            &old_json,
+            json!({"cycle":"2026-11-01T00:00:00Z"}).to_string(),
+        )
+        .unwrap();
+        fs::write(&old_part, b"downloading").unwrap();
+        fs::write(&newer, b"new").unwrap();
+        fs::write(
+            &newer_json,
+            json!({"cycle":"2026-11-02T00:00:00Z"}).to_string(),
+        )
+        .unwrap();
+        let summary = model_cycles(root.path(), "gfs", 1).unwrap();
+        assert!(summary.removed.is_empty(), "removed={:?}", summary.removed);
+        assert!(summary.deferred.iter().any(|v| v.ends_with("old.grib2")));
+        assert!(old.exists());
+        assert!(old_json.exists());
+        assert!(old_part.exists());
     }
 }

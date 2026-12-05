@@ -237,7 +237,7 @@ class RemoteHttpTransport(
             if (!running) return SseOutcome(terminal = true, lastSeq = lastSeq)
 
             if (code !in 200..299) {
-                val errBody = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val errBody = readErrorBody(connection.errorStream)
                 if (code == 409 && isEngineExited(errBody)) {
                     synchronized(statusLock) {
                         if (instanceId == currentInstance) instanceId = null
@@ -250,8 +250,12 @@ class RemoteHttpTransport(
 
             BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use { reader ->
                 val dataBuffer = StringBuilder()
-                while (running) {
-                    val line = reader.readLine() ?: break
+                val lineBuffer = StringBuilder()
+                val chunk = CharArray(16 * 1024)
+                var exceeded = false
+
+                fun handleLine(rawLine: String): Boolean {
+                    val line = if (rawLine.endsWith('\r')) rawLine.dropLast(1) else rawLine
                     when {
                         line.isEmpty() -> {
                             if (dataBuffer.isNotEmpty()) {
@@ -266,18 +270,59 @@ class RemoteHttpTransport(
                                     lastSeq = lastSeq,
                                 )
                                 lastSeq = updatedSeq
-                                if (terminal) return SseOutcome(terminal = true, lastSeq = lastSeq)
+                                if (terminal) return true
                             }
                         }
                         line.startsWith(":") -> Unit // SSE keepalive comment
                         line.startsWith("data:") -> {
-                            val chunk = line.removePrefix("data:").let {
+                            val dataChunk = line.removePrefix("data:").let {
                                 if (it.startsWith(" ")) it.substring(1) else it
                             }
+                            if (dataBuffer.length + dataChunk.length + 1 > MAX_RESPONSE_BYTES) {
+                                exceeded = true
+                                return false
+                            }
                             if (dataBuffer.isNotEmpty()) dataBuffer.append('\n')
-                            dataBuffer.append(chunk)
+                            dataBuffer.append(dataChunk)
                         }
                     }
+                    return false
+                }
+
+                while (running && !exceeded) {
+                    val read = reader.read(chunk)
+                    if (read < 0) break
+                    var start = 0
+                    for (i in 0 until read) {
+                        if (chunk[i] == '\n') {
+                            val segmentLen = i - start
+                            if (lineBuffer.length + segmentLen > MAX_RESPONSE_BYTES) {
+                                exceeded = true
+                                break
+                            }
+                            lineBuffer.append(chunk, start, segmentLen)
+                            val line = lineBuffer.toString()
+                            lineBuffer.setLength(0)
+                            start = i + 1
+                            if (handleLine(line)) return SseOutcome(terminal = true, lastSeq = lastSeq)
+                            if (exceeded) break
+                        }
+                    }
+                    if (!exceeded && start < read) {
+                        val rem = read - start
+                        if (lineBuffer.length + rem > MAX_RESPONSE_BYTES) {
+                            exceeded = true
+                            break
+                        }
+                        lineBuffer.append(chunk, start, rem)
+                    }
+                }
+                if (exceeded) {
+                    throw EngineError("服务端返回数据过大（超过 48 MB），请在桌面端查看完整结果。")
+                }
+                if (running && lineBuffer.isNotEmpty()) {
+                    if (handleLine(lineBuffer.toString())) return SseOutcome(terminal = true, lastSeq = lastSeq)
+                    lineBuffer.setLength(0)
                 }
                 if (running && dataBuffer.isNotEmpty()) {
                     val (terminal, updatedSeq) = processSsePayload(
@@ -489,6 +534,22 @@ class RemoteHttpTransport(
         private const val DEFAULT_SSE_READ_TIMEOUT_MS = 60_000
         private const val RELEASE_READ_TIMEOUT_MS = 3_000
         private const val MAX_RESPONSE_BYTES = 48 * 1024 * 1024
+        private const val MAX_ERROR_BODY_BYTES = 64 * 1024
+
+        internal fun readErrorBody(stream: InputStream?): String {
+            if (stream == null) return ""
+            return stream.use { input ->
+                val output = ByteArrayOutputStream(MAX_ERROR_BODY_BYTES)
+                val buffer = ByteArray(4096)
+                while (output.size() < MAX_ERROR_BODY_BYTES) {
+                    val remaining = MAX_ERROR_BODY_BYTES - output.size()
+                    val count = input.read(buffer, 0, minOf(buffer.size, remaining))
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
+                }
+                String(output.toByteArray(), Charsets.UTF_8)
+            }
+        }
 
         /** 自适应轮询间隔：前 2s 为 150ms，2s–10s 为 350ms，10s 后为 600ms。 */
         fun defaultPollDelayMs(elapsedMs: Long): Long = when {

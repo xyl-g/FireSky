@@ -10,7 +10,7 @@
 
 use crate::pipe::{self, PipeWriter};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,21 +23,20 @@ pub type FrameSink = Arc<dyn Fn(&str) + Send + Sync>;
 /// Running service handle; `stop` mirrors desktop EOF semantics.
 pub struct Started {
     pub writer: PipeWriter,
-    /// Mirror of in-flight request ids for the synchronous cancel contract.
-    /// Admission is optimistic (see `send`); terminal frames retire ids, so
-    /// rejected requests (invalid/duplicate/busy) self-heal via their error
-    /// frames. `hello`/`cancel` never enter the desktop active map.
-    active: Arc<Mutex<BTreeSet<String>>>,
+    /// Reference-counted mirror of in-flight request ids for the synchronous
+    /// cancel contract. Using a count ensures a duplicate-id error frame only
+    /// decrements the extra entry and never evicts a live in-flight request.
+    active: Arc<Mutex<BTreeMap<String, usize>>>,
     cancel_sequence: AtomicU64,
     thread: Option<JoinHandle<()>>,
 }
 
 /// Write adapter: desktop `send()` writes one JSON line + '\n' + flush per
 /// frame. Buffer until newline, then deliver the complete line to the sink;
-/// result/error frames also retire their id from the cancel mirror.
+/// result/error frames also retire one in-flight entry from the cancel mirror.
 struct FrameWriter {
     sink: FrameSink,
-    active: Arc<Mutex<BTreeSet<String>>>,
+    active: Arc<Mutex<BTreeMap<String, usize>>>,
     buffer: Vec<u8>,
 }
 
@@ -50,7 +49,17 @@ impl Write for FrameWriter {
             if let Ok(value) = serde_json::from_str::<Value>(&text) {
                 if matches!(value["type"].as_str(), Some("result" | "error")) {
                     if let Some(id) = value["id"].as_str() {
-                        self.active.lock().unwrap().remove(id);
+                        let mut active = self
+                            .active
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(count) = active.get_mut(id) {
+                            if *count <= 1 {
+                                active.remove(id);
+                            } else {
+                                *count -= 1;
+                            }
+                        }
                     }
                 }
             }
@@ -73,7 +82,7 @@ impl Write for FrameWriter {
 pub fn start(workspace: &Path, sink: FrameSink) -> Result<Started, String> {
     let runtime = firesky_engine::desktop_runtime::Runtime::new(workspace)?;
     let (writer, reader) = pipe::channel();
-    let active = Arc::new(Mutex::new(BTreeSet::new()));
+    let active = Arc::new(Mutex::new(BTreeMap::new()));
     let output = FrameWriter {
         sink,
         active: active.clone(),
@@ -115,11 +124,25 @@ impl Started {
             None
         };
         if let Some(ref id) = tracked_id {
-            self.active.lock().unwrap().insert(id.clone());
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *active.entry(id.clone()).or_insert(0) += 1;
         }
         if let Err(error) = self.writer.push(bytes) {
             if let Some(ref id) = tracked_id {
-                self.active.lock().unwrap().remove(id);
+                let mut active = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(count) = active.get_mut(id) {
+                    if *count <= 1 {
+                        active.remove(id);
+                    } else {
+                        *count -= 1;
+                    }
+                }
             }
             return Err(error);
         }
@@ -131,7 +154,12 @@ impl Started {
     /// desktop flag + task-history cancellation path is reused verbatim; the
     /// synthetic request's result frame carries an id the host never issued.
     pub fn cancel(&self, request_id: &str) -> i32 {
-        if !self.active.lock().unwrap().contains(request_id) {
+        if !self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(request_id)
+        {
             return 1;
         }
         let sequence = self.cancel_sequence.fetch_add(1, Ordering::Relaxed);
@@ -157,7 +185,10 @@ impl Started {
                 eprintln!("engine-mobile: service thread join failed: {error:?}");
             }
         }
-        self.active.lock().unwrap().clear();
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 }
 

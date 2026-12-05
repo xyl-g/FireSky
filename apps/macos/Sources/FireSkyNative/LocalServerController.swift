@@ -5,6 +5,35 @@ import Darwin
 import Foundation
 import Security
 
+final class LocalServerStartGeneration: @unchecked Sendable {
+    static let shared = LocalServerStartGeneration()
+
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    func advance() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        generation &+= 1
+        return generation
+    }
+
+    func isCurrent(_ token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == token
+    }
+
+    @discardableResult
+    func performIfCurrent(_ token: UInt64, _ action: () -> Void) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == token else { return false }
+        action()
+        return true
+    }
+}
+
 /// 管理内置 `firesky-engine http` 本地 / 局域网 HTTP 服务子进程，
 /// 支持本机回环（配合 Cloudflare Tunnel）与局域网模式、Bearer Token 持久化及健康检查。
 @MainActor
@@ -54,6 +83,7 @@ final class LocalServerController: ObservableObject {
     private var startTask: Task<Void, Never>?
     private var stopping = false
     private var activeWorkspace: String = ""
+    private var activeCustomEngineBinary: String = ""
 
     init() {
         let defaults = UserDefaults.standard
@@ -149,7 +179,13 @@ final class LocalServerController: ObservableObject {
         return pids
     }
 
-    nonisolated static func terminateStaleHTTPServers(workspace: String, port: Int) {
+    nonisolated static func terminateStaleHTTPServers(
+        workspace: String,
+        port: Int,
+        generation: UInt64
+    ) {
+        let gate = LocalServerStartGeneration.shared
+        guard gate.isCurrent(generation) else { return }
         let listing = Process()
         listing.executableURL = URL(fileURLWithPath: "/bin/ps")
         listing.arguments = ["-axo", "pid=,command="]
@@ -163,16 +199,51 @@ final class LocalServerController: ObservableObject {
         let output = String(data: data, encoding: .utf8) ?? ""
         let pids = staleHTTPServerPIDs(psOutput: output, workspace: workspace, port: port)
         guard !pids.isEmpty else { return }
-        for pid in pids { kill(pid, SIGTERM) }
+        for pid in pids {
+            guard gate.performIfCurrent(generation, { _ = kill(pid, SIGTERM) }) else { return }
+        }
         for _ in 0..<15 {
+            guard gate.isCurrent(generation) else { return }
             if !pids.contains(where: { kill($0, 0) == 0 }) { return }
             usleep(100_000)
         }
-        for pid in pids where kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+        for pid in pids where kill(pid, 0) == 0 {
+            guard gate.performIfCurrent(generation, { _ = kill(pid, SIGKILL) }) else { return }
+        }
+    }
+
+    nonisolated private static func terminateProcess(_ child: Process) {
+        guard child.isRunning else { return }
+        let pid = child.processIdentifier
+        child.terminate()
+        for _ in 0..<15 {
+            if !child.isRunning { return }
+            usleep(100_000)
+        }
+        if child.isRunning, pid > 1 {
+            kill(pid, SIGKILL)
+            for _ in 0..<5 {
+                if !child.isRunning { return }
+                usleep(50_000)
+            }
+        }
     }
 
     func start(workspace: String, customEngineBinary: String = "") {
-        stopAndWait()
+        let generation = LocalServerStartGeneration.shared.advance()
+        startTask?.cancel()
+        startTask = nil
+        stopping = true
+        let previousProcess = process
+        process = nil
+        let previousProcessStop = previousProcess.map { child in
+            Task.detached(priority: .utility) {
+                LocalServerController.terminateProcess(child)
+            }
+        }
+        running = false
+        starting = false
+        statusMessage = ""
         errorMessage = ""
 
         let trimmedWorkspace = workspace.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -180,11 +251,17 @@ final class LocalServerController: ObservableObject {
         guard !trimmedWorkspace.isEmpty,
               FileManager.default.fileExists(atPath: trimmedWorkspace, isDirectory: &isDirectory),
               isDirectory.boolValue else {
+            if let previousProcess, previousProcess.isRunning {
+                Task.detached(priority: .utility) {
+                    LocalServerController.terminateProcess(previousProcess)
+                }
+            }
             statusMessage = ""
             errorMessage = "请选择有效的 FireSky 数据目录。"
             return
         }
         activeWorkspace = trimmedWorkspace
+        activeCustomEngineBinary = customEngineBinary
 
         guard let enginePath = resolveEngineBinary(workspace: trimmedWorkspace,
                                                    customEngineBinary: customEngineBinary) else {
@@ -221,10 +298,20 @@ final class LocalServerController: ObservableObject {
         stopping = false
         startTask = Task { [weak self] in
             guard let self else { return }
+            if let previousProcessStop {
+                await previousProcessStop.value
+            }
+            guard !Task.isCancelled,
+                  LocalServerStartGeneration.shared.isCurrent(generation) else { return }
             await Task.detached(priority: .utility) {
-                LocalServerController.terminateStaleHTTPServers(workspace: trimmedWorkspace, port: targetPort)
+                LocalServerController.terminateStaleHTTPServers(
+                    workspace: trimmedWorkspace,
+                    port: targetPort,
+                    generation: generation
+                )
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  LocalServerStartGeneration.shared.isCurrent(generation) else { return }
 
             let child = Process()
             child.executableURL = URL(fileURLWithPath: enginePath)
@@ -268,7 +355,9 @@ final class LocalServerController: ObservableObject {
 
             self.process = child
             let ready = await self.waitForHealth(port: targetPort, process: child)
-            guard !Task.isCancelled, self.process === child else { return }
+            guard !Task.isCancelled,
+                  LocalServerStartGeneration.shared.isCurrent(generation),
+                  self.process === child else { return }
             self.startTask = nil
             self.starting = false
             if ready {
@@ -294,30 +383,30 @@ final class LocalServerController: ObservableObject {
     }
 
     func stop() {
-        stopAndWait()
+        _ = LocalServerStartGeneration.shared.advance()
+        startTask?.cancel()
+        startTask = nil
+        stopping = true
+        let child = process
+        process = nil
+        running = false
+        starting = false
+        statusMessage = ""
+        if let child, child.isRunning {
+            Task.detached(priority: .utility) {
+                LocalServerController.terminateProcess(child)
+            }
+        }
     }
 
     func stopAndWait() {
+        _ = LocalServerStartGeneration.shared.advance()
         startTask?.cancel()
         startTask = nil
         stopping = true
         if let child = process {
             process = nil
-            if child.isRunning {
-                let pid = child.processIdentifier
-                child.terminate()
-                for _ in 0..<15 {
-                    if !child.isRunning { break }
-                    usleep(100_000)
-                }
-                if child.isRunning, pid > 1 {
-                    kill(pid, SIGKILL)
-                    for _ in 0..<5 {
-                        if !child.isRunning { break }
-                        usleep(50_000)
-                    }
-                }
-            }
+            Self.terminateProcess(child)
         }
         running = false
         starting = false
@@ -331,11 +420,15 @@ final class LocalServerController: ObservableObject {
             return
         }
         activeWorkspace = trimmed
+        let shouldRestart = running || starting
         do {
             let fresh = try Self.generateHexToken()
             try writeTokenAtomically(fresh, workspace: trimmed)
             token = fresh
             errorMessage = ""
+            if shouldRestart {
+                start(workspace: trimmed, customEngineBinary: activeCustomEngineBinary)
+            }
         } catch {
             errorMessage = "重新生成访问令牌失败：\(error.localizedDescription)"
         }

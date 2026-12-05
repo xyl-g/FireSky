@@ -39,6 +39,10 @@ extension Store {
         do {
             let normalized = try RemoteHttpTransport.normalizeBaseURL(urlValue)
             remoteServerURL = normalized.absoluteString
+            if tokenValue.isEmpty {
+                ServerCredentialStore.deleteToken()
+                remoteTokenSaved = false
+            }
             remoteTokenDraft = tokenValue
             remoteTestOK = true
             remoteTestMessage = L10n.text(
@@ -61,7 +65,10 @@ extension Store {
         defer { remoteTesting = false }
 
         let draft = remoteTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveToken = draft.isEmpty ? (ServerCredentialStore.loadToken() ?? "") : draft
+        let savedURL = UserDefaults.standard.string(forKey: "remoteServerURL") ?? ""
+        let normalizedInput = (try? RemoteHttpTransport.normalizeBaseURL(remoteServerURL).absoluteString) ?? ""
+        let sameSavedServer = !savedURL.isEmpty && normalizedInput == savedURL
+        let effectiveToken = draft.isEmpty ? (sameSavedServer ? (ServerCredentialStore.loadToken() ?? "") : "") : draft
         do {
             let remoteStatus = try await RemoteHttpTransport.testConnection(
                 urlString: remoteServerURL,
@@ -87,6 +94,7 @@ extension Store {
         defer { remoteTesting = false }
 
         do {
+            let previousURL = UserDefaults.standard.string(forKey: "remoteServerURL") ?? ""
             let normalized = try RemoteHttpTransport.normalizeBaseURL(remoteServerURL)
             remoteServerURL = normalized.absoluteString
             UserDefaults.standard.set(remoteServerURL, forKey: "remoteServerURL")
@@ -97,6 +105,9 @@ extension Store {
                 try ServerCredentialStore.saveToken(draft)
                 remoteTokenDraft = ""
                 remoteTokenSaved = true
+            } else if normalized.absoluteString != previousURL {
+                ServerCredentialStore.deleteToken()
+                remoteTokenSaved = false
             }
 
             resetModeSessionState()
@@ -153,7 +164,27 @@ extension Store {
 
     func resetModeSessionState() {
         generation = UUID()
+        operation?.cancel()
+        operation = nil
+        publicationTask?.cancel()
+        publicationTask = nil
+        terrainTask?.cancel()
+        terrainTask = nil
+        terrainDownloadTask?.cancel()
+        terrainDownloadTask = nil
+        frozenProfileTask?.cancel()
+        frozenProfileTask = nil
         session = nil
+        rows = []
+        ready = false
+        checking = false
+        showPreflight = false
+        showCycleAgeConfirm = false
+        publicationsPending = false
+        terrainLoading = false
+        terrainDownloading = false
+        terrainCancelling = false
+        dataSyncAnchor = ""
         result = nil
         resultsByMode.removeAll()
         regionalCache = RegionalForecast(result: nil)
@@ -161,8 +192,16 @@ extension Store {
         inventory = []
         inventoryCategories = []
         taskHistory = []
+        taskHistoryTotal = 0
+        taskHistoryRequestID = UUID()
+        taskHistoryTask?.cancel()
+        taskHistoryTask = nil
         taskHistoryLoaded = false
+        taskHistoryLoading = false
         taskHistoryError = ""
+        taskHistoryHasMore = false
+        taskHistoryCursor = nil
+        taskResultCache.removeAll()
         clearTaskSelection()
     }
 }

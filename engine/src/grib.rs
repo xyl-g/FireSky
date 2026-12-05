@@ -81,10 +81,26 @@ const GFS_SUBSET_MESSAGE_POINT_LIMIT: usize = 1_500_000;
 /// normalized to [-180,180]; without this expansion the subset filter would
 /// silently drop the 180..360 cells (or keep the complementary span).
 fn subset_for_message(mut subset: [f64; 4], longitudes: &[f32]) -> [f64; 4] {
+    if !longitudes.iter().any(|&lon| lon > 180.0) {
+        return subset;
+    }
     let west = subset[0];
     let east = subset[1];
-    if west > east && longitudes.iter().any(|&lon| lon > 180.0) {
+    if west == -180.0 && east == 180.0 {
+        subset[0] = 0.0;
+        subset[1] = 360.0;
+    } else if west > east {
+        if west < 0.0 {
+            subset[0] = west + 360.0;
+        }
+        if east < 0.0 {
+            subset[1] = east + 360.0;
+        }
+    } else if west < 0.0 && east <= 0.0 {
+        subset[0] = west + 360.0;
         subset[1] = east + 360.0;
+    } else if west < 0.0 && east > 0.0 {
+        subset[0] = west + 360.0;
     }
     subset
 }
@@ -150,6 +166,21 @@ mod subset_tests {
         assert_eq!(subset_for_message(wrapped, &normalized), wrapped);
         let ordinary = [99.25, 141.25, 48.5, 12.25];
         assert_eq!(subset_for_message(ordinary, &served_0_360), ordinary);
+        // Western-hemisphere ordinary bbox on 0..360 message shifts to [235, 290]
+        assert_eq!(
+            subset_for_message([-125.0, -70.0, 50.0, 24.0], &served_0_360),
+            [235.0, 290.0, 50.0, 24.0]
+        );
+        // Prime-meridian-crossing bbox on 0..360 message wraps as [350, 20]
+        assert_eq!(
+            subset_for_message([-10.0, 20.0, 60.0, 35.0], &served_0_360),
+            [350.0, 20.0, 60.0, 35.0]
+        );
+        // Full global bbox maps to [0, 360]
+        assert_eq!(
+            subset_for_message([-180.0, 180.0, 90.0, -90.0], &served_0_360),
+            [0.0, 360.0, 90.0, -90.0]
+        );
     }
 
     #[test]
@@ -846,9 +877,25 @@ impl EcCodes {
         if !(1..=4096).contains(&max_messages) {
             return Err("max_messages must be 1..4096".into());
         }
-        let name = CString::new(path.as_os_str().as_encoded_bytes())
-            .map_err(|_| "GRIB path contains NUL")?;
-        let stream = unsafe { libc::fopen(name.as_ptr(), c"rb".as_ptr()) };
+        #[cfg(not(windows))]
+        let stream = {
+            let name = CString::new(path.as_os_str().as_encoded_bytes())
+                .map_err(|_| "GRIB path contains NUL")?;
+            unsafe { libc::fopen(name.as_ptr(), c"rb".as_ptr()) }
+        };
+        #[cfg(windows)]
+        let stream = {
+            use std::os::windows::ffi::OsStrExt;
+            extern "C" {
+                fn _wfopen(filename: *const u16, mode: *const u16) -> *mut libc::FILE;
+            }
+            let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            if wide_path[..wide_path.len() - 1].contains(&0) {
+                return Err("GRIB path contains NUL".into());
+            }
+            let mode: [u16; 3] = [b'r' as u16, b'b' as u16, 0];
+            unsafe { _wfopen(wide_path.as_ptr(), mode.as_ptr()) }
+        };
         if stream.is_null() {
             return Err(format!(
                 "cannot open {}: {}",

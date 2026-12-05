@@ -15,11 +15,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 type FrameCallback = extern "C" fn(frame: *const c_char, userdata: *mut c_void);
 
 /// Borrow the running instance for the duration of the guard.
-fn with_instance<T>(
-    field_error: &str,
-    read: impl FnOnce(&service::Started) -> T,
-) -> Result<T, ()> {
-    let guard = instance_slot().lock().unwrap();
+fn with_instance<T>(field_error: &str, read: impl FnOnce(&service::Started) -> T) -> Result<T, ()> {
+    let guard = instance_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     match guard.as_ref() {
         Some(started) => Ok(read(started)),
         None => {
@@ -52,6 +51,16 @@ fn clear_last_error() {
     LAST_ERROR.with(|slot| *slot.borrow_mut() = None);
 }
 
+fn catch_ffi_status(f: impl FnOnce() -> i32) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(status) => status,
+        Err(_) => {
+            set_last_error("engine-mobile panicked across FFI boundary");
+            -1
+        }
+    }
+}
+
 /// `*mut c_void` is not Send; the callback may fire on worker threads, so the
 /// context pointer needs a Send wrapper (calls themselves are serialized).
 #[derive(Clone, Copy)]
@@ -73,7 +82,10 @@ impl CallbackSink {
         let Ok(c_frame) = CString::new(frame) else {
             return;
         };
-        let _permit = self.write_lock.lock().unwrap();
+        let _permit = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         (self.callback)(c_frame.as_ptr(), self.userdata.0);
     }
 }
@@ -97,137 +109,156 @@ pub extern "C" fn fsm_start(
     callback: Option<FrameCallback>,
     userdata: *mut std::ffi::c_void,
 ) -> i32 {
-    clear_last_error();
-    let fail = |message: &str| -> i32 {
-        set_last_error(message);
-        -1
-    };
-    let Some(callback) = callback else {
-        return fail("fsm_start requires a frame callback");
-    };
-    let workspace = match read_string(workspace_root, "workspace_root") {
-        Ok(value) => value,
-        Err(message) => return fail(&message),
-    };
-    if workspace.is_empty() {
-        return fail("workspace_root must not be empty");
-    }
-    let definitions = match read_string(definitions_path, "definitions_path") {
-        Ok(value) => value,
-        Err(message) => return fail(&message),
-    };
-    let cache = match read_string(cache_root, "cache_root") {
-        Ok(value) => value,
-        Err(message) => return fail(&message),
-    };
-    let mut slot = instance_slot().lock().unwrap();
-    if slot.is_some() {
-        drop(slot);
-        return fail("engine-mobile service is already running (call fsm_stop first)");
-    }
-    if !definitions.is_empty() {
-        // MM0 坑 10：单数变量名，且必须先于引擎初始化（此处锁内且工作线程尚未启动）。
-        std::env::set_var("ECCODES_DEFINITION_PATH", &definitions);
-    }
-    if !cache.is_empty() {
-        // 桌面 Runtime 的库存目录契约（FIRESKY_*_CACHE_DIR）；NULL/空则
-        // 清理旧值以恢复引擎默认 <workspace>/{.cache/,}{gfs,ecmwf,cams}。
-        let root = PathBuf::from(&cache);
-        std::env::set_var("FIRESKY_GFS_CACHE_DIR", root.join("gfs"));
-        std::env::set_var("FIRESKY_ECMWF_CACHE_DIR", root.join("ecmwf"));
-        std::env::set_var("FIRESKY_CAMS_CACHE_DIR", root.join("cams"));
-    } else {
-        std::env::remove_var("FIRESKY_GFS_CACHE_DIR");
-        std::env::remove_var("FIRESKY_ECMWF_CACHE_DIR");
-        std::env::remove_var("FIRESKY_CAMS_CACHE_DIR");
-    }
-    let sink: FrameSink = {
-        let state = Arc::new(CallbackSink {
-            callback,
-            userdata: Userdata(userdata),
-            write_lock: Mutex::new(()),
-        });
-        Arc::new(move |frame: &str| state.deliver(frame))
-    };
-    let started = match service::start(Path::new(&workspace), sink) {
-        Ok(started) => started,
-        Err(message) => {
-            drop(slot);
-            return fail(&message);
+    catch_ffi_status(|| {
+        clear_last_error();
+        let fail = |message: &str| -> i32 {
+            set_last_error(message);
+            -1
+        };
+        let Some(callback) = callback else {
+            return fail("fsm_start requires a frame callback");
+        };
+        let workspace = match read_string(workspace_root, "workspace_root") {
+            Ok(value) => value,
+            Err(message) => return fail(&message),
+        };
+        if workspace.is_empty() {
+            return fail("workspace_root must not be empty");
         }
-    };
-    *slot = Some(started);
-    0
+        let definitions = match read_string(definitions_path, "definitions_path") {
+            Ok(value) => value,
+            Err(message) => return fail(&message),
+        };
+        let cache = match read_string(cache_root, "cache_root") {
+            Ok(value) => value,
+            Err(message) => return fail(&message),
+        };
+        let mut slot = instance_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_some() {
+            drop(slot);
+            return fail("engine-mobile service is already running (call fsm_stop first)");
+        }
+        if !definitions.is_empty() {
+            // MM0 坑 10：单数变量名，且必须先于引擎初始化（此处锁内且工作线程尚未启动）。
+            std::env::set_var("ECCODES_DEFINITION_PATH", &definitions);
+        }
+        if !cache.is_empty() {
+            // 桌面 Runtime 的库存目录契约（FIRESKY_*_CACHE_DIR）；NULL/空则
+            // 清理旧值以恢复引擎默认 <workspace>/{.cache/,}{gfs,ecmwf,cams}。
+            let root = PathBuf::from(&cache);
+            std::env::set_var("FIRESKY_GFS_CACHE_DIR", root.join("gfs"));
+            std::env::set_var("FIRESKY_ECMWF_CACHE_DIR", root.join("ecmwf"));
+            std::env::set_var("FIRESKY_CAMS_CACHE_DIR", root.join("cams"));
+        } else {
+            std::env::remove_var("FIRESKY_GFS_CACHE_DIR");
+            std::env::remove_var("FIRESKY_ECMWF_CACHE_DIR");
+            std::env::remove_var("FIRESKY_CAMS_CACHE_DIR");
+        }
+        let sink: FrameSink = {
+            let state = Arc::new(CallbackSink {
+                callback,
+                userdata: Userdata(userdata),
+                write_lock: Mutex::new(()),
+            });
+            Arc::new(move |frame: &str| state.deliver(frame))
+        };
+        let started = match service::start(Path::new(&workspace), sink) {
+            Ok(started) => started,
+            Err(message) => {
+                drop(slot);
+                return fail(&message);
+            }
+        };
+        *slot = Some(started);
+        0
+    })
 }
 
 /// `int fsm_send(const char *line)` — see include/fsmobile.h.
 #[no_mangle]
 pub extern "C" fn fsm_send(line: *const c_char) -> i32 {
-    clear_last_error();
-    let fail = |message: &str| -> i32 {
-        set_last_error(message);
-        -1
-    };
-    let Some(line) = (unsafe { line.as_ref() }) else {
-        return fail("fsm_send requires a frame");
-    };
-    let bytes = unsafe { CStr::from_ptr(line) }.to_bytes();
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return fail("fsm_send frame must be UTF-8");
-    };
-    // 容忍契约中的结尾换行；内嵌换行视为违反单行契约。
-    let text = text.strip_suffix('\n').unwrap_or(text);
-    if text.contains('\n') {
-        return fail("fsm_send requires a single-line frame");
-    }
-    let mut frame = text.as_bytes().to_vec();
-    frame.push(b'\n');
-    let outcome = with_instance("engine-mobile service is not running", |started| {
-        started.send(&frame)
-    });
-    match outcome {
-        Ok(Ok(())) => 0,
-        Ok(Err(error)) => fail(&format!("engine-mobile input closed: {error}")),
-        Err(()) => -1,
-    }
+    catch_ffi_status(|| {
+        clear_last_error();
+        let fail = |message: &str| -> i32 {
+            set_last_error(message);
+            -1
+        };
+        let Some(line) = (unsafe { line.as_ref() }) else {
+            return fail("fsm_send requires a frame");
+        };
+        let bytes = unsafe { CStr::from_ptr(line) }.to_bytes();
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return fail("fsm_send frame must be UTF-8");
+        };
+        // 容忍契约中的结尾换行；内嵌换行视为违反单行契约。
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        if text.contains('\n') {
+            return fail("fsm_send requires a single-line frame");
+        }
+        let mut frame = text.as_bytes().to_vec();
+        frame.push(b'\n');
+        let outcome = with_instance("engine-mobile service is not running", |started| {
+            started.send(&frame)
+        });
+        match outcome {
+            Ok(Ok(())) => 0,
+            Ok(Err(error)) => fail(&format!("engine-mobile input closed: {error}")),
+            Err(()) => -1,
+        }
+    })
 }
 
 /// `int fsm_cancel(const char *request_id)` — see include/fsmobile.h.
 #[no_mangle]
 pub extern "C" fn fsm_cancel(request_id: *const c_char) -> i32 {
-    clear_last_error();
-    let Some(request_id) = (unsafe { request_id.as_ref() }) else {
-        set_last_error("fsm_cancel requires a request id");
-        return -1;
-    };
-    let request_id = unsafe { CStr::from_ptr(request_id) }.to_string_lossy().into_owned();
-    match with_instance("engine-mobile service is not running", |started| {
-        started.cancel(&request_id)
-    }) {
-        Ok(status) => status,
-        Err(()) => -1,
-    }
+    catch_ffi_status(|| {
+        clear_last_error();
+        let Some(request_id) = (unsafe { request_id.as_ref() }) else {
+            set_last_error("fsm_cancel requires a request id");
+            return -1;
+        };
+        let request_id = unsafe { CStr::from_ptr(request_id) }
+            .to_string_lossy()
+            .into_owned();
+        match with_instance("engine-mobile service is not running", |started| {
+            started.cancel(&request_id)
+        }) {
+            Ok(status) => status,
+            Err(()) => -1,
+        }
+    })
 }
 
 /// `int fsm_stop(void)` — see include/fsmobile.h.
 #[no_mangle]
 pub extern "C" fn fsm_stop() -> i32 {
-    clear_last_error();
-    let Some(started) = instance_slot().lock().unwrap().take() else {
-        return 0;
-    };
-    let mut started = started;
-    started.stop();
-    0
+    catch_ffi_status(|| {
+        clear_last_error();
+        let Some(started) = instance_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        else {
+            return 0;
+        };
+        let mut started = started;
+        started.stop();
+        0
+    })
 }
 
 /// `const char *fsm_last_error(void)` — see include/fsmobile.h.
 #[no_mangle]
 pub extern "C" fn fsm_last_error() -> *const c_char {
-    LAST_ERROR.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|text| text.as_ptr())
-            .unwrap_or(ptr::null())
-    })
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        LAST_ERROR.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|text| text.as_ptr())
+                .unwrap_or(ptr::null())
+        })
+    }))
+    .unwrap_or(ptr::null())
 }

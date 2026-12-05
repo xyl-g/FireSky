@@ -402,22 +402,31 @@ public sealed class Updater
         }
     }
 
-    /// <summary>SHA256SUMS.txt 校验（存在才校验；缺失视为通过并在安装摘要中说明）。</summary>
+    /// <summary>SHA256SUMS.txt 校验（强制 fail-closed，缺失或校验失败均放弃安装）。</summary>
     private async Task VerifyChecksum(Info target, string archive, CancellationToken token)
     {
-        if (target.ChecksumUrl == null) return;
-        using var client = MakeClient(30);
-        using var response = await client.GetAsync(target.ChecksumUrl, token);
-        if (response.StatusCode != HttpStatusCode.OK)
-            throw new UpdateException(L10n.T("无法获取 SHA256SUMS.txt 进行校验"));
-        var text = await response.Content.ReadAsStringAsync(token);
-        var expected = ChecksumRow(text, AssetName(target.Version, MachineArchitecture()))
-            ?? throw new UpdateException(L10n.T("SHA256SUMS.txt 中没有本架构安装包的校验和"));
-        var actual = await Task.Run(() => Sha256OfFile(archive), token);
-        if (actual != expected)
+        if (string.IsNullOrWhiteSpace(target.ChecksumUrl))
         {
-            File.Delete(archive);
-            throw new UpdateException(L10n.T("SHA256 校验不匹配，已放弃安装"));
+            try { if (File.Exists(archive)) File.Delete(archive); } catch { }
+            throw new UpdateException(L10n.T("该版本缺少 SHA256SUMS.txt 校验文件，已放弃安装"));
+        }
+        try
+        {
+            using var client = MakeClient(30);
+            using var response = await client.GetAsync(target.ChecksumUrl, token);
+            if (response.StatusCode != HttpStatusCode.OK)
+                throw new UpdateException(L10n.T("无法获取 SHA256SUMS.txt 进行校验"));
+            var text = await response.Content.ReadAsStringAsync(token);
+            var expected = ChecksumRow(text, AssetName(target.Version, MachineArchitecture()))
+                ?? throw new UpdateException(L10n.T("SHA256SUMS.txt 中没有本架构安装包的校验和"));
+            var actual = await Task.Run(() => Sha256OfFile(archive), token);
+            if (actual != expected)
+                throw new UpdateException(L10n.T("SHA256 校验不匹配，已放弃安装"));
+        }
+        catch
+        {
+            try { if (File.Exists(archive)) File.Delete(archive); } catch { }
+            throw;
         }
     }
 

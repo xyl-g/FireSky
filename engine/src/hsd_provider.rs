@@ -269,6 +269,9 @@ fn download(
             }
         }
     }
+    if item.size == 0 {
+        return Err("HSD segment object is empty".into());
+    }
     let mut url = reqwest::Url::parse(BUCKET).unwrap();
     url.set_path(&item.key);
     let mut last = String::new();

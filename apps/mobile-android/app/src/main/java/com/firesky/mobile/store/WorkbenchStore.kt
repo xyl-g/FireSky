@@ -109,6 +109,11 @@ class WorkbenchStore private constructor(
 
     private var operationJob: Job? = null
     private var publicationJob: Job? = null
+    private var taskHistoryJob: Job? = null
+    private var taskHistoryRequestGeneration = 0L
+    private var taskEventsJob: Job? = null
+    private var taskResultJob: Job? = null
+    private var dataSyncAnchorRegion: String? = null
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var downloadProbeJob: Job? = null
@@ -939,11 +944,13 @@ class WorkbenchStore private constructor(
         val revision = generation
         requestKind = current.workbenchMode
         requestPayload = buildForecastPayload(current, requestKind)
+        publicationJob?.cancel()
         _state.update {
             it.copy(
                 session = null,
                 rows = emptyList(),
                 ready = false,
+                publicationsPending = false,
                 error = "",
                 errorPage = null,
                 showPreflight = true,
@@ -984,6 +991,8 @@ class WorkbenchStore private constructor(
 
     fun refreshCheck() {
         if (_state.value.busy) return
+        publicationJob?.cancel()
+        _state.update { it.copy(publicationsPending = false) }
         dismissToken()
         generation = UUID.randomUUID()
         beginCheckWithRevision()
@@ -992,10 +1001,12 @@ class WorkbenchStore private constructor(
     private fun beginCheckWithRevision() {
         val activeEngine = engine ?: return
         val revision = generation
+        publicationJob?.cancel()
         _state.update {
             it.copy(
                 busy = true,
                 checking = true,
+                publicationsPending = false,
                 percent = 0.0,
                 error = "",
                 errorPage = null,
@@ -1010,7 +1021,10 @@ class WorkbenchStore private constructor(
                     "check",
                     JSONObject().put("kind", requestKind).put("payload", requestPayload),
                 )
-                if (generation != revision) return@launch
+                if (generation != revision) {
+                    dismissQuietly(response.optString("session"))
+                    return@launch
+                }
                 val token = response.optString("session")
                 _state.update { it.copy(session = token) }
                 applyReport(response)
@@ -1072,6 +1086,7 @@ class WorkbenchStore private constructor(
                 busy = true,
                 checking = true,
                 ready = false,
+                publicationsPending = false,
                 percent = 0.0,
                 error = "",
                 errorPage = null,
@@ -1396,7 +1411,10 @@ class WorkbenchStore private constructor(
         val current = _state.value
         if (current.remoteTesting) return
         val url = current.remoteServerUrl
-        val token = current.remoteTokenDraft.trim().ifEmpty { savedRemoteToken() }
+        val savedUrl = prefs.getString(PREF_REMOTE_SERVER_URL, null) ?: ""
+        val normalizedInput = runCatching { RemoteHttpTransport.normalizeBaseUrl(url) }.getOrNull()
+        val sameSavedServer = savedUrl.isNotEmpty() && normalizedInput == savedUrl
+        val token = current.remoteTokenDraft.trim().ifEmpty { if (sameSavedServer) savedRemoteToken() else "" }
         _state.update { it.copy(remoteTesting = true, remoteTestMessage = "", remoteTestOk = false) }
         viewModelScope.launch {
             try {
@@ -1440,11 +1458,15 @@ class WorkbenchStore private constructor(
             }
             return
         }
+        val previousUrl = prefs.getString(PREF_REMOTE_SERVER_URL, null) ?: ""
         val draftToken = current.remoteTokenDraft.trim()
         val editor = prefs.edit().putString(PREF_REMOTE_SERVER_URL, normalizedUrl)
         val hasSavedToken = if (draftToken.isNotEmpty()) {
             editor.putString(PREF_REMOTE_TOKEN, draftToken)
             true
+        } else if (normalizedUrl != previousUrl) {
+            editor.remove(PREF_REMOTE_TOKEN)
+            false
         } else {
             current.remoteTokenSaved || savedRemoteToken().isNotEmpty()
         }
@@ -1487,12 +1509,24 @@ class WorkbenchStore private constructor(
         nextRemoteTokenSaved: Boolean,
         nextServerConfigured: Boolean = true,
     ) {
+        dataSyncAnchorRegion = null
         generation = UUID.randomUUID()
         metadataGeneration = UUID.randomUUID()
         operationJob?.cancel()
         publicationJob?.cancel()
         locateJob?.cancel()
         frozenProfileJob?.cancel()
+        taskEventsJob?.cancel()
+        taskEventsJob = null
+        taskResultJob?.cancel()
+        taskResultJob = null
+        taskHistoryRequestGeneration++
+        taskHistoryJob?.cancel()
+        taskHistoryJob = null
+        downloadProbeJob?.cancel()
+        downloadProbeJob = null
+        terrainDownloadJob?.cancel()
+        terrainDownloadJob = null
         engine?.stop()
         taskResultCache.clear()
         _state.update {
@@ -1508,6 +1542,11 @@ class WorkbenchStore private constructor(
                 locating = false,
                 checking = false,
                 publicationsPending = false,
+                probingDownloads = false,
+                cancellingDownloadProbe = false,
+                terrainDownloading = false,
+                terrainCancelling = false,
+                dataSyncRunning = false,
                 session = null,
                 rows = emptyList(),
                 ready = false,
@@ -1536,14 +1575,17 @@ class WorkbenchStore private constructor(
                 taskHistory = emptyList(),
                 taskHistoryTotal = 0,
                 taskHistoryLoaded = false,
+                taskHistoryLoading = false,
                 taskHistoryHasMore = false,
                 taskHistoryCursor = null,
                 taskHistoryError = "",
                 selectedTaskId = null,
                 taskEvents = emptyList(),
+                taskEventsLoading = false,
                 taskEventsError = "",
                 taskResultTaskId = null,
                 taskResult = null,
+                taskResultLoading = false,
                 taskResultError = "",
                 inventory = JSONArray(),
                 inventoryCategories = emptyList(),
@@ -1728,7 +1770,9 @@ class WorkbenchStore private constructor(
         val current = _state.value
         if (!current.online || current.taskHistoryLoading) return
         if (older && (current.taskHistoryCursor == null || !current.taskHistoryHasMore)) return
-        viewModelScope.launch {
+        val requestGeneration = ++taskHistoryRequestGeneration
+        taskHistoryJob?.cancel()
+        taskHistoryJob = viewModelScope.launch {
             _state.update { it.copy(taskHistoryLoading = true, taskHistoryError = "") }
             try {
                 val params = JSONObject().put("limit", 100)
@@ -1736,6 +1780,7 @@ class WorkbenchStore private constructor(
                     current.taskHistoryCursor?.let { params.put("before", it) }
                 }
                 val response = activeEngine.call("task_history", params)
+                if (requestGeneration != taskHistoryRequestGeneration) return@launch
                 if (response.optString("schema") != "firesky-task-history-v1") {
                     throw EngineError("任务历史协议不匹配，请重新连接服务器。")
                 }
@@ -1758,19 +1803,42 @@ class WorkbenchStore private constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _state.update { it.copy(taskHistoryError = error.message ?: "任务历史读取失败") }
+                if (requestGeneration == taskHistoryRequestGeneration) {
+                    _state.update { it.copy(taskHistoryError = error.message ?: "任务历史读取失败") }
+                }
             } finally {
-                _state.update { it.copy(taskHistoryLoading = false) }
+                if (requestGeneration == taskHistoryRequestGeneration) {
+                    _state.update { it.copy(taskHistoryLoading = false) }
+                    taskHistoryJob = null
+                }
             }
+        }
+    }
+
+    private fun clearTaskResultState() {
+        taskResultJob?.cancel()
+        taskResultJob = null
+        _state.update {
+            it.copy(
+                taskResultTaskId = null,
+                taskResult = null,
+                taskResultLoading = false,
+                taskResultError = "",
+            )
         }
     }
 
     fun selectTask(taskId: String) {
         val activeEngine = engine ?: return
         if (_state.value.selectedTaskId == taskId) {
+            taskEventsJob?.cancel()
+            taskEventsJob = null
+            taskResultJob?.cancel()
+            taskResultJob = null
             _state.update {
                 it.copy(
                     selectedTaskId = null, taskEvents = emptyList(), taskEventsError = "",
+                    taskEventsLoading = false,
                     taskResultTaskId = null, taskResult = null,
                     taskResultLoading = false, taskResultError = "",
                 )
@@ -1778,6 +1846,7 @@ class WorkbenchStore private constructor(
             return
         }
         if (_state.value.taskHistory.none { it.taskId == taskId }) return
+        taskEventsJob?.cancel()
         _state.update {
             it.copy(
                 selectedTaskId = taskId,
@@ -1786,18 +1855,26 @@ class WorkbenchStore private constructor(
                 taskEventsLoading = true,
             )
         }
-        _state.value.taskHistory.firstOrNull { it.taskId == taskId }?.let { loadTaskResult(it) }
-        viewModelScope.launch {
+        val selectedItem = _state.value.taskHistory.firstOrNull { it.taskId == taskId }
+        if (selectedItem != null) { loadTaskResult(selectedItem) } else { clearTaskResultState() }
+        taskEventsJob = viewModelScope.launch {
             try {
                 val response = activeEngine.call(
                     "task_events",
                     JSONObject().put("task_id", taskId).put("after_seq", 0),
                 )
+                if (_state.value.selectedTaskId != taskId) return@launch
                 val events = parseTaskEvents(response)
-                _state.update { it.copy(taskEvents = events, taskEventsLoading = false) }
+                _state.update { state ->
+                    if (state.selectedTaskId != taskId) state
+                    else state.copy(taskEvents = events, taskEventsLoading = false)
+                }
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Exception) {
-                _state.update {
-                    it.copy(taskEventsError = error.message ?: "事件读取失败", taskEventsLoading = false)
+                _state.update { state ->
+                    if (state.selectedTaskId != taskId) state
+                    else state.copy(taskEventsError = error.message ?: "事件读取失败", taskEventsLoading = false)
                 }
             }
         }
@@ -1809,31 +1886,43 @@ class WorkbenchStore private constructor(
 
     private fun loadTaskResult(item: TaskHistoryItem) {
         val activeEngine = engine ?: return
-        if (item.method != "forecast" || item.status != "done") return
+        if (item.method != "forecast" || item.status != "done") {
+            clearTaskResultState()
+            return
+        }
         if (_state.value.taskResultTaskId == item.taskId) return
-        _state.update { it.copy(taskResultTaskId = item.taskId) }
-        taskResultCache[item.taskId]?.let { cached ->
+        taskResultJob?.cancel()
+        val requestedTaskId = item.taskId
+        _state.update { it.copy(taskResultTaskId = requestedTaskId) }
+        taskResultCache[requestedTaskId]?.let { cached ->
             _state.update { it.copy(taskResult = cached, taskResultLoading = false, taskResultError = "") }
             return
         }
         _state.update { it.copy(taskResult = null, taskResultLoading = true, taskResultError = "") }
-        viewModelScope.launch {
+        taskResultJob = viewModelScope.launch {
             try {
                 val response = activeEngine.call(
                     "result_restore",
-                    JSONObject().put("task_id", item.taskId),
+                    JSONObject().put("task_id", requestedTaskId),
                 )
+                if (_state.value.taskResultTaskId != requestedTaskId) return@launch
                 val hasContent = (response.optJSONObject("model_results")?.length() ?: 0) > 0 ||
                     response.has("nowcast") ||
                     response.has("peak_quality_index")
                 if (!hasContent) {
                     throw IllegalStateException("预测详情快照不完整")
                 }
-                taskResultCache[item.taskId] = response
-                _state.update { it.copy(taskResult = response, taskResultLoading = false) }
+                taskResultCache[requestedTaskId] = response
+                _state.update { state ->
+                    if (state.taskResultTaskId != requestedTaskId) state
+                    else state.copy(taskResult = response, taskResultLoading = false)
+                }
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Exception) {
-                _state.update {
-                    it.copy(taskResultError = error.message ?: "预测详情读取失败", taskResultLoading = false)
+                _state.update { state ->
+                    if (state.taskResultTaskId != requestedTaskId) state
+                    else state.copy(taskResultError = error.message ?: "预测详情读取失败", taskResultLoading = false)
                 }
             }
         }
@@ -2122,6 +2211,7 @@ class WorkbenchStore private constructor(
         val interval = (settings.opt("interval_minutes") as? Number)?.toInt()?.toString() ?: "15"
         val horizon = (settings.opt("lead_horizon_hours") as? Number)?.toInt()?.toString() ?: "72"
         val stateSources = response.optJSONObject("state")?.optJSONObject("sources") ?: JSONObject()
+        dataSyncAnchorRegion = settings.optString("anchor_region").takeIf { it.isNotBlank() }
         _state.update {
             it.copy(
                 dataSyncEnabled = settings.optBoolean("enabled", false),
@@ -2143,22 +2233,21 @@ class WorkbenchStore private constructor(
         val current = _state.value
         if (!current.online || current.busy || current.savingDataSync) return
         _state.update { it.copy(savingDataSync = true, dataSyncMessage = "", dataSyncSaveFailed = false) }
-        val payload = JSONObject().put(
-            "settings",
-            JSONObject()
-                .put("enabled", current.dataSyncEnabled)
-                .put(
-                    "sources",
-                    JSONObject()
-                        .put("cams", current.dataSyncCAMS)
-                        .put("gfs", current.dataSyncGFS)
-                        .put("ec", current.dataSyncEC),
-                )
-                .put("interval_minutes", current.dataSyncInterval.trim().toIntOrNull() ?: -1)
-                .put("lead_horizon_hours", current.dataSyncLeadHorizon.trim().toIntOrNull() ?: -1)
-                .put("ecmwf_source", current.ecmwfSource)
-                .put("aerosol_source", current.aerosolSource),
-        )
+        val settingsPayload = JSONObject()
+            .put("enabled", current.dataSyncEnabled)
+            .put(
+                "sources",
+                JSONObject()
+                    .put("cams", current.dataSyncCAMS)
+                    .put("gfs", current.dataSyncGFS)
+                    .put("ec", current.dataSyncEC),
+            )
+            .put("interval_minutes", current.dataSyncInterval.trim().toIntOrNull() ?: -1)
+            .put("lead_horizon_hours", current.dataSyncLeadHorizon.trim().toIntOrNull() ?: -1)
+            .put("ecmwf_source", current.ecmwfSource)
+            .put("aerosol_source", current.aerosolSource)
+        dataSyncAnchorRegion?.let { settingsPayload.put("anchor_region", it) }
+        val payload = JSONObject().put("settings", settingsPayload)
         viewModelScope.launch {
             try {
                 val response = activeEngine.call("save_data_sync_settings", payload)
@@ -2687,9 +2776,15 @@ class WorkbenchStore private constructor(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}"),
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(permissionIntent)
+            val opened = runCatching { context.startActivity(permissionIntent) }.isSuccess
             _state.update {
-                it.copy(updateMessage = "请在系统设置中允许安装未知应用，返回后再次点击「立即安装」。")
+                it.copy(
+                    updateMessage = if (opened) {
+                        "请在系统设置中允许安装未知应用，返回后再次点击「立即安装」。"
+                    } else {
+                        "无法打开系统安装权限设置页，请手动前往系统设置允许安装未知应用。"
+                    },
+                )
             }
             return false
         }
@@ -2698,8 +2793,12 @@ class WorkbenchStore private constructor(
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(installIntent)
-        return true
+        return if (runCatching { context.startActivity(installIntent) }.isSuccess) {
+            true
+        } else {
+            _state.update { it.copy(updateMessage = "未找到可用的系统安装包程序，请手动安装下载的 APK。") }
+            false
+        }
     }
 
     fun openUpdateInBrowser(context: Context) {
@@ -2707,7 +2806,9 @@ class WorkbenchStore private constructor(
             ?: "https://github.com/${AppUpdater.REPOSITORY}/releases/latest"
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
+        if (runCatching { context.startActivity(intent) }.isFailure) {
+            _state.update { it.copy(updateMessage = "未找到可用浏览器，请手动访问 GitHub Releases 下载。") }
+        }
     }
 
     // ---------------------------------------------------------------- 生命周期
@@ -2715,6 +2816,12 @@ class WorkbenchStore private constructor(
     override fun onCleared() {
         operationJob?.cancel()
         publicationJob?.cancel()
+        locateJob?.cancel()
+        frozenProfileJob?.cancel()
+        taskHistoryRequestGeneration++
+        taskHistoryJob?.cancel()
+        taskEventsJob?.cancel()
+        taskResultJob?.cancel()
         updateCheckJob?.cancel()
         updateDownloadJob?.cancel()
         downloadProbeJob?.cancel()

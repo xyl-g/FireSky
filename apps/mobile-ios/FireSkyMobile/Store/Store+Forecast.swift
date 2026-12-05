@@ -95,6 +95,9 @@ extension Store {
         if targetMode == .regional && selectedRegions.isEmpty {
             selectedRegions = ["china"]
         }
+        publicationTask?.cancel()
+        publicationsPending = false
+        dismissToken()
         generation = UUID()
         let revision = generation
         requestKind = targetMode

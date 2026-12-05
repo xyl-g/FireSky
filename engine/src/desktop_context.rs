@@ -779,8 +779,24 @@ pub(crate) fn gfs_point_domain_envelope(bounds: [f64; 4], radius_km: f64) -> [f6
     let south = (bounds[3] - lat).max(-90.);
     let worst_lat = bounds[2].abs().max(bounds[3].abs());
     let lon = r / (111. * worst_lat.to_radians().cos()).max(25.);
-    let west = (bounds[0] - lon).max(-180.);
-    let east = (bounds[1] + lon).min(180.);
+    let span = if bounds[0] <= bounds[1] {
+        bounds[1] - bounds[0]
+    } else {
+        bounds[1] + 360. - bounds[0]
+    };
+    if span + 2. * lon >= 360. - 0.5 {
+        return [-180., 180., north, south];
+    }
+    let normalize = |v: f64| {
+        let n = (v + 180.).rem_euclid(360.) - 180.;
+        if n == -180. && v > 0. {
+            180.
+        } else {
+            n
+        }
+    };
+    let west = normalize(bounds[0] - lon);
+    let east = normalize(bounds[1] + lon);
     [west, east, north, south]
 }
 fn iso(t: DateTime<Utc>) -> String {
@@ -912,19 +928,35 @@ fn cycle(
         [private, public]
     };
     for key in keys {
-        // The real (non-fast) EC path re-verifies publication below, so the
-        // heuristic private pin written by the fast check must not be honored
-        // literally: it can name a cycle the remote has not published yet,
-        // which prepare would then fail to download (EC index HTTP 404).
-        if model == "ec" && !input.fast && key.starts_with('_') {
-            continue;
-        }
         if !input.payload[&key].is_null() {
             let time = time_contract::parse_utc(
                 input.payload[&key]
                     .as_str()
                     .ok_or("cycle must be UTC ISO text")?,
             )?;
+            // The real (non-fast) EC path re-verifies publication below, so an
+            // uncached heuristic private pin written by the fast check must not
+            // be honored blindly (it can name an unpublished cycle and 404).
+            // However, if every required file for that pinned cycle is already
+            // cached locally, honor it so offline/historical cache runs work.
+            if model == "ec"
+                && !input.fast
+                && key.starts_with('_')
+                && !ecmwf_data::cycle_cached(
+                    &ecmwf_data::Config {
+                        cache_dir: input.config.ecmwf_cache_dir.clone(),
+                        source: input.payload["ecmwf_source"]
+                            .as_str()
+                            .unwrap_or("ecmwf")
+                            .to_owned(),
+                        ..Default::default()
+                    },
+                    time,
+                    evaluation,
+                )
+            {
+                continue;
+            }
             return Ok(if ec_point && !input.fast {
                 time.with_nanosecond(0).unwrap()
             } else {
@@ -2102,5 +2134,24 @@ mod tests {
         assert_eq!(fast_ctx["terrain_pending"], full_ctx["terrain_pending"]);
         assert_eq!(fast_ctx["times"], full_ctx["times"]);
         assert_eq!(fast_ctx["hours"], full_ctx["hours"]);
+    }
+
+    #[test]
+    fn gfs_sync_envelope_wraps_across_antimeridian_without_clamping() {
+        // Anchor near +180E: expanding east must wrap into negative longitudes.
+        let env = gfs_point_domain_envelope([165.0, 179.0, -34.0, -47.0], DEFAULT_RADIUS_KM);
+        assert!(
+            env[0] > env[1],
+            "expected wrapped antimeridian envelope (west > east), got {env:?}"
+        );
+        assert!(
+            env[1] < 0.0,
+            "expected wrapped east longitude < 0, got {env:?}"
+        );
+
+        // Already-wrapped anchor spanning dateline: stays wrapped and expands both sides.
+        let wrapped = gfs_point_domain_envelope([170.0, -170.0, 20.0, -20.0], DEFAULT_RADIUS_KM);
+        assert!(wrapped[0] > wrapped[1], "got {wrapped:?}");
+        assert!(wrapped[0] < 170.0 && wrapped[1] > -170.0, "got {wrapped:?}");
     }
 }

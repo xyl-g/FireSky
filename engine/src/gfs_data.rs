@@ -1251,17 +1251,20 @@ pub fn execute_cancellable(params: Params, cancel: &AtomicBool) -> Result<Value,
                 let mut missing = Vec::new();
                 for hour in hours {
                     check_cancelled_flag(Some(cancel))?;
-                    if let Some(mut file) = client.resolve(
+                    let resolved = client.resolve_parts(
                         required_cycle()?,
                         hour,
                         params.bbox,
                         params.include_diagnostic_fields,
                         params.allow_download,
-                    )? {
-                        file["hour"] = json!(hour);
-                        files.push(file);
-                    } else {
+                    )?;
+                    if resolved.is_empty() {
                         missing.push(hour);
+                    } else {
+                        for mut file in resolved {
+                            file["hour"] = json!(hour);
+                            files.push(file);
+                        }
                     }
                 }
                 Ok(json!({"files":files,"missing_hours":missing,"complete":missing.is_empty()}))

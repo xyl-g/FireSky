@@ -150,6 +150,7 @@ public sealed partial class MainWindow
             : (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
         DataDeleteMessage.Visibility = dataDeleteMessage.Length > 0
             ? Visibility.Visible : Visibility.Collapsed;
+        ApplyUpdaterUi();
     }
 
     // ---------- 库存（含每周期/每源删除入口） ----------
@@ -585,6 +586,7 @@ public sealed partial class MainWindow
         finally
         {
             terrainEstimateLoading = false;
+            RenderTerrainControls();
         }
         if (estimate == null)
         {
@@ -919,5 +921,6 @@ public sealed partial class MainWindow
         TerrainRegionPicker.Visibility = terrainDownloading ? Visibility.Collapsed : Visibility.Visible;
         TerrainPointButton.Visibility = terrainDownloading ? Visibility.Collapsed : Visibility.Visible;
         TerrainRefreshButton.Visibility = terrainDownloading ? Visibility.Collapsed : Visibility.Visible;
+        ApplyUpdaterUi();
     }
 }

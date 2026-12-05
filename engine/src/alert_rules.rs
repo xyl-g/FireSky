@@ -99,19 +99,20 @@ impl Default for AlertLedger {
 fn settings_path(workspace: &Path) -> PathBuf {
     paths::resolve(
         workspace,
-        "",
-        ".firesky/settings/alert_rules.json",
-        "settings/alert_rules.json",
+        "FIRESKY_SETTINGS_DIR",
+        ".firesky/settings",
+        "settings",
     )
+    .join("alert_rules.json")
 }
 
 fn ledger_path(workspace: &Path) -> PathBuf {
-    paths::resolve(
-        workspace,
-        "",
-        ".firesky/state/alert-sent.json",
-        "state/alert-sent.json",
-    )
+    paths::resolve(workspace, "FIRESKY_STATE_DIR", ".firesky/state", "state")
+        .join("alert-sent.json")
+}
+
+fn ledger_lock_path(workspace: &Path) -> PathBuf {
+    ledger_path(workspace).with_file_name("alert-sent.lock")
 }
 
 fn atomic_write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
@@ -147,7 +148,8 @@ fn validate_webhook_url(raw: &str) -> Result<String, String> {
     }
     let url = Url::parse(trimmed).map_err(|_| "invalid webhook URL")?;
     let is_loopback = url.host_str().is_some_and(|host| {
-        host == "localhost"
+        let host = host.trim_matches(['[', ']']);
+        host.eq_ignore_ascii_case("localhost")
             || host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
@@ -382,6 +384,13 @@ fn spot_dedup_key(date: &str, phenomenon: &str, spot: &WatchedSpot) -> String {
     format!("{date}|{phenomenon}|{:.3}|{:.3}", spot.lat, spot.lon)
 }
 
+fn recent_alert_matches_key(alert: &RecentAlert, key: &str) -> bool {
+    alert
+        .id
+        .rsplit_once('|')
+        .is_some_and(|(alert_key, _)| alert_key == key)
+}
+
 fn best_model_summary(models: &serde_json::Map<String, Value>) -> Option<(&str, &Value, f64)> {
     let mut best: Option<(&str, &Value, f64)> = None;
     for (name, report) in models {
@@ -458,10 +467,29 @@ fn build_alert_point_payload(
 }
 
 pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
+    evaluate_after_sync_with_runtime(workspace, None, None)
+}
+
+pub fn evaluate_after_sync_with_runtime(
+    workspace: &Path,
+    shared_runtime: Option<&crate::desktop_runtime::Runtime>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Value, String> {
+    use std::sync::atomic::Ordering;
     let rules = read_rules(workspace);
     if !rules.enabled || rules.spots.is_empty() {
         return Ok(json!({"evaluated": 0, "triggered": 0, "skipped": "disabled_or_no_spots"}));
     }
+    let ledger_file = ledger_path(workspace);
+    let ledger_parent = ledger_file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or("alert ledger path has no parent directory")?;
+    fs::create_dir_all(ledger_parent).map_err(|error| error.to_string())?;
+    // The lock covers the ledger read, dedup check, webhook delivery and commit.
+    // Desktop and sync-helper processes share it, so concurrent evaluations of
+    // the same spot cannot both deliver and overwrite each other's ledger state.
+    let _ledger_lock = crate::cache_lock::Lock::acquire(&ledger_lock_path(workspace), 5.0)?;
     let now_utc: DateTime<Utc> = SystemTime::now().into();
     let cutoff = now_utc - Duration::days(SENT_TTL_DAYS);
     let mut ledger = read_ledger(workspace);
@@ -469,7 +497,11 @@ pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
         .sent
         .retain(|_, ts| time_contract::parse_utc(ts).is_ok_and(|parsed| parsed >= cutoff));
 
-    let runtime = crate::desktop_runtime::Runtime::new(workspace)?;
+    let owned_runtime = match shared_runtime {
+        Some(_) => None,
+        None => Some(crate::desktop_runtime::Runtime::new(workspace)?),
+    };
+    let runtime = shared_runtime.or(owned_runtime.as_ref()).unwrap();
     let timezone_manifest = crate::app_resources::resolve(workspace)
         .ok()
         .and_then(|res| res.timezone_manifest);
@@ -481,7 +513,8 @@ pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
 
     let mut evaluated = 0usize;
     let mut triggered = 0usize;
-    for spot in &rules.spots {
+    let mut cancelled = false;
+    'outer: for spot in &rules.spots {
         let timezone_name = resolve_spot_timezone(timezone_manifest.as_deref(), spot);
         let today = spot_local_today(now_utc, &timezone_name, spot.lon);
         let dates = [
@@ -490,6 +523,12 @@ pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
         ];
         for date in &dates {
             for phenomenon in ["dusk", "dawn"] {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                    || crate::desktop_sync::yield_flag_path(workspace).exists()
+                {
+                    cancelled = true;
+                    break 'outer;
+                }
                 let key = spot_dedup_key(date, phenomenon, spot);
                 if ledger.sent.contains_key(&key) {
                     continue;
@@ -502,7 +541,7 @@ pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
                     &timezone_name,
                     &aerosol_source,
                 );
-                let Ok(forecast) = runtime.compute_cached_point_for_alert(payload) else {
+                let Ok(forecast) = runtime.compute_cached_point_for_alert(payload, cancel) else {
                     continue;
                 };
                 let Some(models) = forecast["model_results"].as_object() else {
@@ -569,7 +608,14 @@ pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
                 };
 
                 let now_iso = time_contract::iso(now_utc);
-                ledger.sent.insert(key.clone(), now_iso.clone());
+                // Only mark sent when no webhook is configured or delivery succeeded,
+                // so transient webhook failures can retry on the next sync round.
+                if webhook_status.is_none() || webhook_status.as_deref() == Some("sent") {
+                    ledger.sent.insert(key.clone(), now_iso.clone());
+                }
+                ledger
+                    .recent_alerts
+                    .retain(|entry| !recent_alert_matches_key(entry, &key));
                 ledger.recent_alerts.insert(
                     0,
                     RecentAlert {
@@ -592,13 +638,14 @@ pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
         }
     }
 
-    if triggered > 0 || !ledger_path(workspace).exists() {
-        atomic_write_json(&ledger_path(workspace), &ledger)?;
+    if triggered > 0 || !ledger_file.exists() {
+        atomic_write_json(&ledger_file, &ledger)?;
     }
 
     Ok(json!({
         "evaluated": evaluated,
         "triggered": triggered,
+        "cancelled": cancelled,
         "recent_alerts": ledger.recent_alerts,
     }))
 }
@@ -612,6 +659,50 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     };
+
+    #[test]
+    fn alert_paths_use_configured_layout_and_ledger_lock_serializes_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            settings_path(dir.path()),
+            dir.path().join("settings/alert_rules.json")
+        );
+        assert_eq!(
+            ledger_path(dir.path()),
+            dir.path().join("state/alert-sent.json")
+        );
+        let parent = ledger_path(dir.path()).parent().unwrap().to_owned();
+        fs::create_dir_all(&parent).unwrap();
+        let lock_path = ledger_lock_path(dir.path());
+        let _held = crate::cache_lock::Lock::acquire(&lock_path, 1.0).unwrap();
+        assert!(crate::cache_lock::Lock::acquire(&lock_path, 0.0).is_err());
+    }
+
+    #[test]
+    fn recent_alert_deduplication_uses_location_key_not_display_name() {
+        let first_key = "2026-12-06|dawn|30.000|120.000";
+        let second_key = "2026-12-06|dawn|31.000|121.000";
+        let make_alert = |key: &str| RecentAlert {
+            id: format!("{key}|1796515200"),
+            title: "same label".into(),
+            body: String::new(),
+            spot_name: "Home".into(),
+            target_date: "2026-12-06".into(),
+            phenomenon: "dawn".into(),
+            model_source: "gfs".into(),
+            peak_quality_index: 1.5,
+            best_time_local: None,
+            peak_hex: None,
+            triggered_at_utc: "2026-12-06T00:00:00Z".into(),
+            webhook_status: None,
+        };
+        let mut alerts = vec![make_alert(first_key), make_alert(second_key)];
+
+        alerts.retain(|alert| !recent_alert_matches_key(alert, first_key));
+
+        assert_eq!(alerts.len(), 1);
+        assert!(recent_alert_matches_key(&alerts[0], second_key));
+    }
 
     #[test]
     fn save_and_load_alert_rules_round_trip() {

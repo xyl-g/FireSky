@@ -34,6 +34,7 @@ data class UpdateInfo(
     val assetBytes: Long,
     val checksumUrl: String?,
     val releaseUrl: String,
+    val trustedHosts: Set<String> = emptySet(),
 )
 
 sealed class UpdateCheckResult {
@@ -87,8 +88,12 @@ object AppUpdater {
         return clean.split('.').map { it.toIntOrNull() ?: 0 }
     }
 
-    /** 从 GitHub Release JSON 解析 Android APK 更新信息。 */
-    fun parseRelease(release: JSONObject, webBaseUrl: String = DEFAULT_WEB_BASE_URL): UpdateInfo? {
+    /** 从 Release JSON 解析 Android APK 更新信息。 */
+    fun parseRelease(
+        release: JSONObject,
+        webBaseUrl: String = DEFAULT_WEB_BASE_URL,
+        trustedHosts: Set<String> = emptySet(),
+    ): UpdateInfo? {
         if (release.optBoolean("draft", false) || release.optBoolean("prerelease", false)) {
             return null
         }
@@ -115,13 +120,19 @@ object AppUpdater {
         val assetUrl = selected.optString("browser_download_url", "")
         if (assetUrl.isEmpty()) return null
 
+        val allowedHosts = trustedHosts + configuredHosts(webBaseUrl)
+        if (!isAllowedReleaseUrl(assetUrl, allowedHosts)) return null
+
         val checksumUrl = assetList.firstOrNull { it.optString("name", "") == "SHA256SUMS.txt" }
             ?.optString("browser_download_url", "")
             ?.takeIf { it.isNotEmpty() }
+        if (checksumUrl != null && !isAllowedReleaseUrl(checksumUrl, allowedHosts)) return null
 
         val webBase = webBaseUrl.trimEnd('/')
+        val fallbackReleaseUrl = "$webBase/$REPOSITORY/releases/tag/$tag"
         val releaseUrl = release.optString("html_url", "")
-            .ifEmpty { "$webBase/$REPOSITORY/releases/tag/$tag" }
+            .takeIf { isAllowedReleaseUrl(it, allowedHosts) }
+            ?: fallbackReleaseUrl
         val notes = release.optString("body", "").take(1200)
         return UpdateInfo(
             version = version,
@@ -131,6 +142,7 @@ object AppUpdater {
             assetBytes = selected.optLong("size", 0L).coerceAtLeast(0L),
             checksumUrl = checksumUrl,
             releaseUrl = releaseUrl,
+            trustedHosts = allowedHosts,
         )
     }
 
@@ -169,6 +181,7 @@ object AppUpdater {
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
         val apiBase = apiBaseUrl.trimEnd('/')
         val webBase = webBaseUrl.trimEnd('/')
+        val trustedHosts = configuredHosts(apiBase, webBase)
         val ua = userAgent(currentVersion)
         val url = "$apiBase/repos/$REPOSITORY/releases/latest"
 
@@ -178,16 +191,17 @@ object AppUpdater {
             accept = "application/vnd.github+json",
             connectTimeoutMs = 15_000,
             readTimeoutMs = 20_000,
+            trustedHosts = trustedHosts,
         )
         if (status == 403 || status == 429) {
-            return@withContext fetchLatestReleaseFallback(currentVersion, webBase, ua)
+            return@withContext fetchLatestReleaseFallback(currentVersion, webBase, ua, trustedHosts)
         }
         if (status != 200) {
             throw UpdateNetworkException("GitHub 返回状态 $status")
         }
         val release = runCatching { JSONObject(bodyBytes.toString(Charsets.UTF_8)) }.getOrNull()
             ?: throw UpdateNetworkException("GitHub 响应无法解析")
-        val parsed = parseRelease(release, webBaseUrl = webBase)
+        val parsed = parseRelease(release, webBaseUrl = webBase, trustedHosts = trustedHosts)
             ?: throw UpdateNetworkException("最新 Release 未包含适用的 Android APK")
         if (compareVersions(parsed.version, currentVersion) <= 0) {
             return@withContext UpdateCheckResult.UpToDate
@@ -199,6 +213,7 @@ object AppUpdater {
         currentVersion: String,
         webBase: String,
         ua: String,
+        trustedHosts: Set<String>,
     ): UpdateCheckResult {
         val (status, finalUrl, _) = executeGet(
             urlString = "$webBase/$REPOSITORY/releases/latest",
@@ -206,6 +221,7 @@ object AppUpdater {
             accept = null,
             connectTimeoutMs = 15_000,
             readTimeoutMs = 20_000,
+            trustedHosts = trustedHosts,
         )
         if (status != 200) {
             throw UpdateNetworkException("GitHub Releases 页面返回状态 $status")
@@ -235,6 +251,7 @@ object AppUpdater {
                 assetBytes = 0L,
                 checksumUrl = "$webBase/$REPOSITORY/releases/download/$tag/SHA256SUMS.txt",
                 releaseUrl = finalUrl,
+                trustedHosts = trustedHosts + configuredHosts(webBase),
             ),
         )
     }
@@ -252,6 +269,9 @@ object AppUpdater {
         val partFile = File(targetDir, "FireSky-${info.version}.apk.part")
         val finalFile = File(targetDir, "FireSky-${info.version}.apk")
         val ua = userAgent(currentVersion)
+        val trustedHosts = info.trustedHosts.ifEmpty {
+            configuredHosts(DEFAULT_API_BASE_URL, DEFAULT_WEB_BASE_URL)
+        }
 
         try {
             val conn = openFollowingRedirects(
@@ -260,6 +280,7 @@ object AppUpdater {
                 accept = "application/octet-stream",
                 connectTimeoutMs = 20_000,
                 readTimeoutMs = 120_000,
+                trustedHosts = trustedHosts,
             ).first
             try {
                 val status = conn.responseCode
@@ -297,23 +318,24 @@ object AppUpdater {
             ensureActive()
             onVerifying()
 
-            if (!info.checksumUrl.isNullOrEmpty()) {
-                val (sumStatus, _, sumBytes) = executeGet(
-                    urlString = info.checksumUrl,
-                    userAgent = ua,
-                    accept = null,
-                    connectTimeoutMs = 15_000,
-                    readTimeoutMs = 20_000,
-                )
-                if (sumStatus != 200) {
-                    throw UpdateNetworkException("无法获取 SHA256SUMS 校验文件（HTTP $sumStatus）")
-                }
-                val expectedHash = parseSha256Sums(sumBytes.toString(Charsets.UTF_8), info.assetName)
-                    ?: throw UpdateNetworkException("校验文件中未找到 ${info.assetName} 的 SHA-256 记录")
-                val actualHash = sha256Hex(partFile)
-                if (!actualHash.equals(expectedHash, ignoreCase = true)) {
-                    throw UpdateNetworkException("安装包 SHA-256 校验未通过，已放弃安装")
-                }
+            val checksumUrl = info.checksumUrl?.takeIf { it.isNotBlank() }
+                ?: throw UpdateNetworkException("该版本缺少 SHA256SUMS.txt 校验文件，已放弃安装")
+            val (sumStatus, _, sumBytes) = executeGet(
+                urlString = checksumUrl,
+                userAgent = ua,
+                accept = null,
+                connectTimeoutMs = 15_000,
+                readTimeoutMs = 20_000,
+                trustedHosts = trustedHosts,
+            )
+            if (sumStatus != 200) {
+                throw UpdateNetworkException("无法获取 SHA256SUMS 校验文件（HTTP $sumStatus）")
+            }
+            val expectedHash = parseSha256Sums(sumBytes.toString(Charsets.UTF_8), info.assetName)
+                ?: throw UpdateNetworkException("校验文件中未找到 ${info.assetName} 的 SHA-256 记录")
+            val actualHash = sha256Hex(partFile)
+            if (!actualHash.equals(expectedHash, ignoreCase = true)) {
+                throw UpdateNetworkException("安装包 SHA-256 校验未通过，已放弃安装")
             }
 
             if (finalFile.exists()) finalFile.delete()
@@ -329,9 +351,9 @@ object AppUpdater {
 
     fun friendlyError(error: Throwable): String = when (error) {
         is UpdateNetworkException -> error.message ?: "更新检查失败"
-        is SocketTimeoutException -> "连接 GitHub 超时，请检查网络或代理后重试"
-        is UnknownHostException -> "无法解析 GitHub 域名，请检查网络连接"
-        is SSLException -> "与 GitHub 建立安全连接失败（TLS）"
+        is SocketTimeoutException -> "连接更新服务器超时，请检查网络或代理后重试"
+        is UnknownHostException -> "无法解析更新服务器域名，请检查网络连接"
+        is SSLException -> "与更新服务器建立安全连接失败（TLS）"
         else -> error.message?.takeIf { it.isNotBlank() } ?: "更新检查失败"
     }
 
@@ -344,6 +366,7 @@ object AppUpdater {
         accept: String?,
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
+        trustedHosts: Set<String> = emptySet(),
     ): Triple<Int, String, ByteArray> {
         val (conn, finalUrl) = openFollowingRedirects(
             urlString = urlString,
@@ -351,6 +374,7 @@ object AppUpdater {
             accept = accept,
             connectTimeoutMs = connectTimeoutMs,
             readTimeoutMs = readTimeoutMs,
+            trustedHosts = trustedHosts,
         )
         try {
             val status = conn.responseCode
@@ -362,16 +386,63 @@ object AppUpdater {
         }
     }
 
+    private fun isLoopbackHost(host: String): Boolean {
+        val lower = host.lowercase()
+        return lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]"
+    }
+
+    private fun isTrustedGitHubHost(host: String): Boolean {
+        val lower = host.lowercase()
+        return lower == "github.com"
+            || lower.endsWith(".github.com")
+            || lower == "githubusercontent.com"
+            || lower.endsWith(".githubusercontent.com")
+    }
+
+    private fun configuredHosts(vararg baseUrls: String): Set<String> = baseUrls.mapNotNull { raw ->
+        runCatching { URL(raw).host.lowercase().takeIf { it.isNotBlank() } }.getOrNull()
+    }.toSet()
+
+    private fun isAllowedReleaseUrl(raw: String, trustedHosts: Set<String>): Boolean = runCatching {
+        val url = URL(raw)
+        val host = url.host.orEmpty().lowercase()
+        val loopback = isLoopbackHost(host) && url.protocol.lowercase() in setOf("http", "https")
+        (url.protocol.equals("https", ignoreCase = true) || loopback) &&
+            (loopback || isTrustedGitHubHost(host) || host in trustedHosts)
+    }.getOrDefault(false)
+
+    private fun validateUpdateUrl(url: URL, loopbackSession: Boolean, trustedHosts: Set<String>) {
+        val protocol = url.protocol.lowercase()
+        val host = url.host.orEmpty()
+        if (loopbackSession) {
+            if ((protocol != "http" && protocol != "https") || !isLoopbackHost(host)) {
+                throw UpdateNetworkException("不允许重定向至非回环地址：$host")
+            }
+            return
+        }
+        if (protocol != "https") {
+            throw UpdateNetworkException("拒绝不安全的非 HTTPS 更新地址")
+        }
+        if (!isTrustedGitHubHost(host) && host.lowercase() !in trustedHosts) {
+            throw UpdateNetworkException("拒绝重定向至不受信任的主机：$host")
+        }
+    }
+
     private fun openFollowingRedirects(
         urlString: String,
         userAgent: String,
         accept: String?,
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
+        trustedHosts: Set<String> = emptySet(),
     ): Pair<HttpURLConnection, String> {
+        val initialUrl = URL(urlString)
+        val loopbackSession = isLoopbackHost(initialUrl.host.orEmpty())
+        validateUpdateUrl(initialUrl, loopbackSession, trustedHosts)
         var current = urlString
         for (hop in 0..MAX_REDIRECTS) {
             val url = URL(current)
+            validateUpdateUrl(url, loopbackSession, trustedHosts)
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 requestMethod = "GET"
@@ -387,7 +458,9 @@ object AppUpdater {
                 if (location.isNullOrBlank()) {
                     throw UpdateNetworkException("重定向响应缺少目标地址")
                 }
-                current = URL(url, location).toString()
+                val nextUrl = URL(url, location)
+                validateUpdateUrl(nextUrl, loopbackSession, trustedHosts)
+                current = nextUrl.toString()
                 continue
             }
             return conn to current

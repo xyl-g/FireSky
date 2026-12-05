@@ -236,7 +236,10 @@ fn verify_bundle(
         .get("latitudes")
         .filter(|v| v.len() == 1)
         .ok_or("missing snapshot coordinates")?[0];
-    require(cells > 0 && cells <= 500_000, "invalid snapshot cell count")?;
+    require(
+        cells > 0 && cells <= crate::native::derivation::MAX_WRAPPED_CELLS as u64,
+        "invalid snapshot cell count",
+    )?;
     let required = [
         "aerosol_anchor_brackets",
         "aerosol_profiles",

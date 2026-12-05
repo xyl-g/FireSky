@@ -167,7 +167,7 @@ fn gfs_files(
             .iter()
             .map(|&hour| {
                 check(cancel)?;
-                let rows = client.resolve_parts(cycle, hour, Some(bbox), false, true)?;
+                let rows = client.resolve_parts(cycle, hour, Some(bbox), false, !input.fast)?;
                 if rows.is_empty() {
                     return Err(format!("GFS f{hour:03} did not resolve to a cache file"));
                 }
@@ -237,7 +237,7 @@ fn cams_result(
                     )),
                     ..Default::default()
                 },
-                allow_download: true,
+                allow_download: !input.fast,
                 require_exact_valid_time: true,
                 refresh_before_cycle: refresh.clone(),
                 all_leads: false,

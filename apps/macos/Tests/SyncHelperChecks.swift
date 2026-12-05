@@ -72,6 +72,14 @@ enum SyncHelperChecks {
         precondition(LocalServerController.staleHTTPServerPIDs(psOutput: httpPS, workspace: ws, port: 8765, excludingPID: 99999) == [60900])
         precondition(LocalServerController.staleHTTPServerPIDs(psOutput: httpPS, workspace: ws, port: 8765, excludingPID: 60900).isEmpty)
         precondition(LocalServerController.staleHTTPServerPIDs(psOutput: httpPS, workspace: "", port: 8765).isEmpty)
+        let generationGate = LocalServerStartGeneration()
+        let staleGeneration = generationGate.advance()
+        let currentGeneration = generationGate.advance()
+        var cleanupRan = false
+        precondition(!generationGate.performIfCurrent(staleGeneration) { cleanupRan = true })
+        precondition(!cleanupRan)
+        precondition(generationGate.performIfCurrent(currentGeneration) { cleanupRan = true })
+        precondition(cleanupRan)
         print("sync-helper checks: ok")
     }
 }

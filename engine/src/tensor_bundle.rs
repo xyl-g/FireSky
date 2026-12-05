@@ -433,7 +433,11 @@ impl ProfileTensor {
         cells: usize,
         levels: usize,
     ) -> Result<Self, String> {
-        if cells == 0 || cells > 500_000 || levels == 0 || levels > 256 {
+        if cells == 0
+            || cells > crate::native::derivation::MAX_WRAPPED_CELLS
+            || levels == 0
+            || levels > 256
+        {
             return Err("invalid profile frame shape".into());
         }
         let root = path.parent().ok_or("profile manifest has no parent")?;

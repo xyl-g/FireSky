@@ -63,7 +63,9 @@ impl Stencil {
     ) -> Result<Self, String> {
         if rows == 0
             || cols == 0
-            || rows.checked_mul(cols).is_none_or(|cells| cells > 500_000)
+            || rows
+                .checked_mul(cols)
+                .is_none_or(|cells| cells > crate::native::derivation::MAX_WRAPPED_CELLS)
             || !spacing.is_finite()
             || spacing <= 0.0
             || point.iter().chain(&origin).any(|v| !v.is_finite())
@@ -397,7 +399,7 @@ impl FramePair<'_> {
         let cells = self.columns[0].len();
         let levels = self.levels.len();
         if cells == 0
-            || cells > 500_000
+            || cells > crate::native::derivation::MAX_WRAPPED_CELLS
             || levels == 0
             || levels > 256
             || self.columns[1].len() != cells

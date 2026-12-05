@@ -641,6 +641,131 @@ pub fn fetch(workspace: &Path, payload: &Value, cancel: &AtomicBool) -> Result<V
     Ok(response)
 }
 
+fn cache_file_lock_held(file: &Path) -> bool {
+    let mut candidates = Vec::new();
+    if let Some(name) = file.file_name().and_then(|v| v.to_str()) {
+        candidates.push(file.with_file_name(format!("{name}.lock")));
+        if let Some(stem) = name.strip_suffix(".json") {
+            candidates.push(file.with_file_name(format!("{stem}.lock")));
+        }
+    }
+    if candidates
+        .into_iter()
+        .any(|lock| lock.exists() && crate::cache_lock::Lock::acquire(&lock, 0.0).is_err())
+    {
+        return true;
+    }
+
+    // CAMS serializes a whole run/area bundle with a hidden lock in the
+    // containing directory, rather than a lock beside each GRIB file.
+    file.parent()
+        .and_then(|parent| fs::read_dir(parent).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return false;
+            };
+            name.starts_with(".cams-")
+                && name.ends_with(".lock")
+                && crate::cache_lock::Lock::acquire(&entry.path(), 0.0).is_err()
+        })
+}
+
+fn prune_legacy_trash(
+    root: &Path,
+    cutoff: SystemTime,
+    root_scanned: &mut usize,
+    scanned: &mut usize,
+    bytes: &mut u64,
+    removed: &mut Vec<String>,
+    failed: &mut Vec<String>,
+) -> Result<(), String> {
+    let trash_root = root.join(".trash");
+    match fs::symlink_metadata(&trash_root) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    }
+
+    let mut pending = Vec::new();
+    let mut directories = vec![trash_root.clone()];
+    for entry in fs::read_dir(&trash_root).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        *root_scanned += 1;
+        *scanned += 1;
+        if *root_scanned > 1_000_000 {
+            return Err("prune directory exceeds one million entries".into());
+        }
+        if entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+            && entry.file_name().to_string_lossy().starts_with("pruned-")
+        {
+            pending.push(entry.path());
+            directories.push(entry.path());
+        }
+    }
+
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            *root_scanned += 1;
+            *scanned += 1;
+            if *root_scanned > 1_000_000 {
+                return Err("prune directory exceeds one million entries".into());
+            }
+            let kind = entry.file_type().map_err(|error| error.to_string())?;
+            if kind.is_symlink() {
+                continue;
+            }
+            let file = entry.path();
+            if kind.is_dir() {
+                pending.push(file.clone());
+                directories.push(file);
+                continue;
+            }
+            if !kind.is_file()
+                || entry.file_name() == "locations.json"
+                || !matches!(
+                    file.extension().and_then(|value| value.to_str()),
+                    Some("grib" | "grib2" | "fsopt" | "idx" | "json" | "gz")
+                )
+                || cache_file_lock_held(&file)
+            {
+                continue;
+            }
+            let metadata = entry.metadata().map_err(|error| error.to_string())?;
+            if metadata.modified().map_err(|error| error.to_string())? > cutoff {
+                continue;
+            }
+            match fs::remove_file(&file) {
+                Ok(()) => {
+                    *bytes += metadata.len();
+                    removed.push(file.display().to_string());
+                }
+                Err(error) => failed.push(format!("{}: {error}", file.display())),
+            }
+        }
+    }
+
+    directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for directory in directories {
+        match fs::remove_dir(&directory) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+            Err(error) => failed.push(format!("{}: {error}", directory.display())),
+        }
+    }
+    Ok(())
+}
+
 pub fn prune(workspace: &Path, payload: &Value) -> Result<Value, String> {
     if !payload.is_object() {
         return Err("prune request requires an object".into());
@@ -648,37 +773,48 @@ pub fn prune(workspace: &Path, payload: &Value) -> Result<Value, String> {
     if payload.get("retention").is_some() || payload["mode"] == "retention" {
         return crate::cache_retention::apply(workspace, payload);
     }
+    let _prune_lock = crate::cache_retention::acquire_prune_lock(workspace)?;
     let default = path(workspace, "FIRESKY_CACHE_ROOT", ".cache");
     let cfg = config(workspace);
-    let root = if let Some(raw) = payload.get("cache_root") {
+    let roots: Vec<PathBuf> = if let Some(raw) = payload.get("cache_root") {
         let raw = raw
             .as_str()
             .filter(|v| !v.is_empty())
             .ok_or("cache_root must be a path")?;
         let value = Path::new(raw);
-        if value.is_absolute() {
+        let root = if value.is_absolute() {
             value.to_owned()
         } else {
             workspace.join(value)
+        };
+        if root.exists() {
+            let canonical = root.canonicalize().map_err(|e| e.to_string())?;
+            let allowed = [
+                default.clone(),
+                cfg.gfs_cache_dir.clone(),
+                cfg.ecmwf_cache_dir.clone(),
+                cfg.cams_cache_dir.clone(),
+            ];
+            if !allowed
+                .iter()
+                .any(|value| value.canonicalize().is_ok_and(|value| value == canonical))
+            {
+                return Err("HTTP prune is restricted to configured cache directories".into());
+            }
         }
+        vec![root]
+    } else if std::env::var_os("FIRESKY_CACHE_ROOT").is_none()
+        && crate::paths::generation(workspace) == crate::paths::Generation::Visible
+        && !default.exists()
+    {
+        vec![
+            cfg.gfs_cache_dir.clone(),
+            cfg.ecmwf_cache_dir.clone(),
+            cfg.cams_cache_dir.clone(),
+        ]
     } else {
-        default.clone()
+        vec![default.clone()]
     };
-    if root.exists() {
-        let canonical = root.canonicalize().map_err(|e| e.to_string())?;
-        let allowed = [
-            default,
-            cfg.gfs_cache_dir,
-            cfg.ecmwf_cache_dir,
-            cfg.cams_cache_dir,
-        ];
-        if !allowed
-            .iter()
-            .any(|value| value.canonicalize().is_ok_and(|value| value == canonical))
-        {
-            return Err("HTTP prune is restricted to configured cache directories".into());
-        }
-    }
     let days = payload
         .get("max_age_days")
         .map(|v| {
@@ -687,70 +823,83 @@ pub fn prune(workspace: &Path, payload: &Value) -> Result<Value, String> {
                 .ok_or("max_age_days must be in 0..3650")
         })
         .transpose()?
-        .unwrap_or(2.);
+        .unwrap_or(7.);
     let cutoff = SystemTime::now()
         .checked_sub(std::time::Duration::from_secs_f64(days * 86400.))
         .ok_or("cache age exceeds system clock")?;
-    let trash = root.join(".trash").join(format!(
-        "pruned-{}-{}",
-        now().timestamp_nanos_opt().unwrap_or(0),
-        std::process::id()
-    ));
-    let mut pending = vec![root.clone()];
     let mut removed = Vec::new();
     let mut failed = Vec::new();
     let mut scanned = 0usize;
     let mut bytes = 0u64;
-    while let Some(directory) = pending.pop() {
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.to_string()),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            scanned += 1;
-            if scanned > 1_000_000 {
-                return Err("prune directory exceeds one million entries".into());
-            }
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
-            if kind.is_symlink() {
-                continue;
-            }
-            let file = entry.path();
-            if kind.is_dir() {
-                if entry.file_name() != ".trash" {
-                    pending.push(file);
+    for root in &roots {
+        let mut root_scanned = 0usize;
+        prune_legacy_trash(
+            root,
+            cutoff,
+            &mut root_scanned,
+            &mut scanned,
+            &mut bytes,
+            &mut removed,
+            &mut failed,
+        )?;
+        let mut pending = vec![root.clone()];
+        while let Some(directory) = pending.pop() {
+            let entries = match fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                root_scanned += 1;
+                scanned += 1;
+                if root_scanned > 1_000_000 {
+                    return Err("prune directory exceeds one million entries".into());
                 }
-                continue;
-            }
-            if !kind.is_file()
-                || !matches!(
-                    file.extension().and_then(|v| v.to_str()),
-                    Some("grib" | "grib2" | "fsopt" | "idx" | "json" | "gz")
-                )
-            {
-                continue;
-            }
-            let metadata = entry.metadata().map_err(|e| e.to_string())?;
-            if metadata.modified().map_err(|e| e.to_string())? > cutoff {
-                continue;
-            }
-            let target = trash.join(file.strip_prefix(&root).map_err(|e| e.to_string())?);
-            let outcome = fs::create_dir_all(target.parent().unwrap())
-                .and_then(|_| fs::rename(&file, &target));
-            match outcome {
-                Ok(()) => {
-                    bytes += metadata.len();
-                    removed.push(format!("{} -> {}", file.display(), target.display()));
+                let kind = entry.file_type().map_err(|e| e.to_string())?;
+                if kind.is_symlink() {
+                    continue;
                 }
-                Err(error) => failed.push(format!("{}: {error}", file.display())),
+                let file = entry.path();
+                if kind.is_dir() {
+                    let name = entry.file_name();
+                    if name != ".trash"
+                        && name != "profiles"
+                        && name != "map-frames"
+                        && name != "derived"
+                        && name != ".gfs-metadata-index-v1"
+                    {
+                        pending.push(file);
+                    }
+                    continue;
+                }
+                if !kind.is_file()
+                    || entry.file_name() == "locations.json"
+                    || !matches!(
+                        file.extension().and_then(|v| v.to_str()),
+                        Some("grib" | "grib2" | "fsopt" | "idx" | "json" | "gz")
+                    )
+                    || cache_file_lock_held(&file)
+                {
+                    continue;
+                }
+                let metadata = entry.metadata().map_err(|e| e.to_string())?;
+                if metadata.modified().map_err(|e| e.to_string())? > cutoff {
+                    continue;
+                }
+                match fs::remove_file(&file) {
+                    Ok(()) => {
+                        bytes += metadata.len();
+                        removed.push(file.display().to_string());
+                    }
+                    Err(error) => failed.push(format!("{}: {error}", file.display())),
+                }
             }
         }
     }
     Ok(
         json!({"message":"prune completed","scanned":scanned,"removed":removed,"failed":failed,
-        "freed_mb":bytes as f64/1048576.,"reclaimed_disk_mb":0,"trash_root":trash,
+        "freed_mb":bytes as f64/1048576.,"reclaimed_disk_mb":bytes as f64/1048576.,
         "runtime_python_used":false}),
     )
 }
@@ -841,15 +990,64 @@ mod tests {
         for name in ["old.grib2", "old.fsopt", "history.sqlite3", "live.lock"] {
             fs::write(root.join(name), b"x").unwrap();
         }
+        fs::create_dir_all(root.join("derived")).unwrap();
+        fs::write(root.join("derived/old.json"), b"derived").unwrap();
+        fs::create_dir_all(root.join(".gfs-metadata-index-v1")).unwrap();
+        fs::write(root.join(".gfs-metadata-index-v1/index.json"), b"index").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("old.grib2"), root.join("link.grib2")).unwrap();
         let result = prune(dir.path(), &json!({"max_age_days":0})).unwrap();
         assert_eq!(result["removed"].as_array().unwrap().len(), 2);
+        assert!(!root.join("old.grib2").exists());
+        assert!(!root.join("old.fsopt").exists());
         assert!(root.join("history.sqlite3").is_file());
         assert!(root.join("live.lock").is_file());
-        assert_eq!(result["reclaimed_disk_mb"], 0);
+        assert!(root.join("derived/old.json").is_file());
+        assert!(root.join(".gfs-metadata-index-v1/index.json").is_file());
+        assert!(result["reclaimed_disk_mb"].as_f64().unwrap() > 0.0);
+        assert!(!root.join(".trash").exists());
         assert!(prune(dir.path(), &json!({"cache_root":dir.path()})).is_err());
         assert!(prune(dir.path(), &json!({"max_age_days":-1})).is_err());
+    }
+
+    #[test]
+    fn prune_preserves_cams_files_while_the_bundle_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".cache");
+        let run_dir = root.join("2026-12-05/00Z");
+        fs::create_dir_all(&run_dir).unwrap();
+        let cache_file = run_dir.join("cams-optics-v2-2026-12-05-0000-area-006.grib");
+        fs::write(&cache_file, b"active cams cache").unwrap();
+        let lock_path = run_dir.join(".cams-0000-area.lock");
+        let _held = crate::cache_lock::Lock::acquire(&lock_path, 1.0).unwrap();
+
+        let result = prune(dir.path(), &json!({"max_age_days":0})).unwrap();
+
+        assert!(cache_file.is_file());
+        assert!(result["removed"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_reclaims_legacy_generated_trash_without_touching_unknown_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".cache");
+        let legacy = root.join(".trash/pruned-1700000000000000000-1234/gfs");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("old.grib2"), b"old cache").unwrap();
+        fs::write(legacy.join("old.grib2.json"), b"old metadata").unwrap();
+        fs::write(legacy.join("keep.txt"), b"unknown").unwrap();
+        let unrelated = root.join(".trash/manual/keep.grib2");
+        fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        fs::write(&unrelated, b"outside generated trash").unwrap();
+
+        let result = prune(dir.path(), &json!({"max_age_days":0})).unwrap();
+
+        assert_eq!(result["removed"].as_array().unwrap().len(), 2);
+        assert!(!legacy.join("old.grib2").exists());
+        assert!(!legacy.join("old.grib2.json").exists());
+        assert!(legacy.join("keep.txt").exists());
+        assert!(unrelated.exists());
+        assert!(result["reclaimed_disk_mb"].as_f64().unwrap() > 0.0);
     }
     #[test]
     fn invalid_plan_rejected_before_network() {

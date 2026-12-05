@@ -354,9 +354,12 @@ final class FFIEngine: @unchecked Sendable {
         // deadlock the UI callback queue. Do not unload the library until
         // every worker has joined and released its task handle.
         activeGroup.wait()
-        if let runtime {
-            free(runtime)
-            self.runtime = nil
+        activeLock.lock()
+        let handle = self.runtime
+        self.runtime = nil
+        activeLock.unlock()
+        if let handle {
+            free(handle)
         }
     }
 }

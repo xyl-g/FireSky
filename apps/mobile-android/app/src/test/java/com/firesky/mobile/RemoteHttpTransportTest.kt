@@ -12,6 +12,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.lang.reflect.Proxy
@@ -146,6 +147,15 @@ class RemoteHttpTransportTest {
             val err = runCatching { RemoteHttpTransport.normalizeBaseUrl(invalid) }.exceptionOrNull()
             assertTrue("无效地址应抛 EngineError：$invalid", err is EngineError)
         }
+    }
+
+    @Test
+    fun sseErrorBodyReadIsBounded() {
+        val input = ByteArrayInputStream(ByteArray(128 * 1024) { 'x'.code.toByte() })
+
+        val body = RemoteHttpTransport.readErrorBody(input)
+
+        assertEquals(64 * 1024, body.length)
     }
 
     @Test

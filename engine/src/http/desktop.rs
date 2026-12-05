@@ -64,6 +64,45 @@ pub(super) struct Registry {
     jobs: Mutex<BTreeMap<String, Job>>,
 }
 
+struct JobReservation {
+    registry: Arc<Registry>,
+    request_id: String,
+    committed: bool,
+}
+
+impl JobReservation {
+    fn new(registry: Arc<Registry>, request_id: String) -> Self {
+        Self {
+            registry,
+            request_id,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for JobReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut jobs = self
+            .registry
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if jobs
+            .get(&self.request_id)
+            .is_some_and(|job| job.completed.is_none())
+        {
+            jobs.remove(&self.request_id);
+        }
+    }
+}
+
 struct Job {
     status: &'static str,
     cancel: Arc<AtomicBool>,
@@ -146,23 +185,19 @@ impl Registry {
 
     #[cfg(test)]
     fn request_cancel(&self, request_id: &str) -> ApiResult {
-        self.cancel_with(request_id, || Ok(()))
+        let requested = self.mark_cancel(request_id)?;
+        Ok(Json(json!({"requested":requested})))
     }
 
-    fn cancel_with(
-        &self,
-        request_id: &str,
-        persist: impl FnOnce() -> Result<(), String>,
-    ) -> ApiResult {
+    fn mark_cancel(&self, request_id: &str) -> Result<bool, ApiError> {
         let mut jobs = self.jobs.lock().unwrap();
         prune(&mut jobs);
         let job = jobs.get_mut(request_id).ok_or_else(missing_job)?;
         let requested = job.completed.is_none();
         if requested {
             job.cancel.store(true, Ordering::Release);
-            persist().map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error))?;
         }
-        Ok(Json(json!({"requested":requested})))
+        Ok(requested)
     }
 
     fn release(&self, request_id: &str) -> ApiResult {
@@ -337,36 +372,67 @@ async fn start(
         )
         .into());
     }
-    let mut jobs = app.desktop_jobs.jobs.lock().unwrap();
-    prune(&mut jobs);
-    if jobs.contains_key(&request.request_id) {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "desktop request_id already exists".into(),
-        )
-        .into());
-    }
-    if jobs.len() >= MAX_JOBS {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "desktop job registry is full".into(),
-        )
-        .into());
-    }
-    let permit = app.slots.clone().try_acquire_owned().map_err(|_| {
-        ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "native workers are busy".into(),
-        )
-    })?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    let task = app
-        .runtime
-        .begin_task(&request.request_id, &request.method, &request.params)
-        .map_err(|message| ApiError(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let (permit, cancel) = {
+        let mut jobs = app.desktop_jobs.jobs.lock().unwrap();
+        prune(&mut jobs);
+        if jobs.contains_key(&request.request_id) {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "desktop request_id already exists".into(),
+            )
+            .into());
+        }
+        if jobs.len() >= MAX_JOBS {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "desktop job registry is full".into(),
+            )
+            .into());
+        }
+        let permit = app.slots.clone().try_acquire_owned().map_err(|_| {
+            ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "native workers are busy".into(),
+            )
+        })?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        jobs.insert(request.request_id.clone(), Job::new(cancel.clone()));
+        (permit, cancel)
+    };
+    let reservation =
+        JobReservation::new(Arc::clone(&app.desktop_jobs), request.request_id.clone());
+    let begin_runtime = app.runtime.clone();
+    let begin_request_id = request.request_id.clone();
+    let begin_method = request.method.clone();
+    let begin_params = request.params.clone();
+    let task = match tokio::task::spawn_blocking(move || {
+        begin_runtime.begin_task(&begin_request_id, &begin_method, &begin_params)
+    })
+    .await
+    {
+        Ok(Ok(task)) => task,
+        Ok(Err(message)) => {
+            app.desktop_jobs
+                .jobs
+                .lock()
+                .unwrap()
+                .remove(&request.request_id);
+            return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, message).into());
+        }
+        Err(error) => {
+            app.desktop_jobs
+                .jobs
+                .lock()
+                .unwrap()
+                .remove(&request.request_id);
+            return Err(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("task start failed: {error}"),
+            )
+            .into());
+        }
+    };
     let task_id = task.as_ref().map(|task| task.id().to_owned());
-    jobs.insert(request.request_id.clone(), Job::new(cancel.clone()));
-    drop(jobs);
     let request_id = request.request_id;
     let response = json!({
         "request_id":request_id,"instance_id":app.desktop_jobs.instance_id,"status":"running",
@@ -393,6 +459,7 @@ async fn start(
             outcome
         });
     });
+    reservation.commit();
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
@@ -437,9 +504,24 @@ async fn cancel(
     Json(instance): Json<Instance>,
 ) -> Result<Json<Value>, Error> {
     app.desktop_jobs.check_instance(&instance.instance_id)?;
-    app.desktop_jobs
-        .cancel_with(&request_id, || app.runtime.cancel_history(&request_id))
-        .map_err(Error::from)
+    let requested = app
+        .desktop_jobs
+        .mark_cancel(&request_id)
+        .map_err(Error::from)?;
+    if requested {
+        let runtime = app.runtime.clone();
+        let cancel_id = request_id.clone();
+        tokio::task::spawn_blocking(move || runtime.cancel_history(&cancel_id))
+            .await
+            .map_err(|error| {
+                Error::from(ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("cancel history failed: {error}"),
+                ))
+            })?
+            .map_err(|error| Error::from(ApiError(StatusCode::INTERNAL_SERVER_ERROR, error)))?;
+    }
+    Ok(Json(json!({"requested":requested})))
 }
 
 async fn release(
@@ -643,6 +725,34 @@ mod tests {
     use tower::ServiceExt;
 
     const ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    #[test]
+    fn uncommitted_start_reservation_removes_placeholder_job() {
+        let registry = Arc::new(Registry::new());
+        registry
+            .jobs
+            .lock()
+            .unwrap()
+            .insert(ID.into(), Job::new(Arc::new(AtomicBool::new(false))));
+
+        drop(JobReservation::new(Arc::clone(&registry), ID.into()));
+
+        assert!(!registry.jobs.lock().unwrap().contains_key(ID));
+    }
+
+    #[test]
+    fn committed_start_reservation_keeps_job_for_worker() {
+        let registry = Arc::new(Registry::new());
+        registry
+            .jobs
+            .lock()
+            .unwrap()
+            .insert(ID.into(), Job::new(Arc::new(AtomicBool::new(false))));
+
+        JobReservation::new(Arc::clone(&registry), ID.into()).commit();
+
+        assert!(registry.jobs.lock().unwrap().contains_key(ID));
+    }
 
     fn app() -> (tempfile::TempDir, Router) {
         let dir = tempfile::tempdir().unwrap();
