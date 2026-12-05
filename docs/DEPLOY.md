@@ -334,8 +334,10 @@ curl.exe），或在 WSL2 里用 cron。
 
 ```cron
 30 4 * * * curl -fsS -X POST http://127.0.0.1:8765/api/v1/firesky/data/prune \
-  -H 'Content-Type: application/json' -d '{}' >> /var/log/firesky-prune.log 2>&1
+  -H 'Content-Type: application/json' -d '{"max_age_days":7}' >> /var/log/firesky-prune.log 2>&1
 ```
+
+The default age is also seven days. Eligible cache files are permanently deleted; the endpoint does not move them into a growing trash directory.
 
 （Windows 同上用任务计划程序每天触发一次。）
 

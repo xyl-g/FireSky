@@ -378,6 +378,21 @@ fn resolve(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// Clamp mild GFS relative-humidity supersaturation or interpolation undershoot
+/// into `[0, 100]` (matching the EC and nowcast-prior paths), while leaving
+/// corrupted values outside `[-5, 120]` intact so `RawGrid::from_gfs` rejects them.
+fn clamp_gfs_humidity(grid: &mut gfs::GfsGrid) {
+    for ((kind, _, name), values) in &mut grid.fields {
+        if kind == "isobaricInhPa" && name == "r" {
+            for value in values.iter_mut() {
+                if value.is_finite() && (-5.0..=120.0).contains(value) {
+                    *value = value.clamp(0.0, 100.0);
+                }
+            }
+        }
+    }
+}
+
 fn subset_gfs(grid: &mut gfs::GfsGrid, bbox: Option<[f64; 4]>) -> Result<(), String> {
     let Some([west, east, north, south]) = bbox else {
         return Ok(());
@@ -390,11 +405,7 @@ fn subset_gfs(grid: &mut gfs::GfsGrid, bbox: Option<[f64; 4]>) -> Result<(), Str
         .filter_map(|(i, (&lat, &lon))| {
             (lat <= north as f32
                 && lat >= south as f32
-                && if west <= east {
-                    lon >= west as f32 && lon <= east as f32
-                } else {
-                    lon >= west as f32 || lon <= east as f32
-                })
+                && gfs::longitude_in_bounds(f64::from(lon), west, east))
             .then_some(i)
         })
         .collect();
@@ -411,7 +422,7 @@ fn subset_gfs(grid: &mut gfs::GfsGrid, bbox: Option<[f64; 4]>) -> Result<(), Str
 /// Stitch a second longitude-segment grid onto `base` (wrapped envelopes).
 /// Both parts must share the latitude axis and field set; longitudes are
 /// concatenated in segment order and the rectangular layout is re-sorted.
-fn merge_gfs_grids(base: &mut gfs::GfsGrid, part: gfs::GfsGrid) -> Result<(), String> {
+pub(crate) fn merge_gfs_grids(base: &mut gfs::GfsGrid, part: gfs::GfsGrid) -> Result<(), String> {
     if base.fields.keys().collect::<Vec<_>>() != part.fields.keys().collect::<Vec<_>>() {
         return Err("wrapped GFS segments carry different fields".into());
     }
@@ -419,18 +430,29 @@ fn merge_gfs_grids(base: &mut gfs::GfsGrid, part: gfs::GfsGrid) -> Result<(), St
     // so Geometry::canonicalize sees the same rectangular layout as a single
     // ordinary file.
     let mut cells: Vec<(f32, f32, usize, usize)> = Vec::new();
+    let mut seen = std::collections::HashMap::new();
     for (seg, grid) in [(0_usize, &*base), (1, &part)] {
         for (j, (&lat, &lon)) in grid.latitudes.iter().zip(&grid.longitudes).enumerate() {
+            let seam = lon.abs() == 180.0;
+            let key = (
+                lat.to_bits(),
+                if seam {
+                    (-180.0_f32).to_bits()
+                } else {
+                    lon.to_bits()
+                },
+            );
+            if let Some(previous_segment) = seen.get(&key) {
+                if seam && *previous_segment == 0 && seg == 1 {
+                    continue;
+                }
+                return Err("wrapped GFS segments overlap".into());
+            }
+            seen.insert(key, seg);
             cells.push((lat, lon, seg, j));
         }
     }
     cells.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let mut seen = std::collections::HashSet::new();
-    for &(lat, lon, _, _) in &cells {
-        if !seen.insert((lat.to_bits(), lon.to_bits())) {
-            return Err("wrapped GFS segments overlap".into());
-        }
-    }
     let keys: Vec<_> = base.fields.keys().cloned().collect();
     for key in keys {
         let a = &base.fields[&key];
@@ -446,7 +468,7 @@ fn merge_gfs_grids(base: &mut gfs::GfsGrid, part: gfs::GfsGrid) -> Result<(), St
     Ok(())
 }
 
-fn segment_bboxes(bbox: Option<[f64; 4]>) -> Vec<[f64; 4]> {
+pub(crate) fn segment_bboxes(bbox: Option<[f64; 4]>) -> Vec<[f64; 4]> {
     match bbox {
         Some(bbox) if bbox[0] > bbox[1] => vec![
             [bbox[0], 180.0, bbox[2], bbox[3]],
@@ -919,6 +941,7 @@ fn prepare_frame(
     let start = Instant::now();
     if matches!(input.model, Model::Gfs) {
         subset_gfs(&mut decoded, input.bbox)?;
+        clamp_gfs_humidity(&mut decoded);
     }
     Geometry::canonicalize(&mut decoded)?;
     let terrain = decoded
@@ -2110,30 +2133,55 @@ mod tests {
         // A covering-cache hit may answer the west segment with a broader
         // (even global) grid. Subsetting it with the combined wrapped bbox
         // would keep the east strip too and collide with the east file.
-        let mut wide =
-            gfs::GfsGrid::new(vec![0.0, 0.0, 0.0, 0.0], vec![170.0, 180.0, -180.0, -170.0]);
-        wide.fields.insert(
-            ("surface".into(), 0, "orog".into()),
-            vec![1.0, 2.0, 3.0, 4.0],
-        );
-        let mut east = gfs::GfsGrid::new(vec![0.0, 0.0], vec![-180.0, -170.0]);
+        let (wide_latitudes, wide_longitudes) =
+            gfs::coordinates(&[0.0, 0.0], &[170.0, 180.0]).unwrap();
+        let mut wide = gfs::GfsGrid::new(wide_latitudes, wide_longitudes);
+        wide.fields
+            .insert(("surface".into(), 0, "orog".into()), vec![1.0, 2.0]);
+        let (east_latitudes, east_longitudes) =
+            gfs::coordinates(&[0.0, 0.0], &[-180.0, -170.0]).unwrap();
+        let mut east = gfs::GfsGrid::new(east_latitudes, east_longitudes);
         east.fields
             .insert(("surface".into(), 0, "orog".into()), vec![30.0, 40.0]);
         subset_gfs(&mut wide, Some([170.0, 180.0, 0.0, 0.0])).unwrap();
         subset_gfs(&mut east, Some([-180.0, -170.0, 0.0, 0.0])).unwrap();
         merge_gfs_grids(&mut wide, east).unwrap();
-        // merge sorts by numeric longitude; canonicalize later treats the
-        // ±180 seam as equivalent, so the axis stays contiguous.
-        assert_eq!(wide.longitudes, [-180.0, -170.0, 170.0, 180.0]);
-        assert_eq!(
-            wide.fields.values().next().unwrap(),
-            &[30.0, 40.0, 1.0, 2.0]
-        );
+        // The shared antimeridian point is kept once from the base segment.
+        assert_eq!(wide.longitudes, [-180.0, -170.0, 170.0]);
+        assert_eq!(wide.fields.values().next().unwrap(), &[2.0, 40.0, 1.0]);
         // True duplicates (same segment decoded twice) must still fail.
         let mut dup = gfs::GfsGrid::new(vec![0.0, 0.0], vec![-180.0, -170.0]);
         dup.fields
             .insert(("surface".into(), 0, "orog".into()), vec![30.0, 40.0]);
         assert!(merge_gfs_grids(&mut wide, dup).is_err());
+    }
+
+    #[test]
+    fn wrapped_merge_deduplicates_decoder_normalized_antimeridian() {
+        let (west_lat, west_lon) = gfs::coordinates(&[0.0], &[180.0]).unwrap();
+        let (east_lat, east_lon) = gfs::coordinates(&[0.0], &[-180.0]).unwrap();
+        assert_eq!(west_lon, east_lon);
+
+        let mut west = gfs::GfsGrid::new(west_lat, west_lon);
+        west.fields
+            .insert(("surface".into(), 0, "orog".into()), vec![10.0]);
+        let mut east = gfs::GfsGrid::new(east_lat, east_lon);
+        east.fields
+            .insert(("surface".into(), 0, "orog".into()), vec![20.0]);
+
+        merge_gfs_grids(&mut west, east).unwrap();
+        assert_eq!(west.longitudes, [-180.0]);
+        assert_eq!(west.fields.values().next().unwrap(), &[10.0]);
+    }
+
+    #[test]
+    fn subset_keeps_normalized_antimeridian_at_closed_east_edge() {
+        let (latitudes, longitudes) = gfs::coordinates(&[0.0], &[180.0]).unwrap();
+        let mut grid = gfs::GfsGrid::new(latitudes, longitudes);
+        grid.fields
+            .insert(("surface".into(), 0, "orog".into()), vec![10.0]);
+        subset_gfs(&mut grid, Some([170.0, 180.0, 0.0, 0.0])).unwrap();
+        assert_eq!(grid.longitudes, [-180.0]);
     }
 
     #[test]
@@ -2262,5 +2310,24 @@ mod tests {
         let mut western = gfs::GfsGrid::new(vec![0., 0., 1., 1.], vec![-180., -179., -180., -179.]);
         let western = Geometry::canonicalize(&mut western).unwrap();
         assert!(western.inside(0., 180.));
+    }
+
+    #[test]
+    fn clamp_gfs_humidity_clamps_mild_overshoot_and_keeps_corrupt_values_rejected() {
+        let mut grid = gfs::GfsGrid::new(vec![0.0, 1.0], vec![100.0, 101.0]);
+        grid.fields
+            .insert(("isobaricInhPa".into(), 500, "r".into()), vec![103.5, -0.4]);
+        grid.fields
+            .insert(("isobaricInhPa".into(), 300, "r".into()), vec![150.0, 50.0]);
+        clamp_gfs_humidity(&mut grid);
+        assert_eq!(
+            grid.fields[&("isobaricInhPa".into(), 500, "r".into())],
+            vec![100.0, 0.0]
+        );
+        // Corrupted value > 120 must remain untouched so RawGrid::from_gfs still rejects it.
+        assert_eq!(
+            grid.fields[&("isobaricInhPa".into(), 300, "r".into())],
+            vec![150.0, 50.0]
+        );
     }
 }

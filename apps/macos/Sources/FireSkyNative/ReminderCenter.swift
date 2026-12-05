@@ -111,17 +111,18 @@ final class ReminderCenter: ObservableObject {
             content: content,
             trigger: UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false))
 
-        // 同一结果重复设置时先移除旧请求，避免通知中心出现两条。
-        if let existing = scheduled?.identifier {
-            center.removePendingNotificationRequests(withIdentifiers: [existing])
-            center.removeDeliveredNotifications(withIdentifiers: [existing])
-        }
-
+        let previousIdentifier = scheduled?.identifier
         center.add(request) { [weak self] error in
             DispatchQueue.main.async {
                 guard let self, error == nil else {
                     completion(false, error?.localizedDescription ?? "通知注册失败。")
                     return
+                }
+                // 新通知注册成功后再移除旧通知，避免注册失败时误删原有生效提醒。
+                if let existing = previousIdentifier, existing != identifier {
+                    let notificationCenter = UNUserNotificationCenter.current()
+                    notificationCenter.removePendingNotificationRequests(withIdentifiers: [existing])
+                    notificationCenter.removeDeliveredNotifications(withIdentifiers: [existing])
                 }
                 let item = Scheduled(identifier: identifier, key: key, title: title, body: body,
                                      fireDate: triggerDate, minutesBefore: minutesBefore,

@@ -156,26 +156,30 @@ impl TaskHistory {
         directory(&root.join("jobs"))?;
         directory(&root.join("owners"))?;
         directory(&root.join("snapshots"))?;
-        let owner_file = tempfile::Builder::new()
-            .prefix("owner-")
-            .suffix(".lock")
-            .tempfile_in(root.join("owners"))
-            .map_err(|error| error.to_string())?;
-        owner_file
-            .as_file()
-            .try_lock_exclusive()
-            .map_err(|error| error.to_string())?;
-        let (owner_lock, owner_path) = owner_file.keep().map_err(|error| error.to_string())?;
-        owner_lock.sync_all().map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        File::open(root.join("owners"))
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| error.to_string())?;
-        let owner = owner_path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .ok_or("invalid task history owner")?
-            .to_owned();
+        let (owner_lock, owner) = {
+            let _guard = Lock::acquire(&root.join("store.lock"), 5.0)?;
+            let owner_file = tempfile::Builder::new()
+                .prefix("owner-")
+                .suffix(".lock")
+                .tempfile_in(root.join("owners"))
+                .map_err(|error| error.to_string())?;
+            owner_file
+                .as_file()
+                .try_lock_exclusive()
+                .map_err(|error| error.to_string())?;
+            let (owner_lock, owner_path) = owner_file.keep().map_err(|error| error.to_string())?;
+            owner_lock.sync_all().map_err(|error| error.to_string())?;
+            #[cfg(unix)]
+            File::open(root.join("owners"))
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| error.to_string())?;
+            let owner = owner_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or("invalid task history owner")?
+                .to_owned();
+            (owner_lock, owner)
+        };
         let history = Arc::new(Self {
             root,
             owner,
@@ -190,6 +194,9 @@ impl TaskHistory {
 
     /// 清理已退出进程遗留的 owners/owner-*.lock 文件，避免长期运行后堆积。
     fn prune_dead_owners(&self) {
+        let Ok(_guard) = self.lock() else {
+            return;
+        };
         let Ok(entries) = fs::read_dir(self.root.join("owners")) else {
             return;
         };
@@ -429,17 +436,7 @@ impl TaskHistory {
         Ok(())
     }
 
-    /// 任务历史列表（分页，v1.8.0 可用性）：`before` 为上一页最后一条的
-    /// `created_at_utc`，返回严格更早的记录；响应携带 `next_cursor`/
-    /// `has_more`，超过单页上限的记录不再对 UI 不可见（方案 §4 分页口径）。
-    pub fn list(&self, limit: usize, before: Option<&str>) -> Result<Value, String> {
-        if !(1..=100).contains(&limit) {
-            return Err("task history limit must be within 1..100".into());
-        }
-        let parsed_cursor = match before {
-            Some(cursor) => Some(Self::parse_cursor(cursor)?),
-            None => None,
-        };
+    fn ordered_records(&self) -> Result<(Vec<Record>, Vec<Value>), String> {
         let _guard = self.lock()?;
         let mut records = Vec::new();
         let mut issues = Vec::new();
@@ -460,6 +457,54 @@ impl TaskHistory {
                 .cmp(&left.created_at_utc)
                 .then_with(|| right.task_id.cmp(&left.task_id))
         });
+        Ok((records, issues))
+    }
+
+    fn public_record(record: Record) -> Value {
+        let mut value = serde_json::to_value(record).expect("task record is serializable");
+        value.as_object_mut().unwrap().remove("events");
+        value.as_object_mut().unwrap().remove("owner");
+        value
+    }
+
+    /// Returns all forecast history snapshots from a single directory scan for
+    /// the HTTP job registry, which applies its own offset pagination after merge.
+    pub fn forecast_jobs(&self, before: Option<&str>) -> Result<Vec<Value>, String> {
+        let parsed_cursor = match before {
+            Some(cursor) => Some(Self::parse_cursor(cursor)?),
+            None => None,
+        };
+        let (mut records, _) = self.ordered_records()?;
+        if let Some((cursor_ts, cursor_id)) = parsed_cursor {
+            records.retain(
+                |record| match record.created_at_utc.as_str().cmp(cursor_ts) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Equal => {
+                        cursor_id.is_some_and(|id| record.task_id.as_str() < id)
+                    }
+                    std::cmp::Ordering::Greater => false,
+                },
+            );
+        }
+        Ok(records
+            .into_iter()
+            .filter(|record| record.method == "forecast")
+            .map(Self::public_record)
+            .collect())
+    }
+
+    /// 任务历史列表（分页，v1.8.0 可用性）：`before` 为上一页最后一条的
+    /// `created_at_utc`，返回严格更早的记录；响应携带 `next_cursor`/
+    /// `has_more`，超过单页上限的记录不再对 UI 不可见（方案 §4 分页口径）。
+    pub fn list(&self, limit: usize, before: Option<&str>) -> Result<Value, String> {
+        if !(1..=100).contains(&limit) {
+            return Err("task history limit must be within 1..100".into());
+        }
+        let parsed_cursor = match before {
+            Some(cursor) => Some(Self::parse_cursor(cursor)?),
+            None => None,
+        };
+        let (mut records, issues) = self.ordered_records()?;
         let total = records.len();
         if let Some((cursor_ts, cursor_id)) = parsed_cursor {
             records.retain(
@@ -478,15 +523,7 @@ impl TaskHistory {
             .last()
             .filter(|_| has_more)
             .map(|record| format!("{}|{}", record.created_at_utc, record.task_id));
-        let rows: Vec<_> = records
-            .into_iter()
-            .map(|record| {
-                let mut value = serde_json::to_value(record).expect("task record is serializable");
-                value.as_object_mut().unwrap().remove("events");
-                value.as_object_mut().unwrap().remove("owner");
-                value
-            })
-            .collect();
+        let rows: Vec<_> = records.into_iter().map(Self::public_record).collect();
         Ok(
             json!({"schema":SCHEMA,"tasks":rows,"total":total,"issues":issues,"automatic_restart":false,
             "has_more":has_more,"next_cursor":next_cursor}),

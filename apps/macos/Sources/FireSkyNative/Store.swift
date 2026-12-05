@@ -1410,14 +1410,17 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         taskHistoryEventsTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                taskHistoryEventsLoading = false
-                taskHistoryEventsTask = nil
+                if self.selectedTaskHistoryID == taskID {
+                    self.taskHistoryEventsLoading = false
+                    self.taskHistoryEventsTask = nil
+                }
             }
             do {
                 let response = try await engine.call("task_events", [
                     "task_id": taskID, "after_seq": 0,
                 ])
                 try Task.checkCancellation()
+                guard self.selectedTaskHistoryID == taskID else { return }
                 guard response["task_id"] as? String == taskID,
                       let values = response["events"] as? [JSONObject],
                       let next = (response["next_seq"] as? NSNumber)?.intValue,
@@ -1442,10 +1445,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                         data: value["data"] as? JSONObject ?? [:]
                     ))
                 }
+                guard self.selectedTaskHistoryID == taskID else { return }
                 taskHistoryEvents = parsed
                 taskHistoryEventsTruncated = response["truncated"] as? Bool ?? false
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.selectedTaskHistoryID == taskID else { return }
                 taskHistoryEventsError = friendlyEngineMessage(error.localizedDescription)
             }
         }
@@ -1480,12 +1484,18 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         }
         taskResult = nil
         taskResultState = .loading
+        let requestedTaskID = item.taskID
         taskResultTask = Task { [weak self] in
             guard let self else { return }
-            defer { taskResultTask = nil }
+            defer {
+                if self.taskResultTaskID == requestedTaskID {
+                    self.taskResultTask = nil
+                }
+            }
             do {
-                let response = try await engine.call("result_restore", ["task_id": item.taskID])
+                let response = try await engine.call("result_restore", ["task_id": requestedTaskID])
                 try Task.checkCancellation()
+                guard self.taskResultTaskID == requestedTaskID else { return }
                 let isNowcast = item.retryRequest?.kind == .nowcast || response["forecast_mode"] as? String == "nowcast"
                 if !isNowcast {
                     guard let results = response["model_results"] as? JSONObject,
@@ -1493,11 +1503,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                         throw EngineError(message: "预测详情快照不完整。")
                     }
                 }
-                taskResultCache[item.taskID] = response
+                taskResultCache[requestedTaskID] = response
                 taskResult = response
                 taskResultState = .loaded
             } catch is CancellationError {
             } catch {
+                guard self.taskResultTaskID == requestedTaskID else { return }
                 taskResultState = .unavailable(friendlyEngineMessage(error.localizedDescription))
             }
         }
@@ -2527,7 +2538,6 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     func refreshHelperStatus() {
         helperAvailable = SyncHelperInstaller.isAvailable
         helperInstalled = SyncHelperInstaller.isInstalled()
-        helperLoaded = SyncHelperInstaller.isLoaded()
         helperWorkspaceMismatch = helperInstalled
             && !SyncHelperInstaller.installedWorkspace(expected: workspace)
         let primary = SyncHelperInstaller.stateDirectory(for: workspace)
@@ -2540,6 +2550,13 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             helperStatus = json
         } else {
             helperStatus = [:]
+        }
+        Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                SyncHelperInstaller.isLoaded()
+            }.value
+            guard let self else { return }
+            self.helperLoaded = loaded
         }
     }
 
@@ -2885,13 +2902,17 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         publicationTask?.cancel()
         regionalProfileTask?.cancel()
         frozenProfileTask?.cancel()
+        downloadProbeTask?.cancel()
+        terrainTask?.cancel()
+        terrainDownloadTask?.cancel()
         taskHistoryTask?.cancel()
         taskHistoryEventsTask?.cancel()
+        taskResultTask?.cancel()
         syncTickTask?.cancel()
         syncSourcesTask?.cancel()
         sessionSaveTask?.cancel()
         saveSession()
-        engine.stop()
+        engine.stopAndWait()
     }
 }
 

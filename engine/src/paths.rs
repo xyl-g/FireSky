@@ -87,73 +87,91 @@ struct Move {
     from: &'static str,
     /// 迁移目标（相对 workspace）；目标的父目录会按需创建。
     to: &'static str,
+    /// 若任一环境变量已显式覆盖该路径，则跳过迁移（保留用户/运维配置）。
+    env_keys: &'static [&'static str],
 }
 
 const MIGRATION_MOVES: &[Move] = &[
     Move {
         from: ".cache/gfs",
         to: "gfs",
+        env_keys: &["FIRESKY_GFS_CACHE_DIR"],
     },
     Move {
         from: ".cache/ecmwf",
         to: "ecmwf",
+        env_keys: &["FIRESKY_ECMWF_CACHE_DIR"],
     },
     Move {
         from: ".cache/cams",
         to: "cams",
+        env_keys: &["FIRESKY_CAMS_CACHE_DIR"],
     },
     Move {
         from: ".cache/himawari-hsd",
         to: "himawari-hsd",
+        env_keys: &["FIRESKY_HSD_CACHE_DIR", "FIRESKY_SATELLITE_CACHE_DIR"],
     },
     Move {
         from: ".cache/srtm",
         to: "srtm",
+        env_keys: &["FIRESKY_SRTM_CACHE_DIR"],
     },
     Move {
         from: ".cache/locations.json",
         to: "locations.json",
+        env_keys: &["FIRESKY_LOCATIONS_PATH"],
     },
     Move {
         from: ".cache/profiles",
         to: "profiles",
+        env_keys: &["FIRESKY_PROFILES_DIR"],
     },
     Move {
         from: ".cache/map-frames",
         to: "map-frames",
+        env_keys: &["FIRESKY_MAP_CACHE_DIR"],
     },
     Move {
         from: ".cache/point-forecasts",
         to: "point-forecasts",
+        env_keys: &["FIRESKY_POINT_CACHE_DIR"],
     },
     Move {
         from: ".cache/regional-forecasts",
         to: "regional-forecasts",
+        env_keys: &["FIRESKY_REGIONAL_CACHE_DIR"],
     },
     // 报告：reports/web → reports（web 目录语义不变，内容上移一层）。
     Move {
         from: "reports/web",
         to: "reports",
+        env_keys: &["FIRESKY_REPORT_DIR"],
     },
     Move {
         from: ".firesky/state/tasks",
         to: "state/tasks",
+        env_keys: &["FIRESKY_TASK_HISTORY_DIR", "FIRESKY_STATE_DIR"],
     },
     Move {
         from: ".firesky/state/data-sync.json",
         to: "state/data-sync.json",
+        env_keys: &["FIRESKY_STATE_DIR"],
     },
     Move {
         from: ".firesky/state/ads-jobs.json",
         to: "state/ads-jobs.json",
+        env_keys: &["FIRESKY_STATE_DIR"],
     },
     Move {
         from: ".firesky/state/alert-sent.json",
         to: "state/alert-sent.json",
+        env_keys: &["FIRESKY_STATE_DIR"],
     },
     Move {
         from: ".firesky/settings",
         to: "settings",
+        env_keys: &["FIRESKY_SETTINGS_DIR"],
     },
 ];
 
@@ -226,6 +244,7 @@ pub fn status(workspace: &Path) -> Value {
         "FIRESKY_ECMWF_CACHE_DIR",
         "FIRESKY_CAMS_CACHE_DIR",
         "FIRESKY_HSD_CACHE_DIR",
+        "FIRESKY_SATELLITE_CACHE_DIR",
         "FIRESKY_SRTM_CACHE_DIR",
         "FIRESKY_LOCATIONS_PATH",
         "FIRESKY_REPORT_DIR",
@@ -253,10 +272,49 @@ pub fn status(workspace: &Path) -> Value {
     })
 }
 
+fn recover_staged_reports(workspace: &Path) -> Result<Option<Value>, String> {
+    let staged = workspace.join("reports-migrating-tmp");
+    match fs::symlink_metadata(&staged) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err("reports migration staging path is not a directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    }
+
+    let reports = workspace.join("reports");
+    let reports_exists = match fs::symlink_metadata(&reports) {
+        Ok(metadata) if metadata.is_dir() => true,
+        Ok(_) => return Err("reports migration destination is not a directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    let report_source = reports.join("web");
+    if reports_exists || env::var_os("FIRESKY_REPORT_DIR").is_some() {
+        match fs::symlink_metadata(&report_source) {
+            Ok(_) => return Err("reports migration staging path conflicts with reports/web".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        fs::create_dir_all(&reports).map_err(|error| error.to_string())?;
+        fs::rename(&staged, &report_source).map_err(|error| error.to_string())?;
+        return Ok(None);
+    }
+
+    // The parent directory was already removed; complete the rename so a
+    // restart cannot strand reports outside the visible data layout.
+    fs::rename(&staged, &reports).map_err(|error| error.to_string())?;
+    Ok(Some(json!({
+        "from": "reports/web",
+        "to": "reports",
+        "bytes": tree_bytes(&reports),
+    })))
+}
+
 /// 执行迁移：同卷 rename 逐项移动，任何冲突立即整单回滚（已完成的移动
 /// 按逆序移回），失败时旧布局保持完整可用。迁移成功写入可见布局标记；
 /// `.cache`/`.firesky` 残壳不删除（确认后的清理交给用户，方案 8.2-7）。
 pub fn migrate(workspace: &Path) -> Result<Value, String> {
+    let recovered_report = recover_staged_reports(workspace)?;
     if generation(workspace) == Generation::Visible {
         return Ok(json!({
             "contract": "firesky-data-layout-migrate-v1",
@@ -265,10 +323,18 @@ pub fn migrate(workspace: &Path) -> Result<Value, String> {
         }));
     }
     let mut completed: Vec<(&Move, PathBuf)> = Vec::new();
-    let mut migrated = Vec::new();
+    let mut migrated = recovered_report.into_iter().collect::<Vec<_>>();
     let mut skipped = Vec::new();
     let mut failure: Option<String> = None;
     for item in MIGRATION_MOVES {
+        if let Some(env_key) = item.env_keys.iter().find(|key| env::var_os(key).is_some()) {
+            skipped.push(json!({
+                "from": item.from,
+                "to": item.to,
+                "reason": format!("overridden by {env_key}"),
+            }));
+            continue;
+        }
         let from = workspace.join(item.from);
         let to = workspace.join(item.to);
         if !from.exists() {
@@ -286,8 +352,15 @@ pub fn migrate(workspace: &Path) -> Result<Value, String> {
             let staged = to.parent().unwrap().join("reports-migrating-tmp");
             let step = || -> Result<(), String> {
                 fs::rename(&from, &staged).map_err(|e| e.to_string())?;
-                fs::remove_dir_all(&to).map_err(|e| e.to_string())?;
-                fs::rename(&staged, &to).map_err(|e| e.to_string())
+                if let Err(err) = fs::remove_dir_all(&to) {
+                    let _ = fs::rename(&staged, &from);
+                    return Err(err.to_string());
+                }
+                if let Err(err) = fs::rename(&staged, &to) {
+                    let _ = fs::create_dir_all(&to).and_then(|()| fs::rename(&staged, &from));
+                    return Err(err.to_string());
+                }
+                Ok(())
             };
             match step() {
                 Ok(()) => {
@@ -460,6 +533,27 @@ mod tests {
     }
 
     #[test]
+    fn migrate_recovers_reports_staged_before_restart() {
+        remove_env("FIRESKY_REPORT_DIR");
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        fs::create_dir_all(workspace.join(".cache/gfs")).unwrap();
+        let staged = workspace.join("reports-migrating-tmp");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("result.json"), b"report").unwrap();
+
+        let result = migrate(workspace).unwrap();
+
+        assert_eq!(result["status"], "migrated");
+        assert_eq!(
+            fs::read(workspace.join("reports/result.json")).unwrap(),
+            b"report"
+        );
+        assert!(!staged.exists());
+        assert!(workspace.join(MARKER_FILE).is_file());
+    }
+
+    #[test]
     fn migrate_rolls_back_on_conflict_and_keeps_legacy_usable() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path();
@@ -591,12 +685,21 @@ pub fn inventory_categories(workspace: &Path, cancel: &AtomicBool) -> Result<Val
     let categories: Vec<(&str, PathBuf)> = vec![
         (
             "satellite",
-            resolve(
-                workspace,
-                "FIRESKY_HSD_CACHE_DIR",
-                ".cache/himawari-hsd",
-                "himawari-hsd",
-            ),
+            if env::var_os("FIRESKY_HSD_CACHE_DIR").is_some() {
+                resolve(
+                    workspace,
+                    "FIRESKY_HSD_CACHE_DIR",
+                    ".cache/himawari-hsd",
+                    "himawari-hsd",
+                )
+            } else {
+                resolve(
+                    workspace,
+                    "FIRESKY_SATELLITE_CACHE_DIR",
+                    ".cache/himawari-hsd",
+                    "himawari-hsd",
+                )
+            },
         ),
         (
             "srtm",

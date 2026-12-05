@@ -56,6 +56,28 @@ fn check(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
+type ActiveRequests = Mutex<BTreeMap<String, Arc<AtomicBool>>>;
+
+fn request_active_cancel(
+    active: &mut BTreeMap<String, Arc<AtomicBool>>,
+    id: &str,
+) -> Option<Arc<AtomicBool>> {
+    let cancel = active.get(id).cloned();
+    if let Some(cancel) = &cancel {
+        cancel.store(true, Ordering::Release);
+    }
+    cancel
+}
+
+fn take_active_completion(active: &ActiveRequests, id: &str) -> io::Result<bool> {
+    let mut active = active
+        .lock()
+        .map_err(|_| io::Error::other("desktop state poisoned"))?;
+    Ok(active
+        .remove(id)
+        .is_some_and(|cancel| cancel.load(Ordering::Acquire)))
+}
+
 fn json_file(path: &Path, value: &Value) -> Result<(), String> {
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -524,12 +546,20 @@ impl Runtime {
         self.history.request_cancel(request_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn task_history_list(
         &self,
         limit: usize,
         before: Option<&str>,
     ) -> Result<Value, String> {
         self.history.list(limit, before)
+    }
+
+    pub(crate) fn task_history_forecast_jobs(
+        &self,
+        before: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        self.history.forecast_jobs(before)
     }
 
     pub(crate) fn task_history_detail(&self, task_id: &str) -> Result<Value, String> {
@@ -714,7 +744,11 @@ impl Runtime {
             "alert_settings" => crate::alert_rules::load_status(&self.workspace),
             "save_alert_settings" => crate::alert_rules::save(&self.workspace, params),
             "test_alert_webhook" => crate::alert_rules::send_test_webhook(&self.workspace, params),
-            "alert_evaluate" => crate::alert_rules::evaluate_after_sync(&self.workspace),
+            "alert_evaluate" => crate::alert_rules::evaluate_after_sync_with_runtime(
+                &self.workspace,
+                Some(self),
+                Some(&cancel),
+            ),
             "data_sync_settings" => crate::desktop_sync::status(&self.workspace),
             "save_data_sync_settings" => crate::desktop_sync::save(&self.workspace, params),
             "data_sync_due" => {
@@ -1142,14 +1176,19 @@ impl Runtime {
         self.forecast_models(&payload, regional, &cancel, &|_| Ok(()))
     }
 
-    pub(crate) fn compute_cached_point_for_alert(&self, payload: Value) -> Result<Value, String> {
+    pub(crate) fn compute_cached_point_for_alert(
+        &self,
+        payload: Value,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, String> {
         let _guard = self
             .operation
             .try_lock()
             .map_err(|_| "another prepare/forecast is active")?;
-        let cancel = AtomicBool::new(false);
+        let fallback = AtomicBool::new(false);
+        let cancel = cancel.unwrap_or(&fallback);
         let payload = Self::normalized(payload)?;
-        self.forecast_models(&payload, false, &cancel, &|_| Ok(()))
+        self.forecast_models(&payload, false, cancel, &|_| Ok(()))
     }
 
     fn forecast_models(
@@ -1731,6 +1770,17 @@ impl Runtime {
         Ok(result)
     }
 
+    fn resolve_regional_cached(
+        &self,
+        payload: &Value,
+        cancel: &AtomicBool,
+    ) -> Result<Value, String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = dir.path().join("prepare.json");
+        json_file(&path, &self.context_input(payload, true, false))?;
+        desktop_prepare::resolve_cached_cancellable(desktop_prepare::Params { path }, cancel)
+    }
+
     fn regional(
         &self,
         payload: &Value,
@@ -1740,7 +1790,7 @@ impl Runtime {
     ) -> Result<Value, String> {
         let context = self.context(payload, true, false)?;
         check(cancel)?;
-        let prepared = self.prepare_one(payload, true, cancel, Some(progress))?;
+        let prepared = self.resolve_regional_cached(payload, cancel)?;
         check(cancel)?;
         if prepared["model_source"] != model
             || time_contract::parse_utc(
@@ -2421,7 +2471,7 @@ pub fn serve_runtime(
     output: impl Write + Send,
     runtime: Runtime,
 ) -> io::Result<()> {
-    let active = Mutex::new(BTreeMap::<String, Arc<AtomicBool>>::new());
+    let active = ActiveRequests::default();
     let output = Mutex::new(output);
     let (sender, receiver) =
         mpsc::sync_channel::<(Request, Arc<AtomicBool>, Option<crate::task_history::Task>)>(16);
@@ -2460,10 +2510,9 @@ pub fn serve_runtime(
                         )
                     }))
                     .unwrap_or_else(|_| Err("native desktop worker panicked".into()));
-                    let mut active = active
-                        .lock()
-                        .map_err(|_| io::Error::other("desktop state poisoned"))?;
-                    let cancelled = cancel.load(Ordering::Acquire);
+                    // Removal and cancellation observation share the active
+                    // map lock, so a cancel request cannot race task.finish.
+                    let cancelled = take_active_completion(active, &request.id)?;
                     if let Some(task) = task {
                         if let Err(message) = task.finish(&result, cancelled) {
                             result = Err(format!("task history commit failed: {message}"));
@@ -2481,7 +2530,6 @@ pub fn serve_runtime(
                             Err(message) => error(json!(request.id), "operation_failed", &message),
                         }
                     };
-                    active.remove(&request.id);
                     send(output, &message)?;
                 }
             }));
@@ -2545,12 +2593,12 @@ pub fn serve_runtime(
                 } else if request.method == "cancel" {
                     let target = request.params["request_id"]
                         .as_str()
-                        .and_then(|id| active.get(id));
-                    if let Some(cancel) = target {
-                        cancel.store(true, Ordering::Release);
+                        .and_then(|id| request_active_cancel(&mut active, id));
+                    if target.is_some() {
                         if let Err(message) = runtime
                             .cancel_history(request.params["request_id"].as_str().unwrap_or(""))
                         {
+                            drop(active);
                             send(
                                 &output,
                                 &error(json!(request.id), "operation_failed", &message),
@@ -2558,6 +2606,7 @@ pub fn serve_runtime(
                             continue;
                         }
                     }
+                    drop(active);
                     send(
                         &output,
                         &json!({"id":request.id,"type":"result","result":{"requested":target.is_some()}}),

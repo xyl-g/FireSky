@@ -112,17 +112,26 @@ extension Store {
     func loadTaskHistory(older: Bool = false) {
         guard online, !taskHistoryLoading else { return }
         if older && (taskHistoryCursor == nil || !taskHistoryHasMore) { return }
-        Task { [weak self] in
+        let requestID = UUID()
+        taskHistoryRequestID = requestID
+        taskHistoryTask = Task { [weak self] in
             guard let self else { return }
             taskHistoryLoading = true
             taskHistoryError = ""
-            defer { taskHistoryLoading = false }
+            defer {
+                if self.taskHistoryRequestID == requestID {
+                    self.taskHistoryLoading = false
+                    self.taskHistoryTask = nil
+                }
+            }
             do {
                 var params: JSONObject = ["limit": 100]
                 if older, let cursor = taskHistoryCursor {
                     params["before"] = cursor
                 }
                 let response = try await engine.call("task_history", params)
+                try Task.checkCancellation()
+                guard self.taskHistoryRequestID == requestID, self.online else { return }
                 guard response["schema"] as? String == "firesky-task-history-v1",
                       let tasks = response["tasks"] as? [JSONObject] else {
                     throw EngineError(message: "任务历史协议不匹配，请重新连接服务器。")
@@ -141,6 +150,7 @@ extension Store {
                 }
             } catch is CancellationError {
             } catch {
+                guard self.taskHistoryRequestID == requestID else { return }
                 taskHistoryError = friendlyEngineMessage(error.localizedDescription)
             }
         }
@@ -152,6 +162,7 @@ extension Store {
             return
         }
         guard taskHistory.contains(where: { $0.taskID == taskID }) else { return }
+        taskEventsTask?.cancel()
         selectedTaskID = taskID
         taskEvents = []
         taskEventsError = ""
@@ -161,11 +172,18 @@ extension Store {
         } else {
             resetTaskResult()
         }
-        Task { [weak self] in
+        taskEventsTask = Task { [weak self] in
             guard let self else { return }
-            defer { taskEventsLoading = false }
+            defer {
+                if self.selectedTaskID == taskID {
+                    self.taskEventsLoading = false
+                    self.taskEventsTask = nil
+                }
+            }
             do {
                 let response = try await engine.call("task_events", ["task_id": taskID, "after_seq": 0])
+                try Task.checkCancellation()
+                guard self.selectedTaskID == taskID else { return }
                 guard response["task_id"] as? String == taskID,
                       let values = response["events"] as? [JSONObject] else {
                     throw EngineError(message: "任务事件协议不匹配。")
@@ -186,14 +204,19 @@ extension Store {
                         percent: data["percent"] as? Double
                     )
                 }
+                guard self.selectedTaskID == taskID else { return }
                 taskEvents = rows
+            } catch is CancellationError {
             } catch {
+                guard self.selectedTaskID == taskID else { return }
                 taskEventsError = friendlyEngineMessage(error.localizedDescription)
             }
         }
     }
 
     func clearTaskSelection() {
+        taskEventsTask?.cancel()
+        taskEventsTask = nil
         selectedTaskID = nil
         taskEvents = []
         taskEventsError = ""
@@ -207,6 +230,7 @@ extension Store {
             return
         }
         guard taskResultTaskID != item.taskID else { return }
+        taskResultTask?.cancel()
         taskResultTaskID = item.taskID
         if let cached = taskResultCache[item.taskID] {
             taskResult = cached
@@ -218,23 +242,35 @@ extension Store {
         taskResultLoading = true
         taskResultError = ""
         let targetKind = WorkbenchMode(rawValue: item.retryKind ?? "point") ?? .point
-        Task { [weak self] in
+        let requestedTaskID = item.taskID
+        taskResultTask = Task { [weak self] in
             guard let self else { return }
-            defer { taskResultLoading = false }
+            defer {
+                if self.taskResultTaskID == requestedTaskID {
+                    self.taskResultLoading = false
+                    self.taskResultTask = nil
+                }
+            }
             do {
-                let response = try await engine.call("result_restore", ["task_id": item.taskID])
+                let response = try await engine.call("result_restore", ["task_id": requestedTaskID])
+                try Task.checkCancellation()
+                guard self.taskResultTaskID == requestedTaskID else { return }
                 guard Self.isValidRestoredResult(response, kind: targetKind) else {
                     throw EngineError(message: "预测详情快照不完整。")
                 }
-                taskResultCache[item.taskID] = response
+                taskResultCache[requestedTaskID] = response
                 taskResult = response
+            } catch is CancellationError {
             } catch {
+                guard self.taskResultTaskID == requestedTaskID else { return }
                 taskResultError = friendlyEngineMessage(error.localizedDescription)
             }
         }
     }
 
     private func resetTaskResult() {
+        taskResultTask?.cancel()
+        taskResultTask = nil
         taskResultTaskID = nil
         taskResult = nil
         taskResultLoading = false

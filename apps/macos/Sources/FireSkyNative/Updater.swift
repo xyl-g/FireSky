@@ -211,6 +211,7 @@ final class Updater: ObservableObject {
         request.timeoutInterval = 20
 
         let session = makeSession()
+        defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 403 || status == 429 {
@@ -428,11 +429,21 @@ final class Updater: ObservableObject {
         }
     }
 
-    /// SHA256SUMS.txt 校验（存在才校验；缺失视为通过并在安装摘要中说明）。
+    /// SHA256SUMS.txt 校验（强制 fail-closed，缺失或校验失败均放弃安装）。
     private func verifyChecksum(_ info: Info, _ archive: URL) async throws {
-        guard let checksumURL = info.checksumURL else { return }
+        var verified = false
+        defer {
+            if !verified {
+                try? FileManager.default.removeItem(at: archive)
+            }
+        }
+        guard let checksumURL = info.checksumURL else {
+            throw UpdateError.network("该版本缺少 SHA256SUMS.txt 校验文件，已放弃安装")
+        }
         let request = URLRequest(url: checksumURL, timeoutInterval: 30)
-        let (data, response) = try await makeSession().data(for: request)
+        let session = makeSession()
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw UpdateError.network("无法获取 SHA256SUMS.txt 进行校验")
         }
@@ -455,9 +466,9 @@ final class Updater: ObservableObject {
             try Self.sha256(of: archive)
         }.value
         guard actual == expected.lowercased() else {
-            try? FileManager.default.removeItem(at: archive)
             throw UpdateError.checksum
         }
+        verified = true
     }
 
     nonisolated static func sha256(of file: URL) throws -> String {
@@ -487,8 +498,8 @@ final class Updater: ObservableObject {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
                 process.arguments = arguments
-                process.standardOutput = Pipe()
-                process.standardError = Pipe()
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
                 try process.run()
                 process.waitUntilExit()
                 guard process.terminationStatus == 0 else {

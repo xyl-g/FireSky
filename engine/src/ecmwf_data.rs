@@ -813,13 +813,24 @@ fn download(
     let mut upgrading_legacy = false;
     let cached_hit = if regular(&target)? {
         let started = Instant::now();
-        let (probe, has_layer_clouds) = cached(codes, &transfer.config, cycle, hour, &target)?;
-        transfer.header_probe_ms += started.elapsed().as_secs_f64() * 1000.0;
-        if !allow || !refresh_legacy || has_layer_clouds {
-            Some(probe)
-        } else {
-            upgrading_legacy = true;
-            None
+        match cached(codes, &transfer.config, cycle, hour, &target) {
+            Ok((probe, has_layer_clouds)) => {
+                transfer.header_probe_ms += started.elapsed().as_secs_f64() * 1000.0;
+                if !allow || !refresh_legacy || has_layer_clouds {
+                    Some(probe)
+                } else {
+                    upgrading_legacy = true;
+                    None
+                }
+            }
+            Err(_) if allow => {
+                // Interrupted pair publication or a corrupt cache must be
+                // replaceable; never let a stale target block a fresh download.
+                transfer.header_probe_ms += started.elapsed().as_secs_f64() * 1000.0;
+                upgrading_legacy = true;
+                None
+            }
+            Err(error) => return Err(error),
         }
     } else {
         if !allow {
@@ -858,12 +869,17 @@ fn download(
         if !upgrading_legacy && regular(&target)? {
             return Err("EC cache target appeared during download".into());
         }
-        regular(&sidecar(&target))?;
-        meta.persist(sidecar(&target))
-            .map_err(|e| format!("ec: persist meta: {}", e.error.to_string()))?;
+        let meta_path = sidecar(&target);
+        regular(&meta_path)?;
+        if meta_path.exists() {
+            fs::remove_file(&meta_path)
+                .map_err(|e| format!("ec: remove old metadata sidecar: {e}"))?;
+        }
         temporary
             .persist(&target)
             .map_err(|e| format!("ec: persist bundle: {}", e.error.to_string()))?;
+        meta.persist(&meta_path)
+            .map_err(|e| format!("ec: persist meta: {}", e.error.to_string()))?;
         #[cfg(unix)]
         File::open(parent)
             .and_then(|f| f.sync_all())
@@ -1119,6 +1135,22 @@ pub(crate) fn snapshot_cycle(
     )
 }
 
+pub(crate) fn cycle_cached(
+    config: &Config,
+    cycle: DateTime<Utc>,
+    targets: &[DateTime<Utc>],
+) -> bool {
+    let Ok(needed) = hours(cycle, targets) else {
+        return false;
+    };
+    !needed.is_empty()
+        && needed.into_iter().all(|hour| {
+            let target = path(&config.cache_dir, cycle, hour);
+            regular(&target).unwrap_or(false)
+                && cached_layer_clouds(config, cycle, hour, &target).is_ok()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1202,6 +1234,33 @@ mod tests {
         assert!(metadata_matches(&legacy, &ecmwf, cycle, 9));
         assert!(metadata_has_layer_clouds(&upgraded));
         assert!(!metadata_has_layer_clouds(&legacy));
+    }
+
+    #[test]
+    fn cycle_cached_requires_a_matching_metadata_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            cache_dir: dir.path().to_owned(),
+            ..Default::default()
+        };
+        let cycle = parse_cycle("2026-12-05T00:00:00Z").unwrap();
+        let target_hour = 6;
+        let target = path(&config.cache_dir, cycle, target_hour);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"cached bundle").unwrap();
+        let targets = [cycle + Duration::hours(target_hour)];
+
+        assert!(!cycle_cached(&config, cycle, &targets));
+
+        fs::write(
+            sidecar(&target),
+            serde_json::to_vec(&metadata(&config, cycle, target_hour)).unwrap(),
+        )
+        .unwrap();
+        assert!(cycle_cached(&config, cycle, &targets));
+
+        fs::write(sidecar(&target), b"{}").unwrap();
+        assert!(!cycle_cached(&config, cycle, &targets));
     }
 
     #[test]

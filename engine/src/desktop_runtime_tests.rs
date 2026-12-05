@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn cancel_and_completion_are_linearized_by_active_request_lock() {
+    let active = ActiveRequests::default();
+    active
+        .lock()
+        .unwrap()
+        .insert("request".into(), Arc::new(AtomicBool::new(false)));
+
+    {
+        let mut requests = active.lock().unwrap();
+        assert!(request_active_cancel(&mut requests, "request").is_some());
+    }
+    assert!(take_active_completion(&active, "request").unwrap());
+    {
+        let mut requests = active.lock().unwrap();
+        assert!(request_active_cancel(&mut requests, "request").is_none());
+    }
+
+    active
+        .lock()
+        .unwrap()
+        .insert("completed".into(), Arc::new(AtomicBool::new(false)));
+    assert!(!take_active_completion(&active, "completed").unwrap());
+    {
+        let mut requests = active.lock().unwrap();
+        assert!(request_active_cancel(&mut requests, "completed").is_none());
+    }
+}
+
+#[test]
 fn hello_is_python_free_and_advertises_native_nowcast() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(dir.path()).unwrap();

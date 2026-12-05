@@ -139,6 +139,7 @@ pub fn serve(
                         }
                     };
                     active.remove(&request.id);
+                    drop(active);
                     send(output, &message)?;
                 }
             }));

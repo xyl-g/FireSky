@@ -128,6 +128,40 @@ class AppUpdaterTest {
     }
 
     @Test
+    fun parseReleaseAcceptsConfiguredHttpsMirrorAndRejectsOtherHosts() {
+        val base = "https://updates.example.test"
+        val mirrorRelease = JSONObject()
+            .put("tag_name", "v2.1.0")
+            .put("html_url", "$base/xyl-g/FireSky/releases/tag/v2.1.0")
+            .put(
+                "assets",
+                JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("name", "FireSky-2.1.0-android-arm64.apk")
+                            .put("browser_download_url", "$base/xyl-g/FireSky/releases/download/v2.1.0/FireSky-2.1.0-android-arm64.apk"),
+                    )
+                    .put(
+                        JSONObject()
+                            .put("name", "SHA256SUMS.txt")
+                            .put("browser_download_url", "$base/xyl-g/FireSky/releases/download/v2.1.0/SHA256SUMS.txt"),
+                    ),
+            )
+
+        val parsed = AppUpdater.parseRelease(mirrorRelease, webBaseUrl = base)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.trustedHosts.contains("updates.example.test"))
+
+        val untrustedRelease = JSONObject(mirrorRelease.toString())
+        val assets = untrustedRelease.getJSONArray("assets")
+        assets.getJSONObject(0).put(
+            "browser_download_url",
+            "https://attacker.example/xyl-g/FireSky/releases/download/v2.1.0/FireSky-2.1.0-android-arm64.apk",
+        )
+        assertNull(AppUpdater.parseRelease(untrustedRelease, webBaseUrl = base))
+    }
+
+    @Test
     fun parseSha256SumsHandlesMultipleFormats() {
         val digest = "a".repeat(64)
         val text = """

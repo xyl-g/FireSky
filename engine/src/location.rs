@@ -907,6 +907,7 @@ impl Config {
                     let name = tile(lat, lon)?;
                     let target = self.srtm_cache_dir.join(format!("{name}.hgt"));
                     let exists = regular(&target)?;
+                    let tile_lon = if lon == 180.0 { -180.0 } else { lon };
                     result["tile"] = json!({
                         "name": name,
                         "exists": exists,
@@ -914,7 +915,7 @@ impl Config {
                             fs::metadata(&target).map(|meta| meta.len()).unwrap_or(0)
                         } else { 0 },
                         "lat_range": [lat.floor(), lat.floor() + 1.0],
-                        "lon_range": [lon.floor(), lon.floor() + 1.0],
+                        "lon_range": [tile_lon.floor(), tile_lon.floor() + 1.0],
                     });
                 }
             }
@@ -1266,7 +1267,8 @@ fn tile(lat: f64, lon: f64) -> Result<String, String> {
         (-56.0..60.0).contains(&lat),
         "SRTM coverage is -56 <= latitude < 60",
     )?;
-    let (a, b) = (lat.floor() as i32, lon.floor() as i32);
+    let tile_lon = if lon == 180.0 { -180.0 } else { lon };
+    let (a, b) = (lat.floor() as i32, tile_lon.floor() as i32);
     Ok(format!(
         "{}{:02}{}{:03}",
         if a >= 0 { "N" } else { "S" },
@@ -1579,7 +1581,7 @@ mod tests {
         assert_eq!(rounded(1.23445), 1.2345);
         assert_eq!(rounded(1.23455), 1.2346);
         assert_eq!(tile(-0.1, -0.1).unwrap(), "S01W001");
-        assert_eq!(tile(-56.0, 180.0).unwrap(), "S56E180");
+        assert_eq!(tile(-56.0, 180.0).unwrap(), "S56W180");
         assert!(tile(60.0, 0.0).is_err());
         assert!(tile(-56.001, 0.0).is_err());
     }

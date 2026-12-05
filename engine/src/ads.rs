@@ -279,7 +279,8 @@ fn remove_ledger_entry(
 fn safe_url(value: &str) -> Result<Url, String> {
     let url = Url::parse(value).map_err(|_| "invalid ADS HTTP URL")?;
     let local = url.host_str().is_some_and(|host| {
-        host == "localhost"
+        let host = host.trim_matches(['[', ']']);
+        host.eq_ignore_ascii_case("localhost")
             || host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
@@ -307,7 +308,11 @@ fn credentials(config: &Config) -> Result<(Url, HeaderValue), String> {
             .credentials_file
             .clone()
             .or_else(|| std::env::var_os("CDSAPI_RC").map(PathBuf::from))
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cdsapirc")));
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|h| PathBuf::from(h).join(".cdsapirc"))
+            });
         if let Some(path) = path {
             if path.exists() {
                 let metadata =

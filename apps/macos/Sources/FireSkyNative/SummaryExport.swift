@@ -39,11 +39,16 @@ enum SummaryExport {
         lines.append(L10n.text("FireSky 观测摘要", "FireSky observation summary"))
         lines.append(String(format: L10n.text("导出时间：%@", "Exported: %@"),
                             ISO8601DateFormatter().string(from: Date())))
+        let exportParams = store.resultKind == .point ? store.resultParams : nil
+        let exportName = (exportParams?["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? store.name
+        let exportLat = (exportParams?["lat"] as? NSNumber)?.doubleValue ?? store.lat
+        let exportLon = (exportParams?["lon"] as? NSNumber)?.doubleValue ?? store.lon
+        let exportTimezone = (exportParams?["timezone_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? store.timezone
         lines.append(String(format: L10n.text("地点：%@ · 纬度 %.4f · 经度 %.4f", "Location: %@ · lat %.4f · lon %.4f"),
-                            store.name, store.lat, store.lon))
+                            exportName, exportLat, exportLon))
         lines.append(String(format: L10n.text("目标日期与现象：%@ · %@", "Target date and phenomenon: %@ · %@"),
                             store.resultTitle, store.resultPhenomenonLabel))
-        lines.append(String(format: L10n.text("时区：%@", "Time zone: %@"), store.timezone))
+        lines.append(String(format: L10n.text("时区：%@", "Time zone: %@"), exportTimezone))
         lines.append("")
         lines.append(L10n.text("结论", "Conclusion"))
         lines.append(conclusion(comparison))

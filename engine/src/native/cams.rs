@@ -5,7 +5,7 @@ use std::slice;
 
 pub const LEVELS: [i32; 11] = [1000, 950, 925, 900, 850, 800, 700, 600, 500, 400, 300];
 pub const MAX_SOURCE_CELLS: usize = 5_000_000;
-pub const MAX_TARGET_CELLS: usize = 500_000;
+pub const MAX_TARGET_CELLS: usize = crate::native::derivation::MAX_WRAPPED_CELLS;
 
 pub struct Grid<'a> {
     pub latitudes: &'a [f64],

@@ -35,6 +35,8 @@ ENV FIRESKY_WORKSPACE=/app \
     FIRESKY_POINT_CACHE_DIR=/data/cache/firesky/point-forecasts \
     FIRESKY_REGIONAL_CACHE_DIR=/data/cache/firesky/regional-forecasts \
     FIRESKY_MAP_CACHE_DIR=/data/cache/firesky/map-frames \
+    FIRESKY_STATE_DIR=/data/state \
+    FIRESKY_SETTINGS_DIR=/data/state/settings \
     FIRESKY_TASK_HISTORY_DIR=/data/state/tasks
 
 RUN apt-get update \

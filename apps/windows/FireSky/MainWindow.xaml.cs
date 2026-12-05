@@ -312,7 +312,7 @@ public sealed partial class MainWindow : Window
 
     // ---------- 状态与忙碌管理（UX #5：切页不锁 UI） ----------
 
-    internal bool HasActiveWork => busy || probingDownloads || dataSyncRunning;
+    internal bool HasActiveWork => busy || probingDownloads || dataSyncRunning || terrainDownloading || dataDeleteRunning;
 
     private void SetBusy(bool value)
     {
@@ -328,6 +328,7 @@ public sealed partial class MainWindow : Window
         UpdateTaskHistoryControls();
         UpdateProbeControls();
         UpdateSyncControls();
+        ApplyUpdaterUi();
     }
 
     private void SetActionBusy(string status)
@@ -399,6 +400,8 @@ public sealed partial class MainWindow : Window
         frozenProfileOperation?.Cancel();
         probeOperation?.Cancel();
         syncOperation?.Cancel();
+        syncSourcesOperation?.Cancel();
+        terrainOperation?.Cancel();
         taskEventsOperation?.Cancel();
     }
 
@@ -2125,6 +2128,9 @@ public sealed partial class MainWindow : Window
         operation?.Cancel();
         probeOperation?.Cancel();
         syncOperation?.Cancel();
+        syncSourcesOperation?.Cancel();
+        if (terrainDownloading) terrainCancelling = true;
+        terrainOperation?.Cancel();
         Status.Text = L10n.T("正在取消，等待当前阶段结束");
     }
     // ---------- 界面多语言（v1.9.7，macOS L10n 同构） ----------

@@ -340,8 +340,8 @@ pub fn save(workspace: &Path, payload: Value) -> Result<Value, String> {
     // clear the failure breaker without touching last_cycle/last_result. The
     // read-modify-write runs under the same state lock the sync round uses for
     // its per-source commits, so it cannot be lost to a round-end merge.
-    with_state_lock(|| {
-        let state_file = state_path(workspace);
+    let state_file = state_path(workspace);
+    with_state_lock(&state_file, || {
         let mut state = read_state(&state_file);
         for source in [&mut state.cams, &mut state.gfs, &mut state.ec] {
             source.consecutive_failures = 0;
@@ -470,10 +470,18 @@ fn persist_state(path: &Path, state: &State) -> Result<(), String> {
 /// last-writer-wins semantics as before; the cache locks stay the dedup core.
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 
-fn with_state_lock<T>(operation: impl FnOnce() -> T) -> T {
+fn with_state_lock<T>(
+    state_file: &Path,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let _guard = STATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(parent) = state_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let lock_path = state_file.with_file_name("data-sync.lock");
+    let _file_lock = crate::cache_lock::Lock::acquire(&lock_path, 5.0)?;
     operation()
 }
 
@@ -586,7 +594,7 @@ fn commit_source_attempt(
     now: DateTime<Utc>,
     reset_breaker: bool,
 ) -> Result<SourceState, String> {
-    with_state_lock(|| {
+    with_state_lock(state_file, || {
         let mut latest = read_state(state_file);
         let snapshot = latest.source(name).cloned().unwrap_or_default();
         if let Some(source) = latest.source_mut(name) {
@@ -610,7 +618,7 @@ fn commit_probe_failure(
     error: &str,
     task_id: Option<&str>,
 ) -> Result<(), String> {
-    with_state_lock(|| {
+    with_state_lock(state_file, || {
         let mut latest = read_state(state_file);
         let row = json!({
             "status": "failed",
@@ -732,7 +740,7 @@ fn commit_round_outcomes(
     outcomes: &[RoundOutcome],
     task_id: Option<&str>,
 ) -> Result<(), String> {
-    with_state_lock(|| {
+    with_state_lock(state_file, || {
         let mut latest = read_state(state_file);
         for outcome in outcomes {
             record_source_outcome(
@@ -2143,16 +2151,15 @@ pub fn run(
         // When CAMS falls back from a prematurely advertised cycle to the
         // previous archived cycle, record the actual downloaded run_time_utc
         // so the next round still upgrades once the newer cycle lands in MARS.
-        let effective_cycle =
-            if status == "synced" && *name == "cams" && aerosol_source != "geos-fp" {
-                outcome
-                    .as_ref()
-                    .ok()
-                    .and_then(synced_cycle_from_files)
-                    .or_else(|| publication.as_ref().and_then(|p| p.cycle))
-            } else {
-                publication.as_ref().and_then(|p| p.cycle)
-            };
+        let effective_cycle = if status == "synced" && *name == "cams" {
+            outcome
+                .as_ref()
+                .ok()
+                .and_then(synced_cycle_from_files)
+                .or_else(|| publication.as_ref().and_then(|p| p.cycle))
+        } else {
+            publication.as_ref().and_then(|p| p.cycle)
+        };
         let effective_cycle_json = effective_cycle
             .map(|cycle| json!(time_contract::iso(cycle)))
             .unwrap_or_else(|| cycle_json.clone());
@@ -2237,7 +2244,11 @@ pub fn run(
             .iter()
             .any(|o| matches!(o.name.as_str(), "gfs" | "ec") && o.status == "synced")
     {
-        if let Ok(alert_report) = crate::alert_rules::evaluate_after_sync(context.workspace) {
+        if let Ok(alert_report) = crate::alert_rules::evaluate_after_sync_with_runtime(
+            context.workspace,
+            None,
+            Some(cancel),
+        ) {
             if alert_report["triggered"].as_u64().unwrap_or(0) > 0 {
                 let _ = progress(json!({
                     "stage": "sync",

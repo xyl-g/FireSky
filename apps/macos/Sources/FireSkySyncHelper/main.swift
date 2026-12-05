@@ -177,7 +177,7 @@ func run() -> Int32 {
     }
     var isDirectory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: workspace, isDirectory: &isDirectory), isDirectory.boolValue else {
-        logLine(workspace, "workspace does not exist: \(workspace)")
+        FileHandle.standardError.write(Data("FireSkySyncHelper: workspace does not exist: \(workspace)\n".utf8))
         return 2
     }
     let resources = resourcesDirectory()

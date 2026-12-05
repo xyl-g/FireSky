@@ -178,6 +178,7 @@ private struct QRCapturePreviewView: UIViewRepresentable {
         private let session = AVCaptureSession()
         private let sessionQueue = DispatchQueue(label: "cn.firesky.mobile.qrscanner")
         private var configured = false
+        private var stopped = false
         private var didEmit = false
 
         init(onScan: @escaping (String) -> Void) {
@@ -192,7 +193,7 @@ private struct QRCapturePreviewView: UIViewRepresentable {
             view.previewLayer = previewLayer
 
             sessionQueue.async { [weak self] in
-                guard let self, !self.configured else { return }
+                guard let self, !self.stopped, !self.configured else { return }
                 self.configured = true
                 guard let device = AVCaptureDevice.default(for: .video),
                       let input = try? AVCaptureDeviceInput(device: device),
@@ -211,16 +212,19 @@ private struct QRCapturePreviewView: UIViewRepresentable {
                     }
                 }
                 self.session.commitConfiguration()
-                if !self.session.isRunning {
+                if !self.stopped, !self.session.isRunning {
                     self.session.startRunning()
                 }
             }
         }
 
         func stop() {
+            let captureSession = session
             sessionQueue.async { [weak self] in
-                guard let self, self.session.isRunning else { return }
-                self.session.stopRunning()
+                self?.stopped = true
+                if captureSession.isRunning {
+                    captureSession.stopRunning()
+                }
             }
         }
 

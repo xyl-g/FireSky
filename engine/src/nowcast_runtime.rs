@@ -85,8 +85,8 @@ fn longitude_in_bbox(bbox: [f64; 4], longitude: f64) -> bool {
     contains(longitude) || (longitude == -180.0 && contains(180.0))
 }
 
-fn decoded_prior_grid(
-    path: &Path,
+fn decoded_prior_grid_parts(
+    paths: &[PathBuf],
     root: &Path,
     cycle: DateTime<Utc>,
     hour: u32,
@@ -94,10 +94,21 @@ fn decoded_prior_grid(
     codes: &crate::grib::EcCodes,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    let source = crate::tensor_bundle::source_identity(path)?;
+    if paths.is_empty() {
+        return Err("native nowcast prior requires at least one GFS file".into());
+    }
+    let sources = paths
+        .iter()
+        .map(|path| crate::tensor_bundle::source_identity(path))
+        .collect::<Result<Vec<_>, _>>()?;
     let decoder = codes.cache_identity()?;
-    let identity = json!({"source": source, "decoder": decoder,
-        "cycle":time_contract::iso(cycle),"hour":hour,"bbox":bbox,"version":3});
+    let identity = if sources.len() == 1 {
+        json!({"source": sources[0], "decoder": decoder,
+            "cycle":time_contract::iso(cycle),"hour":hour,"bbox":bbox,"version":3})
+    } else {
+        json!({"sources": sources, "decoder": decoder,
+            "cycle":time_contract::iso(cycle),"hour":hour,"bbox":bbox,"version":4})
+    };
     let key = hash(&serde_json::to_vec(&identity).map_err(|e| e.to_string())?);
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let target = root.join(&key);
@@ -124,10 +135,23 @@ fn decoded_prior_grid(
         return Ok(target);
     }
     // Covering caches (e.g. the China envelope) hold more cells per message
-    // than the full-decode budget allows; the nowcast only consumes the local
-    // bbox, so decode the subset directly instead of the whole domain.
+    // than the full-decode budget allows; decode each segment against its own
+    // longitude arc and stitch wrapped dateline parts before canonicalizing.
+    let segments = crate::assessment::segment_bboxes(Some(bbox));
+    let base_bbox = if paths.len() > 1 {
+        segments.first().copied().unwrap_or(bbox)
+    } else {
+        bbox
+    };
     let mut grid =
-        codes.decode_gfs_frame_subset(path, 512, 5_000_000, Some((cycle, hour)), bbox)?;
+        codes.decode_gfs_frame_subset(&paths[0], 512, 5_000_000, Some((cycle, hour)), base_bbox)?;
+    for (index, extra) in paths[1..].iter().enumerate() {
+        check_cancel(cancel)?;
+        let part_bbox = segments.get(index + 1).copied().unwrap_or(bbox);
+        let part =
+            codes.decode_gfs_frame_subset(extra, 512, 5_000_000, Some((cycle, hour)), part_bbox)?;
+        crate::assessment::merge_gfs_grids(&mut grid, part)?;
+    }
     // Covering regional caches may have different extents at adjacent hours.
     // Canonicalize their shared requested domain before interpolation.
     let mut indexes = (0..grid.latitudes.len())
@@ -195,11 +219,34 @@ fn decoded_prior_grid(
         serde_json::to_vec(&receipt).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    if crate::tensor_bundle::source_identity(path)? != source {
-        return Err("GFS source changed during native nowcast decoding".into());
+    for (path, expected) in paths.iter().zip(&sources) {
+        if crate::tensor_bundle::source_identity(path)? != *expected {
+            return Err("GFS source changed during native nowcast decoding".into());
+        }
     }
     fs::rename(pending.path(), &target).map_err(|e| e.to_string())?;
     Ok(target)
+}
+
+#[cfg(test)]
+fn decoded_prior_grid(
+    path: &Path,
+    root: &Path,
+    cycle: DateTime<Utc>,
+    hour: u32,
+    bbox: [f64; 4],
+    codes: &crate::grib::EcCodes,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    decoded_prior_grid_parts(
+        &[path.to_path_buf()],
+        root,
+        cycle,
+        hour,
+        bbox,
+        codes,
+        cancel,
+    )
 }
 
 fn corridor_aod(
@@ -454,11 +501,11 @@ fn ordinary_payload(
         .as_object_mut()
         .ok_or("nowcast payload must be an object")?;
     object.entry("elevation_m").or_insert(json!(0.0));
+    let allow_download = payload["allow_download"].as_bool().unwrap_or(true);
     let context = crate::desktop_nowcast::execute(crate::desktop_nowcast::Params {
         payload: normalized,
-        fast: true,
+        fast: !allow_download,
     })?;
-    let allow_download = payload["allow_download"].as_bool().unwrap_or(true);
     let satellite = config_path(
         payload,
         "satellite_cache_dir",
@@ -616,12 +663,16 @@ fn ordinary_payload(
                     continue;
                 }
                 check_cancel(cancel)?;
-                let found = client
-                    .resolve(cycle, hour, Some(bbox), false, allow_download)?
-                    .ok_or_else(|| format!("native nowcast missing GFS f{hour:03} cache"))?;
-                let path = Path::new(text(&found, "path")?);
-                let grid = decoded_prior_grid(
-                    path,
+                let found = client.resolve_parts(cycle, hour, Some(bbox), false, allow_download)?;
+                if found.is_empty() {
+                    return Err(format!("native nowcast missing GFS f{hour:03} cache"));
+                }
+                let paths = found
+                    .iter()
+                    .map(|row| Ok(PathBuf::from(text(row, "path")?)))
+                    .collect::<Result<Vec<_>, String>>()?;
+                let grid = decoded_prior_grid_parts(
+                    &paths,
                     &gfs_root.join(".rust-nowcast-prior-v1"),
                     cycle,
                     hour,

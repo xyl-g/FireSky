@@ -601,17 +601,22 @@ fn query_inner(workspace: &Path, params: &Query, cancel: &AtomicBool) -> Result<
             .num_microseconds()
             .ok_or("profile time difference overflow")? as f64
             / 60_000_000.0;
+        let frame_point = crate::frames::Point {
+            name: "Frozen result observer".into(),
+            lat: point.lat,
+            lon: point.lon,
+            elevation_m: point.elevation_m,
+            timezone_name: point.timezone_name.clone(),
+        };
+        let snapped = cross_section::snap_offset_to_event_grid(&source_path, &frame_point, offset)?;
+        if (snapped - offset).abs() > 0.5 {
+            return Err("profile query time does not match the event's five-minute grid".into());
+        }
         cross_section::for_point(
             source_path,
             item.source_identity.clone(),
-            &crate::frames::Point {
-                name: "Frozen result observer".into(),
-                lat: point.lat,
-                lon: point.lon,
-                elevation_m: point.elevation_m,
-                timezone_name: point.timezone_name.clone(),
-            },
-            offset,
+            &frame_point,
+            snapped,
         )?
     };
     check(cancel)?;
@@ -950,5 +955,24 @@ mod tests {
         write(&outside, &json!({"outside":true})).unwrap();
         std::os::unix::fs::symlink(outside, source.join("manifest.json")).unwrap();
         assert!(copy_verified(&source, &workspace.path().join("copy")).is_err());
+    }
+
+    #[test]
+    fn profile_query_snaps_sub_minute_anchor_drift_but_rejects_off_grid_time() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (source, anchor) = model_fixture(workspace.path(), "ec");
+        let anchor_dt = time_contract::parse_utc(&anchor).unwrap();
+        // Sub-minute drift (e.g. whole-second truncation or report-vs-timeline anchor gap)
+        let drifted = time_contract::iso(anchor_dt + Duration::seconds(12));
+        assert_eq!(
+            run(workspace.path(), request(&source, &drifted))["status"],
+            "ready"
+        );
+        // Off-grid time (>= 1 min away from any 5-minute evaluation sample) stays invalid
+        let off_grid = time_contract::iso(anchor_dt + Duration::minutes(2));
+        assert_eq!(
+            run(workspace.path(), request(&source, &off_grid))["status"],
+            "invalid"
+        );
     }
 }

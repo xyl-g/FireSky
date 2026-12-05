@@ -398,15 +398,37 @@ final class RemoteHttpTransport: EngineTransport {
 
     // MARK: - SSE 实时流 + 自适应轮询回退
 
-    private func streamEventsUntilTerminal(id: String, instanceID: String) async throws -> SSEStreamOutcome {
-        let request = Self.makeRequest(
-            baseURL: baseURL,
-            relativePath: "api/v1/firesky/desktop/jobs/\(id)/events",
-            queryItems: [URLQueryItem(name: "instance_id", value: instanceID)],
-            method: "GET",
-            token: token,
-            accept: "text/event-stream"
-        )
+    private static let maxSSELineBytes = 64 * 1024 * 1024
+
+    private enum SSEStreamAction: Sendable {
+        case progress(seq: UInt64, data: Data)
+        case terminal(data: Data, progressSeq: UInt64?)
+    }
+
+    private nonisolated static func parseSSEPayloadAction(_ payload: String) -> SSEStreamAction? {
+        guard let data = payload.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? JSONObject else {
+            return nil
+        }
+        let jobStatus = (json["status"] as? String) ?? "running"
+        if jobStatus == "done" || jobStatus == "failed" || jobStatus == "cancelled" {
+            let progressSeq = json["progress"] is JSONObject
+                ? (json["progress_seq"] as? NSNumber)?.uint64Value
+                : nil
+            return .terminal(data: data, progressSeq: progressSeq)
+        }
+        if let seqNumber = json["progress_seq"] as? NSNumber,
+           json["progress"] is JSONObject {
+            return .progress(seq: seqNumber.uint64Value, data: data)
+        }
+        return nil
+    }
+
+    private nonisolated static func readSSEStream(
+        request: URLRequest,
+        session: URLSession,
+        onEvent: @Sendable @escaping (SSEStreamAction) async -> Bool
+    ) async throws -> SSEStreamOutcome {
         var lastSeq: UInt64 = 0
         do {
             let (bytes, response) = try await session.bytes(for: request)
@@ -416,42 +438,26 @@ final class RemoteHttpTransport: EngineTransport {
             }
 
             var lineBuffer = Data()
+            lineBuffer.reserveCapacity(4096)
             var pendingDataLines: [String] = []
+            var pendingBytes = 0
+            var exceededFrameLimit = false
 
-            func processPayload(_ payload: String) async -> Bool {
-                guard let data = payload.data(using: .utf8),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? JSONObject else {
-                    return false
-                }
-                if let seqNumber = json["progress_seq"] as? NSNumber {
-                    let seq = seqNumber.uint64Value
-                    if seq > lastSeq, let progress = json["progress"] as? JSONObject {
-                        lastSeq = seq
-                        emit(["id": id, "type": "progress", "event": progress])
+            func dispatchPayload(_ payload: String) async -> Bool {
+                guard let action = parseSSEPayloadAction(payload) else { return false }
+                switch action {
+                case .progress(let seq, _):
+                    if seq <= lastSeq { return false }
+                    lastSeq = seq
+                case .terminal(let data, let progressSeq):
+                    if let progressSeq, progressSeq > lastSeq {
+                        lastSeq = progressSeq
+                        if await onEvent(.progress(seq: progressSeq, data: data)) {
+                            return true
+                        }
                     }
                 }
-                let jobStatus = (json["status"] as? String) ?? "running"
-                switch jobStatus {
-                case "running":
-                    return false
-                case "done":
-                    await releaseJob(requestID: id, instanceID: instanceID)
-                    let result = json["result"] as? JSONObject ?? [:]
-                    emit(["id": id, "type": "result", "result": result])
-                    return true
-                case "failed", "cancelled":
-                    await releaseJob(requestID: id, instanceID: instanceID)
-                    var errorPayload = json["error"] as? JSONObject ?? [:]
-                    if errorPayload["message"] == nil {
-                        errorPayload["message"] = jobStatus == "cancelled"
-                            ? "desktop operation cancelled"
-                            : L10n.text("远程任务执行失败。", "Remote job failed.")
-                    }
-                    emit(["id": id, "type": "error", "error": errorPayload])
-                    return true
-                default:
-                    return false
-                }
+                return await onEvent(action)
             }
 
             func consumeLine(_ rawLine: String) async -> Bool {
@@ -460,7 +466,8 @@ final class RemoteHttpTransport: EngineTransport {
                     guard !pendingDataLines.isEmpty else { return false }
                     let joined = pendingDataLines.joined(separator: "\n")
                     pendingDataLines.removeAll(keepingCapacity: true)
-                    return await processPayload(joined)
+                    pendingBytes = 0
+                    return await dispatchPayload(joined)
                 }
                 if line.hasPrefix(":") {
                     return false
@@ -470,27 +477,31 @@ final class RemoteHttpTransport: EngineTransport {
                     if value.hasPrefix(" ") {
                         value.removeFirst()
                     }
-                    pendingDataLines.append(value)
-                    let candidate = pendingDataLines.joined(separator: "\n")
-                    if let data = candidate.data(using: .utf8),
-                       (try? JSONSerialization.jsonObject(with: data)) is JSONObject {
-                        pendingDataLines.removeAll(keepingCapacity: true)
-                        return await processPayload(candidate)
+                    pendingBytes += value.utf8.count + (pendingDataLines.isEmpty ? 0 : 1)
+                    if pendingBytes > maxSSELineBytes {
+                        exceededFrameLimit = true
+                        return false
                     }
+                    pendingDataLines.append(value)
                 }
                 return false
             }
 
             for try await byte in bytes {
                 try Task.checkCancellation()
-                guard started else { return .terminal }
                 if byte == 0x0A { // '\n'
                     let line = String(data: lineBuffer, encoding: .utf8) ?? ""
                     lineBuffer.removeAll(keepingCapacity: true)
                     if await consumeLine(line) {
                         return .terminal
                     }
+                    if exceededFrameLimit {
+                        return .fallback(lastSeq: lastSeq)
+                    }
                 } else {
+                    if lineBuffer.count >= maxSSELineBytes {
+                        return .fallback(lastSeq: lastSeq)
+                    }
                     lineBuffer.append(byte)
                 }
             }
@@ -499,11 +510,14 @@ final class RemoteHttpTransport: EngineTransport {
                 if await consumeLine(trailing) {
                     return .terminal
                 }
+                if exceededFrameLimit {
+                    return .fallback(lastSeq: lastSeq)
+                }
             }
             if !pendingDataLines.isEmpty {
                 let joined = pendingDataLines.joined(separator: "\n")
                 pendingDataLines.removeAll()
-                if await processPayload(joined) {
+                if await dispatchPayload(joined) {
                     return .terminal
                 }
             }
@@ -512,6 +526,61 @@ final class RemoteHttpTransport: EngineTransport {
             throw CancellationError()
         } catch {
             return .fallback(lastSeq: lastSeq)
+        }
+    }
+
+    private func streamEventsUntilTerminal(id: String, instanceID: String) async throws -> SSEStreamOutcome {
+        let request = Self.makeRequest(
+            baseURL: baseURL,
+            relativePath: "api/v1/firesky/desktop/jobs/\(id)/events",
+            queryItems: [URLQueryItem(name: "instance_id", value: instanceID)],
+            method: "GET",
+            token: token,
+            accept: "text/event-stream"
+        )
+        return try await Self.readSSEStream(request: request, session: session) { [weak self] action in
+            guard let self else { return true }
+            return await self.handleSSEAction(action, id: id, instanceID: instanceID)
+        }
+    }
+
+    private func handleSSEAction(
+        _ action: SSEStreamAction,
+        id: String,
+        instanceID: String
+    ) async -> Bool {
+        guard started else { return true }
+        switch action {
+        case .progress(_, let data):
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? JSONObject,
+                  let progress = json["progress"] as? JSONObject else {
+                return false
+            }
+            emit(["id": id, "type": "progress", "event": progress])
+            return false
+        case .terminal(let data, _):
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? JSONObject else {
+                return false
+            }
+            let jobStatus = (json["status"] as? String) ?? ""
+            if jobStatus == "done" {
+                await releaseJob(requestID: id, instanceID: instanceID)
+                let result = json["result"] as? JSONObject ?? [:]
+                emit(["id": id, "type": "result", "result": result])
+                return true
+            }
+            if jobStatus == "failed" || jobStatus == "cancelled" {
+                await releaseJob(requestID: id, instanceID: instanceID)
+                var errorPayload = json["error"] as? JSONObject ?? [:]
+                if errorPayload["message"] == nil {
+                    errorPayload["message"] = jobStatus == "cancelled"
+                        ? "desktop operation cancelled"
+                        : L10n.text("远程任务执行失败。", "Remote job failed.")
+                }
+                emit(["id": id, "type": "error", "error": errorPayload])
+                return true
+            }
+            return false
         }
     }
 

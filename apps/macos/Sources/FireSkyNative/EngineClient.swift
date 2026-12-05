@@ -17,10 +17,11 @@ final class EngineClient: ObservableObject {
     private var pending: [String: CheckedContinuation<JSONObject, Error>] = [:]
     private var progress: [String: (JSONObject) -> Void] = [:]
     private var nativeLocation: EngineClient?
+    private let ffiStopGroup = DispatchGroup()
     private(set) var workspace: String = ""
 
     func start(workspace: String, engineBinary: String = "") throws {
-        stop()
+        stopAndWait()
         let root = URL(fileURLWithPath: workspace)
         guard FileManager.default.fileExists(atPath: root.path) else {
             throw EngineError(message: "请选择有效的 FireSky 数据目录。")
@@ -305,11 +306,36 @@ final class EngineClient: ObservableObject {
     }
 
     func stop() {
-        ffi?.stop()
+        let currentFFI = ffi
         ffi = nil
+        if let currentFFI {
+            let stopGroup = ffiStopGroup
+            stopGroup.enter()
+            Task.detached(priority: .utility) {
+                defer { stopGroup.leave() }
+                currentFFI.stop()
+            }
+        }
         let location = nativeLocation
         nativeLocation = nil
         location?.stop()
+        let old = process
+        process = nil
+        try? input?.close()
+        input = nil
+        old?.terminate()
+        failAll("引擎连接已关闭。")
+    }
+
+    /// 供应用退出与更新重启前同步等待在途 Rust FFI 线程优雅结束。
+    func stopAndWait() {
+        let currentFFI = ffi
+        ffi = nil
+        currentFFI?.stop()
+        ffiStopGroup.wait()
+        let location = nativeLocation
+        nativeLocation = nil
+        location?.stopAndWait()
         let old = process
         process = nil
         try? input?.close()

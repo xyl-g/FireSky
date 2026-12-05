@@ -159,31 +159,78 @@ export class BrowserTransport {
       return { fallback: true };
     }
 
+    const MAX_SSE_BUFFER_CHARS = 64 * 1024 * 1024;
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
-    let buffer = "";
+    let lineParts: string[] = [];
+    let lineLen = 0;
+    let dataLines: string[] = [];
+    let frameLen = 0;
+
+    const flushFrame = (): { value: T } | null => {
+      if (!dataLines.length) return null;
+      const joined = dataLines.join("\n");
+      dataLines = [];
+      frameLen = 0;
+      let row: unknown;
+      try { row = JSON.parse(joined); }
+      catch { return null; }
+      if (!object(row)) return null;
+      return this.handleJobRow<T>(requestId, connection, row, state, release);
+    };
+
+    const consumeLine = (rawLine: string): { value: T } | null | "overflow" => {
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (line.length === 0) return flushFrame();
+      if (line.startsWith(":")) return null;
+      if (line.startsWith("data:")) {
+        const piece = line.slice(5).trimStart();
+        frameLen += piece.length + 1;
+        if (frameLen > MAX_SSE_BUFFER_CHARS) return "overflow";
+        dataLines.push(piece);
+      }
+      return null;
+    };
+
     try {
       for (;;) {
         const { done, value } = await reader.read();
         this.assertConnection(connection);
-        if (value) buffer += decoder.decode(value, { stream: !done });
-        const normalized = buffer.replace(/\r\n/g, "\n");
-        const frames = normalized.split("\n\n");
-        buffer = done ? "" : (frames.pop() ?? "");
-        for (const frame of frames) {
-          const dataLines: string[] = [];
-          for (const line of frame.split("\n")) {
-            if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+        const chunk = value ? decoder.decode(value, { stream: !done }) : (done ? decoder.decode() : "");
+        if (chunk.length > 0) {
+          let start = 0;
+          for (;;) {
+            const nl = chunk.indexOf("\n", start);
+            if (nl < 0) break;
+            const segment = chunk.slice(start, nl);
+            if (lineLen + segment.length > MAX_SSE_BUFFER_CHARS) return { fallback: true };
+            const fullLine = lineParts.length ? (lineParts.push(segment), lineParts.join("")) : segment;
+            lineParts = [];
+            lineLen = 0;
+            start = nl + 1;
+            const settled = consumeLine(fullLine);
+            if (settled === "overflow") return { fallback: true };
+            if (settled) return { fallback: false, value: settled.value };
           }
-          if (!dataLines.length) continue;
-          let row: unknown;
-          try { row = JSON.parse(dataLines.join("\n")); }
-          catch { continue; }
-          if (!object(row)) continue;
-          const settled = this.handleJobRow<T>(requestId, connection, row, state, release);
-          if (settled) return { fallback: false, value: settled.value };
+          if (start < chunk.length) {
+            const tail = chunk.slice(start);
+            lineLen += tail.length;
+            if (lineLen > MAX_SSE_BUFFER_CHARS) return { fallback: true };
+            lineParts.push(tail);
+          }
         }
-        if (done) return { fallback: true };
+        if (done) {
+          if (lineParts.length) {
+            const settled = consumeLine(lineParts.join(""));
+            lineParts = [];
+            lineLen = 0;
+            if (settled === "overflow") return { fallback: true };
+            if (settled) return { fallback: false, value: settled.value };
+          }
+          const trailing = flushFrame();
+          if (trailing) return { fallback: false, value: trailing.value };
+          return { fallback: true };
+        }
       }
     } catch (error) {
       if (error && typeof error === "object" && "code" in error) throw error;
