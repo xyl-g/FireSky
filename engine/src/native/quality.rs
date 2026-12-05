@@ -241,10 +241,18 @@ fn normalized(row: &Row) -> Row {
     out
 }
 fn cap(row: &mut Row) -> f64 {
-    let ceiling = if row[5] > 1e-9 {
-        clip(row[0] * (1.0 - row[5] + 0.015), 1.0)
+    let native_nonburnable = if row[0] > 1e-9 {
+        ((row[0] - row[1]) / row[0]).clamp(0.0, 1.0)
     } else {
         1.0
+    };
+    let excess_blocker = (row[5] - native_nonburnable).max(0.0);
+    // Native burn already includes the traced incoming cloud path. Apply a
+    // blocker ceiling only to risk beyond the nonburnable share in that result.
+    let ceiling = if excess_blocker > 1e-9 {
+        clip(row[0] * (1.0 - excess_blocker + 0.015), 1.0)
+    } else {
+        row[1]
     };
     let burn = row[1].min(ceiling);
     let scale = clip(if row[1] > 1e-9 { burn / row[1] } else { 1.0 }, 1.0);
@@ -931,6 +939,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocker_cap_only_applies_risk_beyond_native_nonburnable_share() {
+        let mut partly_unaccounted: Row = [
+            1.0, 0.9, 2.0, 2.0, 2.0, 0.5, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let scale = cap(&mut partly_unaccounted);
+        assert!((partly_unaccounted[1] - 0.615).abs() < 1e-12);
+        assert!((scale - 0.615 / 0.9).abs() < 1e-12);
+        assert!((partly_unaccounted[2] - 2.0 * scale).abs() < 1e-12);
+
+        let mut accounted: Row = [
+            1.0, 0.57, 1.0, 1.0, 1.0, 0.54, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let scale = cap(&mut accounted);
+        assert_eq!(scale, 1.0);
+        assert_eq!(accounted[1], 0.57);
+        assert_eq!(accounted[2], 1.0);
+    }
+
     #[test]
     fn zero_incoming_aerosol_load_reports_aerosol_instead_of_material() {
         let row = [
