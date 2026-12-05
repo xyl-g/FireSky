@@ -81,7 +81,7 @@ enum L10n {
         switch chinese {
         case "已完成": return "Completed"
         case "需下载": return "Download needed"
-        case "下载缺失数据": return "Download Missing Data"
+        case "下载缺失数据": return "Download missing data"
         case "历史缓存不完整": return "Historical cache incomplete"
         case "历史缓存": return "Historical cache"
         case "历史缓存缺失": return "Historical cache missing"
