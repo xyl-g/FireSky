@@ -8,6 +8,15 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.6.5 (2026-12-05)
+
+- **预测评分与云柱一致性**：修复全天入射遮挡重复扣分，恢复完整 360° 候选范围，并统一时间插值、压层云柱边界、剖面采样与评分诊断口径；缺失压层高度不再被当作海平面。
+  **Forecast scoring and cloud-column consistency**: prevents double-counting incoming blockage, restores full 360° candidate coverage, and aligns time interpolation, pressure-layer boundaries, profile sampling, and scoring diagnostics; missing pressure heights are no longer treated as sea level.
+- **来源时效与预检就绪**：修正 GEOS-FP 周期/目标时次验证和临时探测失败处理；修复重新检查、取消和迟到结果间的状态竞争，避免旧任务覆盖当前准备状态。
+  **Source validity and preflight readiness**: corrects GEOS-FP cycle/valid-time checks and transient probe failure handling; prevents cancelled or late preflight results from overwriting current readiness.
+- **实况能力与客户端明细**：卫星实况报告明确标识扇区代理评分范围，不再借用主预报的全天能力描述；同步桌面、移动和 Web 的评分明细与诊断展示。
+  **Nowcast scope and client details**: labels satellite nowcast scoring as a sector proxy instead of implying all-day forecast coverage, and aligns scoring details and diagnostics across desktop, mobile, and Web.
+
 ## v2.6.4 (2026-12-04)
 
 - **GEOS-FP 下载重试**：OPeNDAP 周期发现、下载与网络检测遇到临时错误时总共尝试 3 次，重试前分别等待 2 秒、5 秒，仍失败再回退同周期 HTTPS 文件归档；明确的 404 与取消保留原有行为。
