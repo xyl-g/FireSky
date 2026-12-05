@@ -89,4 +89,6 @@ FIRESKY_REQUIRE_APP_RESOURCES=1 \
     "$FIXTURE_DIR/rust-location-client" "$WORKSPACE" "$ENGINE_BINARY" restart \
     >/dev/null
 
+bash "$ROOT/scripts/test_macos_preflight_workflow.sh"
+
 echo "macOS Swift fixture checks: ok"

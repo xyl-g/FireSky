@@ -30,11 +30,13 @@ pub fn optics(rh: f32, fraction: f32, liquid: f32, ice: f32) -> [f32; 2] {
     let rh_opacity = ((nan_to_num(rh) - 82.0) / 16.0).clamp(0.0, 1.0);
     if fraction.is_finite() {
         let presence = (fraction / 100.0).clamp(0.0, 1.0);
-        // With no condensate product, humidity is a thickness proxy only;
-        // occupancy still comes exclusively from the explicit cloud fraction.
-        let thickness = if has_condensate { condensate } else { rh_opacity };
         let opacity = if fraction > 0.0 {
-            (0.22 * rh_opacity + 0.78 * (0.35 + 0.65 * thickness).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            let optical = if has_condensate {
+                (0.15 + 0.85 * condensate).clamp(0.0, 1.0)
+            } else {
+                (0.35 + 0.65 * rh_opacity).clamp(0.0, 1.0)
+            };
+            (0.22 * rh_opacity + 0.78 * optical).clamp(0.0, 1.0)
         } else {
             0.0
         };

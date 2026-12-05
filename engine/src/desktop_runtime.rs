@@ -68,9 +68,19 @@ fn json_file(path: &Path, value: &Value) -> Result<(), String> {
 
 fn hsd_cache_dir(workspace: &Path) -> PathBuf {
     if std::env::var_os("FIRESKY_HSD_CACHE_DIR").is_some() {
-        crate::paths::resolve(workspace, "FIRESKY_HSD_CACHE_DIR", ".cache/himawari-hsd", "himawari-hsd")
+        crate::paths::resolve(
+            workspace,
+            "FIRESKY_HSD_CACHE_DIR",
+            ".cache/himawari-hsd",
+            "himawari-hsd",
+        )
     } else {
-        crate::paths::resolve(workspace, "FIRESKY_SATELLITE_CACHE_DIR", ".cache/himawari-hsd", "himawari-hsd")
+        crate::paths::resolve(
+            workspace,
+            "FIRESKY_SATELLITE_CACHE_DIR",
+            ".cache/himawari-hsd",
+            "himawari-hsd",
+        )
     }
 }
 
@@ -100,7 +110,12 @@ impl Runtime {
             "state/tasks",
         ))?;
         Ok(Self {
-            report_dir: crate::paths::resolve(&workspace, "FIRESKY_REPORT_DIR", "reports/web", "reports"),
+            report_dir: crate::paths::resolve(
+                &workspace,
+                "FIRESKY_REPORT_DIR",
+                "reports/web",
+                "reports",
+            ),
             point_cache_dir: crate::paths::resolve(
                 &workspace,
                 "FIRESKY_POINT_CACHE_DIR",
@@ -113,7 +128,12 @@ impl Runtime {
                 ".cache/regional-forecasts",
                 "regional-forecasts",
             ),
-            map_cache_dir: crate::paths::resolve(&workspace, "FIRESKY_MAP_CACHE_DIR", ".cache/map-frames", "map-frames"),
+            map_cache_dir: crate::paths::resolve(
+                &workspace,
+                "FIRESKY_MAP_CACHE_DIR",
+                ".cache/map-frames",
+                "map-frames",
+            ),
             workspace,
             inventory,
             location,
@@ -236,11 +256,15 @@ impl Runtime {
             payload["target_date"].as_str().unwrap_or(""),
             payload["timezone_name"].as_str().unwrap_or("UTC"),
             now_utc.as_deref(),
+            payload["aerosol_source"].as_str(),
         )?;
         if policy == crate::desktop_prepare::DatePolicy::BeyondCams {
             let date = payload["target_date"].as_str().unwrap_or("");
+            let source =
+                crate::cams_cache::AerosolSource::parse(payload["aerosol_source"].as_str())?;
             return Err(format!(
-                "CAMS 全球大气数据仅覆盖未来 {} 天内的日期；所选 {date} 超出时效窗口，无法计算",
+                "{} 全球大气数据仅覆盖未来 {} 天内的日期；所选 {date} 超出时效窗口，无法计算",
+                source.display_name(),
                 crate::desktop_prepare::CAMS_LEAD_DAYS
             ));
         }
@@ -292,8 +316,11 @@ impl Runtime {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let path = dir.path().join("prepare.json");
         json_file(&path, &self.context_input(payload, regional, false))?;
-        let mut result =
-            desktop_prepare::execute_cancellable(desktop_prepare::Params { path }, cancel, progress)?;
+        let mut result = desktop_prepare::execute_cancellable(
+            desktop_prepare::Params { path },
+            cancel,
+            progress,
+        )?;
         if let Some(retention) = crate::retention_settings::apply_configured(&self.workspace)? {
             result["retention"] = retention;
         }
@@ -497,7 +524,11 @@ impl Runtime {
         self.history.request_cancel(request_id)
     }
 
-    pub(crate) fn task_history_list(&self, limit: usize, before: Option<&str>) -> Result<Value, String> {
+    pub(crate) fn task_history_list(
+        &self,
+        limit: usize,
+        before: Option<&str>,
+    ) -> Result<Value, String> {
         self.history.list(limit, before)
     }
 
@@ -584,12 +615,11 @@ impl Runtime {
                         if *stopped {
                             return;
                         }
-                        let (next, _) = match cvar
-                            .wait_timeout(stopped, std::time::Duration::from_secs(30))
-                        {
-                            Ok(result) => result,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
+                        let (next, _) =
+                            match cvar.wait_timeout(stopped, std::time::Duration::from_secs(30)) {
+                                Ok(result) => result,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
                         stopped = next;
                         if *stopped {
                             return;
@@ -940,6 +970,7 @@ impl Runtime {
                     "sources":["gfs","ecmwf","cams"],"now_utc":null,"timeout_seconds":6.0,
                     "force_refresh":force_refresh,
                     "aerosol_source":snapshot["payload"].get("aerosol_source").and_then(Value::as_str).unwrap_or("cams"),
+                    "aerosol_target_times":snapshot["report"]["aerosol_target_times"],
                     "ecmwf_source":snapshot["payload"].get("ecmwf_source").and_then(Value::as_str),
                 }))?)?;
                 check(&cancel)?;
@@ -1010,6 +1041,7 @@ impl Runtime {
                         "timeout_seconds": 6.0,
                         "force_refresh": false,
                         "aerosol_source": aerosol_src,
+                        "aerosol_target_times": snapshot["report"]["aerosol_target_times"],
                         "ecmwf_source": payload.get("ecmwf_source").and_then(Value::as_str),
                     }))
                     .ok()
@@ -1136,6 +1168,8 @@ impl Runtime {
                 }
             }
         }
+        let aerosol_catalog = self.aerosol_catalog_identity(payload, cancel).ok();
+        check(cancel)?;
         let mut results = Map::new();
         let mut errors = Map::new();
         for model in Self::models(payload)? {
@@ -1172,7 +1206,48 @@ impl Runtime {
             ));
         }
         let result = json!({"model_results":results,"model_errors":errors});
-        self.publish_cache(payload, regional, &key, result, cancel)
+        self.publish_cache(
+            payload,
+            regional,
+            &key,
+            result,
+            aerosol_catalog.as_deref(),
+            cancel,
+        )
+    }
+
+    fn aerosol_catalog_identity(
+        &self,
+        payload: &Value,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        check(cancel)?;
+        let source = crate::cams_cache::AerosolSource::parse(payload["aerosol_source"].as_str())?;
+        let root =
+            std::path::absolute(&self.inventory.cams_cache_dir).map_err(|e| e.to_string())?;
+        let mut paths = crate::cams_cache::paths(&root)?;
+        paths.sort();
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&(root, source)).map_err(|e| e.to_string())?);
+        for path in paths {
+            check(cancel)?;
+            if !crate::cams_cache::parse(&path).is_some_and(|s| s.source == source) {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if !metadata.is_file() {
+                return Err("aerosol catalog entry is not a regular file".into());
+            }
+            hash.update(
+                serde_json::to_vec(&(
+                    path,
+                    metadata.len(),
+                    metadata.modified().map_err(|e| e.to_string())?,
+                ))
+                .map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
     fn cache_dir(&self, regional: bool) -> &Path {
@@ -1273,6 +1348,10 @@ impl Runtime {
                 return Err("native cache model cycle no longer matches request".into());
             }
         }
+        let catalog = self.aerosol_catalog_identity(&record["request"], &AtomicBool::new(false))?;
+        if record["aerosol_catalog_identity"].as_str() != Some(catalog.as_str()) {
+            return Err("native cache aerosol catalog changed or was not frozen".into());
+        }
         let mut result = value;
         result["cache"]["status"] = json!("hit");
         let cache = result["cache"].clone();
@@ -1322,6 +1401,7 @@ impl Runtime {
         regional: bool,
         key: &str,
         mut result: Value,
+        aerosol_catalog: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<Value, String> {
         let generated = time_contract::iso(std::time::SystemTime::now().into());
@@ -1366,9 +1446,15 @@ impl Runtime {
             .as_object_mut()
             .ok_or("cache request must be an object")?
             .remove("force_refresh");
+        // A concurrent sync can change selection without changing any consumed
+        // file. Only reuse a result whose candidate catalog stayed stable.
+        let current_catalog = self.aerosol_catalog_identity(payload, cancel).ok();
+        let aerosol_catalog =
+            aerosol_catalog.filter(|expected| current_catalog.as_deref() == Some(*expected));
         let record = json!({
             "contract":"rust-native-runtime-cache-v1","source_id":env!("FIRESKY_ENGINE_SOURCE_ID"),
             "key":key,"regional":regional,"generated_at_utc":generated,"request":request,
+            "aerosol_catalog_identity":aerosol_catalog,
             "report":{"file":report_name,"identity":tensor_bundle::regular_identity(&report_path)?},
             "map_artifacts":map_artifacts,
         });
@@ -1513,11 +1599,25 @@ impl Runtime {
             }
             result["point_refinement"] = json!("rust-ecmwf-point-report-v1");
             result["diagnostic_source"] = json!("ec-native-regional-cloud-and-solar-profile");
-            result["data_provenance"] = json!({
-                "model_source":"ec","cycle_utc":result["cycle_time_utc"],
-                "gfs_cache_used":false,"cams_cache_used":true,"observation_used":false,
-                "confidence_semantics":document["confidence_semantics"],
-            });
+            let aerosol_source = result["aerosol"]["quality"].as_str().unwrap_or("unknown");
+            let mut provenance = result["data_provenance"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            provenance.insert("model_source".into(), json!("ec"));
+            provenance.insert("cycle_utc".into(), result["cycle_time_utc"].clone());
+            provenance.insert("gfs_cache_used".into(), json!(false));
+            provenance.insert("observation_used".into(), json!(false));
+            provenance.insert(
+                "confidence_semantics".into(),
+                document["confidence_semantics"].clone(),
+            );
+            if let Some(fields) =
+                crate::point_core::aerosol_source_provenance(aerosol_source).as_object()
+            {
+                provenance.extend(fields.clone());
+            }
+            result["data_provenance"] = Value::Object(provenance);
             result
         };
         if result["model_source"] != model
@@ -1696,23 +1796,23 @@ impl Runtime {
         let mut cams = BTreeMap::new();
         for row in prepared["cams"]["files"]
             .as_array()
-            .ok_or("regional CAMS files missing")?
+            .ok_or("regional aerosol files missing")?
         {
             if row["exact"] != true || row["valid_time"] != row["requested_valid_time"] {
-                return Err("regional CAMS source is not an exact requested time".into());
+                return Err("regional aerosol source is not an exact requested time".into());
             }
             let time = row["valid_time"]
                 .as_str()
-                .ok_or("invalid CAMS valid time")?;
+                .ok_or("invalid aerosol valid time")?;
             time_contract::parse_utc(time)?;
-            let path = row["path"].as_str().ok_or("invalid CAMS file path")?;
+            let path = row["path"].as_str().ok_or("invalid aerosol file path")?;
             let mut paths = vec![path.to_owned()];
             if let Some(extra) = row["paths"].as_array() {
                 for value in extra {
                     paths.push(
                         value
                             .as_str()
-                            .ok_or("invalid wrapped CAMS file path")?
+                            .ok_or("invalid wrapped aerosol file path")?
                             .to_owned(),
                     );
                 }
@@ -1721,12 +1821,12 @@ impl Runtime {
             paths.dedup();
             let catalog_row = json!({
                 "valid_time": time,
-                "path": paths.first().ok_or("CAMS file group is empty")?,
+                "path": paths.first().ok_or("aerosol file group is empty")?,
                 "paths": paths.iter().skip(1).collect::<Vec<_>>(),
             });
             if let Some(previous) = cams.insert(time.to_owned(), catalog_row.clone()) {
                 if previous != catalog_row {
-                    return Err("conflicting regional CAMS valid time".into());
+                    return Err("conflicting regional aerosol valid time".into());
                 }
             }
         }
@@ -2229,13 +2329,34 @@ fn apply_publications(report: &mut Value, publications: &Value) {
             };
             let verified = publication["verified"] == true;
             let label = publication["label"].as_str().unwrap_or("unverified");
+            let target_cycles = publication["run_cycles_by_target"].as_object();
+            // Keep publication age independent from the row's local cache coverage.
             let latest = verified
-                && row["ready"] == true
-                && row["request_cycle"]
-                    .as_str()
-                    .is_some_and(|v| v.split(" / ").all(|v| v == label));
+                && if source == "cams"
+                    && row["aerosol_source"] == "geos-fp"
+                    && target_cycles.is_some()
+                {
+                    crate::desktop_preflight::geos_target_cycles_match(
+                        &row["aerosol_cycles_by_target"],
+                        &publication["run_cycles_by_target"],
+                    )
+                } else {
+                    row["request_cycle"]
+                        .as_str()
+                        .is_some_and(|v| v.split(" / ").all(|v| v == label))
+                };
             row["latest_available_cycle"] = json!(label);
-            row["latest_available_cycle_utc"] = publication["cycle"].clone();
+            row["latest_available_cycle_utc"] = publication["cycles_utc"]
+                .as_array()
+                .filter(|cycles| !cycles.is_empty())
+                .map(|cycles| {
+                    json!(cycles
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" / "))
+                })
+                .unwrap_or_else(|| publication["cycle"].clone());
             row["verified"] = json!(verified);
             row["is_latest"] = json!(latest);
         }
@@ -2249,7 +2370,14 @@ fn needs_cycle_age_confirmation(report: &Value) -> bool {
     report["ready"] == true
         && report["datasets"].as_array().is_some_and(|datasets| {
             datasets.iter().any(|row| {
-                row["ready"] == true && (row["verified"] != true || row["is_latest"] != true)
+                let historical_local_only = row["historical_local_only"] == true
+                    || matches!(
+                        row["policy"].as_str(),
+                        Some("past-local-cache-only" | "past_local_only")
+                    );
+                row["ready"] == true
+                    && !historical_local_only
+                    && (row["verified"] != true || row["is_latest"] != true)
             })
         })
 }

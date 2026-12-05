@@ -388,7 +388,8 @@ pub fn execute(params: Params) -> Result<Value, String> {
         "_gfs_cycle_override": iso(cycle),
     });
     if let Some(source) = payload["aerosol_source"].as_str() {
-        request["aerosol_source"] = json!(crate::cams_cache::AerosolSource::parse(Some(source))?.as_str());
+        request["aerosol_source"] =
+            json!(crate::cams_cache::AerosolSource::parse(Some(source))?.as_str());
     }
     Ok(json!({
         "contract": "rust-desktop-nowcast-context-v1",

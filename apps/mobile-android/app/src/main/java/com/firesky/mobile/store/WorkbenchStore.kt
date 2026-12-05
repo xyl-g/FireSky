@@ -1123,8 +1123,9 @@ class WorkbenchStore private constructor(
     }
 
     fun updateToLatestFromCycleAge() {
+        val hasConfirmedUpdate = _state.value.flaggedCycleAgeRows.any { it.updateAvailable }
         _state.update { it.copy(showCycleAgeConfirm = false) }
-        prepare()
+        if (hasConfirmedUpdate) prepare() else refreshCheck()
     }
 
     private fun runForecast(cycleAgeConfirmed: Boolean) {

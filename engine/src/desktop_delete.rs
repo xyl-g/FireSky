@@ -23,15 +23,26 @@ const MAX_CANDIDATES: usize = 1_000_000;
 #[derive(Clone, Debug)]
 enum Scope {
     /// 模型源（gfs/ecmwf/cams）＋可选周期键（库存周期删除）。
-    Model { source: String, cycle: Option<String> },
+    Model {
+        source: String,
+        cycle: Option<String>,
+    },
     /// 类目删除（v1.9.2 数据管理扩展）：satellite/srtm/reports/map-frames/
     /// point-forecasts/regional-forecasts；item 可选（卫星扫描日 YYYYMMDD、
     /// 地形瓦片名），缺省整类。
-    Category { category: String, item: Option<String> },
+    Category {
+        category: String,
+        item: Option<String>,
+    },
 }
 
 const DELETE_CATEGORIES: &[&str] = &[
-    "satellite", "srtm", "reports", "map-frames", "point-forecasts", "regional-forecasts",
+    "satellite",
+    "srtm",
+    "reports",
+    "map-frames",
+    "point-forecasts",
+    "regional-forecasts",
 ];
 
 impl Scope {
@@ -101,7 +112,9 @@ fn scope(params: &Value) -> Result<Scope, String> {
             None | Some(Value::Null) => None,
             Some(value) => {
                 if !matches!(category, "satellite" | "srtm") {
-                    return Err(format!("scope category {category} does not support item filtering"));
+                    return Err(format!(
+                        "scope category {category} does not support item filtering"
+                    ));
                 }
                 let raw = value.as_str().filter(|v| !v.is_empty() && v.len() <= 128);
                 let Some(raw) = raw else {
@@ -195,7 +208,10 @@ fn object_id(relative: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(relative.as_bytes());
     let digest = hasher.finalize();
-    digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
 }
 
 struct Candidate {
@@ -220,8 +236,7 @@ fn candidates(
     }
     // 类目 scope：整类或按 item 过滤（卫星扫描日 / 地形瓦片名）。
     let Scope::Category { category, item } = scope else {
-        return model_candidates(workspace, scope, &root, cancel)
-            .map(|rows| (rows, Vec::new()));
+        return model_candidates(workspace, scope, &root, cancel).map(|rows| (rows, Vec::new()));
     };
     // map-frames 引用保护（方案 §5.1）：仍被存活快照引用的帧不进候选，
     // 单独列入 protected 供 UI 说明。
@@ -374,7 +389,9 @@ fn identity(scope: &Scope, candidates: &[Candidate]) -> String {
     let mut hasher = Sha256::new();
     for candidate in candidates {
         hasher.update(candidate.relative.as_bytes());
-        hasher.update(format!(":{}:{}\n", candidate.bytes, candidate.mtime_ns.unwrap_or(0)).as_bytes());
+        hasher.update(
+            format!(":{}:{}\n", candidate.bytes, candidate.mtime_ns.unwrap_or(0)).as_bytes(),
+        );
         for (relative, _, bytes, mtime) in &candidate.sidecars {
             hasher.update(relative.as_bytes());
             hasher.update(format!(":{}:{}\n", bytes, mtime.unwrap_or(0)).as_bytes());
@@ -398,8 +415,7 @@ fn identity(scope: &Scope, candidates: &[Candidate]) -> String {
     digest
         .iter()
         .map(|b| format!("{b:02x}"))
-        .collect::<String>()
-        [..16]
+        .collect::<String>()[..16]
         .to_owned()
 }
 
@@ -443,9 +459,7 @@ pub fn preview(workspace: &Path, params: &Value, cancel: &AtomicBool) -> Result<
             total_bytes += bytes;
         }
     }
-    let unindexed = scope
-        .cycle_key()
-        .is_some_and(|key| key.is_empty());
+    let unindexed = scope.cycle_key().is_some_and(|key| key.is_empty());
     let mut protected_rows = protected(&candidates);
     protected_rows.extend(category_protected);
     Ok(json!({
@@ -491,7 +505,9 @@ pub fn execute(workspace: &Path, params: &Value, cancel: &AtomicBool) -> Result<
             }));
             continue;
         }
-        let bytes = fs::symlink_metadata(&candidate.path).map(|meta| meta.len()).unwrap_or(0);
+        let bytes = fs::symlink_metadata(&candidate.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
         match fs::remove_file(&candidate.path) {
             Ok(()) => {
                 deleted += 1;
@@ -505,7 +521,9 @@ pub fn execute(workspace: &Path, params: &Value, cancel: &AtomicBool) -> Result<
         }
         for (_, path, _, _) in &candidate.sidecars {
             check(cancel)?;
-            let bytes = fs::symlink_metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            let bytes = fs::symlink_metadata(path)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
             match fs::remove_file(path) {
                 Ok(()) => {
                     freed_bytes += bytes;
@@ -692,7 +710,8 @@ mod tests {
         let (workspace, gfs) = workspace_with_gfs();
         let file = gfs_cycle(&gfs, "2026-11-11T00:00:00Z", "new");
         // A held flock on <file>.lock must defer the delete…
-        let held = crate::cache_lock::Lock::acquire(&file.with_extension("grib2.lock"), 5.0).unwrap();
+        let held =
+            crate::cache_lock::Lock::acquire(&file.with_extension("grib2.lock"), 5.0).unwrap();
         let preview_value = preview(
             workspace.path(),
             &json!({"scope": {"source": "gfs", "cycle": "2026-11-11T00:00:00Z"}}),
@@ -759,8 +778,16 @@ mod tests {
         // 卫星：raw/日期帧文件（文件名含扫描时间前缀）。
         let raw = workspace.join(".cache/himawari-hsd/raw");
         fs::create_dir_all(&raw).unwrap();
-        fs::write(raw.join("frame-20261111T054000000Z-+30.0+120.0-1.0.npz"), b"a").unwrap();
-        fs::write(raw.join("frame-20261112T054000000Z-+30.0+120.0-1.0.npz"), b"b").unwrap();
+        fs::write(
+            raw.join("frame-20261111T054000000Z-+30.0+120.0-1.0.npz"),
+            b"a",
+        )
+        .unwrap();
+        fs::write(
+            raw.join("frame-20261112T054000000Z-+30.0+120.0-1.0.npz"),
+            b"b",
+        )
+        .unwrap();
         // 地图帧：一帧被快照引用（保护）、一帧孤立（可删）。
         let map_root = workspace.join(".cache/map-frames");
         // 工作区含 .cache → Legacy 布局，快照在 .firesky/state/tasks 下
@@ -770,7 +797,9 @@ mod tests {
         let token_kept = "aaaaaaaaaaaaaaaaaaaaaaaa";
         let token_deleted = "bbbbbbbbbbbbbbbbbbbbbbbb";
         for token in [token_kept, token_deleted] {
-            let frame = map_root.join("native-map-v1").join(format!("map-frame-v25-{token}.json.gz"));
+            let frame = map_root
+                .join("native-map-v1")
+                .join(format!("map-frame-v25-{token}.json.gz"));
             fs::create_dir_all(frame.parent().unwrap()).unwrap();
             fs::write(&frame, b"map").unwrap();
         }
@@ -780,7 +809,8 @@ mod tests {
         fs::write(
             tasks_root.join(format!("{snapshot_id}.json")),
             json!({"map_token": token_kept}).to_string(),
-        ).unwrap();
+        )
+        .unwrap();
 
         // 卫星按扫描日删除：仅匹配日期的帧进候选。
         let preview_value = preview(
@@ -798,15 +828,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result["deleted"], 1);
-        assert!(!raw.join("frame-20261111T054000000Z-+30.0+120.0-1.0.npz").exists());
-        assert!(raw.join("frame-20261112T054000000Z-+30.0+120.0-1.0.npz").exists());
+        assert!(!raw
+            .join("frame-20261111T054000000Z-+30.0+120.0-1.0.npz")
+            .exists());
+        assert!(raw
+            .join("frame-20261112T054000000Z-+30.0+120.0-1.0.npz")
+            .exists());
 
         // 地图帧整类：被快照引用的 token 进 protected（引用保护），孤立的删除。
-        let refs_debug = crate::cache_retention::snapshot_map_refs(
-            &workspace.join("state/tasks"),
-            &map_root,
-        ).unwrap();
-        eprintln!("refs={:?} snapshot_exists={}", refs_debug, workspace.join("state/tasks").join(format!("{snapshot_id}.json")).exists());
+        let refs_debug =
+            crate::cache_retention::snapshot_map_refs(&workspace.join("state/tasks"), &map_root)
+                .unwrap();
+        eprintln!(
+            "refs={:?} snapshot_exists={}",
+            refs_debug,
+            workspace
+                .join("state/tasks")
+                .join(format!("{snapshot_id}.json"))
+                .exists()
+        );
         let preview_value = preview(
             workspace,
             &json!({"scope": {"category": "map-frames"}}),
@@ -823,8 +863,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result["deleted"], 1);
-        assert!(map_root.join("native-map-v1").join(format!("map-frame-v25-{token_kept}.json.gz")).exists());
-        assert!(!map_root.join("native-map-v1").join(format!("map-frame-v25-{token_deleted}.json.gz")).exists());
+        assert!(map_root
+            .join("native-map-v1")
+            .join(format!("map-frame-v25-{token_kept}.json.gz"))
+            .exists());
+        assert!(!map_root
+            .join("native-map-v1")
+            .join(format!("map-frame-v25-{token_deleted}.json.gz"))
+            .exists());
     }
 
     #[test]

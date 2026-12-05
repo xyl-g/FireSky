@@ -1,4 +1,4 @@
-//! Automatic GFS event-hour/terrain planning and local CAMS file selection.
+//! Automatic GFS event-hour/terrain planning and local aerosol file selection.
 use crate::native::timeline::{self, Point};
 use crate::{
     assessment::{self, Elevation, Frame, Observer, OpticalFile},
@@ -67,7 +67,7 @@ pub fn forecast_with_progress(
     let prepared = prepare(path, true)?;
     if prepared.summary["inputs_located"] != true {
         return Err(format!(
-            "GFS/CAMS event inputs are incomplete: {}",
+            "GFS/aerosol event inputs are incomplete: {}",
             prepared.summary
         ));
     }

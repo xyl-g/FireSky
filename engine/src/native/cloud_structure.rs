@@ -21,14 +21,6 @@ fn unit(value: f32) -> f32 {
     clean(value).clamp(0.0, 1.0)
 }
 
-fn maximum(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
-        f32::NAN
-    } else {
-        a.max(b)
-    }
-}
-
 fn minimum(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
         f32::NAN
@@ -145,29 +137,33 @@ fn condensate_presence(value: f32) -> f32 {
     super::cloud::condensate_component(value)
 }
 
-fn material(strengths: [f32; 3], deep: f32, thickness: f32, code: usize) -> f32 {
-    // NumPy's lookup tables promote this portion of the reference to float64.
-    let base = [0.08, 0.93, 0.90, 0.80, 0.76, 0.62, 0.34, 0.22, 0.28][code];
-    let sensitivity = [0.35, 0.70, 0.60, 0.50, 0.40, 0.35, 0.35, 0.25, 0.35][code];
-    let high = strengths[0].max(0.75 * strengths[1]).clamp(0.0, 1.0);
-    let low_penalty = if code == 6 || code == 7 {
-        0.0
-    } else {
-        0.28 * strengths[2]
-    };
-    let mut thick_penalty = 0.34 * deep + 0.18 * thickness;
-    if code == 1 || code == 2 {
-        thick_penalty *= 0.55;
+fn smoothstep(value: f32, low: f32, high: f32) -> f32 {
+    let t = ((clean(value) - low) / (high - low).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn material(strengths: [f32; 3], deep: f32, thickness: f32, lift: f32) -> f32 {
+    let [high, mid, low] = strengths.map(unit);
+    let total = high + mid + low;
+    if total <= ACTIVE {
+        return 0.0;
     }
-    if code == 8 {
-        thick_penalty *= 1.35;
-    }
-    let optical =
-        (1.0_f64 - sensitivity * f64::from(0.30 * thickness + 0.20 * deep)).clamp(0.0, 1.0);
-    (base * optical * f64::from(0.55 + 0.45 * high)
-        - f64::from(low_penalty)
-        - f64::from(thick_penalty))
-    .clamp(0.0, 1.0) as f32
+    // Smooth presence-weighted canvas suitability across pressure families
+    // without discrete class-code cliffs. Broken low clouds retain usable
+    // canvas quality (~0.62) while thick/deep overcast stratus is dulled below.
+    let base = (0.94 * high + 0.90 * mid + 0.62 * low) / total;
+    let dominant = high.max(mid).max(low);
+    let presence_scale = 0.75 + 0.25 * smoothstep(dominant, 0.02, 0.35);
+    let upper = high.max(mid);
+    let low_interference = 0.12 * upper * low;
+    let deep = unit(deep);
+    let thickness = unit(thickness);
+    let storm_lift = smoothstep(-clean(lift), 0.15, 0.60);
+    // Moderate convective/storm-base dulling so material quality does not
+    // double-count direct-beam self-shielding extinction already in raytracing.
+    let thick_penalty = 0.16 * deep + 0.18 * thickness + 0.08 * deep * storm_lift;
+    let stratus_dull = 0.16 * low * smoothstep(thickness.max(deep), 0.25, 0.75);
+    (base * presence_scale - low_interference - thick_penalty - stratus_dull).clamp(0.0, 1.0)
 }
 
 /// Rows contain amount, ASL height, liquid, ice, omega and explicit-evidence flag.
@@ -198,17 +194,18 @@ pub fn classify(
     let mut explicit = false;
     let mut strongest_high = false;
     for (i, row) in rows.iter().enumerate() {
-        if state.structure[i] >= 0.35 {
-            lowest = minimum(lowest, row[1]);
-            highest = maximum(highest, row[1]);
+        if state.structure[i] >= 0.35 && row[1].is_finite() {
+            lowest = lowest.min(row[1]);
+            highest = highest.max(row[1]);
         }
         liquid = liquid.max(condensate_presence(row[2]));
         ice = ice.max(condensate_presence(row[3]));
-        if row[4].is_finite() {
+        if state.amount[i] > ACTIVE && state.structure[i] >= 0.35 && row[4].is_finite() {
             lift = lift.min(row[4]);
         }
         // Explicit fraction establishes occupancy, not a measured ice/liquid phase.
-        explicit |= state.amount[i] > ACTIVE && row[5] != 0.0 && (row[2].is_finite() || row[3].is_finite());
+        explicit |=
+            state.amount[i] > ACTIVE && row[5] != 0.0 && (row[2].is_finite() || row[3].is_finite());
         strongest_high |= state.active[i][0] && state.structure[i] >= 0.45;
     }
     if !lift.is_finite() {
@@ -252,7 +249,7 @@ pub fn classify(
     output[3] = deep;
     output[4] = thickness;
     output[5] = code as f32;
-    output[6] = material(state.strengths, deep, thickness, code);
+    output[6] = material(state.strengths, deep, thickness, lift);
     if derive_layers {
         for family in 0..3 {
             let isolated_rows: Vec<_> = rows
@@ -260,14 +257,7 @@ pub fn classify(
                 .enumerate()
                 .map(|(i, row)| {
                     if state.resolved[i][family] {
-                        [
-                            state.amount[i],
-                            row[1],
-                            row[2],
-                            row[3],
-                            row[4],
-                            row[5],
-                        ]
+                        [state.amount[i], row[1], row[2], row[3], row[4], row[5]]
                     } else {
                         [0.0, row[1], 0.0, 0.0, 0.0, 0.0]
                     }
@@ -532,6 +522,55 @@ mod tests {
     }
 
     #[test]
+    fn material_is_continuous_across_classification_thresholds_and_values_broken_low_clouds() {
+        let levels = [300.0, 500.0, 850.0];
+        let below = [
+            [0.49, 9500.0, 0.0, 1e-5, 0.0, 1.0],
+            [0.44, 5500.0, 1e-5, 0.0, 0.0, 1.0],
+            [0.0, 1500.0, 0.0, 0.0, 0.0, 1.0],
+        ];
+        let above = [
+            [0.50, 9500.0, 0.0, 1e-5, 0.0, 1.0],
+            [0.45, 5500.0, 1e-5, 0.0, 0.0, 1.0],
+            [0.0, 1500.0, 0.0, 0.0, 0.0, 1.0],
+        ];
+        let r_below = classify(&below, &levels, None, None, false).unwrap();
+        let r_above = classify(&above, &levels, None, None, false).unwrap();
+        assert!(
+            (r_above[6] - r_below[6]).abs() < 0.02,
+            "material jumped: {} vs {}",
+            r_below[6],
+            r_above[6]
+        );
+
+        let broken_low = [
+            [0.0, 9500.0, 0.0, 0.0, 0.0, 1.0],
+            [0.0, 5500.0, 0.0, 0.0, 0.0, 1.0],
+            [0.55, 1500.0, 1e-5, 0.0, 0.0, 1.0],
+        ];
+        let low_res = classify(&broken_low, &levels, None, None, false).unwrap();
+        assert!(
+            low_res[6] >= 0.55,
+            "broken low cloud material too low: {}",
+            low_res[6]
+        );
+    }
+
+    #[test]
+    fn clear_level_updraft_does_not_change_cloud_type_or_material() {
+        let levels = [500.0, 850.0];
+        let mut calm = [
+            [0.0, 4000.0, f32::NAN, f32::NAN, 0.0, 0.0],
+            [0.55, 1500.0, f32::NAN, f32::NAN, 0.0, 0.0],
+        ];
+        let baseline = classify(&calm, &levels, Some(0.60), None, false).unwrap();
+        calm[0][4] = -1.0;
+        let clear_updraft = classify(&calm, &levels, Some(0.60), None, false).unwrap();
+        assert_eq!(clear_updraft[5], baseline[5]);
+        assert_eq!(clear_updraft[6], baseline[6]);
+    }
+
+    #[test]
     fn connected_geometry_requires_significant_amount_and_finite_bounds() {
         assert!(connected([0.1, 6000.0, 10000.0], [0.3, 2000.0, 5100.0]));
         assert!(!connected([0.099, 6000.0, 10000.0], [0.3, 2000.0, 5100.0]));
@@ -585,5 +624,21 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn single_missing_height_does_not_collapse_column_thickness() {
+        let levels = [250.0, 500.0, 850.0];
+        let rows = [
+            [0.8, 10_000.0, 0.0, 1e-4, 0.0, 1.0],
+            [0.8, f32::NAN, 1e-4, 0.0, 0.0, 1.0],
+            [0.8, 1_500.0, 1e-4, 0.0, 0.0, 1.0],
+        ];
+        let result = classify(&rows, &levels, None, None, false).unwrap();
+        assert!(
+            result[4] > 0.9,
+            "expected thick column despite one NaN height, got {}",
+            result[4]
+        );
     }
 }

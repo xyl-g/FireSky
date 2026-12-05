@@ -102,9 +102,9 @@ fn subset_area_bounds(
     let mut east = f64::NEG_INFINITY;
     for (&lat, &raw_lon) in lats.iter().zip(lons) {
         let mut lon = (raw_lon + 180.0).rem_euclid(360.0) - 180.0;
-        if bbox.is_some_and(|[w, e, n, s]| {
-            lat < s || lat > n || !gfs::longitude_in_bounds(lon, w, e)
-        }) {
+        if bbox
+            .is_some_and(|[w, e, n, s]| lat < s || lat > n || !gfs::longitude_in_bounds(lon, w, e))
+        {
             continue;
         }
         if lon == -180.0 && bbox.is_some_and(|[w, e, _, _]| w > -180.0 && e == 180.0) {
@@ -158,9 +158,12 @@ mod subset_tests {
         let lons = [171.0, 179.5, 180.0, 189.0, 120.0];
         let bounds = subset_area_bounds(&lats, &lons, Some([170.0, -170.0, 50.0, 20.0])).unwrap();
         assert_eq!(bounds, [50.0, 171.0, 20.0, -171.0]);
-        let east_only =
-            subset_area_bounds(&[30.0, 40.0], &[-178.0, -172.0], Some([170.0, -170.0, 50.0, 20.0]))
-                .unwrap();
+        let east_only = subset_area_bounds(
+            &[30.0, 40.0],
+            &[-178.0, -172.0],
+            Some([170.0, -170.0, 50.0, 20.0]),
+        )
+        .unwrap();
         assert_eq!(east_only, [40.0, -178.0, 30.0, -172.0]);
     }
 }
@@ -294,8 +297,8 @@ impl EcCodes {
         ] {
             #[cfg(not(mobile_decoder))]
             let pointer = {
-                let function =
-                    unsafe { self._library.get::<ResourcePath>(symbol) }.map_err(|e| e.to_string())?;
+                let function = unsafe { self._library.get::<ResourcePath>(symbol) }
+                    .map_err(|e| e.to_string())?;
                 unsafe { function(ptr::null()) }
             };
             #[cfg(mobile_decoder)]
@@ -322,52 +325,54 @@ impl EcCodes {
                     );
                     #[cfg(not(mobile_decoder))]
                     {
-                    type MemfsExists = unsafe extern "C" fn(*const c_char) -> c_int;
-                    // ecCodes generates all embedded resources into eccodes_memfs.
-                    // Fingerprint that actual module, not a version or virtual name.
-                    let symbol =
-                        unsafe { self._library.get::<MemfsExists>(b"codes_memfs_exists\0") };
-                    let dependency;
-                    let exists = if let Ok(symbol) = symbol {
-                        *symbol
-                    } else {
-                        #[cfg(windows)]
-                        let filename = "eccodes_memfs.dll";
-                        #[cfg(target_os = "macos")]
-                        let filename = "libeccodes_memfs.dylib";
-                        #[cfg(not(any(windows, target_os = "macos")))]
-                        let filename = "libeccodes_memfs.so";
-                        let adjacent = library_path
-                            .parent()
-                            .ok_or("decoder has no parent")?
-                            .join(filename);
-                        dependency =
-                            unsafe { Library::new(adjacent) }.map_err(|e| e.to_string())?;
-                        *unsafe { dependency.get::<MemfsExists>(b"codes_memfs_exists\0") }
-                            .map_err(|e| e.to_string())?
-                    };
-                    let probe = if path.ends_with("definitions") {
-                        "/MEMFS/definitions/boot.def"
-                    } else {
-                        "/MEMFS/samples/GRIB2.tmpl"
-                    };
-                    let probe = CString::new(probe).map_err(|e| e.to_string())?;
-                    if unsafe { exists(probe.as_ptr()) } == 0 {
-                        return Err("decoder advertises unavailable embedded resources".into());
-                    }
-                    let module = loaded_module_path(exists as *const c_void)?;
-                    if !modules.contains_key(&module) {
-                        modules.insert(
-                            module.clone(),
-                            crate::tensor_bundle::source_identity(&module)?,
+                        type MemfsExists = unsafe extern "C" fn(*const c_char) -> c_int;
+                        // ecCodes generates all embedded resources into eccodes_memfs.
+                        // Fingerprint that actual module, not a version or virtual name.
+                        let symbol =
+                            unsafe { self._library.get::<MemfsExists>(b"codes_memfs_exists\0") };
+                        let dependency;
+                        let exists = if let Ok(symbol) = symbol {
+                            *symbol
+                        } else {
+                            #[cfg(windows)]
+                            let filename = "eccodes_memfs.dll";
+                            #[cfg(target_os = "macos")]
+                            let filename = "libeccodes_memfs.dylib";
+                            #[cfg(not(any(windows, target_os = "macos")))]
+                            let filename = "libeccodes_memfs.so";
+                            let adjacent = library_path
+                                .parent()
+                                .ok_or("decoder has no parent")?
+                                .join(filename);
+                            dependency =
+                                unsafe { Library::new(adjacent) }.map_err(|e| e.to_string())?;
+                            *unsafe { dependency.get::<MemfsExists>(b"codes_memfs_exists\0") }
+                                .map_err(|e| e.to_string())?
+                        };
+                        let probe = if path.ends_with("definitions") {
+                            "/MEMFS/definitions/boot.def"
+                        } else {
+                            "/MEMFS/samples/GRIB2.tmpl"
+                        };
+                        let probe = CString::new(probe).map_err(|e| e.to_string())?;
+                        if unsafe { exists(probe.as_ptr()) } == 0 {
+                            return Err("decoder advertises unavailable embedded resources".into());
+                        }
+                        let module = loaded_module_path(exists as *const c_void)?;
+                        if !modules.contains_key(&module) {
+                            modules.insert(
+                                module.clone(),
+                                crate::tensor_bundle::source_identity(&module)?,
+                            );
+                        }
+                        hash.update(b"eccodes-embedded-resources-v1");
+                        hash.update(path.to_str().unwrap().as_bytes());
+                        hash.update(
+                            serde_json::to_vec(&modules[&module]).map_err(|e| e.to_string())?,
                         );
-                    }
-                    hash.update(b"eccodes-embedded-resources-v1");
-                    hash.update(path.to_str().unwrap().as_bytes());
-                    hash.update(serde_json::to_vec(&modules[&module]).map_err(|e| e.to_string())?);
-                    if !path.exists() {
-                        continue;
-                    }
+                        if !path.exists() {
+                            continue;
+                        }
                     }
                 }
                 // ecCodes (ECC-1088) appends the compile-time default
@@ -468,34 +473,34 @@ impl EcCodes {
         }
         #[cfg(not(mobile_decoder))]
         {
-        let candidates = if let Some(path) = std::env::var_os("FIRESKY_ECCODES_LIBRARY") {
-            vec![path]
-        } else {
-            #[cfg(target_os = "macos")]
-            let names = [
-                "/opt/homebrew/lib/libeccodes.dylib",
-                "/usr/local/lib/libeccodes.dylib",
-                "libeccodes.dylib",
-            ];
-            #[cfg(target_os = "windows")]
-            let names = ["eccodes.dll"];
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let names = ["libeccodes.so", "libeccodes.so.0"];
-            names.iter().map(std::ffi::OsString::from).collect()
-        };
-        let mut errors = Vec::new();
-        for candidate in candidates {
-            // Loading ecCodes executes trusted native library initialization.
-            let loaded = unsafe { Library::new(&candidate) };
-            match loaded {
-                Ok(library) => return unsafe { Self::from_library(library) },
-                Err(error) => errors.push(format!("{}: {error}", candidate.to_string_lossy())),
+            let candidates = if let Some(path) = std::env::var_os("FIRESKY_ECCODES_LIBRARY") {
+                vec![path]
+            } else {
+                #[cfg(target_os = "macos")]
+                let names = [
+                    "/opt/homebrew/lib/libeccodes.dylib",
+                    "/usr/local/lib/libeccodes.dylib",
+                    "libeccodes.dylib",
+                ];
+                #[cfg(target_os = "windows")]
+                let names = ["eccodes.dll"];
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let names = ["libeccodes.so", "libeccodes.so.0"];
+                names.iter().map(std::ffi::OsString::from).collect()
+            };
+            let mut errors = Vec::new();
+            for candidate in candidates {
+                // Loading ecCodes executes trusted native library initialization.
+                let loaded = unsafe { Library::new(&candidate) };
+                match loaded {
+                    Ok(library) => return unsafe { Self::from_library(library) },
+                    Err(error) => errors.push(format!("{}: {error}", candidate.to_string_lossy())),
+                }
             }
-        }
-        Err(format!(
-            "ecCodes unavailable; set FIRESKY_ECCODES_LIBRARY to its shared library. {}",
-            errors.join("; ")
-        ))
+            Err(format!(
+                "ecCodes unavailable; set FIRESKY_ECCODES_LIBRARY to its shared library. {}",
+                errors.join("; ")
+            ))
         }
     }
 

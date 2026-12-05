@@ -84,7 +84,18 @@ internal static class L10n
 
     private static readonly Dictionary<string, string> Dictionary = new()
     {
+        ["材质修正"] = "Material Adjustment",
+        ["近地天气修正"] = "Surface Weather",
         ["气溶胶回程 T"] = "Aerosol T",
+        ["有效可烧云占比"] = "Effective burnable cloud share",
+        ["全天可烧"] = "All-sky burnable",
+        ["全天总云"] = "All-sky total cloud",
+        ["太阳前向半天可烧"] = "Solar-facing hemisphere burnable",
+        ["太阳前向半天总云"] = "Solar-facing hemisphere total cloud",
+        ["太阳方向扇区可烧"] = "Solar-sector burnable",
+        ["太阳方向扇区总云"] = "Solar-sector total cloud",
+        ["前方可烧"] = "Forward burnable",
+        ["前方总云"] = "Forward total cloud",
         // 导航 / 页面
         ["单点预测"] = "Point Forecast",
         ["区域预测"] = "Regional",
@@ -301,6 +312,14 @@ internal static class L10n
         ["使用当前本地缓存直接继续预测"] = "Continue forecasting directly with current local cache",
         ["返回"] = "Back",
         ["待核验"] = "Unverified",
+        ["历史缓存"] = "Historical cache",
+        ["历史缓存缺失"] = "Historical cache missing",
+        ["历史缓存不完整"] = "Historical cache incomplete",
+        ["历史缓存不完整，无法预测"] = "Historical cache incomplete; forecast unavailable",
+        ["本地历史缓存不完整，无法联网补齐"] = "Historical cache incomplete; download unavailable",
+        ["已找到历史缓存，发布周期未核验"] = "Historical cache found; publication unverified",
+        ["已找到历史缓存，但存在较新发布周期"] = "Historical cache found; a newer cycle exists",
+        ["已找到历史缓存，发布周期已核验"] = "Historical cache found; publication verified",
         ["更新待核验"] = "Update unverified",
         ["有新发布的数据可更新"] = "Newer cycle available",
         ["发布周期已核验"] = "Cycle verified",

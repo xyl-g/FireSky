@@ -213,9 +213,13 @@ fn shifted(values: &[f32], shape: [usize; 2], dx: f64, dy: f64) -> Vec<f32> {
             let source_y = f64::from(y as f32 - dy as f32);
             let x0 = source_x.floor() as isize;
             let y0 = source_y.floor() as isize;
-            if !source_x.is_finite() || !source_y.is_finite()
-                || source_x < 0.0 || source_x > (width - 1) as f64
-                || source_y < 0.0 || source_y > (height - 1) as f64 {
+            if !source_x.is_finite()
+                || !source_y.is_finite()
+                || source_x < 0.0
+                || source_x > (width - 1) as f64
+                || source_y < 0.0
+                || source_y > (height - 1) as f64
+            {
                 continue;
             }
             let x1 = (x0 + 1).min(width as isize - 1);
@@ -227,11 +231,23 @@ fn shifted(values: &[f32], shape: [usize; 2], dx: f64, dy: f64) -> Vec<f32> {
             let v11 = values[index(y1, x1)];
             let wx = source_x - x0 as f64;
             let wy = source_y - y0 as f64;
-            let samples = [(v00, (1.0-wy)*(1.0-wx)), (v01, (1.0-wy)*wx),
-                (v10, wy*(1.0-wx)), (v11, wy*wx)];
-            if samples.iter().any(|(value, weight)| *weight > 0.0 && !value.is_finite()) { continue; }
-            result[y * width + x] = samples.iter().filter(|(_, w)| *w > 0.0)
-                .map(|(value, weight)| f64::from(*value) * weight).sum::<f64>() as f32;
+            let samples = [
+                (v00, (1.0 - wy) * (1.0 - wx)),
+                (v01, (1.0 - wy) * wx),
+                (v10, wy * (1.0 - wx)),
+                (v11, wy * wx),
+            ];
+            if samples
+                .iter()
+                .any(|(value, weight)| *weight > 0.0 && !value.is_finite())
+            {
+                continue;
+            }
+            result[y * width + x] = samples
+                .iter()
+                .filter(|(_, w)| *w > 0.0)
+                .map(|(value, weight)| f64::from(*value) * weight)
+                .sum::<f64>() as f32;
         }
     }
     result
@@ -340,9 +356,13 @@ fn shifted_by_displacements(
             let source_y = f64::from(y as f32 - disp_y[y * width + x] as f32);
             let x0 = source_x.floor() as isize;
             let y0 = source_y.floor() as isize;
-            if !source_x.is_finite() || !source_y.is_finite()
-                || source_x < 0.0 || source_x > (width - 1) as f64
-                || source_y < 0.0 || source_y > (height - 1) as f64 {
+            if !source_x.is_finite()
+                || !source_y.is_finite()
+                || source_x < 0.0
+                || source_x > (width - 1) as f64
+                || source_y < 0.0
+                || source_y > (height - 1) as f64
+            {
                 continue;
             }
             let x1 = (x0 + 1).min(width as isize - 1);
@@ -354,11 +374,23 @@ fn shifted_by_displacements(
             let v11 = values[index(y1, x1)];
             let wx = source_x - x0 as f64;
             let wy = source_y - y0 as f64;
-            let samples = [(v00, (1.0-wy)*(1.0-wx)), (v01, (1.0-wy)*wx),
-                (v10, wy*(1.0-wx)), (v11, wy*wx)];
-            if samples.iter().any(|(value, weight)| *weight > 0.0 && !value.is_finite()) { continue; }
-            result[y * width + x] = samples.iter().filter(|(_, w)| *w > 0.0)
-                .map(|(value, weight)| f64::from(*value) * weight).sum::<f64>() as f32;
+            let samples = [
+                (v00, (1.0 - wy) * (1.0 - wx)),
+                (v01, (1.0 - wy) * wx),
+                (v10, wy * (1.0 - wx)),
+                (v11, wy * wx),
+            ];
+            if samples
+                .iter()
+                .any(|(value, weight)| *weight > 0.0 && !value.is_finite())
+            {
+                continue;
+            }
+            result[y * width + x] = samples
+                .iter()
+                .filter(|(_, w)| *w > 0.0)
+                .map(|(value, weight)| f64::from(*value) * weight)
+                .sum::<f64>() as f32;
         }
     }
     result
@@ -565,7 +597,9 @@ mod tests {
         let moved = shifted(&values, [2, 3], 1., 0.);
         assert_eq!(moved[5], 5.);
         let field = shifted_by_displacements(&values, [2, 3], &[0.; 6], &[0.; 6]);
-        for (a, b) in field.iter().zip(still) { assert_eq!(a.to_bits(), b.to_bits()); }
+        for (a, b) in field.iter().zip(still) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 
     fn field(grid: [usize; 2], dx: Vec<f64>, dy: Vec<f64>, confidence: Vec<f64>) -> MotionField {

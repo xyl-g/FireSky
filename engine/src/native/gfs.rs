@@ -155,7 +155,11 @@ impl GfsGrid {
             .collect();
         let visibility = self.field("surface", 0, &["vis"]);
         let precipitation = self.field("surface", 0, &["prate"]);
-        let high = self.field("highCloudLayer", 0, &["hcc", "avg_hcc", "hcdc", "tcc", "tcdc"]);
+        let high = self.field(
+            "highCloudLayer",
+            0,
+            &["hcc", "avg_hcc", "hcdc", "tcc", "tcdc"],
+        );
         let mut rows = Vec::new();
         for level in PRESSURE_LEVELS {
             let height = self.field("isobaricInhPa", level, &["gh"]);

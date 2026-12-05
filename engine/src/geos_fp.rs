@@ -11,7 +11,7 @@
 use crate::{
     cache_lock::Lock,
     cams::Optics,
-    native::cams::{MAX_SOURCE_CELLS, LEVELS},
+    native::cams::{LEVELS, MAX_SOURCE_CELLS},
     time_contract,
 };
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
@@ -201,7 +201,11 @@ pub fn write_fsopt(
     }
 
     let mut payload = Vec::with_capacity(
-        8 + 4 + header_bytes.len() + (lat_axis.len() + lon_axis.len()) * 8 + (cells + extinction.len()) * 4 + 32,
+        8 + 4
+            + header_bytes.len()
+            + (lat_axis.len() + lon_axis.len()) * 8
+            + (cells + extinction.len()) * 4
+            + 32,
     );
     payload.extend_from_slice(FSOPT_MAGIC);
     payload.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
@@ -237,7 +241,10 @@ pub fn write_fsopt(
         .open(&temp_path)
         .and_then(|f| f.sync_all())
     {
-        eprintln!("geosfp: temp fsync skipped for {}: {error}", temp_path.display());
+        eprintln!(
+            "geosfp: temp fsync skipped for {}: {error}",
+            temp_path.display()
+        );
     }
     temp_path
         .persist(path)
@@ -377,8 +384,9 @@ impl TimeAxis {
         if self.size == 0 {
             return None;
         }
-        self.start
-            .checked_add_signed(Duration::minutes(self.step_minutes * (self.size as i64 - 1)))
+        self.start.checked_add_signed(Duration::minutes(
+            self.step_minutes * (self.size as i64 - 1),
+        ))
     }
 }
 
@@ -505,9 +513,12 @@ pub fn parse_das_time_axis(das: &str) -> Result<TimeAxis, String> {
             step_str = Some(v);
         }
     }
-    let size = size.filter(|&n| n > 0 && n <= 10_000).ok_or("missing time.grads_size in DAS")?;
+    let size = size
+        .filter(|&n| n > 0 && n <= 10_000)
+        .ok_or("missing time.grads_size in DAS")?;
     let start = parse_grads_time(&min_str.ok_or("missing time.grads_min in DAS")?)?;
-    let step_minutes = parse_grads_step_minutes(&step_str.ok_or("missing time.grads_step in DAS")?)?;
+    let step_minutes =
+        parse_grads_step_minutes(&step_str.ok_or("missing time.grads_step in DAS")?)?;
     Ok(TimeAxis {
         start,
         step_minutes,
@@ -531,11 +542,15 @@ pub fn parse_dods_grids(bytes: &[u8], expected_dims: &[usize]) -> Result<Vec<Dod
         (&bytes[..pos], &bytes[pos + 9..])
     } else {
         let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
-        return Err(format!("GEOS-FP .dods response missing Data delimiter: {preview}"));
+        return Err(format!(
+            "GEOS-FP .dods response missing Data delimiter: {preview}"
+        ));
     };
     let header_str = String::from_utf8_lossy(header_bytes);
     if header_str.contains("Error {") && !header_str.contains("Dataset {") {
-        return Err(format!("GEOS-FP OPeNDAP error in .dods header: {header_str}"));
+        return Err(format!(
+            "GEOS-FP OPeNDAP error in .dods header: {header_str}"
+        ));
     }
 
     let mut pos = 0usize;
@@ -784,11 +799,7 @@ fn fetch_bytes(
                 std::thread::sleep(StdDuration::from_millis(100));
             }
         }
-        let mut resp = match client
-            .get(url)
-            .header("Accept-Encoding", "identity")
-            .send()
-        {
+        let mut resp = match client.get(url).header("Accept-Encoding", "identity").send() {
             Ok(r) => r,
             Err(e) => {
                 last_err = format_reqwest_error(&e);
@@ -797,7 +808,9 @@ fn fetch_bytes(
         };
         let status = resp.status().as_u16();
         if status == 404 {
-            return Err(FetchError::DatasetUnavailable(format!("HTTP 404 for {url}")));
+            return Err(FetchError::DatasetUnavailable(format!(
+                "HTTP 404 for {url}"
+            )));
         }
         if !resp.status().is_success() {
             last_err = format!("GEOS-FP HTTP {status}");
@@ -886,7 +899,8 @@ pub struct CycleAxes {
 fn candidate_cycles(anchor_utc: DateTime<Utc>, count: usize) -> Result<Vec<DateTime<Utc>>, String> {
     let day = anchor_utc.date_naive();
     let hour = (anchor_utc.hour() / 12) * 12;
-    let mut cur = time_contract::checked(Utc.from_utc_datetime(&day.and_hms_opt(hour, 0, 0).unwrap()))?;
+    let mut cur =
+        time_contract::checked(Utc.from_utc_datetime(&day.and_hms_opt(hour, 0, 0).unwrap()))?;
     let mut result = Vec::with_capacity(count);
     for _ in 0..count {
         result.push(cur);
@@ -1004,8 +1018,10 @@ fn load_cycle_axes_from_source(
         Err(FetchError::Cancelled) => return Err("desktop operation cancelled".into()),
         Err(FetchError::Retryable(e)) => return Err(e),
     };
-    let aod_text = String::from_utf8(aod_bytes).map_err(|_| "invalid UTF-8 in 2D DAS".to_string())?;
-    let ext_text = String::from_utf8(ext_bytes).map_err(|_| "invalid UTF-8 in 3D DAS".to_string())?;
+    let aod_text =
+        String::from_utf8(aod_bytes).map_err(|_| "invalid UTF-8 in 2D DAS".to_string())?;
+    let ext_text =
+        String::from_utf8(ext_bytes).map_err(|_| "invalid UTF-8 in 3D DAS".to_string())?;
     let Ok(aod_time) = parse_das_time_axis(&aod_text) else {
         return Ok(None);
     };
@@ -1027,7 +1043,10 @@ fn load_cycle_axes_from_source(
 const PUBLICATION_MIN_LEAD_HOURS: i64 = 120;
 
 fn axes_cover_horizon(axes: &CycleAxes, min_lead_hours: i64) -> bool {
-    let Some(target_end) = axes.cycle.checked_add_signed(Duration::hours(min_lead_hours)) else {
+    let Some(target_end) = axes
+        .cycle
+        .checked_add_signed(Duration::hours(min_lead_hours))
+    else {
         return false;
     };
     axes.aod_time.index_of(axes.cycle).is_some()
@@ -1063,6 +1082,33 @@ fn latest_publication_cycle_with_base(
         }
     }
     Err("no published GEOS-FP 00Z/12Z cycle available".into())
+}
+
+pub fn latest_cycles_for_targets(
+    now: DateTime<Utc>,
+    targets: &[DateTime<Utc>],
+    timeout_seconds: f64,
+) -> Result<BTreeMap<DateTime<Utc>, DateTime<Utc>>, String> {
+    latest_cycles_for_targets_with_base(&base_url(), now, targets, timeout_seconds)
+}
+
+fn latest_cycles_for_targets_with_base(
+    base: &str,
+    now: DateTime<Utc>,
+    targets: &[DateTime<Utc>],
+    timeout_seconds: f64,
+) -> Result<BTreeMap<DateTime<Utc>, DateTime<Utc>>, String> {
+    if targets.is_empty() || targets.len() > 256 {
+        return Err("GEOS-FP publication probe requires 1 to 256 target times".into());
+    }
+    let timeout = StdDuration::from_secs_f64(timeout_seconds.clamp(1.0, 60.0));
+    let client = http_client(timeout)?;
+    let cancel = AtomicBool::new(false);
+    let steps = choose_latest_runs_for_targets_at(&client, base, targets, &cancel, now)?;
+    Ok(steps
+        .into_iter()
+        .map(|step| (step.target, step.axes.cycle))
+        .collect())
 }
 
 #[derive(Clone)]
@@ -1115,10 +1161,58 @@ fn choose_runs_for_targets(
     refresh_before: Option<DateTime<Utc>>,
     cancel: &AtomicBool,
 ) -> Result<Vec<ChosenStep>, String> {
-    let (Some(&min_target), Some(&max_target)) = (targets.iter().min(), targets.iter().max()) else {
+    choose_runs_for_targets_at(
+        client,
+        base,
+        targets,
+        refresh_before,
+        cancel,
+        DateTime::<Utc>::from(SystemTime::now()),
+    )
+}
+
+fn choose_runs_for_targets_at(
+    client: &Client,
+    base: &str,
+    targets: &[DateTime<Utc>],
+    refresh_before: Option<DateTime<Utc>>,
+    cancel: &AtomicBool,
+    now: DateTime<Utc>,
+) -> Result<Vec<ChosenStep>, String> {
+    choose_runs_for_targets_at_with_error_policy(
+        client,
+        base,
+        targets,
+        refresh_before,
+        cancel,
+        now,
+        false,
+    )
+}
+
+fn choose_latest_runs_for_targets_at(
+    client: &Client,
+    base: &str,
+    targets: &[DateTime<Utc>],
+    cancel: &AtomicBool,
+    now: DateTime<Utc>,
+) -> Result<Vec<ChosenStep>, String> {
+    choose_runs_for_targets_at_with_error_policy(client, base, targets, None, cancel, now, true)
+}
+
+fn choose_runs_for_targets_at_with_error_policy(
+    client: &Client,
+    base: &str,
+    targets: &[DateTime<Utc>],
+    refresh_before: Option<DateTime<Utc>>,
+    cancel: &AtomicBool,
+    now: DateTime<Utc>,
+    fail_on_probe_error: bool,
+) -> Result<Vec<ChosenStep>, String> {
+    let (Some(&min_target), Some(&max_target)) = (targets.iter().min(), targets.iter().max())
+    else {
         return Err("GEOS-FP requires at least one target time".into());
     };
-    let now = DateTime::<Utc>::from(SystemTime::now());
     let anchor = max_target.min(now + Duration::hours(12));
     // Search candidate 00Z/12Z cycles going back up to 5 days (10 cycles) from the newest reasonable anchor.
     let candidates = candidate_cycles(anchor, 10)?;
@@ -1148,6 +1242,12 @@ fn choose_runs_for_targets(
             Ok(None) => continue,
             Err(e) => {
                 if cancel.load(Ordering::Acquire) {
+                    return Err(e);
+                }
+                // Publication checks must not certify an older run when a newer
+                // candidate could not be inspected. Downloads can still fall back
+                // to an older run that actually covers the requested target.
+                if fail_on_probe_error {
                     return Err(e);
                 }
                 last_error = Some(e);
@@ -1180,12 +1280,7 @@ fn choose_runs_for_targets(
     Ok(chosen)
 }
 
-fn target_path(
-    root: &Path,
-    area_key: &str,
-    run_time: DateTime<Utc>,
-    lead: u32,
-) -> PathBuf {
+fn target_path(root: &Path, area_key: &str, run_time: DateTime<Utc>, lead: u32) -> PathBuf {
     root.join(run_time.date_naive().to_string())
         .join(format!("{:02}Z", run_time.hour()))
         .join(format!(
@@ -1418,8 +1513,8 @@ fn fetch_step_to_fsopt(
                 subset.lon_end
             );
             let url_2d = dods_url(base, COL_2D_AOD, step.axes.cycle, &q2d);
-            let bytes_2d =
-                fetch_bytes(client, &url_2d, REQUEST_ATTEMPTS, cancel, &on_bytes).map_err(String::from)?;
+            let bytes_2d = fetch_bytes(client, &url_2d, REQUEST_ATTEMPTS, cancel, &on_bytes)
+                .map_err(String::from)?;
             let grids_2d = parse_dods_grids(&bytes_2d, &[3])?;
 
             let grid_2d_seam = if subset.seam {
@@ -1428,8 +1523,8 @@ fn fetch_step_to_fsopt(
                     step.idx_2d, step.idx_2d, subset.lat_start, s, subset.lat_end
                 );
                 let url_seam = dods_url(base, COL_2D_AOD, step.axes.cycle, &q_seam);
-                let b =
-                    fetch_bytes(client, &url_seam, REQUEST_ATTEMPTS, cancel, &on_bytes).map_err(String::from)?;
+                let b = fetch_bytes(client, &url_seam, REQUEST_ATTEMPTS, cancel, &on_bytes)
+                    .map_err(String::from)?;
                 Some(
                     parse_dods_grids(&b, &[3])?
                         .into_iter()
@@ -1459,8 +1554,8 @@ fn fetch_step_to_fsopt(
                 .collect::<Vec<_>>()
                 .join(",");
             let url_3d = dods_url(base, COL_3D_EXT, step.axes.cycle, &q3d);
-            let bytes_3d =
-                fetch_bytes(client, &url_3d, REQUEST_ATTEMPTS, cancel, &on_bytes).map_err(String::from)?;
+            let bytes_3d = fetch_bytes(client, &url_3d, REQUEST_ATTEMPTS, cancel, &on_bytes)
+                .map_err(String::from)?;
             let dims_3d = [4usize; EXT_SPECIES.len()];
             let grids_3d = parse_dods_grids(&bytes_3d, &dims_3d)?;
 
@@ -1481,8 +1576,8 @@ fn fetch_step_to_fsopt(
                     .collect::<Vec<_>>()
                     .join(",");
                 let url_seam = dods_url(base, COL_3D_EXT, step.axes.cycle, &q3d_seam);
-                let b =
-                    fetch_bytes(client, &url_seam, REQUEST_ATTEMPTS, cancel, &on_bytes).map_err(String::from)?;
+                let b = fetch_bytes(client, &url_seam, REQUEST_ATTEMPTS, cancel, &on_bytes)
+                    .map_err(String::from)?;
                 Some(parse_dods_grids(&b, &dims_3d)?)
             } else {
                 None
@@ -1703,10 +1798,7 @@ pub(crate) fn download_targets_with_base(
     if cancel.load(Ordering::Acquire) {
         return Err("desktop operation cancelled".into());
     }
-    if let Some(err) = first_error
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner())
-    {
+    if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
     }
     Ok(results.into_inner().unwrap_or_else(|e| e.into_inner()))
@@ -1761,7 +1853,8 @@ fn probe_sample_from_source(
         if cancel.load(Ordering::Acquire) {
             return Err("desktop operation cancelled".into());
         }
-        match load_cycle_axes_from_source(&client, base, cycle, REQUEST_ATTEMPTS, cancel, on_bytes) {
+        match load_cycle_axes_from_source(&client, base, cycle, REQUEST_ATTEMPTS, cancel, on_bytes)
+        {
             Ok(Some(axes)) => {
                 chosen = Some(axes);
                 break;
@@ -1779,17 +1872,27 @@ fn probe_sample_from_source(
     let axes = match chosen {
         Some(axes) => axes,
         None => {
-            return Err(last_error
-                .unwrap_or_else(|| "未找到已发布的 NASA GEOS-FP 00Z/12Z 预报周期".into()));
+            return Err(
+                last_error.unwrap_or_else(|| "未找到已发布的 NASA GEOS-FP 00Z/12Z 预报周期".into())
+            );
         }
     };
     if crate::geos_fp_https::is_archive(base) {
         let target = axes.ext_time.start.max(axes.cycle);
         crate::geos_fp_https::probe(&client, base, axes.cycle, target, cancel, on_bytes)?;
-        return Ok(format!("GEOS-FP HTTPS 样本已下载并校验（周期 {}，550nm AOD + 3D 消光）", axes.cycle.format("%Y-%m-%d %HZ")));
+        return Ok(format!(
+            "GEOS-FP HTTPS 样本已下载并校验（周期 {}，550nm AOD + 3D 消光）",
+            axes.cycle.format("%Y-%m-%d %HZ")
+        ));
     }
-    let url_2d = dods_url(&base, COL_2D_AOD, axes.cycle, "totexttau[2:2][480:481][960:961]");
-    let b2d = fetch_bytes(&client, &url_2d, REQUEST_ATTEMPTS, cancel, on_bytes).map_err(String::from)?;
+    let url_2d = dods_url(
+        &base,
+        COL_2D_AOD,
+        axes.cycle,
+        "totexttau[2:2][480:481][960:961]",
+    );
+    let b2d =
+        fetch_bytes(&client, &url_2d, REQUEST_ATTEMPTS, cancel, on_bytes).map_err(String::from)?;
     let g2d = parse_dods_grids(&b2d, &[3])?;
     let url_3d = dods_url(
         &base,
@@ -1797,7 +1900,8 @@ fn probe_sample_from_source(
         axes.cycle,
         "duext[0:0][0:1][480:481][960:961],suext[0:0][0:1][480:481][960:961]",
     );
-    let b3d = fetch_bytes(&client, &url_3d, REQUEST_ATTEMPTS, cancel, on_bytes).map_err(String::from)?;
+    let b3d =
+        fetch_bytes(&client, &url_3d, REQUEST_ATTEMPTS, cancel, on_bytes).map_err(String::from)?;
     let g3d = parse_dods_grids(&b3d, &[4, 4])?;
     if g2d[0].values.iter().any(|&v| !v.is_finite() || v >= 1e14)
         || g3d.iter().flat_map(|g| &g.values).any(|&v| !v.is_finite())
@@ -1818,8 +1922,11 @@ mod tests {
     fn metadata_prefers_opendap_and_falls_back_without_changing_cycle() {
         use std::io::{BufRead, BufReader, Write};
         for (status, reject_progress, transient_failures) in [
-            (200, false, 0), (200, false, 2), (503, false, 0),
-            (404, false, 0), (200, true, 0),
+            (200, false, 0),
+            (200, false, 2),
+            (503, false, 0),
+            (404, false, 0),
+            (200, true, 0),
         ] {
             let cycle = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1840,13 +1947,17 @@ mod tests {
                         continue;
                     };
                     socket.set_nonblocking(false).unwrap();
-                    socket.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
+                    socket
+                        .set_read_timeout(Some(StdDuration::from_secs(2)))
+                        .unwrap();
                     let mut reader = BufReader::new(socket.try_clone().unwrap());
                     let mut request = String::new();
                     reader.read_line(&mut request).unwrap();
                     loop {
                         let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
                     }
                     let (code, body) = if request.contains("/forecast/") {
                         assert!(request.contains("/Y2026/M11/D30/H12/"));
@@ -1854,21 +1965,50 @@ mod tests {
                         (200, listing.clone())
                     } else {
                         let attempt = requests.fetch_add(1, Ordering::AcqRel);
-                        let step = if request.contains(COL_2D_AOD) { 60 } else { 180 };
-                        let code = if attempt < transient_failures { 503 } else { status };
+                        let step = if request.contains(COL_2D_AOD) {
+                            60
+                        } else {
+                            180
+                        };
+                        let code = if attempt < transient_failures {
+                            503
+                        } else {
+                            status
+                        };
                         (code, format!("Attributes {{\n time {{\n String grads_size \"243\";\n String grads_min \"12z30nov2026\";\n String grads_step \"{step}mn\";\n }}\n}}\n"))
                     };
                     let _ = write!(socket, "HTTP/1.1 {code} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 }
             });
-            let client = Client::builder().no_proxy().timeout(StdDuration::from_secs(2)).build().unwrap();
-            let result = load_cycle_axes_with_sources(&client, &primary, Some(&fallback), cycle, REQUEST_ATTEMPTS,
-                &AtomicBool::new(false), &|_| if reject_progress { Err("stop".into()) } else { Ok(()) });
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(StdDuration::from_secs(2))
+                .build()
+                .unwrap();
+            let result = load_cycle_axes_with_sources(
+                &client,
+                &primary,
+                Some(&fallback),
+                cycle,
+                REQUEST_ATTEMPTS,
+                &AtomicBool::new(false),
+                &|_| {
+                    if reject_progress {
+                        Err("stop".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
             stop.store(true, Ordering::Release);
             worker.join().unwrap();
-            let expected_requests = if reject_progress || status == 404 { 1 }
-                else if status == 503 { REQUEST_ATTEMPTS as usize }
-                else { transient_failures + 2 };
+            let expected_requests = if reject_progress || status == 404 {
+                1
+            } else if status == 503 {
+                REQUEST_ATTEMPTS as usize
+            } else {
+                transient_failures + 2
+            };
             assert_eq!(primary_hits.load(Ordering::Acquire), expected_requests);
             if reject_progress {
                 assert!(result.is_err());
@@ -1876,8 +2016,14 @@ mod tests {
             } else {
                 let axes = result.unwrap().unwrap();
                 assert_eq!(axes.cycle, cycle);
-                assert_eq!(axes.source_base, if status == 200 { primary } else { fallback });
-                assert_eq!(archive_hits.load(Ordering::Acquire), usize::from(status != 200));
+                assert_eq!(
+                    axes.source_base,
+                    if status == 200 { primary } else { fallback }
+                );
+                assert_eq!(
+                    archive_hits.load(Ordering::Acquire),
+                    usize::from(status != 200)
+                );
             }
         }
     }
@@ -1921,7 +2067,9 @@ mod tests {
                         continue;
                     };
                     stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
+                    stream
+                        .set_read_timeout(Some(StdDuration::from_secs(10)))
+                        .unwrap();
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
@@ -1932,13 +2080,17 @@ mod tests {
                             break;
                         }
                     }
-                    let body = if newest { String::new() } else { older_body.clone() };
+                    let body = if newest {
+                        String::new()
+                    } else {
+                        older_body.clone()
+                    };
                     let status = if newest { newest_status } else { 200 };
                     let _ = write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 }
             });
             let now = Utc.with_ymd_and_hms(2026, 11, 30, 3, 0, 0).unwrap();
-            let result = latest_publication_cycle_with_base(&base, now, 2.0);
+            let result = latest_publication_cycle_with_base(&base, now, 10.0);
             stop.store(true, Ordering::Release);
             server.join().unwrap();
             if newest_status == 503 {
@@ -1974,7 +2126,9 @@ mod tests {
                         continue;
                     };
                     stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(StdDuration::from_secs(2))).unwrap();
+                    stream
+                        .set_read_timeout(Some(StdDuration::from_secs(10)))
+                        .unwrap();
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
@@ -1985,12 +2139,20 @@ mod tests {
                             break;
                         }
                     }
-                    let body = if newest { newest_listing.clone() } else { older_body.clone() };
-                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let body = if newest {
+                        newest_listing.clone()
+                    } else {
+                        older_body.clone()
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
                 }
             });
             let now = Utc.with_ymd_and_hms(2026, 11, 30, 7, 44, 0).unwrap();
-            let result = latest_publication_cycle_with_base(&base, now, 2.0).unwrap();
+            let result = latest_publication_cycle_with_base(&base, now, 10.0).unwrap();
             stop.store(true, Ordering::Release);
             server.join().unwrap();
             assert_eq!(result, older_cycle);
@@ -2036,10 +2198,16 @@ mod tests {
         assert_eq!(optics.valid_time, target);
         assert!(optics.aod.iter().any(|v| *v > 0.0));
         assert!(optics.extinction.iter().any(|v| *v > 0.0));
-        eprintln!("HTTPS full profile: cycle={cycle}, target={target}, bytes={}, elapsed={:?}, path={}",
-            bytes.load(Ordering::Relaxed), started.elapsed(), paths[&target].display());
+        eprintln!(
+            "HTTPS full profile: cycle={cycle}, target={target}, bytes={}, elapsed={:?}, path={}",
+            bytes.load(Ordering::Relaxed),
+            started.elapsed(),
+            paths[&target].display()
+        );
         let client = http_client(READ_TIMEOUT).unwrap();
-        let axes = load_cycle_axes(&client, base, cycle, 1, &cancel).unwrap().unwrap();
+        let axes = load_cycle_axes(&client, base, cycle, 1, &cancel)
+            .unwrap()
+            .unwrap();
         let step = step_for_target(&axes, target, None).unwrap();
         let cached = fetch_step_to_fsopt(
             &client,
@@ -2162,8 +2330,7 @@ mod tests {
         let mut ext_vals = vec![0.0f32; levs.len() * n_lat * n_lon_main];
         for (li, &p) in levs.iter().enumerate() {
             for cell in 0..(n_lat * n_lon_main) {
-                ext_vals[li * n_lat * n_lon_main + cell] =
-                    if p > 550.0 { 1.0e15 } else { 1.0e-5 };
+                ext_vals[li * n_lat * n_lon_main + cell] = if p > 550.0 { 1.0e15 } else { 1.0e-5 };
             }
         }
         let mut ext_seam_vals = vec![0.0f32; levs.len() * n_lat];
@@ -2189,9 +2356,14 @@ mod tests {
         let grids_3d = vec![g3d_single; 7];
         let grids_3d_seam = vec![g3d_seam_single; 7];
 
-        let (out_lat, out_lon, aod, extinction) =
-            assemble_step_tensors(&subset, &g2d, Some(&g2d_seam), &grids_3d, Some(&grids_3d_seam))
-                .unwrap();
+        let (out_lat, out_lon, aod, extinction) = assemble_step_tensors(
+            &subset,
+            &g2d,
+            Some(&g2d_seam),
+            &grids_3d,
+            Some(&grids_3d_seam),
+        )
+        .unwrap();
         assert_eq!(out_lat.len(), n_lat);
         assert_eq!(out_lon.len(), n_lon_main + 1);
         assert_eq!(*out_lon.last().unwrap(), 180.0);
@@ -2208,14 +2380,22 @@ mod tests {
         for grid in zero_species.iter_mut().chain(&mut zero_seam) {
             grid.values.fill(0.0);
         }
-        let (_, _, _, fallback_extinction) = assemble_step_tensors(&subset, &g2d, Some(&g2d_seam),
-            &zero_species, Some(&zero_seam)).unwrap();
+        let (_, _, _, fallback_extinction) = assemble_step_tensors(
+            &subset,
+            &g2d,
+            Some(&g2d_seam),
+            &zero_species,
+            Some(&zero_seam),
+        )
+        .unwrap();
         assert!(fallback_extinction[..cells].iter().all(|&v| v > 0.0));
         assert!(fallback_extinction[cells..].iter().all(|&v| v == 0.0));
 
         // Roundtrip FSOPT + SHA-256 tamper check
         let dir = tempfile::tempdir().unwrap();
-        let fsopt_path = dir.path().join("geosfp-optics-v1-2026-11-26-0000-003-test.fsopt");
+        let fsopt_path = dir
+            .path()
+            .join("geosfp-optics-v1-2026-11-26-0000-003-test.fsopt");
         let header = FsoptHeader {
             contract: FSOPT_CONTRACT.into(),
             source: "geos-fp".into(),
@@ -2225,7 +2405,12 @@ mod tests {
             n_lat: out_lat.len(),
             n_lon: out_lon.len(),
             pressure_levels: LEVELS.to_vec(),
-            bounds: [*out_lat.last().unwrap(), out_lon[0], out_lat[0], *out_lon.last().unwrap()],
+            bounds: [
+                *out_lat.last().unwrap(),
+                out_lon[0],
+                out_lat[0],
+                *out_lon.last().unwrap(),
+            ],
         };
         write_fsopt(&fsopt_path, &header, &out_lat, &out_lon, &aod, &extinction).unwrap();
         let optics = decode_fsopt(&fsopt_path).unwrap();
@@ -2241,9 +2426,7 @@ mod tests {
         let last = raw.len() - 40;
         raw[last] ^= 0xff;
         fs::write(&fsopt_path, raw).unwrap();
-        assert!(decode_fsopt(&fsopt_path)
-            .unwrap_err()
-            .contains("checksum"));
+        assert!(decode_fsopt(&fsopt_path).unwrap_err().contains("checksum"));
     }
 
     #[test]
@@ -2278,7 +2461,8 @@ mod tests {
 
         let das_2d = "Attributes {\n    time {\n        String grads_size \"243\";\n        String grads_min \"22z25nov2026\";\n        String grads_step \"60mn\";\n    }\n}\n";
         let das_3d = "Attributes {\n    time {\n        String grads_size \"81\";\n        String grads_min \"00z26nov2026\";\n        String grads_step \"180mn\";\n    }\n}\n";
-        let dods_missing = b"Error {\n    code = 0;\n    message = \"/x is not an available dataset\";\n};\n";
+        let dods_missing =
+            b"Error {\n    code = 0;\n    message = \"/x is not an available dataset\";\n};\n";
 
         let requests_served = std::sync::Arc::new(AtomicUsize::new(0));
         let counter_clone = requests_served.clone();
@@ -2351,7 +2535,9 @@ mod tests {
         )
         .unwrap();
         let path = &first[&target];
-        assert!(path.to_string_lossy().ends_with("geosfp-optics-v1-2026-11-26-0000-003-testarea.fsopt"));
+        assert!(path
+            .to_string_lossy()
+            .ends_with("geosfp-optics-v1-2026-11-26-0000-003-testarea.fsopt"));
         let decoded = decode_fsopt(path).unwrap();
         assert_eq!(decoded.source, "geos-fp");
         assert_eq!(decoded.valid_time, target);
@@ -2390,7 +2576,8 @@ mod tests {
         let das_c00_3d = "Attributes {\n    time {\n        String grads_size \"81\";\n        String grads_min \"00z26nov2026\";\n        String grads_step \"180mn\";\n    }\n}\n";
         let das_c12_2d = "Attributes {\n    time {\n        String grads_size \"243\";\n        String grads_min \"10z26nov2026\";\n        String grads_step \"60mn\";\n    }\n}\n";
         let das_c12_3d = "Attributes {\n    time {\n        String grads_size \"81\";\n        String grads_min \"12z26nov2026\";\n        String grads_step \"180mn\";\n    }\n}\n";
-        let dods_missing = b"Error {\n    code = 0;\n    message = \"/x is not an available dataset\";\n};\n";
+        let dods_missing =
+            b"Error {\n    code = 0;\n    message = \"/x is not an available dataset\";\n};\n";
 
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
@@ -2413,17 +2600,18 @@ mod tests {
                     }
                 }
                 let path = req_line.split_whitespace().nth(1).unwrap_or("");
-                let (extra_hdr, body): (&str, Vec<u8>) = if path.ends_with(".20261126_00.das") && path.contains(COL_2D_AOD) {
-                    ("", das_c00_2d.as_bytes().to_vec())
-                } else if path.ends_with(".20261126_00.das") && path.contains(COL_3D_EXT) {
-                    ("", das_c00_3d.as_bytes().to_vec())
-                } else if path.ends_with(".20261126_12.das") && path.contains(COL_2D_AOD) {
-                    ("", das_c12_2d.as_bytes().to_vec())
-                } else if path.ends_with(".20261126_12.das") && path.contains(COL_3D_EXT) {
-                    ("", das_c12_3d.as_bytes().to_vec())
-                } else {
-                    ("Content-Description: dods_error\r\n", dods_missing.to_vec())
-                };
+                let (extra_hdr, body): (&str, Vec<u8>) =
+                    if path.ends_with(".20261126_00.das") && path.contains(COL_2D_AOD) {
+                        ("", das_c00_2d.as_bytes().to_vec())
+                    } else if path.ends_with(".20261126_00.das") && path.contains(COL_3D_EXT) {
+                        ("", das_c00_3d.as_bytes().to_vec())
+                    } else if path.ends_with(".20261126_12.das") && path.contains(COL_2D_AOD) {
+                        ("", das_c12_2d.as_bytes().to_vec())
+                    } else if path.ends_with(".20261126_12.das") && path.contains(COL_3D_EXT) {
+                        ("", das_c12_3d.as_bytes().to_vec())
+                    } else {
+                        ("Content-Description: dods_error\r\n", dods_missing.to_vec())
+                    };
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{extra_hdr}Connection: close\r\n\r\n",
                     body.len()
@@ -2438,13 +2626,222 @@ mod tests {
         let t_late = Utc.with_ymd_and_hms(2026, 11, 26, 15, 0, 0).unwrap();
         let refresh = Utc.with_ymd_and_hms(2026, 11, 26, 12, 0, 0).unwrap();
         let cancel = AtomicBool::new(false);
-        let steps = choose_runs_for_targets(&client, &base, &[t_early, t_late], Some(refresh), &cancel).unwrap();
+        let steps =
+            choose_runs_for_targets(&client, &base, &[t_early, t_late], Some(refresh), &cancel)
+                .unwrap();
         assert_eq!(steps.len(), 2);
         assert_eq!(
             steps[0].axes.cycle,
             Utc.with_ymd_and_hms(2026, 11, 26, 0, 0, 0).unwrap()
         );
         assert_eq!(steps[1].axes.cycle, refresh);
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn geos_publication_refresh_uses_each_targets_newest_covering_cycle() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/opendap/GEOS-FP/grid_tavg_3hr_aer_slv/GEOS-FP");
+        let now = Utc.with_ymd_and_hms(2026, 12, 4, 18, 0, 0).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !server_stop.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(StdDuration::from_millis(5));
+                    continue;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0
+                        || header == "\r\n"
+                        || header == "\n"
+                    {
+                        break;
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let tag = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".das")
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("");
+                let cycle = tag.split_once('_').and_then(|(date, hour)| {
+                    let date = NaiveDate::parse_from_str(date, "%Y%m%d").ok()?;
+                    date.and_hms_opt(hour.parse().ok()?, 0, 0)
+                        .map(|value| value.and_utc())
+                });
+                let (extra_header, body) = match cycle {
+                    Some(cycle) if cycle > now => (
+                        "Content-Description: dods_error\r\n",
+                        b"Error { message = \"is not an available dataset\"; };\n".to_vec(),
+                    ),
+                    Some(cycle) => {
+                        let horizon = if cycle.hour() == 0 { 240 } else { 120 };
+                        let is_2d = path.contains(COL_2D_AOD);
+                        let step = if is_2d { 60 } else { 180 };
+                        let count = horizon * 60 / step + 1;
+                        let min = cycle.format("%Hz%d%b%Y").to_string().to_ascii_lowercase();
+                        let das = format!(
+                            "Attributes {{\n time {{\n String grads_size \"{count}\";\n String grads_min \"{min}\";\n String grads_step \"{step}mn\";\n }}\n}}\n"
+                        );
+                        ("", das.into_bytes())
+                    }
+                    None => ("", b"Attributes {}\n".to_vec()),
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{extra_header}Connection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let early = Utc.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap();
+        let late = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+        let targets = [early, late];
+        let latest_published = latest_publication_cycle_with_base(&base, now, 2.0).unwrap();
+        assert_eq!(
+            latest_published,
+            Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap()
+        );
+
+        let latest_by_target =
+            latest_cycles_for_targets_with_base(&base, now, &targets, 2.0).unwrap();
+        let short_cycle = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap();
+        let long_cycle = Utc.with_ymd_and_hms(2026, 12, 4, 0, 0, 0).unwrap();
+        assert_eq!(latest_by_target[&early], short_cycle);
+        assert_eq!(latest_by_target[&late], long_cycle);
+
+        let client = http_client(StdDuration::from_secs(2)).unwrap();
+        let cancelled = AtomicBool::new(false);
+        assert!(choose_runs_for_targets_at(
+            &client,
+            &base,
+            &targets,
+            Some(short_cycle),
+            &cancelled,
+            now,
+        )
+        .is_err());
+        let refresh_floor = *latest_by_target.values().min().unwrap();
+        let refreshed = choose_runs_for_targets_at(
+            &client,
+            &base,
+            &targets,
+            Some(refresh_floor),
+            &cancelled,
+            now,
+        )
+        .unwrap();
+        assert_eq!(refreshed[0].axes.cycle, short_cycle);
+        assert_eq!(refreshed[1].axes.cycle, long_cycle);
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn target_publication_probe_does_not_certify_older_run_after_newer_transient_error() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/opendap/GEOS-FP/grid_tavg_3hr_aer_slv/GEOS-FP");
+        let now = Utc.with_ymd_and_hms(2026, 12, 4, 18, 0, 0).unwrap();
+        let older_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_older_hits = older_hits.clone();
+        let server_now = now.clone();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !server_stop.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(StdDuration::from_millis(5));
+                    continue;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                if reader.read_line(&mut request).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0
+                        || header == "\r\n"
+                        || header == "\n"
+                    {
+                        break;
+                    }
+                }
+                let path = request.split_whitespace().nth(1).unwrap_or("");
+                let tag = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".das")
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("");
+                let cycle = tag.split_once('_').and_then(|(date, hour)| {
+                    let date = NaiveDate::parse_from_str(date, "%Y%m%d").ok()?;
+                    date.and_hms_opt(hour.parse().ok()?, 0, 0)
+                        .map(|value| value.and_utc())
+                });
+                let (status, extra_header, body) = match cycle {
+                    Some(cycle) if cycle == server_now - Duration::hours(6) => (
+                        "503 Service Unavailable",
+                        "",
+                        b"temporarily unavailable".to_vec(),
+                    ),
+                    Some(cycle) if cycle > server_now => (
+                        "200 OK",
+                        "Content-Description: dods_error\r\n",
+                        b"Error { message = \"is not an available dataset\"; };\n".to_vec(),
+                    ),
+                    Some(cycle) => {
+                        if cycle == server_now - Duration::hours(18) {
+                            server_older_hits.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let horizon = if cycle.hour() == 0 { 240 } else { 120 };
+                        let is_2d = path.contains(COL_2D_AOD);
+                        let step = if is_2d { 60 } else { 180 };
+                        let count = horizon * 60 / step + 1;
+                        let min = cycle.format("%Hz%d%b%Y").to_string().to_ascii_lowercase();
+                        let das = format!(
+                            "Attributes {{\n time {{\n String grads_size \"{count}\";\n String grads_min \"{min}\";\n String grads_step \"{step}mn\";\n }}\n}}\n"
+                        );
+                        ("200 OK", "", das.into_bytes())
+                    }
+                    None => ("200 OK", "", b"Attributes {}\n".to_vec()),
+                };
+                let headers = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra_header}Connection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let target = Utc.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap();
+        let error = latest_cycles_for_targets_with_base(&base, now, &[target], 10.0).unwrap_err();
+        assert!(error.contains("HTTP 503"), "{error}");
+        assert_eq!(older_hits.load(Ordering::Acquire), 0);
 
         stop.store(true, Ordering::Release);
         let _ = server.join();
@@ -2484,14 +2881,15 @@ mod tests {
                 }
                 hits_srv.fetch_add(1, Ordering::AcqRel);
                 let path = req_line.split_whitespace().nth(1).unwrap_or("");
-                let (status, body): (&str, Vec<u8>) = if path.ends_with(".20261126_12.das") && path.contains(COL_2D_AOD) {
-                    ("200 OK", das_c12_2d.as_bytes().to_vec())
-                } else if path.ends_with(".20261126_12.das") && path.contains(COL_3D_EXT) {
-                    ("200 OK", das_c12_3d.as_bytes().to_vec())
-                } else {
-                    // Older cycles fail with transient 503; early stop must never even probe them.
-                    ("503 Service Unavailable", b"busy".to_vec())
-                };
+                let (status, body): (&str, Vec<u8>) =
+                    if path.ends_with(".20261126_12.das") && path.contains(COL_2D_AOD) {
+                        ("200 OK", das_c12_2d.as_bytes().to_vec())
+                    } else if path.ends_with(".20261126_12.das") && path.contains(COL_3D_EXT) {
+                        ("200 OK", das_c12_3d.as_bytes().to_vec())
+                    } else {
+                        // Older cycles fail with transient 503; early stop must never even probe them.
+                        ("503 Service Unavailable", b"busy".to_vec())
+                    };
                 let hdr = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -2510,7 +2908,11 @@ mod tests {
             steps[0].axes.cycle,
             Utc.with_ymd_and_hms(2026, 11, 26, 12, 0, 0).unwrap()
         );
-        assert_eq!(hits.load(Ordering::Acquire), 2, "should stop right after newest covering cycle");
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            2,
+            "should stop right after newest covering cycle"
+        );
 
         stop.store(true, Ordering::Release);
         let _ = server.join();

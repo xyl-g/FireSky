@@ -804,13 +804,15 @@ struct WorkNowcastResultsView: View {
                 diagnosticRow("修正后原始分", components["raw_quality_index"], digits: 3)
                 diagnosticRow("可烧云占比（峰值）", components["forward_burnable_cloud_ratio_peak"], percentValue: true)
                 diagnosticRow("可烧载荷（有效）", components["forward_burnable_cloud_load_effective"], digits: 3)
-                diagnosticRow("前方总云场（峰值）", components["forward_view_cloud_field_amount_peak"], digits: 3)
+                diagnosticRow(L10n.text("太阳方向扇区总云场（峰值）", "Solar-sector total cloud (peak)"), components["forward_view_cloud_field_amount_peak"], digits: 3)
                 diagnosticRow("入射遮挡（均值）", components["solar_incoming_block_risk_mean"], percentValue: true)
                 diagnosticRow("持续时间修正", components["duration_adjustment"], digits: 3)
                 diagnosticRow("持续时间系数", components["duration_factor"], digits: 3)
                 diagnosticRow("入射 AOD 修正", components["incoming_aod_adjustment"], digits: 3)
                 diagnosticRow("观测 AOD 修正", components["observer_aod_adjustment"], digits: 3)
                 diagnosticRow("材质修正", components["material_adjustment"], digits: 3)
+                diagnosticRow("近地天气系数", components["surface_weather_factor"], digits: 3)
+                diagnosticRow("近地天气修正", components["surface_weather_adjustment"], digits: 3)
                 diagnosticRow("质量用 AOD 550", components["quality_aod550"], digits: 3)
             }
         }

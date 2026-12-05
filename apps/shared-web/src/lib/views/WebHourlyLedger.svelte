@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { format, numeric, percent, steps, type RecordValue } from "../forecast-display";
+  import { cloudFieldScopeLabel, format, numeric, percent, record, steps, type RecordValue } from "../forecast-display";
   import { displayTime, familyLabels, range } from "../web-report-display";
   import { stepUtc } from "../forecast-time";
   let { report, timezone, emptyLabel = "等待预测", selectedUtc = null, onSelect = () => {} }: {
@@ -10,15 +10,18 @@
     ["forward_burnable_cloud_ratio", "可烧比例", "percent"], ["observer_return_transmission", "气溶胶回程透过率", "percent"],
     ["solar_incoming_block_risk", "太阳入射阻挡", "percent"], ["quality_aod550", "有效 AOD", "number"],
   ];
-  const regionalFields: Array<[string, string, "percent" | "number"]> = [
-    ["burnable_cloud_coverage", "天空占比", "percent"],
-    ["forward_view_cloud_field_amount", "前方总云量", "percent"],
-    ["forward_burnable_cloud_field_amount", "前方可烧云量", "percent"],
-    ["forward_burnable_cloud_ratio", "可烧比例", "percent"],
-    ["solar_incoming_block_risk", "太阳入射阻挡", "percent"],
-    ["observer_return_transmission", "气溶胶回程透过率", "percent"],
-    ["local_aod550", "本地 AOD550", "number"],
-  ];
+  const regionalFields = $derived.by(() => {
+    const scope = cloudFieldScopeLabel(record(report?.quality_components).forward_sector_half_angle_deg);
+    return [
+      ["burnable_cloud_coverage", "天空占比", "percent"],
+      ["forward_view_cloud_field_amount", scope + "总云量", "percent"],
+      ["forward_burnable_cloud_field_amount", scope + "可烧云量", "percent"],
+      ["forward_burnable_cloud_ratio", "可烧比例", "percent"],
+      ["solar_incoming_block_risk", "太阳入射阻挡", "percent"],
+      ["observer_return_transmission", "气溶胶回程透过率", "percent"],
+      ["local_aod550", "本地 AOD550", "number"],
+    ] as Array<[string, string, "percent" | "number"]>;
+  });
   const regional = $derived(report?.regional === true);
   const fields = $derived(regional ? regionalFields : standardFields);
   const bestUtc = $derived(stepUtc({ valid_time_utc: report?.best_time_utc, valid_time_local: report?.best_time_local }));

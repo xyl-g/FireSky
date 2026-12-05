@@ -8,9 +8,9 @@ use crate::{
     ads, cams, cams_data, desktop_context, ecmwf_data, gfs_data, request_file, time_contract,
 };
 use chrono::{DateTime, Duration, Utc};
-use std::time::SystemTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::time::SystemTime;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -150,9 +150,7 @@ fn download_gfs(
                         .ok_or("GFS resolve response has no path")?;
                     // v1.9.7：仅真实下载计入吞吐（缓存命中 0）。
                     if row["status"].as_str() == Some("downloaded") {
-                        bytes += std::fs::metadata(path)
-                            .map(|meta| meta.len())
-                            .unwrap_or(0);
+                        bytes += std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
                     }
                     parts.push(json!({
                         "forecast_hour": hour,
@@ -228,7 +226,10 @@ fn download_ec(
             )?;
             let hour_bytes = value["downloaded_bytes"].as_u64().unwrap_or(0);
             let files = value["files"].take();
-            Ok((json!({"hour": hour, "hour_bytes": hour_bytes, "files": files}), hour_bytes))
+            Ok((
+                json!({"hour": hour, "hour_bytes": hour_bytes, "files": files}),
+                hour_bytes,
+            ))
         },
     )?;
     let downloaded_bytes: u64 = rows
@@ -255,15 +256,15 @@ fn download_ec(
 /// - 过去日期（早于本地时区"今天"）：只读本地缓存，绝不重新下载老数据，
 ///   缺失即由预检明确报缺；
 /// - CAMS 时效窗口：CAMS 全球大气预报按发布仅覆盖未来 CAMS_LEAD_DAYS 天，
-///   超出窗口的日期无法计算（GFS/EC 归档不受此限制），在预检阶段直接
-///   明确拒绝而非静默降级。
+///   超出窗口的日期在预检阶段明确拒绝；其他来源由精确时次校验判断。
+/// - GEOS-FP 可用时效随预报周期变化；由精确目标时次与周期覆盖校验决定。
 pub(crate) const CAMS_LEAD_DAYS: i64 = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum DatePolicy {
     /// 旧日期：仅本地缓存。
     Past,
-    /// 今天起 CAMS 窗口内：正常下载与计算。
+    /// 当前所选气溶胶来源可继续检查：正常预检与计算。
     InWindow,
     /// 超出 CAMS 时效窗口：明确拒绝。
     BeyondCams,
@@ -273,9 +274,11 @@ pub(crate) fn date_policy(
     target_date: &str,
     timezone: &str,
     now_utc: Option<&str>,
+    aerosol_source: Option<&str>,
 ) -> Result<DatePolicy, String> {
     let date = chrono::NaiveDate::parse_from_str(target_date, "%Y-%m-%d")
         .map_err(|_| "invalid target date")?;
+    let aerosol_source = crate::cams_cache::AerosolSource::parse(aerosol_source)?;
     let tz: chrono_tz::Tz = timezone
         .parse()
         .map_err(|_| "invalid timezone".to_string())?;
@@ -286,7 +289,9 @@ pub(crate) fn date_policy(
     let today = now.with_timezone(&tz).date_naive();
     Ok(if date < today {
         DatePolicy::Past
-    } else if date <= today + Duration::days(CAMS_LEAD_DAYS) {
+    } else if aerosol_source == crate::cams_cache::AerosolSource::GeosFp
+        || date <= today + Duration::days(CAMS_LEAD_DAYS)
+    {
         DatePolicy::InWindow
     } else {
         DatePolicy::BeyondCams
@@ -298,6 +303,7 @@ fn payload_policy(input: &Input) -> Result<DatePolicy, String> {
         input.payload["target_date"].as_str().unwrap_or(""),
         input.payload["timezone_name"].as_str().unwrap_or("UTC"),
         input.now_utc.as_deref(),
+        input.payload["aerosol_source"].as_str(),
     )
 }
 
@@ -305,7 +311,7 @@ fn cams_targets(context: &Value) -> Result<Vec<DateTime<Utc>>, String> {
     let rows = context["times"]
         .as_array()
         .filter(|rows| !rows.is_empty())
-        .ok_or("desktop context has no CAMS event times")?;
+        .ok_or("desktop context has no aerosol event times")?;
     let mut targets = BTreeSet::new();
     for value in rows {
         let sample = time_contract::parse_utc(
@@ -382,9 +388,8 @@ fn download_cams(
     let aerosol_source = input.payload["aerosol_source"].as_str().unwrap_or("cams");
     let parsed_source = crate::cams_cache::AerosolSource::parse(Some(aerosol_source))?;
     // GEOS-FP uses HTTPS ranges and crops decoded grids to the requested domain.
-    let cycle_scope = scope
-        && areas.len() == 1
-        && parsed_source == crate::cams_cache::AerosolSource::Cams;
+    let cycle_scope =
+        scope && areas.len() == 1 && parsed_source == crate::cams_cache::AerosolSource::Cams;
     let download_areas: Vec<[f64; 4]> = if cycle_scope {
         vec![crate::continents::envelope_for(areas[0])?]
     } else {
@@ -416,9 +421,12 @@ fn download_cams(
         )?;
         let missing = result["missing_valid_times"]
             .as_array()
-            .ok_or("CAMS response is missing missing_valid_times")?;
+            .ok_or("aerosol response is missing missing_valid_times")?;
         if !missing.is_empty() {
-            return Err(format!("CAMS preparation is incomplete: {result}"));
+            return Err(format!(
+                "{} preparation is incomplete: {result}",
+                parsed_source.display_name()
+            ));
         }
         parts.push(result);
     }
@@ -429,11 +437,11 @@ fn download_cams(
     for part in &parts {
         for row in part["files"]
             .as_array()
-            .ok_or("CAMS response is missing files")?
+            .ok_or("aerosol response is missing files")?
         {
             let key = row["requested_valid_time"]
                 .as_str()
-                .ok_or("CAMS response contains an invalid requested time")?
+                .ok_or("aerosol response contains an invalid requested time")?
                 .to_owned();
             grouped.entry(key).or_default().push(row.clone());
         }
@@ -444,7 +452,7 @@ fn download_cams(
             let mut row = rows
                 .first()
                 .cloned()
-                .ok_or("CAMS response contains an empty file group")?;
+                .ok_or("aerosol response contains an empty file group")?;
             let paths = rows
                 .iter()
                 .map(|value| {
@@ -515,7 +523,9 @@ fn phase_event(
     bytes: u64,
     started: Instant,
 ) -> Result<(), String> {
-    let Some(progress) = progress else { return Ok(()) };
+    let Some(progress) = progress else {
+        return Ok(());
+    };
     let within = if total == 0 {
         0
     } else {
@@ -596,8 +606,11 @@ pub fn execute_cancellable(
     match payload_policy(&input)? {
         DatePolicy::BeyondCams => {
             let date = input.payload["target_date"].as_str().unwrap_or("");
+            let source =
+                crate::cams_cache::AerosolSource::parse(input.payload["aerosol_source"].as_str())?;
             return Err(format!(
-                "CAMS 全球大气数据仅覆盖未来 {CAMS_LEAD_DAYS} 天内的日期；所选 {date} 超出时效窗口，无法计算"
+                "{} 全球大气数据仅覆盖未来 {CAMS_LEAD_DAYS} 天内的日期；所选 {date} 超出时效窗口，无法计算",
+                source.display_name()
             ));
         }
         DatePolicy::Past => {
@@ -664,12 +677,14 @@ pub fn execute_cancellable(
         _ => return Err("desktop context model source is invalid".into()),
     };
     // CAMS 段（55→90）：ADS 排队或 GEOS-FP 直下。
-    let is_geos_fp = input.payload["aerosol_source"].as_str() == Some("geos-fp");
+    let aerosol_source =
+        crate::cams_cache::AerosolSource::parse(input.payload["aerosol_source"].as_str())?;
+    let is_geos_fp = aerosol_source == crate::cams_cache::AerosolSource::GeosFp;
     if let Some(progress) = progress {
         progress(json!({
             "stage": "prepare",
             "percent": 55,
-            "source": "cams",
+            "source": aerosol_source.as_str(),
             "message": if is_geos_fp {
                 "正在准备 NASA GEOS-FP 气溶胶数据（HTTPS 分段下载）"
             } else {
@@ -682,7 +697,7 @@ pub fn execute_cancellable(
         progress(json!({
             "stage": "prepare",
             "percent": 90,
-            "source": "cams",
+            "source": aerosol_source.as_str(),
             "message": if is_geos_fp { "GEOS-FP 数据就绪" } else { "CAMS 数据就绪" },
         }))?;
     }
@@ -712,31 +727,45 @@ mod date_policy_tests {
         let now = "2026-11-20T16:00:00Z";
         // 过去日期 → 仅本地缓存。
         assert_eq!(
-            date_policy("2026-11-19", "Asia/Shanghai", Some(now)).unwrap(),
+            date_policy("2026-11-19", "Asia/Shanghai", Some(now), Some("cams")).unwrap(),
             DatePolicy::Past
         );
         // 北京今天 = 11-21（16Z + 8h）：窗口内（今天..=今天+5）。
         assert_eq!(
-            date_policy("2026-11-21", "Asia/Shanghai", Some(now)).unwrap(),
+            date_policy("2026-11-21", "Asia/Shanghai", Some(now), Some("cams")).unwrap(),
             DatePolicy::InWindow
         );
         assert_eq!(
-            date_policy("2026-11-26", "Asia/Shanghai", Some(now)).unwrap(),
+            date_policy("2026-11-26", "Asia/Shanghai", Some(now), Some("cams")).unwrap(),
             DatePolicy::InWindow
         );
         // 超窗（今天 + 6 天）→ BeyondCams。
         assert_eq!(
-            date_policy("2026-11-27", "Asia/Shanghai", Some(now)).unwrap(),
+            date_policy("2026-11-27", "Asia/Shanghai", Some(now), Some("cams")).unwrap(),
             DatePolicy::BeyondCams
         );
         // 时区差异影响"今天"的判定：UTC 11-20 尚未到北京 11-21。
         assert_eq!(
-            date_policy("2026-11-21", "UTC", Some(now)).unwrap(),
+            date_policy("2026-11-21", "UTC", Some(now), Some("cams")).unwrap(),
             DatePolicy::InWindow
         );
         // 非法输入。
-        assert!(date_policy("not-a-date", "UTC", Some(now)).is_err());
-        assert!(date_policy("2026-11-20", "Bad/Zone", Some(now)).is_err());
+        assert!(date_policy("not-a-date", "UTC", Some(now), Some("cams")).is_err());
+        assert!(date_policy("2026-11-20", "Bad/Zone", Some(now), Some("cams")).is_err());
+    }
+
+    #[test]
+    fn geos_fp_uses_exact_cycle_coverage_instead_of_the_cams_five_day_cutoff() {
+        let now = "2026-11-20T16:00:00Z";
+        assert_eq!(
+            date_policy("2026-12-01", "Asia/Shanghai", Some(now), Some("geos-fp")).unwrap(),
+            DatePolicy::InWindow
+        );
+        assert_eq!(
+            date_policy("2026-11-27", "Asia/Shanghai", Some(now), Some("cams")).unwrap(),
+            DatePolicy::BeyondCams
+        );
+        assert!(date_policy("2026-12-01", "UTC", Some(now), Some("invalid")).is_err());
     }
 
     #[test]

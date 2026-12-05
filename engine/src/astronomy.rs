@@ -422,12 +422,25 @@ mod tests {
     use super::*;
     #[test]
     fn solar_noon_stays_on_requested_date_east_of_dateline() {
-        for (timezone_name, lat, lon) in [("Pacific/Kiritimati", 1.87, -157.4), ("Pacific/Apia", -13.83, -171.75)] {
+        for (timezone_name, lat, lon) in [
+            ("Pacific/Kiritimati", 1.87, -157.4),
+            ("Pacific/Apia", -13.83, -171.75),
+        ] {
             let payload = events(EventsParams {
-                point: Point { lat, lon, elevation_m: 0.0 }, date: "2026-12-02".into(),
-                timezone_name: timezone_name.into(), phenomenon: Phenomenon::Dusk,
-            }).unwrap();
-            assert!(payload["events"]["noon"].as_str().unwrap().starts_with("2026-12-02T"));
+                point: Point {
+                    lat,
+                    lon,
+                    elevation_m: 0.0,
+                },
+                date: "2026-12-02".into(),
+                timezone_name: timezone_name.into(),
+                phenomenon: Phenomenon::Dusk,
+            })
+            .unwrap();
+            assert!(payload["events"]["noon"]
+                .as_str()
+                .unwrap()
+                .starts_with("2026-12-02T"));
         }
     }
 
@@ -467,7 +480,10 @@ mod tests {
         assert_eq!(blue["end_local"], payload["events"]["dusk"]);
         assert!(golden["duration_minutes"].as_f64().unwrap_or(0.0) > 20.0);
         assert!(blue["duration_minutes"].as_f64().unwrap_or(0.0) > 5.0);
-        assert_eq!(lw["morning"]["blue_hour"]["start_local"], payload["events"]["dawn"]);
+        assert_eq!(
+            lw["morning"]["blue_hour"]["start_local"],
+            payload["events"]["dawn"]
+        );
         assert_eq!(
             lw["morning"]["blue_hour"]["end_local"],
             lw["morning"]["golden_hour"]["start_local"]

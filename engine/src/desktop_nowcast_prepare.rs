@@ -199,17 +199,19 @@ fn cams_result(
     cancel: &AtomicBool,
     progress: Option<&(dyn Fn(Value) -> Result<(), String> + Sync)>,
 ) -> Result<Value, String> {
+    let aerosol_source =
+        crate::cams_cache::AerosolSource::parse(payload["aerosol_source"].as_str())?;
     let areas = desktop_nowcast::cams_areas(context)?;
     let targets = context["cams_valid_times"]
         .as_array()
         .filter(|rows| !rows.is_empty() && rows.len() <= 256)
-        .ok_or("nowcast context has no CAMS target times")?
+        .ok_or("nowcast context has no aerosol target times")?
         .iter()
         .map(|value| {
             time_contract::parse_utc(
                 value
                     .as_str()
-                    .ok_or("nowcast context contains an invalid CAMS target")?,
+                    .ok_or("nowcast context contains an invalid aerosol target")?,
             )
             .map(time_contract::iso)
         })
@@ -247,10 +249,11 @@ fn cams_result(
         )?;
         let missing = result["missing_valid_times"]
             .as_array()
-            .ok_or("CAMS response is missing missing_valid_times")?;
+            .ok_or("aerosol response is missing missing_valid_times")?;
         if !missing.is_empty() {
             return Err(format!(
-                "native nowcast CAMS preparation is incomplete: {result}"
+                "native nowcast {} preparation is incomplete: {result}",
+                aerosol_source.display_name()
             ));
         }
         parts.push(result);
@@ -262,11 +265,11 @@ fn cams_result(
     for part in &parts {
         for row in part["files"]
             .as_array()
-            .ok_or("CAMS response is missing files")?
+            .ok_or("aerosol response is missing files")?
         {
             let key = row["requested_valid_time"]
                 .as_str()
-                .ok_or("CAMS response contains an invalid requested time")?
+                .ok_or("aerosol response contains an invalid requested time")?
                 .to_owned();
             grouped.entry(key).or_default().push(row.clone());
         }
@@ -277,7 +280,7 @@ fn cams_result(
             let mut row = rows
                 .first()
                 .cloned()
-                .ok_or("CAMS response contains an empty file group")?;
+                .ok_or("aerosol response contains an empty file group")?;
             let paths = rows
                 .iter()
                 .map(|value| value["path"].clone())

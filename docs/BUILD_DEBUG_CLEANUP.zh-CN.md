@@ -36,3 +36,5 @@ macOS 打包成功后会自动尝试清理；`FIRESKY_BUILD_CLEAN=0` 关闭自�
 ```bash
 python3 -m unittest discover -s scripts -p 'test_prune_cargo_debug_residue.py'
 ```
+
+测试覆盖真实 Cargo 锁竞争、清理后复用，以及源码变化后的重建；删除操作只在临时夹具目录执行。

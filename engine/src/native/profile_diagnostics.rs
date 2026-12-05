@@ -37,6 +37,30 @@ impl Stencil {
         rows: usize,
         cols: usize,
     ) -> Result<Self, String> {
+        Self::new_with_bounds(point, origin, spacing, rows, cols, false)
+    }
+
+    /// Construct a stencil only when the requested coordinate is covered by
+    /// the grid. `new` retains edge clamping for callers that explicitly need
+    /// that legacy behavior.
+    pub fn new_bounded(
+        point: [f32; 2],
+        origin: [f32; 2],
+        spacing: f32,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, String> {
+        Self::new_with_bounds(point, origin, spacing, rows, cols, true)
+    }
+
+    fn new_with_bounds(
+        point: [f32; 2],
+        origin: [f32; 2],
+        spacing: f32,
+        rows: usize,
+        cols: usize,
+        bounded: bool,
+    ) -> Result<Self, String> {
         if rows == 0
             || cols == 0
             || rows.checked_mul(cols).is_none_or(|cells| cells > 500_000)
@@ -61,8 +85,23 @@ impl Stencil {
         if !row.is_finite() || !col.is_finite() {
             return Err("selected-column grid position overflow".into());
         }
-        let r0 = row.floor().clamp(0.0, (rows - 1) as f32) as usize;
-        let c0 = col.floor().clamp(0.0, (cols - 1) as f32) as usize;
+        let max_row = (rows - 1) as f32;
+        let max_col = (cols - 1) as f32;
+        if bounded && (row < -1e-4 || row > max_row + 1e-4 || col < -1e-4 || col > max_col + 1e-4) {
+            return Err("selected-column coordinate is outside grid coverage".into());
+        }
+        let row = if bounded {
+            row.clamp(0.0, max_row)
+        } else {
+            row
+        };
+        let col = if bounded {
+            col.clamp(0.0, max_col)
+        } else {
+            col
+        };
+        let r0 = row.floor().clamp(0.0, max_row) as usize;
+        let c0 = col.floor().clamp(0.0, max_col) as usize;
         let r1 = (r0 + 1).min(rows - 1);
         let c1 = (c0 + 1).min(cols - 1);
         let rw = (row - r0 as f32).clamp(0.0, 1.0);
@@ -114,14 +153,20 @@ impl Stencil {
         }
         let weight = weight.clamp(0.0, 1.0);
         let mut temporal = |cell, field| {
-            let a = fetch(false, cell, field);
-            let b = fetch(true, cell, field);
-            if a.is_finite() && b.is_finite() {
-                a + (b - a) * weight
-            } else if a.is_finite() {
-                a
+            if weight <= 0.0 {
+                fetch(false, cell, field)
+            } else if weight >= 1.0 {
+                fetch(true, cell, field)
             } else {
-                b
+                let a = fetch(false, cell, field);
+                let b = fetch(true, cell, field);
+                if a.is_finite() && b.is_finite() {
+                    a + (b - a) * weight
+                } else if a.is_finite() {
+                    a
+                } else {
+                    b
+                }
             }
         };
         for (field, value) in output.iter_mut().enumerate() {
@@ -421,9 +466,15 @@ mod tests {
         for point in [[0.0, 0.0], [0.5, 0.5]] {
             let stencil = Stencil::new(point, [0.0, 0.0], 1.0, 2, 2).unwrap();
             let mut profile = [0.0; 24];
-            stencil.sample_with_missing(0.5, &mut profile, f32::NAN, |_, _, field| {
-                if [6, 11, 12].contains(&field) { f32::NAN } else { 90.0 }
-            }).unwrap();
+            stencil
+                .sample_with_missing(0.5, &mut profile, f32::NAN, |_, _, field| {
+                    if [6, 11, 12].contains(&field) {
+                        f32::NAN
+                    } else {
+                        90.0
+                    }
+                })
+                .unwrap();
             assert!([6, 11, 12].into_iter().all(|field| profile[field].is_nan()));
             assert_eq!(profile[0], 90.0);
         }
@@ -456,6 +507,21 @@ mod tests {
         let far = Stencil::new([0.5, -179.0], [0.0, 100.0], 1.0, 2, 3).unwrap();
         assert_eq!(far.cells, [0, 1, 3, 4]);
         assert_eq!(far.weights, [0.5, 0.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn bounded_stencils_reject_outside_points_but_keep_dateline_wrapping() {
+        assert!(Stencil::new_bounded([-0.01, 0.5], [0.0, 0.0], 1.0, 2, 2).is_err());
+        assert!(Stencil::new_bounded([0.5, 1.01], [0.0, 0.0], 1.0, 2, 2).is_err());
+
+        let positive = Stencil::new_bounded([0.25, 181.0], [0.0, 179.0], 1.0, 2, 3).unwrap();
+        let wrapped = Stencil::new_bounded([0.25, -179.0], [0.0, 179.0], 1.0, 2, 3).unwrap();
+        assert_eq!(positive.cells, wrapped.cells);
+        assert_eq!(
+            positive.weights.map(f32::to_bits),
+            wrapped.weights.map(f32::to_bits)
+        );
+        assert!(Stencil::new_bounded([0.25, -178.9], [0.0, 179.0], 1.0, 2, 3).is_err());
     }
 
     #[test]
@@ -495,6 +561,29 @@ mod tests {
     }
 
     #[test]
+    fn temporal_endpoints_never_borrow_values_from_the_other_frame() {
+        let stencil = Stencil::new([0.5, 0.5], [0.0, 0.0], 1.0, 2, 2).unwrap();
+        let left = [2.0, f32::NAN, f32::NAN, f32::NAN];
+        let mut out = [0.0];
+
+        stencil
+            .sample_with_missing(0.0, &mut out, f32::NAN, |second, cell, _| {
+                assert!(!second);
+                left[cell]
+            })
+            .unwrap();
+        assert_eq!(out, [2.0]);
+
+        stencil
+            .sample_with_missing(1.0, &mut out, f32::NAN, |second, _cell, _| {
+                assert!(second);
+                f32::NAN
+            })
+            .unwrap();
+        assert!(out[0].is_nan());
+    }
+
+    #[test]
     fn remapped_stencil_preserves_weights_and_terrain_support() {
         let stencil = Stencil::new([0.5, 0.5], [0.0, 0.0], 1.0, 2, 3).unwrap();
         assert_eq!(stencil.cells(), [0, 1, 3, 4]);
@@ -522,35 +611,21 @@ mod tests {
     }
 
     #[test]
-    fn overflow_and_missing_endpoint_keep_the_reference_fallback_order() {
+    fn endpoints_bypass_unused_frame_arithmetic_and_missing_support() {
         let mut out = [0.0];
         let one = Stencil::new([0.0, 0.0], [0.0, 0.0], 1.0, 2, 2).unwrap();
-        one.sample_with(
-            0.0,
-            &mut out,
-            |right, _, _| {
-                if right {
-                    f32::MAX
-                } else {
-                    -f32::MAX
-                }
-            },
-        )
+        one.sample_with(0.0, &mut out, |right, _, _| {
+            assert!(!right);
+            -f32::MAX
+        })
         .unwrap();
-        assert_eq!(out, [0.0]); // Both finite, but even the zero-weight blend overflows.
-        one.sample_with(
-            0.0,
-            &mut out,
-            |right, _, _| {
-                if right {
-                    8.0
-                } else {
-                    f32::NAN
-                }
-            },
-        )
+        assert_eq!(out, [-f32::MAX]);
+        one.sample_with(0.0, &mut out, |right, _, _| {
+            assert!(!right);
+            f32::NAN
+        })
         .unwrap();
-        assert_eq!(out, [8.0]); // Finite fallback is independent of time weight.
+        assert_eq!(out, [0.0]); // The selected endpoint is missing.
         let off = Stencil::new([0.5, 0.5], [0.0, 0.0], 1.0, 2, 2).unwrap();
         let frames = [
             [-f32::MAX, 2.0, f32::NAN, f32::NAN],

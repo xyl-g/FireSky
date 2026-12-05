@@ -96,7 +96,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
     let mut sampled = Vec::new();
     let mut sampled_aggregates = Vec::new();
     for (point, sample) in params.points.iter().zip(&params.samples) {
-        let stencil = Stencil::new(
+        let stencil = Stencil::new_bounded(
             *point,
             params.origin,
             params.spacing,
@@ -188,7 +188,7 @@ pub(crate) fn append_with_data(
         .observers
         .iter()
         .map(|p| {
-            Stencil::new(
+            Stencil::new_bounded(
                 [p[0], p[1]],
                 input.origin,
                 input.spacing,

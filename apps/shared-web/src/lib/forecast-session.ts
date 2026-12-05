@@ -43,9 +43,19 @@ const initialState = (published: PublishedForecasts = {}): ForecastSessionState 
   publicationPending: false, publicationError: "", progress: null, requestSnapshot: null, published,
 });
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+export function isHistoricalLocalOnly(row: DataReport["datasets"][number]): boolean {
+  return row.historical_local_only === true
+    || row.policy === "past-local-cache-only"
+    || row.policy === "past_local_only";
+}
+export function isUpdateAvailable(row: DataReport["datasets"][number]): boolean {
+  return row.ready === true && !isHistoricalLocalOnly(row)
+    && row.verified === true && row.is_latest === false;
+}
 export function requiresCycleAgeConfirmation(report: DataReport | null | undefined): boolean {
   return report?.ready === true && report.datasets.some((row) =>
-    row.ready && (row.verified !== true || row.is_latest !== true));
+    row.ready && !isHistoricalLocalOnly(row)
+      && (row.verified !== true || row.is_latest !== true));
 }
 const freezeSnapshot = (value: unknown): void => {
   if (typeof value !== "object" || value === null || Object.isFrozen(value)) return;

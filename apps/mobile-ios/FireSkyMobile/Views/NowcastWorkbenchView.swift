@@ -554,13 +554,15 @@ struct NowcastWorkbenchView: View {
                     diagnosticRow(L10n.text("修正后原始分", "Raw quality"), components["raw_quality_index"], digits: 3)
                     diagnosticRow(L10n.text("可烧云占比（峰值）", "Peak burnable ratio"), components["forward_burnable_cloud_ratio_peak"], percentValue: true)
                     diagnosticRow(L10n.text("可烧载荷（有效）", "Effective burnable load"), components["forward_burnable_cloud_load_effective"], digits: 3)
-                    diagnosticRow(L10n.text("前方总云场（峰值）", "Forward total cloud"), components["forward_view_cloud_field_amount_peak"], digits: 3)
+                    diagnosticRow(L10n.text("太阳方向扇区总云场（峰值）", "Solar-sector total cloud"), components["forward_view_cloud_field_amount_peak"], digits: 3)
                     diagnosticRow(L10n.text("入射遮挡（均值）", "Solar block mean"), components["solar_incoming_block_risk_mean"], percentValue: true)
                     diagnosticRow(L10n.t("持续时间修正"), components["duration_adjustment"], digits: 3)
                     diagnosticRow(L10n.text("持续时间系数", "Duration factor"), components["duration_factor"], digits: 3)
                     diagnosticRow(L10n.t("入射 AOD 修正"), components["incoming_aod_adjustment"], digits: 3)
                     diagnosticRow(L10n.t("观测 AOD 修正"), components["observer_aod_adjustment"], digits: 3)
                     diagnosticRow(L10n.text("材质修正", "Material adj."), components["material_adjustment"], digits: 3)
+                    diagnosticRow(L10n.text("近地天气系数", "Surface weather factor"), components["surface_weather_factor"], digits: 3)
+                    diagnosticRow(L10n.text("近地天气修正", "Surface weather adj."), components["surface_weather_adjustment"], digits: 3)
                     diagnosticRow("AOD 550", components["quality_aod550"], digits: 3)
                 }
             }

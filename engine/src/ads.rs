@@ -385,10 +385,7 @@ impl<'a> Ads<'a> {
     /// Interactive variant: the flag is polled inside queue waits and asset
     /// transfers so a cancelled prepare/sync releases the operation lock in
     /// seconds instead of riding out the whole ADS job.
-    pub fn with_cancel(
-        config: Config,
-        cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<Ads<'a>, String> {
+    pub fn with_cancel(config: Config, cancel: Option<Arc<AtomicBool>>) -> Result<Ads<'a>, String> {
         Self::with_cancel_progress(config, cancel, None)
     }
 
@@ -536,7 +533,9 @@ impl<'a> Ads<'a> {
             }
             let response = request.send();
             let retryable = match &response {
-                Ok(r) => r.status().is_server_error() || r.status() == StatusCode::TOO_MANY_REQUESTS,
+                Ok(r) => {
+                    r.status().is_server_error() || r.status() == StatusCode::TOO_MANY_REQUESTS
+                }
                 Err(_) => true,
             };
             if retryable && attempt < attempts {
@@ -739,7 +738,12 @@ impl<'a> Ads<'a> {
                             ),
                         },
                         PollOutcome::NotFound => {
-                            remove_ledger_entry(path, lock_timeout, cancel.as_deref(), &fingerprint);
+                            remove_ledger_entry(
+                                path,
+                                lock_timeout,
+                                cancel.as_deref(),
+                                &fingerprint,
+                            );
                         }
                         PollOutcome::Transient(_) => {
                             // Keep the ledger entry and enter the resilient polling loop instead of
@@ -872,10 +876,15 @@ impl<'a> Ads<'a> {
                     }
                     PollOutcome::NotFound => {
                         if let Some(path) = ledger_path.as_deref() {
-                            remove_ledger_entry(path, lock_timeout, cancel.as_deref(), &fingerprint);
+                            remove_ledger_entry(
+                                path,
+                                lock_timeout,
+                                cancel.as_deref(),
+                                &fingerprint,
+                            );
                         }
                         return Err(
-                            "ADS job was removed or expired on server (HTTP 404/410)".into(),
+                            "ADS job was removed or expired on server (HTTP 404/410)".into()
                         );
                     }
                     PollOutcome::Fatal(err) => return Err(err),
@@ -1007,9 +1016,9 @@ impl<'a> Ads<'a> {
                 let mut next_event_at = READ_EVENT_CHUNK;
                 loop {
                     self.check_cancelled()?;
-                    let count = response.read(&mut buffer).map_err(|error| {
-                        format!("ADS asset response read failed ({error})")
-                    })?;
+                    let count = response
+                        .read(&mut buffer)
+                        .map_err(|error| format!("ADS asset response read failed ({error})"))?;
                     if count == 0 {
                         break;
                     }
@@ -1300,7 +1309,8 @@ mod tests {
                 if method == "GET" && path == format!("/retrieve/v1/processes/{DATASET}") {
                     return (200, "application/json", br#"{"id":"cams"}"#.to_vec());
                 }
-                if method == "POST" && path == format!("/retrieve/v1/processes/{DATASET}/execution") {
+                if method == "POST" && path == format!("/retrieve/v1/processes/{DATASET}/execution")
+                {
                     return (
                         202,
                         "application/json",
@@ -1349,7 +1359,8 @@ mod tests {
                             "time": ["00:00", "12:00"],
                             "leadtime_hour": (0..=120).step_by(3)
                                 .map(|h| h.to_string()).collect::<Vec<_>>()
-                        })).unwrap(),
+                        }))
+                        .unwrap(),
                     );
                 }
                 if method == "POST" && path.ends_with("/execution") {
@@ -1374,7 +1385,9 @@ mod tests {
             let (_rc, cfg) = test_config(&server.base_url, ledger.clone());
             let progress = |event: Value| {
                 if stop_on_fallback
-                    && event["message"].as_str().is_some_and(|m| m.contains("自动回退"))
+                    && event["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("自动回退"))
                 {
                     Err("test progress stop".into())
                 } else {
@@ -1407,16 +1420,21 @@ mod tests {
                 assert_eq!(value["execution_requests"], jobs);
                 assert_eq!(
                     value["group_errors"][0],
-                    if unavailable { UNAVAILABLE_RUN_ERROR } else { "ADS job ended with status failed" }
+                    if unavailable {
+                        UNAVAILABLE_RUN_ERROR
+                    } else {
+                        "ADS job ended with status failed"
+                    }
                 );
             } else {
                 assert_eq!(result.unwrap_err(), UNAVAILABLE_RUN_ERROR);
             }
             let requests = server.requests.lock().unwrap();
             assert_eq!(
-                requests.iter().filter(|(method, path)|
-                    method == "POST" && path.ends_with("/execution")
-                ).count(),
+                requests
+                    .iter()
+                    .filter(|(method, path)| method == "POST" && path.ends_with("/execution"))
+                    .count(),
                 jobs
             );
             assert!(read_ledger_unlocked(&ledger).jobs.is_empty());
@@ -1501,7 +1519,8 @@ mod tests {
                 }
                 Ok(())
             };
-            let mut ads = Ads::with_cancel_progress(cfg.clone(), Some(cancel.clone()), Some(&sink)).unwrap();
+            let mut ads =
+                Ads::with_cancel_progress(cfg.clone(), Some(cancel.clone()), Some(&sink)).unwrap();
             ads.retrieve(&inputs, &mut out1).unwrap_err()
         };
         assert!(err.contains("cancelled"), "{err}");
@@ -1660,7 +1679,8 @@ mod tests {
                 return (
                     202,
                     "application/json",
-                    br#"{"links":[{"rel":"monitor","href":"/retrieve/v1/jobs/job-fresh"}]}"#.to_vec(),
+                    br#"{"links":[{"rel":"monitor","href":"/retrieve/v1/jobs/job-fresh"}]}"#
+                        .to_vec(),
                 );
             }
             if method == "GET" && path == "/retrieve/v1/jobs/job-fresh" {
@@ -1722,7 +1742,8 @@ mod tests {
                 return (
                     202,
                     "application/json",
-                    br#"{"links":[{"rel":"monitor","href":"/retrieve/v1/jobs/job-flaky"}]}"#.to_vec(),
+                    br#"{"links":[{"rel":"monitor","href":"/retrieve/v1/jobs/job-flaky"}]}"#
+                        .to_vec(),
                 );
             }
             if method == "GET" && path == "/retrieve/v1/jobs/job-flaky" {
@@ -1792,7 +1813,11 @@ mod tests {
                 );
             }
             if method == "GET" && path == "/retrieve/v1/jobs/job-403" {
-                return (403, "application/json", br#"{"detail":"forbidden"}"#.to_vec());
+                return (
+                    403,
+                    "application/json",
+                    br#"{"detail":"forbidden"}"#.to_vec(),
+                );
             }
             (404, "application/json", br#"{}"#.to_vec())
         });
@@ -1824,7 +1849,11 @@ mod tests {
             if method == "GET" && path == "/retrieve/v1/jobs/job-reattach" {
                 let n = polls_srv.fetch_add(1, Ordering::SeqCst);
                 if n < 2 {
-                    return (500, "application/json", br#"{"detail":"transient"}"#.to_vec());
+                    return (
+                        500,
+                        "application/json",
+                        br#"{"detail":"transient"}"#.to_vec(),
+                    );
                 }
                 return (
                     200,
@@ -1892,7 +1921,8 @@ mod tests {
                 return (
                     202,
                     "application/json",
-                    br#"{"links":[{"rel":"monitor","href":"/retrieve/v1/jobs/job-fresh-5h"}]}"#.to_vec(),
+                    br#"{"links":[{"rel":"monitor","href":"/retrieve/v1/jobs/job-fresh-5h"}]}"#
+                        .to_vec(),
                 );
             }
             if method == "GET" && path == "/retrieve/v1/jobs/job-fresh-5h" {
@@ -1944,7 +1974,8 @@ mod tests {
 
         let mut ads = Ads::new(cfg).unwrap();
         let mut out = tempfile::NamedTempFile::new().unwrap();
-        ads.retrieve(&json!({"date":["2026-11-26"]}), &mut out).unwrap();
+        ads.retrieve(&json!({"date":["2026-11-26"]}), &mut out)
+            .unwrap();
         let reqs = server.requests.lock().unwrap();
         assert!(reqs
             .iter()

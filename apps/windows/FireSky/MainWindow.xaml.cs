@@ -103,7 +103,7 @@ public sealed partial class MainWindow : Window
     private sealed record MetricSpec(string Key, string Title, string Caption);
     private static readonly MetricSpec[] Metrics =
     [
-        new("burnable", L10n.T("有效可烧云量"), L10n.T("前向可烧云占视野比例")),
+        new("burnable", L10n.T("有效可烧云量"), L10n.T("有效可烧云占比")),
         new("material", L10n.T("云质厚度"), L10n.T("云体材质负载")),
         new("brightness", L10n.T("亮度色彩"), L10n.T("霞光亮度与色彩评分")),
         new("cloud_layer", L10n.T("主要云层"), L10n.T("云底–云顶 AGL")),

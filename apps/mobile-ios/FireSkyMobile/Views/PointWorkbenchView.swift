@@ -980,7 +980,7 @@ struct WorkHeroView: View {
 
 /// 指标卡规格：键与 macOS metricSpec 10 项完全对齐。
 private let metricSpec: [(String, String, String)] = [
-    ("burnable", "有效可烧云量", "前向可烧云占视野比例"),
+    ("burnable", "有效可烧云量", "有效可烧云占比"),
     ("material", "云质厚度", "云体材质负载"),
     ("brightness", "亮度色彩", "霞光亮度与色彩评分"),
     ("cloud_layer", "主要云层", "云底–云顶 AGL"),
@@ -1478,7 +1478,7 @@ private struct WorkQualityBreakdownView: View {
             .foregroundStyle(.secondary)
             .padding(.bottom, 5)
 
-            ForEach(0..<6, id: \.self) { idx in
+            ForEach(0..<8, id: \.self) { idx in
                 Divider().opacity(0.38)
                 metricRow(idx, labelWidth: labelWidth)
             }
@@ -1492,7 +1492,9 @@ private struct WorkQualityBreakdownView: View {
         case 2: return L10n.t("入射遮挡")
         case 3: return L10n.t("持续时间修正")
         case 4: return L10n.t("入射 AOD 修正")
-        default: return L10n.t("观测 AOD 修正")
+        case 5: return L10n.t("观测 AOD 修正")
+        case 6: return L10n.text("材质修正", "Material Adjustment")
+        default: return L10n.text("近地天气修正", "Surface Weather")
         }
     }
 
@@ -1563,11 +1565,17 @@ private struct WorkQualityBreakdownView: View {
                 primaryColor: deltaColor(delta)
             )
         case 1:
+            let angle = (c["forward_sector_half_angle_deg"] as? NSNumber)?.doubleValue
+            let scope = angle.map { value -> (String, String) in
+                if value >= 179.5 { return ("全天", "All-sky") }
+                if value >= 89.5 { return ("太阳前向半天", "Solar-facing hemisphere") }
+                return ("太阳方向扇区", "Solar-direction sector")
+            } ?? ("前方", "Forward")
             return CellContent(
                 primary: ratioText(c["forward_burnable_cloud_ratio_peak"]),
                 detail: L10n.text(
-                    "前方 \(ratioText(c["forward_burnable_cloud_field_amount_peak"])) / 总 \(ratioText(c["forward_view_cloud_field_amount_peak"]))",
-                    "Fwd \(ratioText(c["forward_burnable_cloud_field_amount_peak"])) / Tot \(ratioText(c["forward_view_cloud_field_amount_peak"]))"
+                    "\(scope.0)可烧 \(ratioText(c["forward_burnable_cloud_field_amount_peak"])) / \(scope.0)总云 \(ratioText(c["forward_view_cloud_field_amount_peak"]))",
+                    "\(scope.1) burnable \(ratioText(c["forward_burnable_cloud_field_amount_peak"])) / total \(ratioText(c["forward_view_cloud_field_amount_peak"]))"
                 ),
                 primaryColor: .primary
             )
@@ -1595,7 +1603,7 @@ private struct WorkQualityBreakdownView: View {
                 detail: "AOD \(format(c["quality_aod550"], digits: 3)) · ×\(format(c["incoming_aod_illumination_factor"], digits: 3))",
                 primaryColor: deltaColor(delta)
             )
-        default:
+        case 5:
             let delta = signedDelta(c["observer_aod_adjustment"])
             return CellContent(
                 primary: delta ?? "—",
@@ -1603,6 +1611,15 @@ private struct WorkQualityBreakdownView: View {
                     "对比 ×\(format(c["observer_aod_contrast_factor"], digits: 3))",
                     "Contrast ×\(format(c["observer_aod_contrast_factor"], digits: 3))"
                 ),
+                primaryColor: deltaColor(delta)
+            )
+        default:
+            let key = idx == 6 ? "material_adjustment" : "surface_weather_adjustment"
+            let factor = idx == 6 ? "material_factor" : "surface_weather_factor"
+            let delta = signedDelta(c[key])
+            return CellContent(
+                primary: delta ?? "—",
+                detail: "×\(format(c[factor], digits: 3))",
                 primaryColor: deltaColor(delta)
             )
         }

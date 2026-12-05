@@ -5,6 +5,13 @@ export const record = (value: unknown): RecordValue =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : {};
 export const numeric = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) ? value : null;
+export function cloudFieldScopeLabel(value: unknown): string {
+  const halfAngle = numeric(value);
+  if (halfAngle === null) return "前方";
+  if (halfAngle >= 179.5) return "全天";
+  if (halfAngle >= 89.5) return "太阳前向半天";
+  return "太阳方向扇区";
+}
 export const format = (value: unknown, digits = 2): string => numeric(value)?.toFixed(digits) ?? "--";
 export const percent = (value: unknown): string => numeric(value) === null ? "--" : `${(Number(value) * 100).toFixed(0)}%`;
 export const timeLabel = (value: unknown): string => typeof value === "string" && value.length >= 16 ? value.slice(11, 16) : "--";
@@ -23,7 +30,7 @@ export function windowLabel(report: RecordValue | null): string {
   return `${timeLabel(window.start_time_local ?? geometry.start_time_local ?? samples[0]?.valid_time_local)} - ${timeLabel(window.end_time_local ?? geometry.end_time_local ?? samples.at(-1)?.valid_time_local)}`;
 }
 export const metrics = [
-  ["burnable", "有效可烧云量", "前向可烧云占视野比例"],
+  ["burnable", "有效可烧云量", "有效可烧云占比"],
   ["material", "云质厚度", "云体材质负载"],
   ["brightness", "亮度色彩", "霞光亮度与色彩评分"],
   ["cloud_layer", "主要云层", "云底–云顶 AGL"],

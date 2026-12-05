@@ -25,7 +25,7 @@ pub const INPUT_NAMES: [&str; INPUT_FIELDS] = [
     "score_ceiling",
     "valid",
 ];
-pub const INSTANT_NAMES: [&str; 19] = [
+pub const INSTANT_NAMES: [&str; 21] = [
     "index",
     "pre_response_index",
     "quality_response_scale",
@@ -45,6 +45,8 @@ pub const INSTANT_NAMES: [&str; 19] = [
     "raw_quality_index",
     "quality_aod550",
     "local_aod550",
+    "surface_weather_factor",
+    "surface_weather_adjustment",
 ];
 pub type Instant = [f64; INSTANT_NAMES.len()];
 
@@ -127,23 +129,28 @@ metrics! {
     BlockMean => "solar_incoming_block_risk_mean",
     BlockPeak => "solar_incoming_block_risk_peak",
     Visibility => "surface_visibility_gate_peak",
+    WeatherGate => "surface_weather_gate_peak",
     Ceiling => "observation_score_ceiling",
     CeilingDelta => "observation_ceiling_adjustment",
+    WeatherFactor => "surface_weather_factor",
+    WeatherDelta => "surface_weather_adjustment",
 }
 
-pub const SCORING_SCOPE: &str = "observer_raytraced_sky_v18";
+pub const SCORING_SCOPE: &str = "observer_raytraced_sky_v20";
 pub const FORMULA: &str = concat!(
     "physical_ledger -> empirical_response: ",
     "perceptual_response(clip(active-period raytraced burnable area * ",
     "cloud-material factor * incoming-sunlight AOD illumination * ",
-    "observer-return AOD contrast, then for active duration >20 min use ",
+    "observer-return AOD contrast * surface-weather gate^0.65, ",
+    "then for active duration >20 min use ",
     "the maximum continuous 20-minute pre-response integral within each ",
     "active run, then apply the duration factor; native ray-traced burn area ",
     "is authoritative and receives no post-raytrace high-cloud area damping, ",
     "non-burnable blocker ceiling using only any excess over the native ",
     "burnable/view complement, then 0, 2.5))"
 );
-pub const LIMITING_FACTORS: [&str; 7] = [
+pub const SURFACE_WEATHER_VETO_THRESHOLD: f64 = 0.02;
+pub const LIMITING_FACTORS: [&str; 9] = [
     "不可烧云挡光",
     "无可烧云",
     "太阳入射阻挡已进入可烧云面积",
@@ -151,6 +158,8 @@ pub const LIMITING_FACTORS: [&str; 7] = [
     "太阳入射 AOD 削光",
     "观测光路 AOD 降低对比度",
     "可烧云绝对量",
+    "近地面天气与能见度衰减",
+    "观测视线与近场低云遮挡",
 ];
 pub const LOCAL_SOURCE: &str = concat!(
     "同一评分公式应用于观测点本地 GFS 云柱，仅作单点/范围诊断；",
@@ -160,14 +169,14 @@ pub const NO_LOCAL_SOURCE: &str = "未提供观测点本地云柱诊断";
 pub fn coverage_source(radius: f64) -> String {
     format!(
         concat!(
-            "观测点朝太阳方向 ±90°、{radius:.0} km 半圆内",
-            "全部 GFS 云格投影到观测者前方天空，按方位与仰角的立体角计算可见及可烧云占比；",
+            "观测点 {radius:.0} km 半径内 360° 全天（太阳前向 ±90° 全权重、反太阳半天 0.35 权重）",
+            "全部云格投影到观测者天空，按方位与仰角的立体角计算可见及可烧云占比；",
             "观测点所在水平云格覆盖到天顶，远处云格按近边/远边实际仰角贡献；",
             "每个云底分别追踪太阳入射与云底到观测者的回程光路，逐格积分 CAMS AOD 与",
             "垂直廓线得到的消光系数；入射段决定云底受光，回程段独立修正对比度与饱和度；",
             "再按观测视线由近到远遮挡合成；",
             "云量质量仅统计物理可烧时段，全窗口零值只进入持续时间；",
-            "云量只由可见且受光的云底面积决定；云质、入射 AOD、观测 AOD 与持续时间各修正一次；",
+            "云量只由可见且受光的云底面积决定；云质、入射 AOD、观测 AOD、近地面天气与持续时间各修正一次；",
             "入射阻挡仅在超过原生可烧/可见互补关系时作为不可烧云上限，不重复扣分；",
             "不选 Top-K、不选代表云、不使用镜头焦段"
         ),
@@ -232,10 +241,18 @@ fn normalized(row: &Row) -> Row {
     out
 }
 fn cap(row: &mut Row) -> f64 {
-    let ceiling = if row[5] > 1e-9 {
-        clip(row[0] * (1.0 - row[5] + 0.015), 1.0)
+    let native_nonburnable = if row[0] > 1e-9 {
+        ((row[0] - row[1]) / row[0]).clamp(0.0, 1.0)
     } else {
         1.0
+    };
+    let excess_blocker = (row[5] - native_nonburnable).max(0.0);
+    // Native burn already includes the traced incoming cloud path. Apply a
+    // blocker ceiling only to risk beyond the nonburnable share in that result.
+    let ceiling = if excess_blocker > 1e-9 {
+        clip(row[0] * (1.0 - excess_blocker + 0.015), 1.0)
+    } else {
+        row[1]
     };
     let burn = row[1].min(ceiling);
     let scale = clip(if row[1] > 1e-9 { burn / row[1] } else { 1.0 }, 1.0);
@@ -263,6 +280,16 @@ pub fn score_instant_with_ceiling(
     allowed: bool,
     blocker_cap: bool,
     apply_ceiling: bool,
+) -> Instant {
+    score_instant_with_surface_weather_gate(row, allowed, blocker_cap, apply_ceiling, row[6])
+}
+
+pub fn score_instant_with_surface_weather_gate(
+    row: &Row,
+    allowed: bool,
+    blocker_cap: bool,
+    apply_ceiling: bool,
+    surface_weather_gate: f64,
 ) -> Instant {
     let mut row = normalized(row);
     if blocker_cap {
@@ -292,7 +319,10 @@ pub fn score_instant_with_ceiling(
         1.0
     };
     let observer_delta = after_incoming * (observer - 1.0);
-    let raw = (after_incoming + observer_delta).max(0.0);
+    let weather_factor = surface_weather_gate.clamp(0.0, 1.0).powf(0.65);
+    let after_observer = (after_incoming + observer_delta).max(0.0);
+    let weather_delta = after_observer * (weather_factor - 1.0);
+    let raw = (after_observer + weather_delta).max(0.0);
     let mut pre = if active { clip(raw, 2.5) } else { 0.0 };
     if apply_ceiling && active {
         pre = pre.min(empirical::inverse_calibrated_quality_response(row[16]));
@@ -323,6 +353,8 @@ pub fn score_instant_with_ceiling(
         raw,
         aod,
         aod,
+        weather_factor,
+        weather_delta,
     ]
 }
 
@@ -401,11 +433,26 @@ pub fn score(
     options: Options,
     scalar_aod: Option<&[f64]>,
 ) -> Result<Quality, String> {
+    score_with_weather_gates(rows, options, scalar_aod, None)
+}
+
+pub fn score_with_weather_gates(
+    rows: &[Row],
+    options: Options,
+    scalar_aod: Option<&[f64]>,
+    surface_weather_gates: Option<&[f64]>,
+) -> Result<Quality, String> {
     if rows.len() > empirical::MAX_SAMPLES
         || !options.radius_km.is_finite()
         || options.radius_km <= 0.0
         || options.radius_km > 20000.0
         || (options.mode == Mode::Regional && (options.score_ceiling || scalar_aod.is_some()))
+        || surface_weather_gates.is_some_and(|gates| {
+            gates.len() != rows.len()
+                || gates
+                    .iter()
+                    .any(|gate| !gate.is_finite() || !(0.0..=1.0).contains(gate))
+        })
         || rows.iter().any(|row| {
             row.iter().enumerate().any(|(i, v)| {
                 (i != 9 && !v.is_finite()) || ([15, 17].contains(&i) && *v != 0.0 && *v != 1.0)
@@ -423,6 +470,12 @@ pub fn score(
         },
         |values| mean(values.iter().copied().filter(|v| v.is_finite())),
     );
+    let weather_gates: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row[17] >= 0.5)
+        .map(|(index, row)| surface_weather_gates.map_or(row[6], |gates| gates[index]))
+        .collect();
     let mut rows: Vec<_> = rows
         .iter()
         .filter(|r| r[17] >= 0.5)
@@ -445,8 +498,21 @@ pub fn score(
         return Ok(result);
     }
     let mut capped = false;
-    for row in &mut rows {
-        let allowed = row[6] >= 0.05 && (options.mode == Mode::Regional || row[15] >= 0.5);
+    let mut weather_vetoed_steps = vec![false; rows.len()];
+    let mut visibility_vetoed_steps = vec![false; rows.len()];
+    for (index, row) in rows.iter_mut().enumerate() {
+        let observation_allowed = options.mode == Mode::Regional || row[15] >= 0.5;
+        let mut uncapped = *row;
+        cap(&mut uncapped);
+        let weather_gate = weather_gates[index];
+        weather_vetoed_steps[index] = observation_allowed
+            && weather_gate < SURFACE_WEATHER_VETO_THRESHOLD
+            && uncapped[1] >= 0.005;
+        visibility_vetoed_steps[index] =
+            observation_allowed && row[6] < SURFACE_WEATHER_VETO_THRESHOLD && uncapped[1] >= 0.005;
+        let allowed = row[6] >= SURFACE_WEATHER_VETO_THRESHOLD
+            && weather_gate >= SURFACE_WEATHER_VETO_THRESHOLD
+            && observation_allowed;
         gate(row, allowed);
         capped |= cap(row) < 1.0 - 1e-12;
     }
@@ -463,7 +529,11 @@ pub fn score(
         .zip(&active)
         .map(|(w, a)| w * f64::from(*a))
         .sum();
-    let instant: Vec<_> = rows.iter().map(|r| score_instant(r, true, false)).collect();
+    let instant: Vec<_> = rows
+        .iter()
+        .zip(&weather_gates)
+        .map(|(row, gate)| score_instant_with_surface_weather_gate(row, true, false, false, *gate))
+        .collect();
     let (weights, window) = if options.apply_duration && any_active {
         let pre: Vec<_> = instant.iter().map(|v| v[1]).collect();
         let window = empirical::event_window_weights(&pre, &active, &widths, Some(&offsets))
@@ -511,21 +581,58 @@ pub fn score(
     let material = clip(weighted_mean(8), 1.0);
     let material_factor = clip(weighted_mean(9), 1.0);
     let material_delta = weighted(10);
-    let after_material = (coverage + material_delta).max(0.0);
     let incoming_factor = if any_active && weight_sum > 0.0 {
         clip(weighted_mean(11), 1.0)
     } else {
         1.0
     };
     let incoming_delta = weighted(12);
-    let after_incoming = (after_material + incoming_delta).max(0.0);
     let observer_factor = if any_active && weight_sum > 0.0 {
         clip(weighted_mean(13), 1.0)
     } else {
         1.0
     };
     let observer_delta = weighted(14);
-    let after_aerosol = (after_incoming + observer_delta).max(0.0);
+    let weather_veto_weight_sum: f64 = widths
+        .iter()
+        .zip(&weather_vetoed_steps)
+        .filter(|(_, vetoed)| **vetoed)
+        .map(|(width, _)| width.max(0.0))
+        .sum();
+    let weather_factor = if any_active && weight_sum > 0.0 {
+        clip(weighted_mean(19), 1.0)
+    } else if weather_vetoed_steps.iter().any(|vetoed| *vetoed) {
+        if weather_veto_weight_sum > 0.0 {
+            instant
+                .iter()
+                .zip(&widths)
+                .zip(&weather_vetoed_steps)
+                .filter(|(_, vetoed)| **vetoed)
+                .map(|((values, width), _)| values[19] * width.max(0.0))
+                .sum::<f64>()
+                / weather_veto_weight_sum
+        } else {
+            mean(
+                instant
+                    .iter()
+                    .zip(&weather_vetoed_steps)
+                    .filter(|(_, vetoed)| **vetoed)
+                    .map(|(values, _)| values[19]),
+            )
+        }
+    } else {
+        1.0
+    };
+    let after_aerosol = if any_active {
+        instant
+            .iter()
+            .zip(&weights)
+            .map(|(v, w)| v[1] * w)
+            .sum::<f64>()
+            .max(0.0)
+    } else {
+        0.0
+    };
     let ceiling = if options.score_ceiling && any_active && weight_sum > 0.0 {
         clip(
             rows.iter()
@@ -606,7 +713,7 @@ pub fn score(
             local_options.local_columns = false;
             local_options.score_ceiling = false;
             let local_aod = [aod];
-            let local_result = score(
+            let local_result = score_with_weather_gates(
                 &local,
                 local_options,
                 if options.mode == Mode::Scalar {
@@ -614,12 +721,16 @@ pub fn score(
                 } else {
                     None
                 },
+                Some(&weather_gates),
             )?;
             (
                 local_result.index(),
                 local
                     .iter()
-                    .map(|r| score_instant(r, true, false)[0])
+                    .zip(&weather_gates)
+                    .map(|(row, gate)| {
+                        score_instant_with_surface_weather_gate(row, true, false, false, *gate)[0]
+                    })
                     .fold(0.0, f64::max),
             )
         } else {
@@ -630,6 +741,10 @@ pub fn score(
     };
     result.limiting = if capped {
         0
+    } else if mean_burn < 0.005 && weather_vetoed_steps.iter().any(|vetoed| *vetoed) {
+        7
+    } else if mean_burn < 0.005 && visibility_vetoed_steps.iter().any(|vetoed| *vetoed) {
+        8
     } else if mean_burn < 0.005 {
         1
     } else if block_mean >= 0.55 {
@@ -640,6 +755,8 @@ pub fn score(
         4
     } else if observer_factor < 0.70 {
         5
+    } else if weather_factor < 0.70 {
+        7
     } else {
         6
     };
@@ -703,7 +820,7 @@ pub fn score(
         }
     );
     put!(Radius, options.radius_km);
-    put!(Sector, 90.0);
+    put!(Sector, 180.0);
     put!(ViewEffective, mean_view);
     put!(ViewFull, full_field(0, 1.0));
     put!(ViewMean, mean_view);
@@ -748,16 +865,15 @@ pub fn score(
     put!(BlockEffective, block_mean);
     put!(BlockMean, block_mean);
     put!(BlockPeak, block_peak);
+    put!(Visibility, rows.iter().map(|r| r[6]).fold(0.0, f64::max));
     put!(
-        Visibility,
-        rows.iter()
-            .zip(&active)
-            .filter(|(_, a)| **a != 0)
-            .map(|(r, _)| r[6])
-            .fold(0.0, f64::max)
+        WeatherGate,
+        weather_gates.iter().copied().fold(0.0, f64::max)
     );
     put!(Ceiling, ceiling);
     put!(CeilingDelta, after_ceiling - after_aerosol);
+    put!(WeatherFactor, weather_factor);
+    put!(WeatherDelta, weighted(20));
     Ok(result)
 }
 
@@ -823,14 +939,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocker_cap_only_applies_risk_beyond_native_nonburnable_share() {
+        let mut partly_unaccounted: Row = [
+            1.0, 0.9, 2.0, 2.0, 2.0, 0.5, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let scale = cap(&mut partly_unaccounted);
+        assert!((partly_unaccounted[1] - 0.615).abs() < 1e-12);
+        assert!((scale - 0.615 / 0.9).abs() < 1e-12);
+        assert!((partly_unaccounted[2] - 2.0 * scale).abs() < 1e-12);
+
+        let mut accounted: Row = [
+            1.0, 0.57, 1.0, 1.0, 1.0, 0.54, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let scale = cap(&mut accounted);
+        assert_eq!(scale, 1.0);
+        assert_eq!(accounted[1], 0.57);
+        assert_eq!(accounted[2], 1.0);
+    }
+
     #[test]
     fn zero_incoming_aerosol_load_reports_aerosol_instead_of_material() {
-        let row = [0.8, 0.8, 0.0, 1.8, 0.0, 0.0, 1.0, 0.8, 0.0, 4.0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5, 1.0];
-        let result = score(&[row], Options {
-            mode: Mode::Scalar, apply_duration: false, local_columns: false,
-            score_ceiling: false, radius_km: 200.0,
-        }, None).unwrap();
+        let row = [
+            0.8, 0.8, 0.0, 1.8, 0.0, 0.0, 1.0, 0.8, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let result = score(
+            &[row],
+            Options {
+                mode: Mode::Scalar,
+                apply_duration: false,
+                local_columns: false,
+                score_ceiling: false,
+                radius_km: 200.0,
+            },
+            None,
+        )
+        .unwrap();
         assert_eq!(result.index(), 0.0);
         assert_eq!(result.limiting, 4);
     }
@@ -1108,5 +1256,98 @@ mod tests {
         assert!(uncapped[0] > 1.5);
         assert!((capped[0] - 0.85).abs() < 1e-12);
         assert!((capped[0] - single_event.index()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn surface_weather_gate_attenuates_smoothly_and_vetoes_dense_fog() {
+        let make = |vis_gate: f64| -> Row {
+            [
+                0.8, 0.8, 2.0, 2.0, 2.0, 0.0, vis_gate, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0,
+                1.0, 2.5, 1.0,
+            ]
+        };
+        let options = Options {
+            mode: Mode::Scalar,
+            apply_duration: false,
+            local_columns: false,
+            score_ceiling: false,
+            radius_km: 200.0,
+        };
+        let clear_res = score(&[make(1.0)], options, None).unwrap();
+        let light_shower = score(&[make(0.5)], options, None).unwrap();
+        let heavy_mist = score(&[make(0.15)], options, None).unwrap();
+        let dense_fog = score(&[make(0.01)], options, None).unwrap();
+        assert!(clear_res.index() > light_shower.index());
+        assert!(light_shower.index() > heavy_mist.index() && heavy_mist.index() > 0.0);
+        assert_eq!(dense_fog.index(), 0.0);
+        assert_eq!(dense_fog.limiting, 7);
+        assert!((dense_fog.values[Metric::Visibility as usize] - 0.01).abs() < 1e-12);
+        assert!(
+            (dense_fog.values[Metric::WeatherFactor as usize] - 0.01_f64.powf(0.65)).abs() < 1e-12
+        );
+        assert_eq!(clear_res.limiting, 6);
+        assert_eq!(light_shower.limiting, 7);
+        assert_eq!(heavy_mist.limiting, 7);
+
+        // Varying weather gate across steps must keep score_ceiling=false and
+        // score_ceiling=true (with max ceiling 2.5) consistent with zero CeilingDelta.
+        let mut step_a = make(1.0);
+        step_a[8] = 0.0;
+        let mut step_b = make(0.3);
+        step_b[1] = 0.4;
+        step_b[2] = 1.0;
+        step_b[3] = 1.0;
+        step_b[4] = 1.0;
+        step_b[8] = 5.0;
+        let no_ceil = score(&[step_a, step_b], options, None).unwrap();
+        let max_ceil = score(
+            &[step_a, step_b],
+            Options {
+                score_ceiling: true,
+                ..options
+            },
+            None,
+        )
+        .unwrap();
+        assert!((no_ceil.index() - max_ceil.index()).abs() < 1e-12);
+        assert!(max_ceil.values[Metric::CeilingDelta as usize].abs() < 1e-12);
+    }
+
+    #[test]
+    fn weather_adjustment_reconciles_instant_and_event_score_composition() {
+        let row = [
+            0.8, 0.8, 1.44, 1.44, 1.44, 0.0, 0.5, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            2.5, 1.0,
+        ];
+        let instant = score_instant(&row, true, true);
+        assert!((instant[19] - 0.5_f64.powf(0.65)).abs() < 1e-12);
+        assert!(
+            (instant[15] + instant[10] + instant[12] + instant[14] + instant[20] - instant[1])
+                .abs()
+                < 1e-12
+        );
+        let score = score(
+            &[row],
+            Options {
+                mode: Mode::Scalar,
+                apply_duration: false,
+                local_columns: false,
+                score_ceiling: false,
+                radius_km: 200.0,
+            },
+            None,
+        )
+        .unwrap();
+        let value = |metric: Metric| score.values[metric as usize];
+        assert!(value(Metric::WeatherDelta) < -0.4);
+        let composed = value(Metric::CoverageBase)
+            + value(Metric::MaterialDelta)
+            + value(Metric::IncomingDelta)
+            + value(Metric::ObserverDelta)
+            + value(Metric::WeatherDelta)
+            + value(Metric::DurationDelta)
+            + value(Metric::CeilingDelta)
+            + value(Metric::ResponseDelta);
+        assert!((composed - score.index()).abs() < 1e-12);
     }
 }

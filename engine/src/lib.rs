@@ -15,9 +15,8 @@ mod continents;
 pub mod cross_section;
 mod derived_cache;
 pub mod desktop_context;
-pub mod desktop_delete;
-pub mod paths;
 pub mod desktop_credentials;
+pub mod desktop_delete;
 pub mod desktop_hsd;
 pub mod desktop_hsd_advection;
 pub mod desktop_hsd_motion;
@@ -47,10 +46,11 @@ pub mod ecmwf_point;
 pub mod ecmwf_service;
 pub mod ffi;
 pub mod frames;
-pub mod gfs_data;
 pub mod geos_fp;
 mod geos_fp_https;
+pub mod gfs_data;
 pub mod glow_spectrum;
+pub mod paths;
 /// Shared HTTP client posture: ambient proxy by default, direct egress when
 /// FIRESKY_NO_PROXY=1 (stalled system proxies must not block data downloads).
 pub mod http_client {

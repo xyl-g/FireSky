@@ -96,6 +96,36 @@ class WorkbenchParityTest {
         )
         assertTrue(staleState.needsCycleAgeConfirmation)
         assertEquals(2, staleState.flaggedCycleAgeRows.size)
+        assertTrue(staleState.rows.first().updateAvailable)
+        assertFalse(staleState.rows.last().updateAvailable)
+
+        val inconsistentUnverified = DataRow(
+            source = "ecmwf", ready = true, old = true, verified = false, missing = 0, latest = false,
+        )
+        assertFalse(inconsistentUnverified.updateAvailable)
+        assertEquals("待核验", inconsistentUnverified.status)
+        assertEquals("更新待核验", inconsistentUnverified.detail)
+    }
+
+    @Test
+    fun historicalCacheRowsKeepFreshnessFactsWithoutUpdateOrAgeConfirmation() {
+        val historical = DataRow(
+            source = "gfs", ready = true, old = true, verified = true, missing = 0,
+            latest = false, policy = "past-local-cache-only", historicalLocalOnly = true,
+        )
+        val state = WorkbenchState(ready = true, rows = listOf(historical))
+        assertFalse(state.needsCycleAgeConfirmation)
+        assertTrue(state.flaggedCycleAgeRows.isEmpty())
+        assertFalse(historical.updateAvailable)
+        assertTrue(historical.old && historical.verified && !historical.latest)
+        assertEquals("历史缓存", historical.status)
+        assertTrue(historical.detail.contains("存在较新发布周期"))
+
+        val missing = historical.copy(ready = false, missing = 2)
+        val missingState = WorkbenchState(ready = false, rows = listOf(missing))
+        assertTrue(missingState.historicalCacheMissing)
+        assertEquals("历史缓存缺失", missing.status)
+        assertTrue(missing.detail.contains("无法联网补齐"))
     }
 
     @Test

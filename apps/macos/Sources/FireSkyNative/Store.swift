@@ -811,8 +811,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     func refreshCheck() {
         guard !busy else { return }
+        publicationTask?.cancel()
+        publicationsPending = false
         dismissToken()
         generation = UUID()
+        clearError()
         check(revision: generation)
     }
 
@@ -843,23 +846,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     private func applyReport(_ response: JSONObject) {
         let report = response["report"] as? JSONObject ?? [:]
         ready = report["ready"] as? Bool ?? false
-        rows = (report["datasets"] as? [JSONObject] ?? []).map {
-            let verified = $0["verified"] as? Bool ?? false
-            let latest = $0["is_latest"] as? Bool ?? false
-            let localCycle = ($0["latest_local_cycle"] as? String)
-                ?? ($0["request_cycle"] as? String) ?? ""
-            let latestCycle = ($0["latest_available_cycle_utc"] as? String) ?? ""
-            return DataRow(source: $0["source"] as? String ?? "",
-                    ready: $0["ready"] as? Bool ?? false,
-                    old: verified && !latest,
-                    verified: verified,
-                    latest: latest,
-                    missing: $0["missing_count"] as? Int ?? 0,
-                    policy: $0["policy"] as? String ?? "",
-                    aerosolSource: $0["aerosol_source"] as? String ?? "",
-                    localCycle: localCycle,
-                    latestCycle: latestCycle)
-        }
+        rows = (report["datasets"] as? [JSONObject] ?? []).map(DataRow.fromReport)
         status = ready ? "本次数据已下载" : "缺少 " + rows.filter { !$0.ready }.map(\.title).joined(separator: "、")
     }
 
@@ -870,6 +857,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             defer { if generation == revision { publicationsPending = false } }
             do {
                 let response = try await engine.call("publications", ["session": session])
+                try Task.checkCancellation()
                 // The publication probe can finish before the initial check
                 // releases `busy`; its result is still valid for this session.
                 guard generation == revision, showPreflight else { return }
@@ -881,6 +869,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     func prepare() {
         guard let session, !busy else { return }
         publicationTask?.cancel()
+        publicationsPending = false
         busy = true
         checking = true
         ready = false
@@ -899,7 +888,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 try Task.checkCancellation()
                 guard generation == revision, showPreflight else { return }
                 applyReport(response)
-                if autoForecastAfterPrepare && ready && !needsCycleAgeConfirmation {
+                if autoForecastAfterPrepare && ready {
                     shouldAutoStart = true
                 }
             } catch { if generation == revision { fail(error, page: requestKind) } }
@@ -918,11 +907,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     /// that is unverified or not the latest release needs an explicit user
     /// acknowledgment before forecasting (B6).
     var needsCycleAgeConfirmation: Bool {
-        ready && rows.contains { $0.ready && (!$0.verified || !$0.latest) }
+        ready && rows.contains { $0.needsCycleAgeConfirmation }
     }
 
     var cycleAgeSummary: String {
-        let titles = rows.filter { $0.ready && (!$0.verified || !$0.latest) }.map(\.title)
+        let titles = rows.filter(\.needsCycleAgeConfirmation).map(\.title)
         return titles.isEmpty ? "部分数据" : titles.joined(separator: "、")
     }
 

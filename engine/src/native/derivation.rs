@@ -642,29 +642,45 @@ fn derive_cell(
                 // Fraction-only providers cannot supply the condensate evidence
                 // used to discount isolated pressure-level cloud detections.
                 let fraction_only = members.iter().all(|&j| {
-                    fractions[j].is_finite()
-                        && !raw[j][2].is_finite()
-                        && !raw[j][3].is_finite()
+                    fractions[j].is_finite() && !raw[j][2].is_finite() && !raw[j][3].is_finite()
                 });
                 let supported: Vec<_> = members
                     .iter()
                     .copied()
                     .filter(|&j| amount[j] >= (0.20 * peak).max(0.005))
                     .collect();
-                let rh = supported
+                let effective_rh = supported
                     .iter()
-                    .map(|&j| clean(raw[j][1]))
+                    .map(|&j| {
+                        let rh_water = clean(raw[j][1]);
+                        let temp_k = raw[j][5];
+                        // Upper-tropospheric cirrus saturates over ice; convert
+                        // water-referenced RH to approximate ice-referenced RH.
+                        let ice_ratio = if temp_k.is_finite() && temp_k < 273.15 {
+                            (-0.0097 * (273.15 - temp_k).clamp(0.0, 60.0)).exp()
+                        } else {
+                            1.0
+                        };
+                        (rh_water / ice_ratio.max(0.5)).min(100.0)
+                    })
                     .fold(0.0_f32, f32::max);
+                let condensate = supported
+                    .iter()
+                    .map(|&j| clean(raw[j][2]).max(clean(raw[j][3])))
+                    .fold(0.0_f32, f32::max);
+                let has_explicit_fraction = supported.iter().any(|&j| fractions[j].is_finite());
                 let pressure = supported.iter().map(|&j| levels[j]).max().unwrap_or(0);
                 let minimum = supported
                     .iter()
                     .map(|&j| amount[j])
                     .fold(f32::INFINITY, f32::min);
                 let confidence = if supported.len() == 1 {
-                    if rh >= 90.0 {
-                        (0.10 + 0.40 * ((rh - 90.0) / 10.0).clamp(0.0, 1.0)).clamp(0.0, 0.5)
+                    if condensate >= 2.0e-6 || (has_explicit_fraction && effective_rh >= 85.0) {
+                        let support =
+                            gate(effective_rh, 75.0, 95.0).max(gate(condensate, 1.0e-6, 5.0e-6));
+                        0.65 + 0.35 * support
                     } else {
-                        0.10
+                        0.25 + 0.55 * gate(effective_rh, 65.0, 95.0)
                     }
                 } else if supported.len() == 2 && pressure <= 400 {
                     0.20 + 0.80 * if peak > 0.0 { minimum / peak } else { 0.0 }
@@ -699,7 +715,7 @@ fn derive_cell(
         }
     }
     if sparse > 0.0 {
-        family_amount[0] = sparse / 100.0;
+        family_amount[0] = family_amount[0].max(sparse / 100.0);
     }
     local_upper = local_upper.max(raw_sparse / 100.0);
     let mut geometry = vec![[false; 3]; n];
@@ -762,7 +778,18 @@ fn derive_cell(
         .enumerate()
         .map(|(j, &p)| {
             let base = if j + 1 < n {
-                0.5 * (heights[j] + max(heights[j + 1], surface))
+                if raw[j + 1][4].is_finite() {
+                    0.5 * (heights[j] + max(heights[j + 1], surface))
+                } else {
+                    let next_pressure = levels[j + 1] as f32;
+                    let temperature = if raw[j][5].is_finite() && raw[j][5] > 0.0 {
+                        raw[j][5]
+                    } else {
+                        250.0
+                    };
+                    heights[j]
+                        - 0.5 * (287.05 * temperature / 9.80665) * (next_pressure / p as f32).ln()
+                }
             } else {
                 heights[j]
                     - DEPTH[gfs::PRESSURE_LEVELS
@@ -781,22 +808,32 @@ fn derive_cell(
         let mut base = f32::INFINITY;
         let mut top = f32::NEG_INFINITY;
         for j in 0..n {
-            base = min(
-                base,
-                if geometry[j][family] {
-                    max(bases[j], surface)
-                } else {
-                    f32::INFINITY
-                },
-            );
-            top = max(top, if geometry[j][family] { heights[j] } else { 0.0 });
+            if geometry[j][family] {
+                let candidate_base = max(bases[j], surface);
+                if candidate_base.is_finite() {
+                    base = min(base, candidate_base);
+                }
+                if heights[j].is_finite() {
+                    top = max(top, heights[j]);
+                }
+            }
         }
         let [direct_base, direct_top] = column_bounds[family];
         if direct_base.is_finite() && direct_top.is_finite() && direct_top > direct_base {
-            base = min(base, direct_base);
-            top = max(top, direct_top);
+            // Prefer the model's direct cloud bottom/top diagnostic rather than
+            // taking an outer union with coarse pressure-level midpoints, which
+            // artificially inflates thickness and deep-cloud penalties.
+            base = max(direct_base, surface);
+            top = max(direct_top, base);
         }
         family_bounds[family] = [if base.is_finite() { base } else { 0.0 }, top];
+    }
+    // Freeze the same family geometry in profiles and scoring columns. Profile
+    // consumers must not reinterpret model boundaries as pressure-cell edges.
+    for profile in &mut profiles {
+        for family in 0..3 {
+            profile[17 + family * 2..19 + family * 2].copy_from_slice(&family_bounds[family]);
+        }
     }
     let aggregate = aggregate_risk(&amount, levels, extra, column_bounds);
     let classifier_rows: Vec<_> = raw
@@ -828,17 +865,23 @@ fn derive_cell(
     });
     let body =
         cloud_structure::body_risks(&amount, &pressure, aggregate, &geometry, family_geometry);
-    let connected_deep = (classification[5] == 4.0 || classification[5] == 8.0)
-        && cloud_structure::connected(family_geometry[0], family_geometry[1])
+    let deep = classification[3];
+    let connected_column = cloud_structure::connected(family_geometry[0], family_geometry[1])
         && cloud_structure::connected(family_geometry[1], family_geometry[2]);
+    let connected_deep_blend = if connected_column {
+        gate(deep, 0.35, 0.75)
+    } else {
+        0.0
+    };
     let material: [f32; 3] = std::array::from_fn(|family| {
-        if connected_deep {
-            min(classification[7 + family], classification[6])
+        let base_material = classification[7 + family];
+        if connected_deep_blend > 0.0 {
+            let capped = min(base_material, classification[6]);
+            base_material + connected_deep_blend * (capped - base_material)
         } else {
-            classification[7 + family]
+            base_material
         }
     });
-    let deep = classification[3];
     let mut selected = 0;
     let mut suitability = f32::NEG_INFINITY;
     for j in 0..n {
@@ -1047,9 +1090,63 @@ mod tests {
         let rows = [[80., 60., f32::NAN, f32::NAN, 9500., 230., 0., 0., 0.]];
         let (column, profile) = derive_cell(&[300], &rows, &extra, [0; 3], 0., 0.).unwrap();
         assert!((column[0] - 0.8).abs() < 1e-6);
-        assert!(column[4] > 0.90, "cirrus material quality was {}", column[4]);
+        assert!(
+            column[4] > 0.90,
+            "cirrus material quality was {}",
+            column[4]
+        );
         assert_eq!(profile[0][6], 80.0);
         assert!(profile[0][11].is_nan() && profile[0][12].is_nan());
+    }
+
+    #[test]
+    fn single_level_gfs_cirrus_uses_ice_saturation_and_avoids_90_percent_slash() {
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = 0.0;
+        let rows = [
+            [0.0, 30.0, 0.0, 0.0, 10800.0, 220.0, 0.0, 0.0, 0.0],
+            [80.0, 80.0, 0.0, 4.0e-6, 9200.0, 230.0, 0.0, 0.0, 0.0],
+        ];
+        let (column, _) = derive_cell(&[250, 300], &rows, &extra, [0; 3], 0.0, 0.0).unwrap();
+        assert!(
+            column[0] >= 0.70,
+            "single-level ice-saturated cirrus should not be slashed, got {}",
+            column[0]
+        );
+    }
+
+    #[test]
+    fn sparse_support_never_shrinks_larger_high_cloud_amount() {
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = 0.0;
+        let rows = [
+            [60.0, 85.0, 0.0, 4.0e-6, 10800.0, 222.0, 0.0, 0.0, 0.0],
+            [60.0, 85.0, 0.0, 4.0e-6, 9200.0, 232.0, 0.0, 0.0, 0.0],
+        ];
+        let (column, _) = derive_cell(&[250, 300], &rows, &extra, [0; 3], 15.0, 15.0).unwrap();
+        assert!(
+            column[0] >= 0.59,
+            "sparse=15% must not overwrite 60% high cloud down to 0.15, got {}",
+            column[0]
+        );
+    }
+
+    #[test]
+    fn missing_adjacent_pressure_height_does_not_collapse_cloud_base_to_sea_level() {
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = 0.0;
+        let rows = [
+            [80.0, 80.0, 0.0, 4.0e-6, 10_000.0, 230.0, 0.0, 0.0, 0.0],
+            [80.0, 80.0, 0.0, 4.0e-6, f32::NAN, 230.0, 0.0, 0.0, 0.0],
+        ];
+        let (column, profile) = derive_cell(&[250, 300], &rows, &extra, [0; 3], 0.0, 0.0).unwrap();
+        assert!(
+            column[17] > 8_000.0,
+            "cloud base collapsed to {} m",
+            column[17]
+        );
+        assert!(column[18] > column[17]);
+        assert_eq!(&profile[0][17..19], &column[17..19]);
     }
 
     #[test]
@@ -1059,8 +1156,12 @@ mod tests {
         let dry = [0., 20., 0., 0., 11000., 225., 0., 0., 0.];
         let cloud = [f32::NAN, 95., 0., 4e-6, 9500., 230., 0., 0., 0.];
         let mut raw = RawGrid {
-            levels: vec![250, 300], latitudes: vec![30., 30.], longitudes: vec![120., 121.],
-            rows: vec![dry, cloud, dry, cloud], extras: vec![extra; 2], semantics: [1, 0, 0],
+            levels: vec![250, 300],
+            latitudes: vec![30., 30.],
+            longitudes: vec![120., 121.],
+            rows: vec![dry, cloud, dry, cloud],
+            extras: vec![extra; 2],
+            semantics: [1, 0, 0],
         };
         let before = derive(&raw).unwrap();
         raw.rows[3][0] = 20.;
@@ -1177,6 +1278,7 @@ mod tests {
         assert_eq!(row[27], 0.0);
         assert_eq!(&row[30..], &[3., -2., 0., 0., 0., 0.]);
         assert_eq!(result.profiles[0][14], 300.0);
+        assert_eq!(&result.profiles[0][17..23], &row[17..23]);
     }
 
     #[test]

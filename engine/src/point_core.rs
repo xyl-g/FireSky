@@ -50,10 +50,10 @@ forward_view_cloud_field_amount_full_window_mean forward_burnable_cloud_field_am
 forward_burnable_cloud_field_amount_mean forward_burnable_cloud_field_amount_effective
 forward_burnable_cloud_field_amount_full_window_mean forward_burnable_cloud_ratio_peak forward_burnable_cloud_ratio_effective
 burnable_cloud_coverage_peak burnable_cloud_coverage_mean burnable_cloud_coverage_effective burnable_to_view_ratio
-cloud_material material_factor incoming_aod_illumination_factor observer_aod_contrast_factor solar_incoming_block_risk_peak
+cloud_material material_factor incoming_aod_illumination_factor observer_aod_contrast_factor surface_weather_factor solar_incoming_block_risk_peak
 solar_incoming_block_risk_mean solar_incoming_block_risk_effective solar_incoming_block_risk_at_best_cloud
 observer_local_cloud_field_amount_peak observer_local_cloud_field_amount_mean observer_local_burnable_cloud_field_amount_peak
-observer_local_burnable_cloud_field_amount_mean surface_visibility_gate_peak brightness_color event_active_cloud_threshold
+observer_local_burnable_cloud_field_amount_mean surface_visibility_gate_peak surface_weather_gate_peak brightness_color event_active_cloud_threshold
 observer_return_transmission_mean observer_local_return_transmission_mean ground_area_view_amount_mean
 ground_area_burnable_amount_mean forward_high_view_peak forward_high_view_mean forward_mid_view_peak forward_mid_view_mean
 forward_low_view_peak forward_low_view_mean forward_high_burn_peak forward_high_burn_mean forward_mid_burn_peak
@@ -68,7 +68,7 @@ raw_quality_index pre_response_quality_index duration_window_pre_response_index 
 observer_local_burnable_cloud_load_mean observer_local_burnable_cloud_material_load_peak
 observer_local_burnable_cloud_material_load_mean ground_area_burnable_load_mean observer_column_quality_index
 observer_column_quality_peak";
-const COMPONENT_SIGNED: &str = "material_adjustment incoming_aod_adjustment observer_aod_adjustment quality_response_adjustment duration_adjustment";
+const COMPONENT_SIGNED: &str = "material_adjustment incoming_aod_adjustment observer_aod_adjustment surface_weather_adjustment quality_response_adjustment duration_adjustment";
 const COMPONENT_NONNEGATIVE: &str = "
 duration_minutes duration_window_minutes quality_aod550 local_aod550 physically_burnable_steps observation_burnability_veto_steps
 observer_return_optical_depth_mean observer_local_return_optical_depth_mean";
@@ -458,19 +458,31 @@ fn color(step: &Map<String, Value>, valid: bool, instant: f64) -> Result<(), Str
         text(&p["source"], "phase source")?;
     }
     if let Some(g) = step.get("cloud_genus_proxy").filter(|g| !g.is_null()) {
-        let g=object(g,"label status confidence scoring_effect compatible_genera source model_source evidence","candidate_scores reason","genus proxy")?;
+        let g = object(
+            g,
+            "label status confidence scoring_effect compatible_genera source model_source evidence",
+            "candidate_scores reason",
+            "genus proxy",
+        )?;
         ensure(
-            (g["status"] == "proxy" || g["status"] == "compatible-only") && g["scoring_effect"] == false,
+            (g["status"] == "proxy" || g["status"] == "compatible-only")
+                && g["scoring_effect"] == false,
             "display-only genus proxy",
         )?;
         text(&g["label"], "genus label")?;
         range(&g["confidence"], "genus confidence", 0.0, 1.0)?;
         if g["status"] == "compatible-only" {
-            ensure(g["label"] == "unknown" && g["confidence"].as_f64() == Some(0.0)
-                && !g.contains_key("candidate_scores"), "unresolved genus cannot rank candidates")?;
+            ensure(
+                g["label"] == "unknown"
+                    && g["confidence"].as_f64() == Some(0.0)
+                    && !g.contains_key("candidate_scores"),
+                "unresolved genus cannot rank candidates",
+            )?;
             text(&g["reason"], "unresolved genus reason")?;
         } else {
-            let scores = g.get("candidate_scores").and_then(Value::as_object)
+            let scores = g
+                .get("candidate_scores")
+                .and_then(Value::as_object)
                 .ok_or("genus scores must be an object")?;
             for (k, v) in scores {
                 ensure(!k.trim().is_empty(), "genus name")?;
@@ -664,7 +676,7 @@ fn validate(request: &Request, core: &Value) -> Result<Validated, String> {
     fields_nonnegative(q, COMPONENT_NONNEGATIVE)?;
     for (k, expected) in [
         ("score_max", 2.5),
-        ("forward_sector_half_angle_deg", 90.0),
+        ("forward_sector_half_angle_deg", 180.0),
         ("forward_field_radius_km", radius),
         ("material_reference_quality", 0.72),
         ("burnable_ratio_factor", 1.0),
@@ -944,6 +956,15 @@ fn add_geometry(row: &mut Value, elevation: f64) {
     }
     row["dominant_burnable_cloud_phase"] = target_phase(&row[GEOMETRY[0]]);
 }
+pub(crate) fn aerosol_source_provenance(source: &str) -> Value {
+    json!({
+        "aerosol_cache_used":true,
+        "aerosol_source":source,
+        "cams_cache_used":source == "cams",
+        "geos_fp_cache_used":source == "geos-fp",
+    })
+}
+
 pub fn materialize(request: &Request, core: &Value) -> Result<Value, String> {
     let validated = validate(request, core)?;
     let elevation = number(&core["observer_elevation_asl_m"], "elevation")?;
@@ -1081,8 +1102,16 @@ pub fn materialize(request: &Request, core: &Value) -> Result<Value, String> {
     result["map_times"] = json!([]);
     result["html_report_url"] = json!("");
     result["confidence_score_semantics"] = core["confidence_kind"].clone();
-    result["data_provenance"] = json!({"model_source":request.model_source,"cycle_utc":core["cycle_time_utc"],
-        "gfs_cache_used":request.model_source=="gfs","cams_cache_used":true,"observation_used":false});
+    let aerosol_source = core["aerosol"]["quality"].as_str().unwrap_or("unknown");
+    let mut provenance = json!({"model_source":request.model_source,"cycle_utc":core["cycle_time_utc"],
+        "gfs_cache_used":request.model_source=="gfs","observation_used":false});
+    if let Some(fields) = aerosol_source_provenance(aerosol_source).as_object() {
+        provenance
+            .as_object_mut()
+            .ok_or("point provenance must be an object")?
+            .extend(fields.clone());
+    }
+    result["data_provenance"] = provenance;
     result["duration_status"] = json!("estimated");
     result["compute_backend"] = json!("cpu");
     result["compute_backend_requested"] = json!("auto");
@@ -1095,6 +1124,17 @@ pub fn materialize(request: &Request, core: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn aerosol_provenance_reports_the_selected_source() {
+        let geos = aerosol_source_provenance("geos-fp");
+        assert_eq!(geos["cams_cache_used"], false);
+        assert_eq!(geos["geos_fp_cache_used"], true);
+        assert_eq!(geos["aerosol_source"], "geos-fp");
+        let cams = aerosol_source_provenance("cams");
+        assert_eq!(cams["cams_cache_used"], true);
+        assert_eq!(cams["geos_fp_cache_used"], false);
+    }
 
     #[test]
     fn exact_schema_cardinality_has_no_duplicate_keys() {

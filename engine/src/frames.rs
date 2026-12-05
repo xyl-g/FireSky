@@ -18,7 +18,7 @@ use std::time::Instant;
 
 const REFINEMENT: &str = "raytraced-sky-v4-cpu";
 const AEROSOL_MODE: &str = "cams-aerext532-11level-aod550-normalized-segment-v1";
-pub(crate) const CORE_ALGORITHM: &str = "national-point-core-2026.11.04.87-pre-veto-loss-ledger-v1-cams-aerext532-11level-aod550-normalized-segment-v1-near-low-return-diagnostic-v1";
+pub(crate) const CORE_ALGORITHM: &str = "national-point-core-2026.12.05-full-sky-surface-weather-v1-cams-aerext532-11level-aod550-normalized-segment-v1-near-low-return-diagnostic-v1";
 const CONFIDENCE: &str = "input-and-geometry-support-not-event-hit-probability";
 const QUALITY_SEMANTICS: &str = "empirical-potential-index-0-to-2.5-not-probability";
 const LEAD: &str = "valid-time-minus-model-cycle-hours";
@@ -110,7 +110,11 @@ pub fn execute(params: DebugInput) -> Result<Value, String> {
             None,
         )?);
         for row in rows {
-            let instant = scoring::score_instant(&row, row[17] >= 0.5 && row[6] >= 0.05, true);
+            let instant = scoring::score_instant(
+                &row,
+                row[17] >= 0.5 && row[6] >= scoring::SURFACE_WEATHER_VETO_THRESHOLD,
+                true,
+            );
             marks.push(quality::InstantMark {
                 index: if row[17] >= 0.5 { instant[0] } else { 0.0 },
                 coverage: if row[17] >= 0.5 {
@@ -414,7 +418,7 @@ impl<'a> Payload<'a> {
             if !input.scores[i].has_samples {
                 return Err(format!("observer {i} has no valid frame samples"));
             }
-            stencils.push(Stencil::new(
+            stencils.push(Stencil::new_bounded(
                 [p.lat as f32, p.lon as f32],
                 input.origin,
                 input.spacing,
@@ -549,13 +553,12 @@ impl<'a> Payload<'a> {
 
     fn confidence_score(&self, i: usize, geometry_confidence: f64) -> f64 {
         let quality = self.input.aerosol_qualities[i].as_str();
-        let base = if quality.eq_ignore_ascii_case("cams")
-            || quality.eq_ignore_ascii_case("geos-fp")
-        {
-            0.82
-        } else {
-            0.60
-        };
+        let base =
+            if quality.eq_ignore_ascii_case("cams") || quality.eq_ignore_ascii_case("geos-fp") {
+                0.82
+            } else {
+                0.60
+            };
         (base * (0.70 + 0.30 * geometry_confidence.clamp(0.0, 1.0))).clamp(0.25, 0.96)
     }
     fn geometry(&self, i: usize, s: usize) -> (Option<&'static str>, [f64; 3]) {
@@ -576,7 +579,11 @@ impl<'a> Payload<'a> {
     }
     fn instant(&self, i: usize, s: usize) -> scoring::Instant {
         let row = quality::ledger_row(self.v(i, s), self.sample(i, s), 0.0);
-        scoring::score_instant(&row, row[17] >= 0.5 && row[6] >= 0.05, true)
+        scoring::score_instant(
+            &row,
+            row[17] >= 0.5 && row[6] >= scoring::SURFACE_WEATHER_VETO_THRESHOLD,
+            true,
+        )
     }
     fn selected_phase(&self, p: [f32; 7]) -> Value {
         if self.input.profiles.is_none() {
@@ -1048,7 +1055,7 @@ impl<'a> Payload<'a> {
         let (f, g) = best.map_or((None, [0.0; 3]), |s| self.geometry(i, s));
         let deep = best.map_or(0.0, |s| unit(profile[3]).max(unit(self.v(i, s)[66])) as f64);
         let peak = best.map_or(0.0, |s| self.input.marks[i * 20 + s].index as f32 as f64);
-        let instant = best.map_or([0.0; 19], |s| self.instant(i, s));
+        let instant = best.map_or([0.0; scoring::INSTANT_NAMES.len()], |s| self.instant(i, s));
         let mut steps = Vec::new();
         if self.input.include_point_core {
             for s in 0..20 {
@@ -1331,7 +1338,7 @@ mod tests {
         let points: Vec<_> = (0..n)
             .map(|i| Point {
                 name: format!("Observer {i}"),
-                lat: 0.25,
+                lat: 0.0,
                 lon: 100.75,
                 timezone_name: "Asia/Shanghai".into(),
                 elevation_m: 50.0,
@@ -1564,8 +1571,8 @@ mod tests {
             full_row["confidence_score"].as_f64().unwrap().to_bits(),
             compact_row["confidence_score"].as_f64().unwrap().to_bits()
         );
-        let expected = (0.82 * (0.70 + 0.30 * f64::from(DEFAULT_GEOMETRY_CONFIDENCE)))
-            .clamp(0.25, 0.96);
+        let expected =
+            (0.82 * (0.70 + 0.30 * f64::from(DEFAULT_GEOMETRY_CONFIDENCE))).clamp(0.25, 0.96);
         assert_eq!(full_row["confidence_score"].as_f64(), Some(expected));
     }
 
@@ -1625,7 +1632,10 @@ mod tests {
         let (full_row, _) = full.point(0).unwrap();
         let (compact_row, _) = compact.point(0).unwrap();
         assert!(full_row["best_time_local"].is_null());
-        assert_eq!(full_row["confidence_score"], compact_row["confidence_score"]);
+        assert_eq!(
+            full_row["confidence_score"],
+            compact_row["confidence_score"]
+        );
         assert_eq!(
             full_row["cloud_geometry_confidence"].as_f64(),
             Some(f64::from(0.9_f32))
@@ -1696,7 +1706,7 @@ mod tests {
         let points: Vec<_> = (0..n)
             .map(|i| Point {
                 name: format!("Observer {i}"),
-                lat: 0.25,
+                lat: 0.0,
                 lon: 100.75,
                 timezone_name: "Asia/Shanghai".into(),
                 elevation_m: 50.123456789,

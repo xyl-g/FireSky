@@ -24,6 +24,8 @@ async function fixture(page, pendingForecast = false) {
       quality_components: {
         physically_burnable_steps: 0, forward_burnable_cloud_field_amount_peak: 0, duration_adjustment: -.25,
         incoming_aod_adjustment: .125, observer_return_transmission_mean: .5, incoming_aod_illumination_factor: 0,
+        material_factor: .9, material_adjustment: -.1,
+        surface_weather_factor: .635, surface_weather_adjustment: -.484,
       },
       nowcast: { satellite_low_cloud_state: "clear", radar_coverage_ratio: 0, convective_score_ceiling: .25 },
       aerosol: { aod550: 0, source: "cams" },
@@ -105,6 +107,11 @@ test("Web details and complete hourly fields use three tabs and a separate diagn
   const scoring = page.getByRole("region", { name: "评分与修正" });
   await expect(scoring).toContainText("-0.250");
   await expect(scoring).toContainText("+0.125");
+  await expect(scoring).toContainText("近地天气系数");
+  await expect(scoring).toContainText("近地天气修正");
+  await expect(scoring).toContainText("-0.484");
+  await expect(scoring).toContainText("材质修正");
+  await expect(scoring).toContainText("-0.100");
   await expect(page.getByRole("region", { name: "云体运动、雷达与约束" })).toContainText("未检出低云");
   for (const [width, height] of [[390, 667], [768, 720], [1024, 720], [1440, 720]]) {
     await page.setViewportSize({ width, height });

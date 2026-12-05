@@ -2022,20 +2022,34 @@ mod tests {
         let south = bbox[3].as_f64().unwrap();
         let west = bbox[0].as_f64().unwrap();
         let east = bbox[1].as_f64().unwrap();
-        assert!(north > south, "EC regional bbox must span >=2 latitude rows: {bbox:?}");
-        assert!(east != west, "EC regional bbox must span >=2 longitude columns: {bbox:?}");
+        assert!(
+            north > south,
+            "EC regional bbox must span >=2 latitude rows: {bbox:?}"
+        );
+        assert!(
+            east != west,
+            "EC regional bbox must span >=2 longitude columns: {bbox:?}"
+        );
         // The buffered domain still contains the observer.
-        assert!(west <= 116.4 && 116.4 <= east || west > east, "observer longitude inside bbox");
-        assert!(south <= 39.9 && 39.9 <= north, "observer latitude inside bbox");
+        assert!(
+            west <= 116.4 && 116.4 <= east || west > east,
+            "observer longitude inside bbox"
+        );
+        assert!(
+            south <= 39.9 && 39.9 <= north,
+            "observer latitude inside bbox"
+        );
         // The CAMS coverage axis derived from this bbox must have >=2 rows.
-        let prepared = crate::gfs_data::canonical_bbox(
-            [west, east, north, south],
-            "0p25",
-        )
-        .unwrap();
+        let prepared = crate::gfs_data::canonical_bbox([west, east, north, south], "0p25").unwrap();
         let (lats, lons) = crate::cams_cache::model_axes(prepared);
-        assert!(lats.len() >= 2, "coverage needs >=2 latitude rows: {lats:?}");
-        assert!(lons.len() >= 2, "coverage needs >=2 longitude columns: {lons:?}");
+        assert!(
+            lats.len() >= 2,
+            "coverage needs >=2 latitude rows: {lats:?}"
+        );
+        assert!(
+            lons.len() >= 2,
+            "coverage needs >=2 longitude columns: {lons:?}"
+        );
     }
 
     #[test]

@@ -579,27 +579,29 @@ fn aggregate(
                 (k, m[2].parse::<i64>().unwrap(), label)
             }),
             Source::Cams if !entry.grib2 => {
-                cams.captures(name).or_else(|| geos.captures(name)).and_then(|m| {
-                    let key = m[6].to_owned();
-                    // Inventory includes an area result even for an empty matching file.
-                    if include_areas && !area_bounds.contains_key(&key) {
-                        area_bounds.insert(
-                            key.clone(),
-                            area(entry, &mut sidecars, &mut decoder, cancel),
-                        );
-                    }
-                    if entry.bytes == 0 {
-                        return None;
-                    }
-                    indexed_files += 1;
-                    indexed_mb += mb;
-                    area_key = Some(key);
-                    Some((
-                        format!("{}-{}-{} {}", &m[1], &m[2], &m[3], &m[4]),
-                        m[5].parse::<i64>().unwrap(),
-                        format!("{}-{}-{} {}Z", &m[1], &m[2], &m[3], &m[4][..2]),
-                    ))
-                })
+                cams.captures(name)
+                    .or_else(|| geos.captures(name))
+                    .and_then(|m| {
+                        let key = m[6].to_owned();
+                        // Inventory includes an area result even for an empty matching file.
+                        if include_areas && !area_bounds.contains_key(&key) {
+                            area_bounds.insert(
+                                key.clone(),
+                                area(entry, &mut sidecars, &mut decoder, cancel),
+                            );
+                        }
+                        if entry.bytes == 0 {
+                            return None;
+                        }
+                        indexed_files += 1;
+                        indexed_mb += mb;
+                        area_key = Some(key);
+                        Some((
+                            format!("{}-{}-{} {}", &m[1], &m[2], &m[3], &m[4]),
+                            m[5].parse::<i64>().unwrap(),
+                            format!("{}-{}-{} {}Z", &m[1], &m[2], &m[3], &m[4][..2]),
+                        ))
+                    })
             }
             _ => None,
         };
@@ -780,7 +782,8 @@ mod tests {
         assert_eq!(snapshot["latest_cycle"], "2026-11-26 00Z");
         assert!(snapshot["cycles"]["2026-11-26 0000"].is_object());
 
-        let grouped = cycle_files("cams", &root.path().join("cams"), &AtomicBool::new(false)).unwrap();
+        let grouped =
+            cycle_files("cams", &root.path().join("cams"), &AtomicBool::new(false)).unwrap();
         assert_eq!(grouped["2026-11-26 0000"], vec![fsopt]);
     }
 

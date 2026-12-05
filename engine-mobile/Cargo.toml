@@ -17,6 +17,9 @@ lto = true
 codegen-units = 1
 strip = true
 
+# Mirror engine/Cargo.toml: line-tables-only keeps panic backtraces usable
+# while shrinking the debug .rcgu.o split objects. Full variables need
+#   CARGO_PROFILE_DEV_DEBUG=2 cargo build
 # Keep host/mobile debug builds consistent; override with CARGO_PROFILE_DEV_DEBUG=2.
 [profile.dev]
 debug = "line-tables-only"

@@ -34,6 +34,13 @@ impl AerosolSource {
         }
     }
 
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Cams => "CAMS",
+            Self::GeosFp => "GEOS-FP",
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Cams => "grib",
@@ -994,6 +1001,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aerosol_source_display_names_match_the_selected_provider() {
+        assert_eq!(AerosolSource::Cams.display_name(), "CAMS");
+        assert_eq!(AerosolSource::GeosFp.display_name(), "GEOS-FP");
+    }
+
+    #[test]
     fn cache_names_preserve_run_minutes_lead_and_hyphenated_area() {
         let value = parse(Path::new(
             "cams-optics-v2-2026-11-09-1230-003-area-name.grib",
@@ -1255,16 +1268,9 @@ mod tests {
         assert_eq!(geos_hits[&target].source, AerosolSource::GeosFp);
         assert_eq!(geos_hits[&target].path, fsopt);
 
-        let cams_hits = select_with_key_for_source(
-            root,
-            area,
-            &required,
-            &key,
-            None,
-            &[],
-            AerosolSource::Cams,
-        )
-        .unwrap();
+        let cams_hits =
+            select_with_key_for_source(root, area, &required, &key, None, &[], AerosolSource::Cams)
+                .unwrap();
         assert!(cams_hits.is_empty());
     }
 
@@ -1365,9 +1371,9 @@ mod tests {
         let mut lons: Vec<f64> = (0..32).map(|i| 170.0 + f64::from(i) * 0.3125).collect();
         lons.push(180.0);
         let cells = lats.len() * lons.len();
-        let fsopt = root
-            .join("2026-11-26/00Z")
-            .join(format!("geosfp-optics-v1-2026-11-26-0000-003-{wide_key}.fsopt"));
+        let fsopt = root.join("2026-11-26/00Z").join(format!(
+            "geosfp-optics-v1-2026-11-26-0000-003-{wide_key}.fsopt"
+        ));
         crate::geos_fp::write_fsopt(
             &fsopt,
             &crate::geos_fp::FsoptHeader {

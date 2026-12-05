@@ -13,7 +13,7 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Mutex, OnceLock},
     time::{Duration as StdDuration, Instant, SystemTime},
 };
@@ -47,6 +47,8 @@ pub struct Params {
     pub aerosol_source: Option<String>,
     #[serde(default)]
     pub ecmwf_source: Option<String>,
+    #[serde(default)]
+    pub aerosol_target_times: Vec<String>,
 }
 
 fn default_timeout() -> f64 {
@@ -256,7 +258,39 @@ fn query_cams(now: DateTime<Utc>, timeout_seconds: f64) -> Result<Value, String>
     }
 }
 
-fn query_geos_fp(now: DateTime<Utc>, timeout_seconds: f64) -> Result<Value, String> {
+fn query_geos_fp(
+    now: DateTime<Utc>,
+    timeout_seconds: f64,
+    targets: &[DateTime<Utc>],
+) -> Result<Value, String> {
+    if !targets.is_empty() {
+        let run_cycles = crate::geos_fp::latest_cycles_for_targets(now, targets, timeout_seconds)?;
+        let cycles: BTreeSet<_> = run_cycles.values().copied().collect();
+        let refresh_cycle = *cycles
+            .first()
+            .ok_or("GEOS-FP publication probe returned no usable cycles")?;
+        let label = cycles
+            .iter()
+            .map(|cycle| label(*cycle))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let cycles_utc = cycles
+            .iter()
+            .copied()
+            .map(time_contract::iso)
+            .collect::<Vec<_>>();
+        let run_cycles_by_target: BTreeMap<_, _> = run_cycles
+            .into_iter()
+            .map(|(target, cycle)| (time_contract::iso(target), time_contract::iso(cycle)))
+            .collect();
+        return Ok(json!({
+            "cycle": time_contract::iso(refresh_cycle),
+            "cycles_utc": cycles_utc,
+            "run_cycles_by_target": run_cycles_by_target,
+            "verified": true,
+            "label": label,
+        }));
+    }
     let fallback = heuristic("geos-fp", now)?;
     match crate::geos_fp::latest_publication_cycle(now, timeout_seconds) {
         Ok(cycle) => Ok(publication(cycle, true)),
@@ -271,11 +305,14 @@ fn query(
     now: DateTime<Utc>,
     timeout: StdDuration,
     timeout_seconds: f64,
+    aerosol_targets: &[DateTime<Utc>],
 ) -> Result<Value, String> {
     match source {
         "gfs" => query_gfs(now, timeout),
         "ecmwf" => query_ecmwf(now, timeout, ecmwf_source),
-        "cams" if aerosol_source == Some("geos-fp") => query_geos_fp(now, timeout_seconds),
+        "cams" if aerosol_source == Some("geos-fp") => {
+            query_geos_fp(now, timeout_seconds, aerosol_targets)
+        }
         "cams" => query_cams(now, timeout_seconds),
         _ => Err("unknown publication source".into()),
     }
@@ -336,15 +373,39 @@ pub fn execute(params: Params) -> Result<Value, String> {
             return Err("ecmwf_source must be ecmwf, aws or google".into());
         }
     }
+    if params.aerosol_target_times.len() > 256 {
+        return Err("aerosol target time limit exceeded".into());
+    }
+    let aerosol_targets: Vec<_> = params
+        .aerosol_target_times
+        .iter()
+        .map(|value| time_contract::parse_utc(value))
+        .collect::<Result<BTreeSet<_>, _>>()?
+        .into_iter()
+        .collect();
+    let aerosol_targets_ref = &aerosol_targets;
     let values = std::thread::scope(|scope| {
         let handles = sources
             .into_iter()
             .map(|source| {
                 let key = source.clone();
                 let is_geos_fp = key == "cams" && aerosol_source == Some("geos-fp");
+                let targets = aerosol_targets_ref;
                 scope.spawn(move || {
                     let cache_key = if is_geos_fp {
-                        "geos-fp".to_string()
+                        if targets.is_empty() {
+                            "geos-fp".to_string()
+                        } else {
+                            format!(
+                                "geos-fp:{}",
+                                targets
+                                    .iter()
+                                    .copied()
+                                    .map(time_contract::iso)
+                                    .collect::<Vec<_>>()
+                                    .join("|")
+                            )
+                        }
                     } else if key == "ecmwf" {
                         match ecmwf_source {
                             Some(src) => format!("ecmwf:{src}"),
@@ -369,6 +430,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
                             now,
                             timeout,
                             params.timeout_seconds,
+                            targets,
                         )
                         .unwrap_or_else(|err| {
                             publication_with_error(
@@ -450,6 +512,7 @@ mod tests {
             force_refresh: false,
             aerosol_source: None,
             ecmwf_source: None,
+            aerosol_target_times: Vec::new(),
         });
         assert!(invalid.is_err());
         let result = execute(Params {
@@ -459,6 +522,7 @@ mod tests {
             force_refresh: false,
             aerosol_source: None,
             ecmwf_source: None,
+            aerosol_target_times: Vec::new(),
         })
         .unwrap();
         assert_eq!(result["publications"], json!({}));

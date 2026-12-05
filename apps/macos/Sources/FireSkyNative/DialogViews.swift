@@ -9,7 +9,10 @@ struct PreflightView: View {
     private var isNowcast: Bool { store.requestKind == .nowcast }
     private var confirmTitle: String { L10n.t(isNowcast ? "确定分析" : "确定预测") }
     private var actions: PreparationActions {
-        PreparationActions(ready: store.ready, busy: store.busy, hasSession: store.session != nil)
+        PreparationActions(
+            ready: store.ready, busy: store.busy, hasSession: store.session != nil,
+            historicalCacheMissing: store.rows.contains { $0.historicalLocalOnly && !$0.ready }
+        )
     }
     private var canQuickSwitchAerosol: Bool {
         let raw = (store.lastRawError.isEmpty ? store.error : store.lastRawError).lowercased()
@@ -18,12 +21,14 @@ struct PreflightView: View {
         return raw.contains("cams") || raw.contains("ads") || raw.contains("cdsapi")
     }
     private var summary: String {
+        let updates = store.rows.filter(\.updateAvailable).map(\.title).joined(separator: "、")
         if !store.ready {
+            if actions.historicalCacheMissing { return L10n.t("历史缓存不完整，无法预测") }
             let missing = store.rows.filter { !$0.ready }.map(\.title).joined(separator: "、")
-            return missing.isEmpty ? store.status
+            let required = missing.isEmpty ? store.status
             : L10n.tf("需下载 %@", missing)
+            return updates.isEmpty ? required : required + " · " + L10n.tf("可更新 %@", updates)
         }
-        let updates = store.rows.filter(\.old).map(\.title).joined(separator: "、")
         return updates.isEmpty
             ? (isNowcast ? L10n.t("数据已齐，可开始分析") : L10n.t("数据已齐，可开始预测"))
             : L10n.tf("数据已齐，可更新 %@", updates)
@@ -50,13 +55,13 @@ struct PreflightView: View {
                                 .font(.system(size: 14)).foregroundStyle(.secondary).frame(width: 22)
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(row.title).font(.system(size: 12, weight: .semibold))
-                                Text(row.detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                                Text(L10n.status(row.detail)).font(.system(size: 11)).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             Spacer(minLength: 8)
                             StatusChip(
-                                status: !row.ready ? "pending" : row.old ? "interrupted" : "done",
-                                title: row.status,
+                                status: !row.ready ? "pending" : row.old && !row.historicalLocalOnly ? "interrupted" : "done",
+                                title: L10n.status(row.status),
                             )
                         }
                         .padding(.horizontal, 12)
@@ -66,7 +71,7 @@ struct PreflightView: View {
                 }
                 .fireSkySurface(role: .content, cornerRadius: 10)
             }
-            if !store.rows.isEmpty {
+            if !store.rows.isEmpty && !actions.historicalCacheMissing {
                 VStack(alignment: .leading, spacing: 3) {
                     Label(L10n.t("下载前先知道"), systemImage: "info.circle")
                         .fireSkyFont(size: 11, weight: .semibold, relativeTo: .caption)
@@ -143,7 +148,7 @@ struct PreflightView: View {
                         if store.publicationsPending { ProgressView().controlSize(.mini) }
                     }.font(.callout).foregroundStyle(.primary)
                 }
-                if actions.primary == .download && store.session != nil && !store.busy {
+                if actions.primary == .download && store.session != nil && !store.busy && !actions.historicalCacheMissing {
                     Toggle(isOn: $store.autoForecastAfterPrepare) {
                         Text(isNowcast
                              ? L10n.text("下载完成后自动开始分析", "Start analysis automatically after download")
@@ -164,17 +169,17 @@ struct PreflightView: View {
                         .buttonStyle(.borderedProminent)
                 } else if !store.busy && actions.primary == .download {
                     Button(
-                        store.autoForecastAfterPrepare
+                        actions.historicalCacheMissing ? L10n.status(actions.downloadTitle)
+                            : store.autoForecastAfterPrepare
                             ? (isNowcast ? L10n.text("下载并开始分析", "Download & Analyze") : L10n.text("下载并开始预测", "Download & Forecast"))
-                            : L10n.t("下载缺失数据"),
+                            : L10n.status(actions.downloadTitle),
                         systemImage: "arrow.down.to.line"
                     ) { store.prepare() }
                         .buttonStyle(.borderedProminent).disabled(!actions.canDownload)
                         .foregroundStyle(scheme == .dark ? Color.black : Color.white)
                         .keyboardShortcut(.defaultAction)
                 } else if !store.busy {
-                    let allVerifiedCurrent = !store.rows.isEmpty && store.rows.allSatisfy { $0.ready && $0.verified && $0.latest }
-                    if !allVerifiedCurrent {
+                    if store.rows.contains(where: \.updateAvailable) {
                         Button(L10n.t("更新数据"), systemImage: "arrow.down.to.line") { store.prepare() }
                             .disabled(!actions.canDownload)
                     }
@@ -200,7 +205,11 @@ private struct CycleAgeConfirmSheet: View {
     @Environment(\.colorScheme) private var scheme
 
     private var flaggedRows: [DataRow] {
-        store.rows.filter { $0.ready && (!$0.verified || !$0.latest) }
+        store.rows.filter(\.needsCycleAgeConfirmation)
+    }
+
+    private var hasConfirmedUpdate: Bool {
+        flaggedRows.contains(where: \.updateAvailable)
     }
 
     var body: some View {
@@ -234,10 +243,13 @@ private struct CycleAgeConfirmSheet: View {
                             .font(.callout).foregroundStyle(.secondary).frame(width: 20)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(row.title).font(.system(size: 12, weight: .semibold))
-                            Text(row.detail).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            Text(L10n.status(row.detail)).font(.system(size: 10.5)).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 8)
-                        StatusChip(status: row.old ? "interrupted" : "pending", title: row.status)
+                        StatusChip(
+                            status: row.updateAvailable ? "interrupted" : "pending",
+                            title: L10n.status(row.status)
+                        )
                     }
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     if index < flaggedRows.count - 1 { Divider().opacity(0.5) }
@@ -256,9 +268,12 @@ private struct CycleAgeConfirmSheet: View {
                 }
                 Button {
                     store.showCycleAgeConfirm = false
-                    store.prepare()
+                    if hasConfirmedUpdate { store.prepare() } else { store.refreshCheck() }
                 } label: {
-                    Label(L10n.text("更新到最新数据", "Update to Latest"), systemImage: "arrow.down.circle.fill")
+                    Label(
+                        L10n.t(hasConfirmedUpdate ? "更新到最新数据" : "重新检查"),
+                        systemImage: hasConfirmedUpdate ? "arrow.down.circle.fill" : "arrow.clockwise"
+                    )
                 }
                 .buttonStyle(.borderedProminent)
                 .foregroundStyle(scheme == .dark ? Color.black : Color.white)

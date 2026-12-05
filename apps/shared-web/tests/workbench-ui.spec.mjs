@@ -140,6 +140,35 @@ test("a complete older cycle needs a separate explicit acknowledgement", async (
   await expect(dialog).not.toBeVisible();
 });
 
+test("unverified cycles are not offered as updates and mixed readiness is summarized", async ({ page }) => {
+  await fixture(page);
+  await page.evaluate(() => window.__workFixture.setCheckReport({
+    ready: true,
+    datasets: [{
+      source: "gfs", ready: true, missing_count: 0,
+      request_cycle: "2026-11-10 00Z", verified: false, is_latest: false,
+      latest_available_cycle: "未核验",
+    }],
+  }));
+  await page.getByRole("button", { name: "开始预测", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "预测准备", exact: true });
+  await expect(dialog.getByText("最新发布：未核验", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "更新数据", exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "核验最新发布", exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "返回", exact: true }).click();
+
+  await page.evaluate(() => window.__workFixture.setCheckReport({
+    ready: false,
+    datasets: [
+      { source: "gfs", ready: false, missing_count: 2, verified: true, is_latest: true },
+      { source: "ecmwf", ready: true, missing_count: 0, verified: true, is_latest: false },
+    ],
+  }));
+  await page.getByRole("button", { name: "开始预测", exact: true }).click();
+  const mixedDialog = page.getByRole("dialog", { name: "预测准备", exact: true });
+  await expect(mixedDialog.locator(".preflight-activity strong")).toHaveText("需下载 GFS · 可更新 EC");
+});
+
 test("preflight remains usable in a short window with long content and announces errors", async ({ page }, testInfo) => {
   await fixture(page);
   await page.setViewportSize({ width: 390, height: 520 });

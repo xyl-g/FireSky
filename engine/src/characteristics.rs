@@ -326,15 +326,44 @@ mod genus_proxy_tests {
     #[test]
     fn missing_target_phase_does_not_fabricate_a_ranked_cloud_genus() {
         for model in ["ec", "gfs"] {
-            let proxy = genus_proxy(Some("high"), Some("unknown"), Some(10084.), Some(10740.), 0.12, model);
+            let proxy = genus_proxy(
+                Some("high"),
+                Some("unknown"),
+                Some(10084.),
+                Some(10740.),
+                0.12,
+                model,
+            );
             assert_eq!(proxy["label"], "unknown");
             assert_eq!(proxy["status"], "compatible-only");
             assert_eq!(proxy["confidence"], 0.);
             assert!(proxy.get("candidate_scores").is_none());
             assert_eq!(proxy["compatible_genera"].as_array().unwrap().len(), 3);
         }
-        let ice = genus_proxy(Some("high"), Some("ice"), Some(9000.), Some(10000.), 0., "gfs");
+        let ice = genus_proxy(
+            Some("high"),
+            Some("ice"),
+            Some(9000.),
+            Some(10000.),
+            0.,
+            "gfs",
+        );
         assert_eq!(ice["status"], "proxy");
+    }
+
+    #[test]
+    fn deep_twilight_water_cloud_can_classify_as_deep_red() {
+        let diag = color(0.8, 0.8, -4.2, 0.20, 0.85, 0.10, "water");
+        assert_eq!(diag["type"], "deep_red");
+        for phase in ["water", "mixed", "ice", "unknown"] {
+            for elevation in [-4.2, -3.0, -1.0] {
+                let diag = color(0.8, 0.8, elevation, 0.20, 0.85, 0.10, phase);
+                let nowcast = crate::desktop_nowcast_assessment::color_diagnosis(
+                    0.8, 0.8, elevation, 0.20, 0.85, 0.10, phase,
+                );
+                assert_eq!(diag, serde_json::to_value(nowcast).unwrap());
+            }
+        }
     }
 }
 fn color(
@@ -355,7 +384,7 @@ fn color(
         "muted_glow"
     } else if elevation > -1.6 && aod < 0.32 {
         "golden"
-    } else if elevation > -3.8 || phase == "water" {
+    } else if elevation > -3.8 {
         "orange_red"
     } else {
         "deep_red"

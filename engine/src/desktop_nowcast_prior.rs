@@ -435,16 +435,39 @@ pub(crate) fn terrain_at(grid: &DecodedGrid, geometry: &Geometry) -> Result<f64,
     Ok(value)
 }
 
-fn surface_temperature_at(grid: &DecodedGrid, geometry: &Geometry) -> Option<f64> {
-    let values = grid.keys.get(&("surface".into(), 0, "t".into()))
+pub(crate) fn surface_temperature_at(grid: &DecodedGrid, geometry: &Geometry) -> Option<f64> {
+    let values = grid
+        .keys
+        .get(&("surface".into(), 0, "t".into()))
         .and_then(|&index| grid.fields.get(index))?;
-    geometry.indices.iter().zip(&geometry.distance_km)
+    geometry
+        .indices
+        .iter()
+        .zip(&geometry.distance_km)
         .filter_map(|(&index, &distance)| {
             let value = f64::from(values[index]);
             (distance.is_finite() && value.is_finite() && (150.0..=350.0).contains(&value))
                 .then_some((distance, value))
         })
-        .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, value)| value)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, value)| value)
+}
+
+pub(crate) fn interpolate_optional_value(
+    left: Option<f64>,
+    right: Option<f64>,
+    fraction: f64,
+) -> Option<f64> {
+    if fraction <= 0.0 {
+        return left;
+    }
+    if fraction >= 1.0 {
+        return right;
+    }
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left + fraction * (right - left)),
+        (left, right) => left.or(right),
+    }
 }
 
 fn field<'a>(
@@ -465,7 +488,12 @@ pub(crate) fn features_at(grid: &DecodedGrid, geometry: &Geometry) -> Result<Vec
     if geometry.indices.is_empty() {
         return Ok(Vec::new());
     }
-    let high_cloud = field(grid, "highCloudLayer", 0, &["hcc", "avg_hcc", "hcdc", "tcc", "tcdc"]);
+    let high_cloud = field(
+        grid,
+        "highCloudLayer",
+        0,
+        &["hcc", "avg_hcc", "hcdc", "tcc", "tcdc"],
+    );
     let mut output = Vec::new();
     for level in PRESSURE_LEVELS {
         let height = field(grid, "isobaricInhPa", level, &["gh"]);
@@ -549,6 +577,9 @@ pub(crate) fn interpolate(
     }
     if right.is_empty() {
         return Err("GFS vertical prior interpolation right domain is missing".into());
+    }
+    if fraction >= 1.0 {
+        return Ok(right.to_vec());
     }
     let right_map: BTreeMap<_, _> = right
         .iter()
@@ -1006,11 +1037,10 @@ pub fn execute_decoded_batch(params: DecodedBatchParams) -> Result<Value, String
             request.target_lon,
         )?;
         let a = surface_temperature_at(&left, &left_geometry);
-        let b = right.as_ref().and_then(|grid| surface_temperature_at(grid, &left_geometry)).or(a);
-        prior["surface_temperature_k"] = json!(match (a, b) {
-            (Some(a), Some(b)) => Some(a + params.fraction * (b - a)),
-            (a, b) => a.or(b),
-        });
+        let b = right
+            .as_ref()
+            .and_then(|grid| surface_temperature_at(grid, &left_geometry));
+        prior["surface_temperature_k"] = json!(interpolate_optional_value(a, b, params.fraction));
         results.push(prior);
     }
     Ok(json!({
@@ -1031,14 +1061,47 @@ mod tests {
     #[test]
     fn surface_skin_temperature_uses_nearest_valid_surface_product() {
         let mut grid = DecodedGrid {
-            latitudes: vec![30.0; 3], longitudes: vec![120.0; 3],
+            latitudes: vec![30.0; 3],
+            longitudes: vec![120.0; 3],
             fields: vec![vec![f32::NAN, 282.0, 288.0]],
             keys: BTreeMap::from([(("surface".into(), 0, "t".into()), 0)]),
         };
-        let geometry = Geometry { indices: vec![0, 1, 2], distance_km: vec![0.0, 1.0, 2.0] };
+        let geometry = Geometry {
+            indices: vec![0, 1, 2],
+            distance_km: vec![0.0, 1.0, 2.0],
+        };
         assert_eq!(surface_temperature_at(&grid, &geometry), Some(282.0));
         grid.keys.clear();
         assert_eq!(surface_temperature_at(&grid, &geometry), None);
+    }
+
+    #[test]
+    fn optional_temperature_interpolation_preserves_both_time_endpoints() {
+        assert_eq!(interpolate_optional_value(None, Some(285.0), 0.0), None);
+        assert_eq!(interpolate_optional_value(Some(280.0), None, 1.0), None);
+        assert_eq!(
+            interpolate_optional_value(Some(280.0), Some(284.0), 0.5),
+            Some(282.0)
+        );
+        assert_eq!(
+            interpolate_optional_value(Some(280.0), None, 0.5),
+            Some(280.0)
+        );
+    }
+
+    #[test]
+    fn vertical_prior_interpolation_returns_the_exact_right_frame() {
+        let left = column(30.0, 120.0, 1_500.0);
+        let mut right = column(30.0, 120.0, 1_700.0);
+        right[0].temperature_k = None;
+
+        let result = interpolate(&left, &right, 1.0).unwrap();
+        assert_eq!(result.len(), right.len());
+        assert_eq!(
+            result[0].geopotential_height_m,
+            right[0].geopotential_height_m
+        );
+        assert_eq!(result[0].temperature_k, None);
     }
 
     fn feature(lat: f64, lon: f64, pressure_hpa: i64, height: f64) -> Feature {

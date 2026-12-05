@@ -6,8 +6,7 @@
 //! (bearing bins, blocker bins, pressure bins, metric accessors) and
 //! `candidate_signals` including the dual-segment aerosol path, the negative
 //! solar-elevation dawn branch and the stable score sort. This module is the
-//! internal building block for the upcoming batch assessment operation; it is
-//! not a production default backend.
+//! assessment kernel used by the satellite nowcast runtime.
 //!
 //! Numeric contract: results must equal the Python reference bit-for-bit.
 //! Three details make that possible and are preserved deliberately:
@@ -40,6 +39,7 @@ const MAX_SCANS: usize = 16;
 const ASSESSMENT_CONTRACT: &str = "rust-desktop-nowcast-assessment-v2";
 const ASSESSMENT_FILE_CONTRACT: &str = "rust-desktop-nowcast-assessment-file-v1";
 const FEATURE_ROW_CONTRACT: &str = "hsd-assessment-feature-row-v2";
+const SATELLITE_SCORING_SCOPE: &str = "satellite_sector_proxy_v1";
 
 const EARTH_RADIUS_KM: f64 = 6371.0;
 const MAX_ANALYSIS_RADIUS_KM: f64 = 1000.0;
@@ -1709,12 +1709,12 @@ fn column_sub_ray_blocking_depth(
             tau_sum += layer_block;
         }
     }
-    let deep_floor =
-        if column.deep_cloud_risk > 0.45 && column.cloud_base_m <= ray_height_m + 850.0 {
-            0.75 * column.deep_cloud_risk
-        } else {
-            0.0
-        };
+    let deep_floor = if column.deep_cloud_risk > 0.45 && column.cloud_base_m <= ray_height_m + 850.0
+    {
+        0.75 * column.deep_cloud_risk
+    } else {
+        0.0
+    };
     clamp(max_block.max(0.60 * tau_sum).max(deep_floor))
 }
 
@@ -2483,11 +2483,16 @@ fn build_result(request: AssessmentRequest) -> Result<AssessmentOutput, String> 
         ]);
     }
 
+    let surface_weather_gates: Vec<f64> = steps
+        .iter()
+        .map(|step| (1.0 - step.surface_weather_penalty.penalty).clamp(0.0, 1.0))
+        .collect();
     // NowcastParams is Deserialize-only; reuse its serde contract for the
     // internal call instead of widening quality.rs visibility.
-    let quality = crate::quality::execute_nowcast(
+    let mut quality = crate::quality::execute_nowcast(
         serde_json::from_value(serde_json::json!({
             "rows": quality_rows,
+            "surface_weather_gates": surface_weather_gates,
             "apply_duration": request.apply_duration,
             "local_columns": false,
             "score_ceiling": any_ceiling,
@@ -2496,6 +2501,24 @@ fn build_result(request: AssessmentRequest) -> Result<AssessmentOutput, String> 
         }))
         .map_err(|error| error.to_string())?,
     )?;
+    // The shared scorer does not know how its input areas were produced.
+    // Satellite candidates use a sector proxy, not the national ray tracer.
+    let coverage_source = format!(
+        "观测点 {:.0} km 半径内卫星云柱代理；太阳方向 ±70° 筛选候选，±60° 方位、0–60° 仰角估算云量；使用候选路径与近场低云诊断，不包含全天反霞积分或主预报逐格双光路追踪。",
+        MAX_ANALYSIS_RADIUS_KM);
+    for section in ["event", "metadata"] {
+        let fields = if section == "event" {
+            &mut quality[section]["components"]
+        } else {
+            &mut quality[section]
+        };
+        fields["scoring_scope"] = json!(SATELLITE_SCORING_SCOPE);
+        fields["quality_coverage_source"] = json!(coverage_source);
+        fields["score_formula"] = json!(
+            "satellite sector cloud posterior and candidate-path diagnostics -> shared empirical material, aerosol, visibility and duration response");
+        fields["forward_sector_half_angle_deg"] = json!(60.0);
+        fields["candidate_sector_half_angle_deg"] = json!(70.0);
+    }
 
     Ok(AssessmentOutput {
         contract: ASSESSMENT_CONTRACT,
@@ -2538,34 +2561,117 @@ mod tests {
 
     #[test]
     fn incoming_blockage_enters_the_quality_ledger() {
-        let feature = row([(4, 850.0), (5, 1500.0), (6, 100.0), (11, 100.0), (12, 0.001),
-            (2, 25.0), (3, 150.0)]);
-        let values = feature.into_iter().map(|v| v.is_finite().then_some(v)).collect();
+        let feature = row([
+            (4, 850.0),
+            (5, 1500.0),
+            (6, 100.0),
+            (11, 100.0),
+            (12, 0.001),
+            (2, 25.0),
+            (3, 150.0),
+        ]);
+        let values = feature
+            .into_iter()
+            .map(|v| v.is_finite().then_some(v))
+            .collect();
         let mut scan = empty_scan(vec![values]);
         scan.solar_elevation_deg = -1.0;
         let result = build_result(batch_request(vec![scan])).unwrap();
-        let AssessmentScanOutput::Full(step) = &result.scans[0] else { panic!("full scan"); };
-        let diagnosed = step.solar_inflow_blockage.as_ref().map_or(0.0, |v| v.score)
+        let AssessmentScanOutput::Full(step) = &result.scans[0] else {
+            panic!("full scan");
+        };
+        let diagnosed = step
+            .solar_inflow_blockage
+            .as_ref()
+            .map_or(0.0, |v| v.score)
             .max(step.cross_section.blocking_risk);
         assert!(diagnosed > 0.0);
         assert!((result.rows[0][5] - diagnosed).abs() < 1e-6);
     }
 
     #[test]
+    fn nowcast_quality_uses_weather_only_gate_not_combined_visibility() {
+        let low = row([
+            (1, 119.95),
+            (2, 5.0),
+            (3, 270.0),
+            (4, 850.0),
+            (5, 1200.0),
+            (6, 90.0),
+            (18, 5000.0),
+            (19, 0.0002),
+            (FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY, 0.9),
+            (FEATURE_ROW_V2_CLOUD_PROBABILITY_GIVEN_CLOUD, 0.9),
+        ]);
+        let high = row([
+            (1, 118.8),
+            (2, 120.0),
+            (3, 270.0),
+            (4, 300.0),
+            (5, 9000.0),
+            (6, 88.0),
+            (FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY, 0.85),
+        ]);
+        let as_options = |values: [f64; FEATURE_ROW_V2_FIELD_COUNT]| {
+            values
+                .into_iter()
+                .map(|value| value.is_finite().then_some(value))
+                .collect::<Vec<_>>()
+        };
+        let mut scan = empty_scan(vec![as_options(low), as_options(high)]);
+        scan.solar_elevation_deg = -3.0;
+        scan.solar_azimuth_deg = 270.0;
+        let result = build_result(batch_request(vec![scan])).unwrap();
+        let AssessmentScanOutput::Full(step) = &result.scans[0] else {
+            panic!("expected full step");
+        };
+        let weather_gate = 1.0 - step.surface_weather_penalty.penalty;
+        assert!(step.surface_weather_penalty.penalty > 0.0);
+        assert!((step.visibility_score - weather_gate).abs() > 0.05);
+
+        let weather_field = crate::native::quality::INSTANT_NAMES
+            .iter()
+            .position(|field| *field == "surface_weather_factor")
+            .unwrap();
+        let actual = result.quality["instant"][0][weather_field]
+            .as_f64()
+            .unwrap();
+        assert!((actual - weather_gate.powf(0.65)).abs() < 1e-6);
+    }
+
+    #[test]
     fn low_cloud_penalty_conditions_column_occupancy_on_low_layer_probability() {
         let missing = row([(6, f64::NAN)]);
         let metrics = [0.0; METRIC_COUNT];
-        let unknown = Feature { row: &missing, metrics: &metrics };
+        let unknown = Feature {
+            row: &missing,
+            metrics: &metrics,
+        };
         assert_eq!(feature_blocker_opacity_standalone(&unknown), 0.0);
         assert_eq!(feature_cloud_opacity_standalone(&unknown), 0.0);
         let evaluate = |conditional| {
-            let low = row([(4, 850.0), (FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY, 0.95),
-                (FEATURE_ROW_V2_CLOUD_PROBABILITY_GIVEN_CLOUD, conditional)]);
-            let high = row([(4, 300.0), (FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY, 0.95)]);
+            let low = row([
+                (4, 850.0),
+                (FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY, 0.95),
+                (FEATURE_ROW_V2_CLOUD_PROBABILITY_GIVEN_CLOUD, conditional),
+            ]);
+            let high = row([
+                (4, 300.0),
+                (FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY, 0.95),
+            ]);
             let mut metrics = [0.0; METRIC_COUNT];
             metrics[0] = 0.95;
             metrics[5] = 0.95;
-            let features = [Feature { row: &low, metrics: &metrics }, Feature { row: &high, metrics: &metrics }];
+            let features = [
+                Feature {
+                    row: &low,
+                    metrics: &metrics,
+                },
+                Feature {
+                    row: &high,
+                    metrics: &metrics,
+                },
+            ];
             low_cloud_penalty(&features, &SpatialIndex::build(&features), 45.0)
         };
         assert!(evaluate(0.08) < 0.08);
@@ -2642,6 +2748,18 @@ mod tests {
         assert!(step.candidate_signals.is_empty());
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0][8], 0.0);
+        for fields in [
+            &result.quality["event"]["components"],
+            &result.quality["metadata"],
+        ] {
+            assert_eq!(fields["scoring_scope"], SATELLITE_SCORING_SCOPE);
+            assert_eq!(fields["forward_sector_half_angle_deg"], 60.0);
+            assert_eq!(fields["candidate_sector_half_angle_deg"], 70.0);
+            assert!(!fields["quality_coverage_source"]
+                .as_str()
+                .unwrap()
+                .contains("360°"));
+        }
     }
 
     #[test]
@@ -2723,18 +2841,16 @@ mod tests {
         far_columns: Vec<Vec<Option<f64>>>,
     ) -> ScanInput {
         // Identical elevated high cloud candidate at 120 km along solar azimuth 270 deg.
-        let mut features = vec![
-            feature_row_opt([
-                (0, 30.0),
-                (1, 118.8),
-                (2, 120.0),
-                (3, 270.0),
-                (4, 300.0),
-                (5, 9000.0),
-                (6, 88.0),
-                (FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY, 0.85),
-            ]),
-        ];
+        let mut features = vec![feature_row_opt([
+            (0, 30.0),
+            (1, 118.8),
+            (2, 120.0),
+            (3, 270.0),
+            (4, 300.0),
+            (5, 9000.0),
+            (6, 88.0),
+            (FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY, 0.85),
+        ])];
         features.extend(far_columns);
         let mut scan = empty_scan(features);
         scan.solar_elevation_deg = solar_elevation_deg;
@@ -4483,10 +4599,11 @@ fn low_cloud_penalty(
         ) {
             (Some(width), Some(near), Some(far)) => {
                 let half_width = width * 0.5;
-                let offset = (feature.bearing_deg() - solar_azimuth_deg + 180.0).rem_euclid(360.0) - 180.0;
-                let angle = (offset + half_width).min(70.0)
-                    - (offset - half_width).max(-70.0);
-                angle.max(0.0) * (far.min(120.0).powi(2) - near.max(0.0).min(120.0).powi(2)).max(0.0)
+                let offset =
+                    (feature.bearing_deg() - solar_azimuth_deg + 180.0).rem_euclid(360.0) - 180.0;
+                let angle = (offset + half_width).min(70.0) - (offset - half_width).max(-70.0);
+                angle.max(0.0)
+                    * (far.min(120.0).powi(2) - near.max(0.0).min(120.0).powi(2)).max(0.0)
             }
             _ => {
                 has_footprints = false;
@@ -4499,16 +4616,30 @@ fn low_cloud_penalty(
         } else {
             0.0
         };
-        let entry = penalties.entry(column_key(feature)).or_insert((0.0, weight));
+        let entry = penalties
+            .entry(column_key(feature))
+            .or_insert((0.0, weight));
         entry.0 = entry.0.max(penalty);
     }
     if penalties.is_empty() {
         return 0.0;
     }
     let covered_area: f64 = penalties.values().map(|(_, weight)| weight).sum();
-    let area = if has_footprints { covered_area.max(140.0 * 120.0_f64.powi(2)) } else { covered_area };
-    if area <= 0.0 { return 0.0; }
-    clamp(penalties.values().map(|(penalty, weight)| penalty * weight).sum::<f64>() / area)
+    let area = if has_footprints {
+        covered_area.max(140.0 * 120.0_f64.powi(2))
+    } else {
+        covered_area
+    };
+    if area <= 0.0 {
+        return 0.0;
+    }
+    clamp(
+        penalties
+            .values()
+            .map(|(penalty, weight)| penalty * weight)
+            .sum::<f64>()
+            / area,
+    )
 }
 
 #[derive(Serialize, Clone)]
@@ -5725,7 +5856,7 @@ pub struct ColorDiagnosisOutput {
     inputs: serde_json::Value,
 }
 
-fn color_diagnosis(
+pub(crate) fn color_diagnosis(
     burn_score: f64,
     vividness: f64,
     solar_elevation_deg: f64,
@@ -5743,7 +5874,7 @@ fn color_diagnosis(
         "muted_glow"
     } else if solar_elevation_deg > -1.6 && aod < 0.32 {
         "golden"
-    } else if solar_elevation_deg > -3.8 || cloud_phase == "water" {
+    } else if solar_elevation_deg > -3.8 {
         "orange_red"
     } else {
         "deep_red"
@@ -5893,12 +6024,9 @@ fn assemble_step(
             overcast_shadow_factor: signal.overcast_shadow_factor,
         }
     } else if scan.solar_elevation_deg < 0.0 {
-        let ref_height = crate::native::required_illumination_height_m(
-            0.0,
-            scan.solar_elevation_deg,
-            0.0,
-        )
-        .max(1500.0);
+        let ref_height =
+            crate::native::required_illumination_height_m(0.0, scan.solar_elevation_deg, 0.0)
+                .max(1500.0);
         assess_horizon_illumination_discrimination(
             features,
             columns,

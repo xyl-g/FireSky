@@ -433,22 +433,20 @@ fn verify_plan(workspace: &Path, plan: &Value, cancel: &AtomicBool) -> Result<Va
                                 }
                                 codes.as_ref()
                             };
-                            cams::decode_path(decoder, file_path).and_then(
-                                |optics| {
-                                    let requested = time_contract::parse_utc(
-                                        key["valid_time"]
-                                            .as_str()
-                                            .ok_or("planned CAMS time missing")?,
-                                    )?;
-                                    if optics.valid_time != requested {
-                                        return Err(
-                                            "CAMS GRIB valid time differs from the frozen request"
-                                                .into(),
-                                        );
-                                    }
-                                    Ok(())
-                                },
-                            )
+                            cams::decode_path(decoder, file_path).and_then(|optics| {
+                                let requested = time_contract::parse_utc(
+                                    key["valid_time"]
+                                        .as_str()
+                                        .ok_or("planned CAMS time missing")?,
+                                )?;
+                                if optics.valid_time != requested {
+                                    return Err(
+                                        "CAMS GRIB valid time differs from the frozen request"
+                                            .into(),
+                                    );
+                                }
+                                Ok(())
+                            })
                         }
                         // EC resolve validates its complete basic bundle and clock.
                         "ecmwf" => Ok(()),

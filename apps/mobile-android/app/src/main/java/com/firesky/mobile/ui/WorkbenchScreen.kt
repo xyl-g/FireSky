@@ -1401,7 +1401,7 @@ fun comparisonStatus(result: JSONObject?, model: String): String {
 fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
     val maxHeight = LocalConfiguration.current.screenHeightDp.dp * 0.85f
     val subtitleText = if (state.workbenchMode == "regional") state.regionalTitle else state.location.name
-    val hasUpdatableRows = state.rows.any { it.old || !it.verified || !it.latest }
+    val hasUpdatableRows = state.rows.any { it.updateAvailable }
     val showCamsGuidance = state.rows.any { it.id == "cams" }
     Column(Modifier.fillMaxWidth().heightIn(max = maxHeight).padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1464,7 +1464,7 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
                                     )
                                 }
                                 StatusChip(
-                                    state = if (!row.ready) "pending" else if (row.old) "interrupted" else "done",
+                                    state = if (!row.ready) "pending" else if (row.old && !row.isHistoricalLocalOnly) "interrupted" else "done",
                                     title = statusText(row.status),
                                 )
                             }
@@ -1478,6 +1478,7 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
                         }
                     }
                 }
+                if (!state.historicalCacheMissing) {
                 Spacer(Modifier.height(10.dp))
                 WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 8.dp) {
                     Row(
@@ -1514,6 +1515,7 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
                             }
                         }
                     }
+                }
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -1552,8 +1554,12 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
         }
         Spacer(Modifier.height(14.dp))
         AccentButton(
-            title = stringResource(if (state.ready) R.string.confirm_forecast else R.string.download_missing),
-            enabled = state.session != null && !state.busy,
+            title = stringResource(
+                if (state.ready) R.string.confirm_forecast
+                else if (state.historicalCacheMissing) R.string.historical_cache_incomplete
+                else R.string.download_missing,
+            ),
+            enabled = state.session != null && !state.busy && !state.historicalCacheMissing,
             icon = if (state.ready) Icons.Filled.AutoAwesome else Icons.Filled.CloudDownload,
         ) { if (state.ready) store.confirm() else store.prepare() }
         if (state.ready && hasUpdatableRows) {
@@ -1578,9 +1584,15 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
 private fun preflightSummary(state: WorkbenchState, status: String): String {
     // map（inline）内调用 @Composable statusText 合法；joinToString 非内联不行。
     val missing = state.rows.filter { !it.ready }.map { statusText(it.title) }.joinToString("、")
-    val updatable = state.rows.filter { it.old || !it.latest }.map { statusText(it.title) }.joinToString("、")
+    val updatable = state.rows.filter { it.updateAvailable }.map { statusText(it.title) }.joinToString("、")
     return if (!state.ready) {
-        if (missing.isEmpty()) status else stringResource(R.string.preflight_need_download, missing)
+        if (state.historicalCacheMissing) return stringResource(R.string.historical_cache_incomplete)
+        when {
+            missing.isNotEmpty() && updatable.isNotEmpty() ->
+                stringResource(R.string.preflight_missing_and_updatable, missing, updatable)
+            missing.isNotEmpty() -> stringResource(R.string.preflight_need_download, missing)
+            else -> status
+        }
     } else if (updatable.isNotEmpty()) {
         stringResource(R.string.preflight_ready_updatable, updatable)
     } else {
@@ -1592,6 +1604,7 @@ private fun preflightSummary(state: WorkbenchState, status: String): String {
 @Composable
 private fun CycleAgeConfirmDialog(store: WorkbenchStore, state: WorkbenchState) {
     val flagged = state.flaggedCycleAgeRows
+    val hasConfirmedUpdate = flagged.any { it.updateAvailable }
     val warm = MaterialTheme.colorScheme.primary
     AlertDialog(
         onDismissRequest = { store.dismissCycleAgeConfirm() },
@@ -1633,7 +1646,7 @@ private fun CycleAgeConfirmDialog(store: WorkbenchStore, state: WorkbenchState) 
                                     )
                                 }
                                 StatusChip(
-                                    state = if (row.old) "interrupted" else "pending",
+                                    state = if (row.updateAvailable) "interrupted" else "pending",
                                     title = statusText(row.status),
                                 )
                             }
@@ -1652,9 +1665,17 @@ private fun CycleAgeConfirmDialog(store: WorkbenchStore, state: WorkbenchState) 
                         modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                         shape = RoundedCornerShape(12.dp),
                     ) {
-                        Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(
+                            if (hasConfirmedUpdate) Icons.Filled.CloudDownload else Icons.Filled.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
                         Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.cycle_age_update_latest), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            stringResource(if (hasConfirmedUpdate) R.string.cycle_age_update_latest else R.string.cd_recheck),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                     OutlinedButton(
                         onClick = { store.confirmCycleAgeAndForecast() },

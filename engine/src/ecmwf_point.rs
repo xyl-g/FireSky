@@ -11,6 +11,14 @@ use serde_json::{json, Value};
 pub const CONFIDENCE: &str = "diagnostic_input_coverage_not_statistical_confidence";
 const SOURCE: &str = "ec-public-tcc-rh-proxy-selected-column-bilinear-diagnostic";
 
+fn aerosol_profile_note(quality: &str) -> &'static str {
+    match quality {
+        "geos-fp" => "NASA GEOS-FP 11 层垂直消光廓线已由 native scorer 消费；缺失完整廓线时 fail-closed。",
+        "cams" => "CAMS aerext532 11 层垂直消光 profile 已由 native scorer 消费；缺失完整 profile 时 fail-closed。",
+        _ => "所选气溶胶 11 层垂直消光廓线已由 native scorer 消费；缺失完整 profile 时 fail-closed。",
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Params {
@@ -77,6 +85,7 @@ pub(crate) fn materialize(
         .parse()
         .map_err(|_| "invalid EC timezone")?;
     let quality_steps = core["steps"].as_array().ok_or("missing EC quality steps")?;
+    let aerosol_quality = core["aerosol"]["quality"].as_str().unwrap_or("");
     let best = core["best_offset_minutes"]
         .as_f64()
         .map(|offset| {
@@ -143,7 +152,7 @@ pub(crate) fn materialize(
             "EC-basic 使用公开云量（HCC/MCC/LCC 或 TCC）与气压层湿度构建垂直云柱；model-level CC/CLWC/CIWC 保持 unavailable，结果属于 EC-basic proxy。".into(),
             "事件时刻使用左右 3 小时 EC 源场线性插值；shared native scorer 对有 EC PL u/v 的云族执行 wind-aware 半拉格朗日路径采样。".into(),
             "质量来自 shared native observer-field forward scorer；未调用 legacy assess_timestep。".into(),
-            "CAMS aerext532 11 层垂直 extinction profile 已由 native scorer 消费；缺失 profile 时 fail-closed。".into(),
+            aerosol_profile_note(aerosol_quality).into(),
         ];
         if !source_times.is_empty() {
             reasons.push(format!(
@@ -203,12 +212,14 @@ pub(crate) fn materialize(
     let duration = core["quality_components"]["duration_minutes"]
         .as_f64()
         .map(|v| v.round_ties_even() as i64);
-    let aerosol_quality = core["aerosol"]["quality"].as_str().unwrap_or("cams");
-    let aerosol_note = if aerosol_quality == "geos-fp" {
-        "每个事件评估时刻都由 shared native scorer 使用对应 NASA GEOS-FP 11 层垂直消光廓线的 3 小时 bracket；未找到完整廓线会直接拒绝质量发布。".into()
-    } else {
-        "每个事件评估时刻都由 shared native scorer 使用对应 CAMS aerext532 11 层垂直 profile 的 3 小时 bracket；未找到完整 CAMS profile 会直接拒绝质量发布。".into()
+    let aerosol_name = match aerosol_quality {
+        "geos-fp" => "NASA GEOS-FP 11 层垂直消光廓线",
+        "cams" => "CAMS aerext532 11 层垂直消光 profile",
+        _ => "所选气溶胶 11 层垂直消光廓线",
     };
+    let aerosol_note = format!(
+        "每个事件评估时刻都由 shared native scorer 使用对应 {aerosol_name} 的 3 小时 bracket；未找到完整廓线会直接拒绝质量发布。"
+    );
     let mut summary = vec![
         "EC-basic 未提供能见度与降水率，地面天气否决不可用；中性门控不代表已确认无雾或无雨。".to_owned(),
         "ECMWF IFS basic 是独立云模式数值预测，不读取 GFS 或实况缓存。".to_owned(),
@@ -448,7 +459,7 @@ fn dominant(core: &Value, best: Option<usize>) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::web_payload;
+    use super::{aerosol_profile_note, web_payload};
     use serde_json::json;
 
     #[test]
@@ -579,5 +590,13 @@ mod tests {
         assert_eq!(rows[1]["valid_time_utc"], json!("2026-11-27T09:45:00Z"));
         assert!(rows[1]["dominant_burnable_cloud_base_agl_mean_m"].is_null());
         assert!(rows[1]["dominant_burnable_cloud_top_agl_mean_m"].is_null());
+    }
+
+    #[test]
+    fn aerosol_profile_reasons_match_the_selected_provider() {
+        assert!(aerosol_profile_note("geos-fp").contains("NASA GEOS-FP"));
+        assert!(!aerosol_profile_note("geos-fp").contains("CAMS"));
+        assert!(aerosol_profile_note("cams").contains("CAMS aerext532"));
+        assert!(aerosol_profile_note("unknown").contains("所选气溶胶"));
     }
 }

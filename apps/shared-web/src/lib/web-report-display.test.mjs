@@ -50,6 +50,18 @@ test("quality sections preserve the original Web detail units and unavailable va
   assert.equal(rows.get("前方总云场量"), "--");
 });
 
+test("quality detail labels identify the 360-degree scoring scope", () => {
+  const sections = api.qualitySections({ quality_components: {
+    forward_sector_half_angle_deg: 180,
+    forward_view_cloud_field_amount_peak: .8,
+    forward_burnable_cloud_field_amount_peak: .3,
+  } });
+  const rows = new Map(sections[0].rows.map(({ label, value }) => [label, value]));
+  assert.equal(sections[0].title, "全天与本地云场");
+  assert.equal(rows.get("全天总云场量"), "80%");
+  assert.equal(rows.get("全天可烧云量"), "30%");
+});
+
 test("nowcast diagnostic units and context-specific clear labels are not conflated", () => {
   const rows = new Map(api.nowcastSections({ nowcast: {
     satellite_low_cloud_state: "clear", convective_score_ceiling: .25, radar_coverage_ratio: 0, satellite_retrieval_quality: "high",

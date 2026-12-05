@@ -323,7 +323,11 @@ fn apply_cors_headers(headers: &mut HeaderMap, origin: &str, preflight: bool) {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
     }
     let vary = match headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
-        Some(existing) if existing.split(',').any(|p| p.trim().eq_ignore_ascii_case("origin")) => {
+        Some(existing)
+            if existing
+                .split(',')
+                .any(|p| p.trim().eq_ignore_ascii_case("origin")) =>
+        {
             None
         }
         Some(existing) if !existing.trim().is_empty() => {
@@ -610,12 +614,10 @@ mod tests {
             parse_allowed_origins(" https://web.example/ , http://localhost:5173 ").unwrap(),
             vec!["https://web.example", "http://localhost:5173"]
         );
-        assert!(Policy::configured_with_origins(
-            false,
-            None,
-            vec!["https://web.example".into()]
-        )
-        .is_err());
+        assert!(
+            Policy::configured_with_origins(false, None, vec!["https://web.example".into()])
+                .is_err()
+        );
 
         let policy = Policy::configured_with_origins(
             true,
