@@ -674,7 +674,10 @@ where
                         }
                         (
                             root.join(".https-ranges-v1"),
-                            hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect(),
+                            hash.finalize()
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect(),
                         )
                     });
                     remote
@@ -722,8 +725,11 @@ mod tests {
     fn persistent_ranges_reuse_verified_bytes_and_reject_corruption() {
         let root = tempfile::tempdir().unwrap();
         let mut remote = Remote {
-            client: Client::new(), url: "http://127.0.0.1:1/file".into(), len: 16,
-            etag: "original".into(), pages: Mutex::new(BTreeMap::new()),
+            client: Client::new(),
+            url: "http://127.0.0.1:1/file".into(),
+            len: 16,
+            etag: "original".into(),
+            pages: Mutex::new(BTreeMap::new()),
             state: Arc::new(Transfer::default()),
             cache: Some((root.path().to_path_buf(), "identity-a".into())),
         };

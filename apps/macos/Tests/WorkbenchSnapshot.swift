@@ -196,18 +196,26 @@ final class WorkbenchSnapshotDelegate: NSObject, NSApplicationDelegate {
             store.openCAMSSetup()
         }
         let previousLanguage = UserDefaults.standard.string(forKey: "appLanguage")
+        let previousAerosolSource = UserDefaults.standard.string(forKey: "aerosolSource")
         if ProcessInfo.processInfo.environment["FIRESKY_TEST_ENGLISH"] == "1" {
             L10n.language = .english
         }
         Task {
+            let env = ProcessInfo.processInfo.environment
             defer {
+                if env["FIRESKY_TEST_PREFLIGHT"] == "1" {
+                    if let previousAerosolSource {
+                        UserDefaults.standard.set(previousAerosolSource, forKey: "aerosolSource")
+                    } else {
+                        UserDefaults.standard.removeObject(forKey: "aerosolSource")
+                    }
+                }
                 if let previousLanguage {
                     UserDefaults.standard.set(previousLanguage, forKey: "appLanguage")
                 } else {
                     UserDefaults.standard.removeObject(forKey: "appLanguage")
                 }
             }
-            let env = ProcessInfo.processInfo.environment
             if env["FIRESKY_TEST_REQUIRE_ENGINE"] == "1" {
                 for _ in 0..<200 where !store.online {
                     try? await Task.sleep(for: .milliseconds(100))
@@ -340,6 +348,31 @@ final class WorkbenchSnapshotDelegate: NSObject, NSApplicationDelegate {
             if env["FIRESKY_TEST_CALENDAR"] == "1" {
                 try? await Task.sleep(for: .seconds(1))
                 store.showDatePicker = true
+            }
+            if env["FIRESKY_TEST_PREFLIGHT"] == "1" {
+                store.date = ISO8601DateFormatter().date(from: "2026-12-05T04:00:00Z")!
+                store.aerosolSource = "geos-fp"
+                store.busy = false
+                store.checking = false
+                store.clearError()
+                store.ready = false
+                store.session = "preflight-visual-fixture"
+                store.rows = [
+                    DataRow.fromReport([
+                        "source": "gfs", "ready": false, "verified": true, "is_latest": false,
+                        "missing_count": 3, "request_cycle": "2026-12-04 00Z",
+                        "latest_local_cycle": "2026-12-04 06Z",
+                        "latest_available_cycle_utc": "2026-12-04T06:00:00Z",
+                    ]),
+                    DataRow.fromReport([
+                        "source": "cams", "aerosol_source": "geos-fp", "ready": true,
+                        "verified": true, "is_latest": false, "missing_count": 0,
+                        "request_cycle": "2026-12-03 12Z / 2026-12-04 00Z",
+                        "latest_local_cycle": "2026-12-04 00Z",
+                        "latest_available_cycle_utc": "2026-12-04T00:00:00Z",
+                    ]),
+                ]
+                store.showPreflight = true
             }
             let delay = env["FIRESKY_TEST_CAPTURE_DELAY"].flatMap(Double.init) ?? 4
             try? await Task.sleep(for: .seconds(min(600, max(1, delay))))

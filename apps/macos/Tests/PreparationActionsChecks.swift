@@ -38,6 +38,10 @@ enum PreparationActionsChecks {
             let actions = PreparationActions(ready: false, busy: false, hasSession: true)
             precondition(actions.primary == .download)
             precondition(actions.canDownload && !actions.canForecast)
+            let historical = PreparationActions(
+                ready: false, busy: false, hasSession: true, historicalCacheMissing: true
+            )
+            precondition(!historical.canDownload && historical.downloadTitle == "历史缓存不完整")
         case "ready":
             let actions = PreparationActions(ready: true, busy: false, hasSession: true)
             precondition(actions.primary == .forecast)
@@ -50,10 +54,23 @@ enum PreparationActionsChecks {
                 }
             }
         case "copy":
+            precondition(DataRow.shortCycle("2026-12-03 12Z / 2026-12-04 00Z") == "12-03 12Z / 12-04 00Z")
+            let selected = DataRow.fromReport([
+                "source": "cams", "aerosol_source": "geos-fp", "ready": true,
+                "verified": true, "is_latest": false, "missing_count": 0,
+                "request_cycle": "2026-12-03 12Z / 2026-12-04 00Z",
+                "latest_local_cycle": "2026-12-04 00Z",
+                "latest_available_cycle_utc": "2026-12-04T00:00:00Z",
+            ])
+            precondition(selected.title == "GEOS-FP" && selected.status == "可更新")
+            precondition(selected.detail.contains("本次预测周期 12-03 12Z / 12-04 00Z / 最新发布周期 12-04 00Z"))
+            let legacy = DataRow.fromReport(["latest_local_cycle": "2026-12-03 12Z"])
+            precondition(legacy.localCycle == "2026-12-03 12Z")
             let missing = DataRow(source: "gfs", ready: false, old: false, verified: false, latest: false, missing: 4)
             precondition(missing.title == "GFS" && missing.detail == "本次预测数据不完整")
             let unchecked = DataRow(source: "ecmwf", ready: true, old: false, verified: false, latest: true, missing: 0)
             precondition(unchecked.title == "EC" && unchecked.status == "待核验" && unchecked.detail == "更新待核验")
+            precondition(unchecked.needsCycleAgeConfirmation && !unchecked.updateAvailable)
             let old = DataRow(source: "cams", ready: true, old: true, verified: true, latest: false, missing: 0)
             precondition(old.status == "可更新")
             let verified = DataRow(source: "cams", ready: true, old: false, verified: true, latest: true, missing: 0)
@@ -61,7 +78,22 @@ enum PreparationActionsChecks {
             let satellite = DataRow(source: "hsd", ready: false, old: false, verified: false, latest: false, missing: 0)
             precondition(satellite.title == "卫星帧" && satellite.detail == "尚未下载本次预测数据")
             let unverifiedOld = DataRow(source: "gfs", ready: true, old: true, verified: false, latest: false, missing: 0)
-            precondition(unverifiedOld.detail == "非最新发布周期")
+            precondition(unverifiedOld.status == "待核验" && unverifiedOld.detail == "更新待核验")
+            precondition(unverifiedOld.needsCycleAgeConfirmation && !unverifiedOld.updateAvailable)
+            let historical = DataRow.fromReport([
+                "source": "gfs", "ready": true, "verified": true, "is_latest": false,
+                "historical_local_only": true, "policy": "past-local-cache-only", "missing_count": 0,
+            ])
+            precondition(historical.old && historical.verified && !historical.latest)
+            precondition(historical.status == "历史缓存")
+            precondition(!historical.needsCycleAgeConfirmation && !historical.updateAvailable)
+            precondition(historical.detail.contains("存在较新发布周期"))
+            let missingHistorical = DataRow.fromReport([
+                "source": "ecmwf", "ready": false, "verified": false, "is_latest": false,
+                "historical_local_only": true, "policy": "past-local-cache-only", "missing_count": 2,
+            ])
+            precondition(missingHistorical.status == "历史缓存缺失")
+            precondition(missingHistorical.detail.contains("无法联网补齐"))
         case "profile-query":
             let source: [String: Any] = [
                 "contract": "rust-desktop-profile-source-v1",

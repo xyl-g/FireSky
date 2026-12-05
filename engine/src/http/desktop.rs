@@ -520,9 +520,7 @@ async fn events(
                 mut pending_initial,
             } => {
                 if let Some(initial) = pending_initial.take() {
-                    let event = Event::default()
-                        .event("progress")
-                        .data(initial.to_string());
+                    let event = Event::default().event("progress").data(initial.to_string());
                     return Some((
                         Ok::<_, Infallible>(event),
                         EventStreamState::Live {
@@ -836,19 +834,39 @@ mod tests {
             ("request_id", json!("../request"), StatusCode::BAD_REQUEST),
             ("params", json!([]), StatusCode::BAD_REQUEST),
             ("method", json!("save_cams_key"), StatusCode::NOT_FOUND),
-            ("method", json!("save_retention_settings"), StatusCode::NOT_FOUND),
+            (
+                "method",
+                json!("save_retention_settings"),
+                StatusCode::NOT_FOUND,
+            ),
             (
                 "method",
                 json!("apply_retention_settings"),
                 StatusCode::NOT_FOUND,
             ),
-            ("method", json!("save_data_sync_settings"), StatusCode::NOT_FOUND),
+            (
+                "method",
+                json!("save_data_sync_settings"),
+                StatusCode::NOT_FOUND,
+            ),
             ("method", json!("data_sync_run"), StatusCode::NOT_FOUND),
-            ("method", json!("data_delete_preview"), StatusCode::NOT_FOUND),
-            ("method", json!("data_delete_execute"), StatusCode::NOT_FOUND),
+            (
+                "method",
+                json!("data_delete_preview"),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "method",
+                json!("data_delete_execute"),
+                StatusCode::NOT_FOUND,
+            ),
             ("method", json!("terrain_download"), StatusCode::NOT_FOUND),
             ("method", json!("task_forget"), StatusCode::NOT_FOUND),
-            ("method", json!("save_alert_settings"), StatusCode::NOT_FOUND),
+            (
+                "method",
+                json!("save_alert_settings"),
+                StatusCode::NOT_FOUND,
+            ),
             ("method", json!("test_alert_webhook"), StatusCode::NOT_FOUND),
             ("method", json!("alert_evaluate"), StatusCode::NOT_FOUND),
             ("method", json!("arbitrary_method"), StatusCode::NOT_FOUND),

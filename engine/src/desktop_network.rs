@@ -698,8 +698,7 @@ mod tests {
     }
     #[test]
     fn cancellation_is_not_reported_as_failed_row() {
-        let transfer =
-            Transfer::new("gfs", "ecmwf", "cams", &|_| Err("cancelled".into())).unwrap();
+        let transfer = Transfer::new("gfs", "ecmwf", "cams", &|_| Err("cancelled".into())).unwrap();
         assert_eq!(transfer.tick("testing").unwrap_err().state, "cancelled");
     }
     #[test]

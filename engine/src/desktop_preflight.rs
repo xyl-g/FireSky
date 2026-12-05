@@ -41,6 +41,10 @@ pub struct Publication {
     label: Option<String>,
     verified: bool,
     error: Option<String>,
+    #[serde(default)]
+    cycles_utc: Vec<String>,
+    #[serde(default)]
+    run_cycles_by_target: BTreeMap<String, String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +76,20 @@ fn iso(time: DateTime<Utc>) -> String {
     } else {
         format!("{base}.{:06}+00:00", time.timestamp_subsec_micros())
     }
+}
+
+pub(crate) fn geos_target_cycles_match(request: &Value, latest: &Value) -> bool {
+    let (Some(request), Some(latest)) = (request.as_object(), latest.as_object()) else {
+        return false;
+    };
+    !request.is_empty()
+        && request.iter().all(|(target, cycles)| {
+            latest.get(target).is_some_and(|expected_cycle| {
+                cycles.as_array().is_some_and(|cycles| {
+                    !cycles.is_empty() && cycles.iter().all(|cycle| cycle == expected_cycle)
+                })
+            })
+        })
 }
 struct CamsArea {
     bounds: [f64; 4],
@@ -260,19 +278,18 @@ impl CamsCatalog {
         // Wrapped groups share the physical +/-180 boundary column. Gather
         // the newest sibling-part candidate per valid time so the seam bridge
         // can close the (179.6, 180] gap exactly like the scorer's merge.
-        let sibling_groups: BTreeMap<DateTime<Utc>, Vec<std::path::PathBuf>> = if plan.areas.len()
-            > 1
-        {
-            let sibling_keys: Vec<&str> = plan
-                .areas
-                .iter()
-                .filter(|other| other.key != area.key)
-                .map(|other| other.key.as_str())
-                .collect();
-            newest_sibling_groups(&candidates, &sibling_keys, ext)
-        } else {
-            BTreeMap::new()
-        };
+        let sibling_groups: BTreeMap<DateTime<Utc>, Vec<std::path::PathBuf>> =
+            if plan.areas.len() > 1 {
+                let sibling_keys: Vec<&str> = plan
+                    .areas
+                    .iter()
+                    .filter(|other| other.key != area.key)
+                    .map(|other| other.key.as_str())
+                    .collect();
+                newest_sibling_groups(&candidates, &sibling_keys, ext)
+            } else {
+                BTreeMap::new()
+            };
         let mut selected = BTreeMap::new();
         for (candidate, exact) in candidates {
             check(cancel)?;
@@ -434,9 +451,15 @@ fn report(
                     cache_dir: config.ecmwf_cache_dir.clone(),
                     ..Default::default()
                 };
-                let target = crate::ecmwf_data::path(&config.cache_dir, plan.cycle, i64::from(hour));
-                if !crate::ecmwf_data::cached_layer_clouds(&config, plan.cycle, i64::from(hour), &target)
-                    .unwrap_or(false)
+                let target =
+                    crate::ecmwf_data::path(&config.cache_dir, plan.cycle, i64::from(hour));
+                if !crate::ecmwf_data::cached_layer_clouds(
+                    &config,
+                    plan.cycle,
+                    i64::from(hour),
+                    &target,
+                )
+                .unwrap_or(false)
                 {
                     upgrade_hours.push(hour);
                     if !past {
@@ -449,6 +472,7 @@ fn report(
     let mut missing_cams = BTreeSet::new();
     let mut missing_cams_keys = BTreeSet::new();
     let mut cams_cycles = BTreeSet::new();
+    let mut aerosol_cycles_by_target = BTreeMap::<String, BTreeSet<String>>::new();
     for area in &plan.areas {
         let selected = catalog.select(plan, area, fast, cancel)?;
         for target in &plan.targets {
@@ -456,6 +480,12 @@ fn report(
                 missing_cams.insert(*target);
                 missing_cams_keys.insert(format!("{}:{}", area.tuple, iso(*target)));
             }
+        }
+        for (target, selection) in &selected {
+            aerosol_cycles_by_target
+                .entry(time_contract::iso(*target))
+                .or_default()
+                .insert(time_contract::iso(selection.run_time_utc));
         }
         cams_cycles.extend(
             selected
@@ -478,19 +508,36 @@ fn report(
         let label = publication
             .and_then(|p| p.label.as_deref())
             .unwrap_or("未核验");
+        // Publication age describes the selected cycle; local completeness is reported by `ready`.
         let latest = verified
-            && missing_count == 0
             && if key == "cams" {
-                cams_cycles.len() == 1 && cams_cycles.contains(label)
+                let target_aware = publication.is_some_and(|p| {
+                    plan.aerosol_source == cams_cache::AerosolSource::GeosFp
+                        && !p.run_cycles_by_target.is_empty()
+                });
+                if target_aware {
+                    geos_target_cycles_match(
+                        &json!(aerosol_cycles_by_target),
+                        &json!(publication.unwrap().run_cycles_by_target),
+                    )
+                } else {
+                    cams_cycles.len() == 1 && cams_cycles.contains(label)
+                }
             } else {
                 requested == label
             };
+        let latest_cycles_utc = publication
+            .filter(|p| !p.cycles_utc.is_empty())
+            .map(|p| p.cycles_utc.join(" / "))
+            .or_else(|| publication.and_then(|p| p.cycle.clone()));
         datasets.push(json!({
             "source":key,"local_files":local[key]["file_count"],
             "policy":if past {"past-local-cache-only"} else {"in-window"},
+            "historical_local_only":past,
             "request_cycle":requested,"latest_local_cycle":local[key]["latest_cycle"],
             "latest_available_cycle":label,
-            "latest_available_cycle_utc":publication.and_then(|p|p.cycle.as_deref()),
+            "latest_available_cycle_utc":latest_cycles_utc,
+            "aerosol_cycles_by_target":if key=="cams" {json!(aerosol_cycles_by_target)} else {Value::Null},
             "verified":verified,"is_latest":latest,"missing_count":missing_count,
             "missing_hours":if key=="cams" { vec![] } else { missing.clone() },
             "missing_valid_times":if key=="cams" {missing_cams.iter().map(|t|iso(*t)).collect::<Vec<_>>()} else {vec![]},
@@ -519,6 +566,7 @@ fn report(
         "point_count":plan.input.point_count,"terrain_pending":plan.input.terrain_pending,
         "bbox":plan.input.bbox,"model_cycle":iso(plan.cycle),"model_source":plan.input.model_source,
         "cams_update_cycle":cams_cycle,"notes":notes,"event_start":iso(plan.event_start),
+        "aerosol_target_times":plan.targets.iter().copied().map(time_contract::iso).collect::<Vec<_>>(),
     }))
 }
 fn strings<'a>(row: &'a Value, field: &str) -> impl Iterator<Item = String> + 'a {
@@ -548,7 +596,7 @@ fn grouped(reports: &[Value]) -> Vec<Value> {
         };
         let mut combined = first.clone();
         combined.as_object_mut().unwrap().remove("for_model");
-        for field in ["ready", "verified", "is_latest"] {
+        for field in ["ready", "verified", "is_latest", "historical_local_only"] {
             combined[field] = json!(parts.iter().all(|row| row[field] == true));
         }
         combined["request_cycle"] = json!(parts
@@ -587,6 +635,22 @@ fn grouped(reports: &[Value]) -> Vec<Value> {
             .iter()
             .flat_map(|r| strings(r, "missing_valid_times"))
             .collect::<BTreeSet<_>>());
+        if source == "cams" {
+            let mut cycles_by_target = BTreeMap::<String, BTreeSet<String>>::new();
+            for row in &parts {
+                if let Some(targets) = row["aerosol_cycles_by_target"].as_object() {
+                    for (target, cycles) in targets {
+                        if let Some(cycles) = cycles.as_array() {
+                            cycles_by_target
+                                .entry(target.clone())
+                                .or_default()
+                                .extend(cycles.iter().filter_map(Value::as_str).map(str::to_owned));
+                        }
+                    }
+                }
+            }
+            combined["aerosol_cycles_by_target"] = json!(cycles_by_target);
+        }
         combined["requirements"] = json!(parts);
         result.push(combined);
     }
@@ -607,10 +671,22 @@ pub(crate) fn execute_cancellable(params: Params, cancel: &AtomicBool) -> Result
             || publication.label.as_ref().is_some_and(|v| v.len() > 256)
             || publication.cycle.as_ref().is_some_and(|v| v.len() > 128)
             || publication.error.as_ref().is_some_and(|v| v.len() > 4096)
+            || publication.cycles_utc.len() > 256
+            || publication.run_cycles_by_target.len() > 256
             || (publication.verified
                 && (publication.label.is_none() || publication.cycle.is_none()))
         {
             return Err("invalid desktop publication metadata".into());
+        }
+        for cycle in publication
+            .cycles_utc
+            .iter()
+            .chain(publication.run_cycles_by_target.keys())
+            .chain(publication.run_cycles_by_target.values())
+        {
+            if cycle.len() > 128 || time_contract::parse_utc(cycle).is_err() {
+                return Err("invalid desktop publication cycle time".into());
+            }
         }
     }
     let mut plans = params
@@ -712,6 +788,7 @@ pub(crate) fn execute_cancellable(params: Params, cancel: &AtomicBool) -> Result
             "cams_update_cycle":reports[0]["cams_update_cycle"],
             "notes":reports.iter().flat_map(|r|strings(r,"notes")).collect::<Vec<_>>(),
             "model_windows":windows,
+            "aerosol_target_times":reports.iter().flat_map(|r|strings(r,"aerosol_target_times")).collect::<BTreeSet<_>>(),
         })
     };
     Ok(
@@ -725,6 +802,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn geos_long_horizon_cycles_are_compared_per_target() {
+        let early = "2026-12-06T12:00:00Z";
+        let late = "2026-12-12T18:00:00Z";
+        let latest = json!({
+            early: "2026-12-04T12:00:00Z",
+            late: "2026-12-04T00:00:00Z"
+        });
+        let current = json!({
+            early: ["2026-12-04T12:00:00Z"],
+            late: ["2026-12-04T00:00:00Z"]
+        });
+        assert!(geos_target_cycles_match(&current, &latest));
+        assert!(geos_target_cycles_match(
+            &json!({early: ["2026-12-04T12:00:00Z"]}),
+            &latest
+        ));
+
+        let stale_early_target = json!({
+            early: ["2026-12-04T00:00:00Z"],
+            late: ["2026-12-04T00:00:00Z"]
+        });
+        assert!(!geos_target_cycles_match(&stale_early_target, &latest));
+        assert!(!geos_target_cycles_match(
+            &json!({"2026-12-13T18:00:00Z": ["2026-12-04T12:00:00Z"]}),
+            &latest
+        ));
+        assert!(!geos_target_cycles_match(&json!({}), &latest));
+    }
+
+    #[test]
     fn current_ec_tcc_only_cache_requires_layer_upgrade_but_historical_replay_remains_available() {
         let temp = tempfile::tempdir().unwrap();
         let config = desktop_inventory::Config {
@@ -734,7 +841,10 @@ mod tests {
         let cycle = time_contract::parse_utc("2026-12-02T12:00:00Z").unwrap();
         let target = crate::ecmwf_data::path(&config.ecmwf_cache_dir, cycle, 21);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
-        let sidecar = target.with_file_name(format!("{}.json", target.file_name().unwrap().to_str().unwrap()));
+        let sidecar = target.with_file_name(format!(
+            "{}.json",
+            target.file_name().unwrap().to_str().unwrap()
+        ));
         let mut meta = json!({
             "schema":"firesky-ecmwf-ifs-basic-v2", "schema_version":2,
             "contract":"public-open-data/basic", "model":"ifs", "member":"ecmwf-ifs-basic",
@@ -749,20 +859,91 @@ mod tests {
             "cams_valid_times":["2026-12-03T09:00:00Z"], "point_count":1, "terrain_pending":false
         })).unwrap()).unwrap();
         let local = BTreeMap::from([
-            ("ecmwf".into(), json!({"file_count":1,"cycles":{"cycle":{"label":"2026-12-02 12Z","hours":[21]}}})),
+            (
+                "ecmwf".into(),
+                json!({"file_count":1,"cycles":{"cycle":{"label":"2026-12-02 12Z","hours":[21]}}}),
+            ),
             ("cams".into(), json!({"file_count":0})),
         ]);
-        for (layers, policy, ready) in [(false,"in-window",false),(false,"past",true),(true,"in-window",true)] {
-            meta["cloud_params"] = if layers {json!(["tcc","hcc","mcc","lcc"])} else {json!(["tcc"])};
+        let publications = BTreeMap::from([(
+            "ecmwf".into(),
+            Publication {
+                cycle: Some("2026-12-03T00:00:00Z".into()),
+                label: Some("2026-12-03 00Z".into()),
+                verified: true,
+                ..Default::default()
+            },
+        )]);
+        for (layers, policy, ready) in [
+            (false, "in-window", false),
+            (false, "past", true),
+            (true, "in-window", true),
+        ] {
+            meta["cloud_params"] = if layers {
+                json!(["tcc", "hcc", "mcc", "lcc"])
+            } else {
+                json!(["tcc"])
+            };
             fs::write(&sidecar, serde_json::to_vec(&meta).unwrap()).unwrap();
-            let result = report(&plan, &config, &local, &mut CamsCatalog::new(vec![]),
-                &BTreeMap::new(), true, &AtomicBool::new(false), Some(policy)).unwrap();
+            let result = report(
+                &plan,
+                &config,
+                &local,
+                &mut CamsCatalog::new(vec![]),
+                &publications,
+                true,
+                &AtomicBool::new(false),
+                Some(policy),
+            )
+            .unwrap();
             assert_eq!(result["datasets"][0]["ready"], ready, "{result}");
+            assert_eq!(
+                result["datasets"][0]["historical_local_only"],
+                policy == "past",
+                "{result}"
+            );
+            assert_eq!(
+                result["datasets"][0]["verified"], true,
+                "date policy must not rewrite publication verification"
+            );
+            assert_eq!(
+                result["datasets"][0]["is_latest"], false,
+                "date policy must not rewrite the selected cycle age"
+            );
             if !layers {
-                assert_eq!(result["datasets"][0]["layer_cloud_upgrade_hours"], json!([21]));
+                assert_eq!(
+                    result["datasets"][0]["layer_cloud_upgrade_hours"],
+                    json!([21])
+                );
                 assert!(!result["notes"].as_array().unwrap().is_empty());
             }
         }
+
+        meta["cloud_params"] = json!(["tcc"]);
+        fs::write(&sidecar, serde_json::to_vec(&meta).unwrap()).unwrap();
+        let current_publications = BTreeMap::from([(
+            "ecmwf".into(),
+            Publication {
+                cycle: Some("2026-12-02T12:00:00Z".into()),
+                label: Some("2026-12-02 12Z".into()),
+                verified: true,
+                ..Default::default()
+            },
+        )]);
+        let incomplete_current = report(
+            &plan,
+            &config,
+            &local,
+            &mut CamsCatalog::new(vec![]),
+            &current_publications,
+            true,
+            &AtomicBool::new(false),
+            Some("in-window"),
+        )
+        .unwrap();
+        assert_eq!(incomplete_current["datasets"][0]["ready"], false);
+        assert_eq!(incomplete_current["datasets"][0]["verified"], true);
+        assert_eq!(incomplete_current["datasets"][0]["is_latest"], true);
     }
 
     #[test]
@@ -842,8 +1023,8 @@ mod tests {
             },
             publications: BTreeMap::new(),
             fast: true,
-                date_policy: None,
-    };
+            date_policy: None,
+        };
         let result = execute_cancellable(params, &AtomicBool::new(false)).expect("preflight");
         let report = &result["report"];
         let cams_row = report["datasets"]

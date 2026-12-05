@@ -1,4 +1,4 @@
-//! Independent EC point event planning and one-request basic/CAMS resolution.
+//! Independent EC point event planning and one-request basic/aerosol resolution.
 use crate::native::timeline;
 use crate::{
     assessment::{self, Elevation, Frame, Observer, OpticalFile},
@@ -142,8 +142,11 @@ fn forecast_mode(
     // Unloading between phases discards ecCodes' definition caches.
     let _codes = prepared.codes;
     if prepared.summary["inputs_located"] != true {
+        let aerosol_source =
+            cams_cache::AerosolSource::parse(prepared.summary["aerosol_source"].as_str())?;
         return Err(format!(
-            "EC/CAMS event inputs are incomplete: {}",
+            "EC/{} event inputs are incomplete: {}",
+            aerosol_source.display_name(),
             prepared.summary
         ));
     }
@@ -229,8 +232,11 @@ pub(crate) fn service_from_request(
     let prepared = prepare_context(path, request.context, Some(request.cycle), started)?;
     let _codes = prepared.codes;
     if prepared.summary["inputs_located"] != true {
+        let aerosol_source =
+            cams_cache::AerosolSource::parse(prepared.summary["aerosol_source"].as_str())?;
         return Err(format!(
-            "EC/CAMS event inputs are incomplete: {}",
+            "EC/{} event inputs are incomplete: {}",
+            aerosol_source.display_name(),
             prepared.summary
         ));
     }
@@ -354,6 +360,7 @@ fn prepare_context(
         valid,
         anchor,
     } = context;
+    let aerosol_source = cams_cache::AerosolSource::parse(input.aerosol_source.as_deref())?;
     let phase = Instant::now();
     let plan = ecmwf_data::execute(ecmwf_data::Params {
         operation: "plan".into(),
@@ -455,7 +462,6 @@ fn prepare_context(
             round(selected_bbox[3] + 0.6),
         ];
         area = Some(value);
-        let aerosol_source = cams_cache::AerosolSource::parse(input.aerosol_source.as_deref())?;
         let plan = cams_plan(
             &input.cams_cache_dir,
             value,
@@ -505,6 +511,18 @@ fn prepare_context(
         .iter()
         .map(|area| cams_cache::area_key(*area))
         .collect::<Result<Vec<_>, _>>()?;
+    let aerosol_source_is_cams = aerosol_source == cams_cache::AerosolSource::Cams;
+    let aerosol_valid_times = json!(required
+        .iter()
+        .copied()
+        .map(time_contract::iso)
+        .collect::<Vec<_>>());
+    let aerosol_forecast_hours = json!(optical_hours);
+    let aerosol_files = serde_json::to_value(&optics).map_err(|e| e.to_string())?;
+    let aerosol_selections = serde_json::to_value(selected.values().flatten().collect::<Vec<_>>())
+        .map_err(|e| e.to_string())?;
+    let missing_aerosol_valid_times = json!(missing_cams);
+    let aerosol_download = cams_download.clone();
     let summary = json!({
         "contract":"rust-ecmwf-input-plan-v1","model_source":"ec","cycle_utc":time_contract::iso(cycle),
         "provider":{"model":"ifs","member":"ecmwf-ifs-basic","source":input.ec.source,"resolution":input.ec.resolution},
@@ -518,14 +536,25 @@ fn prepare_context(
         "cams_areas":cams_areas,
         "cams_area_key":if cams_area_keys.len() == 1 {json!(cams_area_keys[0])} else {Value::Null},
         "cams_area_keys":cams_area_keys,
-        "cams_valid_times":required.iter().copied().map(time_contract::iso).collect::<Vec<_>>(),
-        "cams_model_forecast_hours":optical_hours,
-        "cams_files":optics,
-        "cams_selections":selected.values().flatten().collect::<Vec<_>>(),
-        "missing_cams_valid_times":missing_cams,"cams_download":cams_download,
-        "ec_download_enabled":input.allow_ec_download,"cams_download_enabled":input.cams_download.is_some(),
+        "aerosol_source":aerosol_source.as_str(),"aerosol_valid_times":aerosol_valid_times,
+        "aerosol_model_forecast_hours":aerosol_forecast_hours,
+        "aerosol_files":aerosol_files,"aerosol_selections":aerosol_selections,
+        "missing_aerosol_valid_times":missing_aerosol_valid_times,
+        "aerosol_download":aerosol_download,
+        "cams_valid_times":if aerosol_source_is_cams {aerosol_valid_times.clone()} else {json!([])},
+        "cams_model_forecast_hours":if aerosol_source_is_cams {aerosol_forecast_hours.clone()} else {json!([])},
+        "cams_files":if aerosol_source_is_cams {aerosol_files.clone()} else {json!([])},
+        "cams_selections":if aerosol_source_is_cams {aerosol_selections.clone()} else {json!([])},
+        "missing_cams_valid_times":if aerosol_source_is_cams {missing_aerosol_valid_times.clone()} else {json!([])},
+        "cams_download":if aerosol_source_is_cams {cams_download} else {Value::Null},
+        "ec_download_enabled":input.allow_ec_download,
+        "aerosol_download_enabled":input.cams_download.is_some(),
+        "cams_download_enabled":aerosol_source_is_cams && input.cams_download.is_some(),
         "ec_resolution":resolved.as_ref().unwrap_or(&plan),
-        "model_cache_hits_validated":missing.is_empty(),"cams_profile_contents_validated":true,
+        "model_cache_hits_validated":missing.is_empty(),
+        "aerosol_profile_contents_validated":missing_cams.is_empty(),
+        "cams_profile_contents_validated":aerosol_source_is_cams && missing_cams.is_empty(),
+        "geos_fp_profile_contents_validated":!aerosol_source_is_cams && missing_cams.is_empty(),
         "derived_cache":input.derived_cache,
         "cams_filename_grib_time_verified":false,"inputs_located":missing.is_empty()&&missing_cams.is_empty(),
         "production_input_lifecycle_complete":false,"public_forecast_complete":false,

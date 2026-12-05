@@ -101,11 +101,10 @@ fn decoded_prior_grid(
     let key = hash(&serde_json::to_vec(&identity).map_err(|e| e.to_string())?);
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let target = root.join(&key);
-    let _guard = crate::cache_lock::Lock::acquire_checked(
-        &root.join(format!("{key}.lock")),
-        300.0,
-        || check_cancel(cancel),
-    )?;
+    let _guard =
+        crate::cache_lock::Lock::acquire_checked(&root.join(format!("{key}.lock")), 300.0, || {
+            check_cancel(cancel)
+        })?;
     if target.is_dir() {
         let receipt: Value = serde_json::from_slice(
             &fs::read(target.join("identity.json")).map_err(|e| e.to_string())?,
@@ -312,11 +311,17 @@ fn blend_corridor_samples(left: &[Value], right: &[Value], weight: f64) -> Vec<V
     let key = |sample: &Value| -> Option<(i64, i64)> {
         let lat = sample["lat"].as_f64()?;
         let lon = sample["lon"].as_f64()?;
-        Some(((lat * 10_000.0).round() as i64, (lon * 10_000.0).round() as i64))
+        Some((
+            (lat * 10_000.0).round() as i64,
+            (lon * 10_000.0).round() as i64,
+        ))
     };
     let mut right_aod = BTreeMap::new();
     for sample in right {
-        if let (Some(k), Some(aod)) = (key(sample), sample["aod550"].as_f64().filter(|v| v.is_finite())) {
+        if let (Some(k), Some(aod)) = (
+            key(sample),
+            sample["aod550"].as_f64().filter(|v| v.is_finite()),
+        ) {
             right_aod.insert(k, aod);
         }
     }
@@ -385,7 +390,10 @@ fn aerosol_reading(
         );
         check_cancel(cancel)?;
         if let (Ok(left_paths), Ok(right_paths)) = (left, right) {
-            if !left_paths.iter().chain(&right_paths).all(|p| crate::geos_fp::is_fsopt_file(p))
+            if !left_paths
+                .iter()
+                .chain(&right_paths)
+                .all(|p| crate::geos_fp::is_fsopt_file(p))
                 && codes.is_none()
             {
                 codes = Some(crate::grib::EcCodes::load()?);
@@ -399,7 +407,8 @@ fn aerosol_reading(
                 let w = f64::from(weight);
                 let aod = aod_left + (aod_right - aod_left) * w;
                 let samples = blend_corridor_samples(&left_samples, &right_samples, w);
-                let source = corridor_source(&left_optics.source, left_paths.iter().chain(&right_paths));
+                let source =
+                    corridor_source(&left_optics.source, left_paths.iter().chain(&right_paths));
                 interpolated = Some((aod, samples, source, left_optics.source));
             }
         }
@@ -1289,7 +1298,8 @@ mod tests {
         let bbox = [178.0, -178.0, 2.0, -1.0];
         let cycle = utc("2026-11-09T00:00:00Z").unwrap();
         let cancel = AtomicBool::new(false);
-        let grid = decoded_prior_grid(&source, root.path(), cycle, 9, bbox, &codes, &cancel).unwrap();
+        let grid =
+            decoded_prior_grid(&source, root.path(), cycle, 9, bbox, &codes, &cancel).unwrap();
         let bytes = fs::read(grid.join("coordinates.npy")).unwrap();
         let array = npyz::NpyFile::new(&bytes[..]).unwrap();
         assert_eq!(array.shape(), &[2, 6]);
@@ -1322,7 +1332,8 @@ mod tests {
         let cycle = utc("2026-11-13T12:00:00Z").unwrap();
         let bbox = [110.0, 130.0, 40.0, 20.0];
         let cancel = AtomicBool::new(false);
-        let grid = decoded_prior_grid(&source, root.path(), cycle, 8, bbox, &codes, &cancel).unwrap();
+        let grid =
+            decoded_prior_grid(&source, root.path(), cycle, 8, bbox, &codes, &cancel).unwrap();
         let bytes = fs::read(grid.join("coordinates.npy")).unwrap();
         let array = npyz::NpyFile::new(&bytes[..]).unwrap();
         let n = array.shape()[1];
@@ -1413,6 +1424,14 @@ mod tests {
         let report = report_payload(&options, &request, adjustment, result, false).unwrap();
         assert_eq!(report["model_source"], "satellite");
         assert_eq!(report["forecast_mode"], "nowcast");
+        assert_eq!(
+            report["quality_components"]["scoring_scope"],
+            "satellite_sector_proxy_v1"
+        );
+        assert_eq!(
+            report["quality_components"]["forward_sector_half_angle_deg"],
+            60.0
+        );
         assert_eq!(report["duration_status"], "unknown");
         assert!(report["duration_minutes"].is_null());
         assert_eq!(
@@ -1492,11 +1511,17 @@ mod tests {
         }));
         assert!(result.unwrap_err().contains("calibrated HSD observations"));
         assert!(
-            !root.path().join(".cache/himawari-hsd/.rust-bundles").exists(),
+            !root
+                .path()
+                .join(".cache/himawari-hsd/.rust-bundles")
+                .exists(),
             "ephemeral export must never leave a persistent .rust-bundles directory"
         );
         assert!(
-            !root.path().join(".cache/himawari-hsd/.rust-advection").exists(),
+            !root
+                .path()
+                .join(".cache/himawari-hsd/.rust-advection")
+                .exists(),
             "ephemeral advection must never leave a persistent .rust-advection directory"
         );
     }

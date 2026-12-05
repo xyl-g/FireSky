@@ -92,6 +92,7 @@ internal fun parseDataReportRows(report: JSONObject): Pair<Boolean, List<DataRow
             missing = item.optInt("missing_count", 0),
             latest = latest,
             policy = item.optString("policy", ""),
+            historicalLocalOnly = item.optBoolean("historical_local_only", false),
             aerosolSource = item.optString("aerosol_source", ""),
         )
     }

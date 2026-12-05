@@ -947,9 +947,18 @@ private fun QualityBreakdownCard(result: JSONObject) {
                 val ratio = percent(c.optNum("forward_burnable_cloud_ratio_peak"))
                 val fwd = percent(c.optNum("forward_burnable_cloud_field_amount_peak"))
                 val total = percent(c.optNum("forward_view_cloud_field_amount_peak"))
+                val halfAngle = c.optNum("forward_sector_half_angle_deg")
+                val scope = stringResource(
+                    when {
+                        halfAngle == null -> R.string.coverage_scope_forward
+                        halfAngle >= 179.5 -> R.string.coverage_scope_all_sky
+                        halfAngle >= 89.5 -> R.string.coverage_scope_hemisphere
+                        else -> R.string.coverage_scope_solar_sector
+                    },
+                )
                 BreakdownCellContent(
                     primary = ratio,
-                    detail = stringResource(R.string.breakdown_forward_total_fmt, fwd, total),
+                    detail = stringResource(R.string.breakdown_forward_total_fmt, scope, fwd, total),
                     primaryColor = MaterialTheme.colorScheme.onBackground,
                 )
             }
@@ -981,12 +990,22 @@ private fun QualityBreakdownCard(result: JSONObject) {
                     primaryColor = deltaColor(delta),
                 )
             }
-            else -> {
+            5 -> {
                 val delta = signedDeltaText(c.optNum("observer_aod_adjustment"))
                 val factor = fmt(c.optNum("observer_aod_contrast_factor"), 3)
                 BreakdownCellContent(
                     primary = delta ?: "—",
                     detail = stringResource(R.string.breakdown_contrast_factor_fmt, factor),
+                    primaryColor = deltaColor(delta),
+                )
+            }
+            else -> {
+                val key = if (idx == 6) "material_adjustment" else "surface_weather_adjustment"
+                val factor = if (idx == 6) "material_factor" else "surface_weather_factor"
+                val delta = signedDeltaText(c.optNum(key))
+                BreakdownCellContent(
+                    primary = delta ?: "—",
+                    detail = "×" + fmt(c.optNum(factor), 3),
                     primaryColor = deltaColor(delta),
                 )
             }
@@ -1000,6 +1019,8 @@ private fun QualityBreakdownCard(result: JSONObject) {
         R.string.breakdown_row_duration,
         R.string.breakdown_row_incoming_aod,
         R.string.breakdown_row_observer_aod,
+        R.string.breakdown_row_material,
+        R.string.breakdown_row_weather,
     )
 
     val gfsLimit = gfsReport?.optJSONObject("quality_components")?.optString("quality_limiting_factor")?.ifEmpty { null }

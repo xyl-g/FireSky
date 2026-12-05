@@ -406,11 +406,15 @@ fn subhorizon_rectangles_do_not_occlude_the_visible_sky() {
     let footprint = |base, top| AngularCloudFootprint {
         azimuth_start_deg: 0.0,
         azimuth_end_deg: 5.0,
+        wrap_azimuth_start_deg: 0.0,
+        wrap_azimuth_end_deg: 0.0,
         remote_base_deg: base,
         remote_top_deg: top,
         source_top_m: 1000.0,
-        azimuth_bin_start: 18,
-        azimuth_bin_end: 19,
+        azimuth_bin_start: 36,
+        azimuth_bin_end: 37,
+        wrap_azimuth_bin_start: 0,
+        wrap_azimuth_bin_end: 0,
         contains_observer: false,
     };
     let mut front_area = 0.0;
@@ -1030,5 +1034,329 @@ fn empty_aerosol_return_paths_keep_terrain_veto_without_building_quadrature_node
         assert_eq!(path.optical_depth, 0.0);
         assert_eq!(path.cloud_transmission, if blocked { 0.0 } else { 1.0 });
         assert!(buffers.observer_horizontal_path.is_empty());
+    }
+}
+
+#[test]
+fn three_hour_ec_bracket_conserves_span_in_temporal_cache_key() {
+    let key = temporal_cache_key(0, 1, 0.25, 2700.0, 8100.0, *TEMPORAL_CACHE_MODE);
+    let (w, l, r) = temporal_cache_inputs(key);
+    assert_eq!(l + r, 10800.0);
+    assert!((l - 2700.0).abs() <= 60.0);
+    assert!((w - l / 10800.0).abs() < 1e-6);
+}
+
+#[test]
+fn anti_solar_clouds_produce_visible_and_burnable_glow() {
+    // Observer at lon=1.0, sun at azimuth=90 (east); cloud at lon=0.5 (west,
+    // 180 deg opposite the sun) represents classic anti-solar glow (反霞).
+    let mut grid = vec![0.0; 9 * GRID_FIELDS];
+    let west = 2 * GRID_FIELDS;
+    grid[west + HIGH] = 0.8;
+    grid[west + HIGH_BLOCKER_OPACITY] = 0.4;
+    grid[west + HIGH_MATERIAL] = 0.9;
+    grid[west + HIGH_BASE] = 8000.0;
+    grid[west + HIGH_TOP] = 10000.0;
+    let observers = [0.0, 1.0, 0.0];
+    let mut samples = [0.0; SAMPLE_FIELDS];
+    samples[0] = -0.5;
+    samples[1] = 90.0;
+    samples[SAMPLE_VALID] = 1.0;
+    let batch = Batch {
+        grid: &grid,
+        aerosol_profiles: &[],
+        time_count: 1,
+        cell_count: 9,
+        observers: &observers,
+        samples: &samples,
+        step_count: 1,
+        rows: 1,
+        cols: 9,
+        lat0: 0.0,
+        lon0: 0.0,
+        spacing: 0.25,
+        radius_km: 200.0,
+        observer_geometry_templates: None,
+    };
+    let mut buffers = SkyBuffers::new();
+    let mut out = vec![0.0; OUTPUT_FIELDS];
+    batch.assess_observer_sky_v2(0, &mut out, &mut buffers);
+    assert!(
+        view(&out, HIGH) > 0.0,
+        "anti-solar high cloud should be visible"
+    );
+    assert!(
+        burn(&out, HIGH) > 0.0,
+        "anti-solar high cloud should be burnable"
+    );
+}
+
+#[test]
+fn distant_anti_solar_clouds_survive_candidate_selection_in_all_directions() {
+    let side = 13;
+    let observers = [0.0, 0.0, 0.0];
+    for (azimuth, row, col) in [(0.0, 2, 6), (90.0, 6, 2), (180.0, 10, 6), (270.0, 6, 10)] {
+        let mut grid = vec![0.0; side * side * GRID_FIELDS];
+        let cloud = &mut grid[(row * side + col) * GRID_FIELDS..][..GRID_FIELDS];
+        cloud[HIGH] = 0.8;
+        cloud[HIGH_BLOCKER_OPACITY] = 0.4;
+        cloud[HIGH_MATERIAL] = 0.9;
+        cloud[HIGH_BASE] = 8000.0;
+        cloud[HIGH_TOP] = 10000.0;
+        let mut samples = [0.0; SAMPLE_FIELDS];
+        samples[0] = -0.5;
+        samples[1] = azimuth;
+        samples[SAMPLE_VALID] = 1.0;
+        let batch = Batch {
+            grid: &grid,
+            aerosol_profiles: &[],
+            time_count: 1,
+            cell_count: side * side,
+            observers: &observers,
+            samples: &samples,
+            step_count: 1,
+            rows: side,
+            cols: side,
+            lat0: -1.5,
+            lon0: -1.5,
+            spacing: 0.25,
+            radius_km: 200.0,
+            observer_geometry_templates: None,
+        };
+        for fused in [false, true] {
+            let mut buffers = SkyBuffers::new();
+            buffers.unified_projection_sort_enabled = fused;
+            let mut output = vec![0.0; OUTPUT_FIELDS];
+            batch.assess_observer_sky_v2(0, &mut output, &mut buffers);
+            assert!(
+                view(&output, HIGH) > 0.0,
+                "distant anti-solar cloud culled at azimuth={azimuth}, fused={fused}"
+            );
+            assert!(
+                burn(&output, HIGH) > 0.0,
+                "distant anti-solar cloud unlit at azimuth={azimuth}, fused={fused}"
+            );
+        }
+    }
+}
+
+#[test]
+fn anti_solar_meridian_crossing_wraps_azimuth_without_clipping() {
+    // A cloud centered at +180 deg (directly opposite the sun) must cover the
+    // same angular solid angle as an identical anti-solar cloud at +140 deg.
+    let footprint_seam = angular_cloud_footprint(270.0, 90.0, 50.0, 6000.0, 9000.0, 0.25, 0.0);
+    let footprint_mid = angular_cloud_footprint(230.0, 90.0, 50.0, 6000.0, 9000.0, 0.25, 0.0);
+    let mut seam_area = 0.0f32;
+    for_each_angular_cloud_rect_precomputed(
+        footprint_seam,
+        270.0,
+        90.0,
+        50.0,
+        6000.0,
+        0.25,
+        0.0,
+        |_, rect| seam_area += rect.area(),
+    );
+    let mut mid_area = 0.0f32;
+    for_each_angular_cloud_rect_precomputed(
+        footprint_mid,
+        230.0,
+        90.0,
+        50.0,
+        6000.0,
+        0.25,
+        0.0,
+        |_, rect| mid_area += rect.area(),
+    );
+    assert!(
+        (seam_area - mid_area).abs() < 1e-4,
+        "anti-solar seam cloud lost area: seam={seam_area} mid={mid_area}"
+    );
+}
+
+#[test]
+fn incoming_block_risk_uses_unsaturated_full_sky_area() {
+    let forward_reference =
+        VIEW_AZIMUTH_EFFECTIVE_BINS * (VIEW_ELEVATION_BINS as f32).to_radians().sin();
+    let view = forward_reference * 1.25;
+    let blocked = forward_reference * 0.25;
+    assert!((angular_incoming_block_risk(view, blocked) - 0.2).abs() < 1e-6);
+    assert_eq!(angular_incoming_block_risk(view, 0.0), 0.0);
+    assert_eq!(angular_incoming_block_risk(0.0, blocked), 0.0);
+}
+
+#[test]
+fn rayleigh_reddening_damps_high_sun_daylight_clouds_and_vividness() {
+    let grid = high_cloud_grid(2, 6000.0, 9000.0, 0.4);
+    let sunset = checked_frame(&grid, -0.5, 200.0);
+    let high_sun = checked_frame(&grid, 7.5, 200.0);
+    let sunset_load = sunset[VIEW_DIAGNOSTIC_OFFSET + 2];
+    let high_sun_load = high_sun[VIEW_DIAGNOSTIC_OFFSET + 2];
+    assert!(
+        sunset_load > high_sun_load * 2.0,
+        "sunset load ({sunset_load}) should greatly exceed high-sun daylight load ({high_sun_load})"
+    );
+    assert!(
+        sunset[4] > high_sun[4],
+        "sunset vividness ({}) should exceed high-sun vividness ({})",
+        sunset[4],
+        high_sun[4]
+    );
+    // In clean air (AOD = 0), high-sun Rayleigh damping must not pollute
+    // incoming_aod_illumination_factor (incoming_load / material_load).
+    let high_sun_mat = high_sun[VIEW_DIAGNOSTIC_OFFSET + 3];
+    let high_sun_inc = high_sun[VIEW_DIAGNOSTIC_OFFSET + 19];
+    assert!(
+        high_sun_mat > 0.0 && (high_sun_inc / high_sun_mat - 1.0).abs() < 1e-5,
+        "clean-air incoming AOD factor polluted at high sun: inc={high_sun_inc} mat={high_sun_mat}"
+    );
+}
+
+#[test]
+fn material_reference_cap_prevents_high_quality_clouds_subsidizing_low_quality_clouds() {
+    let mut grid = vec![0.0; 6 * GRID_FIELDS];
+    let a = 2 * GRID_FIELDS;
+    grid[a + HIGH] = 0.8;
+    grid[a + HIGH_BLOCKER_OPACITY] = 0.4;
+    grid[a + HIGH_MATERIAL] = 0.98;
+    grid[a + HIGH_BASE] = 7000.0;
+    grid[a + HIGH_TOP] = 9000.0;
+    let frame = checked_frame(&grid, -0.1, 200.0);
+    let burn_area = frame[VIEW_DIAGNOSTIC_OFFSET + 1];
+    let material_load = frame[VIEW_DIAGNOSTIC_OFFSET + 3];
+    let effective_material = material_load / (2.5 * burn_area.max(1e-6));
+    assert!(
+        effective_material <= MATERIAL_REFERENCE_QUALITY + 1e-4,
+        "effective material ({effective_material}) should be capped at 0.72 per cloud"
+    );
+}
+
+#[test]
+fn saturated_all_sky_area_does_not_apply_a_second_incoming_cloud_penalty() {
+    let cells = 81;
+    let mut grid = vec![0.0; cells * GRID_FIELDS];
+    for column in grid.chunks_exact_mut(GRID_FIELDS) {
+        column[HIGH] = 1.0;
+        column[HIGH_BLOCKER_OPACITY] = 1.0;
+        column[HIGH_MATERIAL] = 0.9;
+        column[HIGH_BASE] = 6000.0;
+        column[HIGH_TOP] = 6100.0;
+        column[VISIBILITY] = 20_000.0;
+    }
+    let observers = [1.0, 1.0, 0.0];
+    let samples = [0.0, 90.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let batch = Batch {
+        grid: &grid,
+        aerosol_profiles: &[],
+        time_count: 1,
+        cell_count: cells,
+        observers: &observers,
+        samples: &samples,
+        step_count: 1,
+        rows: 9,
+        cols: 9,
+        lat0: 0.0,
+        lon0: 0.0,
+        spacing: 0.25,
+        radius_km: 200.0,
+        observer_geometry_templates: None,
+    };
+    for fused in [true, false] {
+        let mut buffers = SkyBuffers::new();
+        buffers.unified_projection_sort_enabled = fused;
+        let mut out = [0.0; OUTPUT_FIELDS];
+        batch.assess_observer_sky_v2(0, &mut out, &mut buffers);
+        assert_eq!(out[VIEW_DIAGNOSTIC_OFFSET], 1.0);
+        assert!(out[VIEW_DIAGNOSTIC_OFFSET + 1] > 0.5);
+        let row = crate::quality::ledger_row(&out, &samples, 0.0);
+        let capped = crate::native::quality::score_instant(&row, true, true);
+        let uncapped = crate::native::quality::score_instant(&row, true, false);
+        assert!((capped[6] - f64::from(out[44])).abs() < 1e-6);
+        assert!((capped[0] - uncapped[0]).abs() < 1e-6);
+        let mut audit = PathAuditSummary::default();
+        batch.assess_observer_sky_v2_with_audit(0, &mut out, &mut buffers, &mut audit);
+        assert!(
+            audit.pb_decomposition_error.abs() < 1e-5,
+            "saturated sky self-loss decomposition: {}",
+            audit.pb_decomposition_error
+        );
+    }
+}
+
+#[test]
+fn identical_stationary_frames_preserve_real_cloud_gaps_at_every_interpolation_weight() {
+    for cloud_family in [HIGH, LOW] {
+        let mut grid = vec![0.0; 2 * 60 * GRID_FIELDS];
+        for frame in grid.chunks_exact_mut(60 * GRID_FIELDS) {
+            for (cell, column) in frame.chunks_exact_mut(GRID_FIELDS).enumerate() {
+                column[VISIBILITY] = 20_000.0;
+                if (1..=25).contains(&cell) && cell != 2 {
+                    let (material, opacity, base, top, height) = if cloud_family == HIGH {
+                        (
+                            HIGH_MATERIAL,
+                            HIGH_BLOCKER_OPACITY,
+                            HIGH_BASE,
+                            HIGH_TOP,
+                            5000.0,
+                        )
+                    } else {
+                        (LOW_MATERIAL, LOW_BLOCKER_OPACITY, LOW_BASE, LOW_TOP, 1500.0)
+                    };
+                    column[cloud_family] = 0.8;
+                    column[material] = 0.9;
+                    column[opacity] = 0.4;
+                    column[base] = height;
+                    column[top] = height + 600.0;
+                }
+            }
+        }
+        let observers = [0.0, 0.0, 0.0];
+        let mut reference: Option<[f32; OUTPUT_FIELDS]> = None;
+        for weight in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let samples = [
+                -1.0,
+                90.0,
+                0.0,
+                1.0,
+                weight,
+                0.0,
+                1.0,
+                weight * 3600.0,
+                (1.0 - weight) * 3600.0,
+            ];
+            let batch = Batch {
+                grid: &grid,
+                aerosol_profiles: &[],
+                time_count: 2,
+                cell_count: 60,
+                observers: &observers,
+                samples: &samples,
+                step_count: 1,
+                rows: 1,
+                cols: 60,
+                lat0: 0.0,
+                lon0: 0.0,
+                spacing: 0.25,
+                radius_km: 200.0,
+                observer_geometry_templates: None,
+            };
+            for fused in [true, false] {
+                let mut buffers = SkyBuffers::new();
+                buffers.unified_projection_sort_enabled = fused;
+                let mut out = [0.0; OUTPUT_FIELDS];
+                batch.assess_observer_sky_v2(0, &mut out, &mut buffers);
+                if let Some(expected) = reference {
+                    for (field, (&a, &b)) in out.iter().zip(&expected).enumerate() {
+                        assert!(
+                            (a - b).abs() < 1e-5,
+                            "family={cloud_family} weight={weight} field={field}: {a} != {b}"
+                        );
+                    }
+                } else {
+                    assert!(out[44] > 0.005);
+                    reference = Some(out);
+                }
+            }
+        }
     }
 }

@@ -74,9 +74,22 @@ enum L10n {
     // 状态
     static func status(_ chinese: String) -> String {
         guard isEnglish else { return chinese }
+        let pastPrefix = "旧日期仅本地缓存 · "
+        if chinese.hasPrefix(pastPrefix) {
+            return "Past date local cache only · " + status(String(chinese.dropFirst(pastPrefix.count)))
+        }
         switch chinese {
         case "已完成": return "Completed"
         case "需下载": return "Download needed"
+        case "下载缺失数据": return "Download Missing Data"
+        case "历史缓存不完整": return "Historical cache incomplete"
+        case "历史缓存": return "Historical cache"
+        case "历史缓存缺失": return "Historical cache missing"
+        case "历史缓存不完整，无法预测": return "Historical cache incomplete; forecast unavailable"
+        case "本地历史缓存不完整，无法联网补齐": return "Historical cache incomplete; download unavailable"
+        case "已找到历史缓存，发布周期未核验": return "Historical cache found; publication unverified"
+        case "已找到历史缓存，但存在较新发布周期": return "Historical cache found; a newer cycle exists"
+        case "已找到历史缓存，发布周期已核验": return "Historical cache found; publication verified"
         case "可更新": return "Update available"
         case "已下载": return "Downloaded"
         case "待核验": return "Unverified"
@@ -363,7 +376,7 @@ enum L10n {
         "大气光学": "Atmospheric optics",
         "时效与可靠性": "Freshness & reliability",
         "有效可烧云量": "Visible burnable cloud",
-        "前向可烧云占视野比例": "Visible burnable cloud coverage",
+        "有效可烧云占比": "Effective burnable cloud share",
         "云质厚度": "Cloud depth",
         "云体材质负载": "Cloud material load",
         "亮度色彩": "Brightness & color",

@@ -166,7 +166,12 @@ fn write_new(path: &Path, value: &impl Serialize, limit: u64) -> Result<SourceId
         .map_err(|e| e.to_string())?;
     regular_identity(path)
 }
-fn publish_json(dir: &Path, target: &Path, value: &impl Serialize, limit: u64) -> Result<(), String> {
+fn publish_json(
+    dir: &Path,
+    target: &Path,
+    value: &impl Serialize,
+    limit: u64,
+) -> Result<(), String> {
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > limit {
         return Err("response cache JSON exceeds bound".into());

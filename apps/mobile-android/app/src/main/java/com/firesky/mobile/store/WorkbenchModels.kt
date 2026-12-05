@@ -19,8 +19,15 @@ data class DataRow(
     val latest: Boolean = true,
     /** 日期策略（v1.8.0）：past-local-cache-only 表示旧日期仅本地缓存。 */
     val policy: String = "",
+    val historicalLocalOnly: Boolean = false,
     val aerosolSource: String = "",
 ) {
+    val isHistoricalLocalOnly: Boolean
+        get() = historicalLocalOnly || policy == "past-local-cache-only" || policy == "past_local_only"
+    val needsCycleAgeConfirmation: Boolean
+        get() = ready && !isHistoricalLocalOnly && (!verified || !latest)
+    val updateAvailable: Boolean
+        get() = ready && !isHistoricalLocalOnly && verified && !latest
     val id: String get() = source
     val title: String get() = when {
         source == "cams" && aerosolSource == "geos-fp" -> "GEOS-FP"
@@ -29,18 +36,25 @@ data class DataRow(
         else -> source.uppercase()
     }
     val status: String get() = when {
+        !ready && isHistoricalLocalOnly -> "历史缓存缺失"
         !ready -> "需下载"
-        old -> "可更新"
-        else -> "已下载"
+        isHistoricalLocalOnly -> "历史缓存"
+        updateAvailable -> "可更新"
+        verified -> "已下载"
+        else -> "待核验"
     }
     val detail: String get() {
         val base = when {
+            isHistoricalLocalOnly && !ready -> "本地历史缓存不完整，无法联网补齐"
+            isHistoricalLocalOnly && !verified -> "已找到历史缓存，发布周期未核验"
+            isHistoricalLocalOnly && !latest -> "已找到历史缓存，但存在较新发布周期"
+            isHistoricalLocalOnly -> "已找到历史缓存，发布周期已核验"
             !ready -> if (missing > 0) "本次预测数据不完整" else "尚未下载本次预测数据"
-            old -> if (verified) "有新发布的数据可更新" else "非最新发布周期"
+            updateAvailable -> "有新发布的数据可更新"
             verified -> "发布周期已核验"
             else -> "更新待核验"
         }
-        return if (policy == "past-local-cache-only") "旧日期仅本地缓存 · $base" else base
+        return if (isHistoricalLocalOnly) "旧日期仅本地缓存 · $base" else base
     }
 }
 
@@ -494,10 +508,13 @@ data class WorkbenchState(
 
     /** 镜像引擎 `needs_cycle_age_confirmation`：已就绪数据中存在未核验或非最新周期时需显式确认。 */
     val needsCycleAgeConfirmation: Boolean
-        get() = ready && rows.any { it.ready && (!it.verified || !it.latest) }
+        get() = ready && rows.any { it.needsCycleAgeConfirmation }
 
     val flaggedCycleAgeRows: List<DataRow>
-        get() = rows.filter { it.ready && (!it.verified || !it.latest) }
+        get() = rows.filter { it.needsCycleAgeConfirmation }
+
+    val historicalCacheMissing: Boolean
+        get() = !ready && rows.any { it.isHistoricalLocalOnly && !it.ready }
 
     val selectedRegionPreset: RegionalPreset
         get() = availableRegions.firstOrNull { it.code == selectedRegionCode }

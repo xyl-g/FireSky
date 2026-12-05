@@ -131,6 +131,7 @@ pub const AEROSOL_PROFILE_LEVELS: usize = 11;
 pub const OBSERVER_FIELDS: usize = 3;
 pub const SAMPLE_FIELDS: usize = 9;
 pub const VIEW_DIAGNOSTIC_OFFSET: usize = 43;
+const MAX_SURFACE_WEATHER_SAMPLE_DISTANCE_KM: f32 = 80.0;
 // [0] forward visible cloud field, [1] forward burnable cloud field,
 // [2] aerosol-dimmed burnable load, [3] pre-aerosol material load,
 // [4] dominant burnable pressure-family code, [5..10] azimuthal layer amounts, [11..13]
@@ -236,11 +237,26 @@ const SAMPLE_VALID: usize = 6;
 const SAMPLE_LEFT_SECONDS: usize = 7;
 const SAMPLE_RIGHT_SECONDS: usize = 8;
 
-const VIEW_AZIMUTH_BINS: usize = 36;
-const VIEW_AZIMUTH_HALF_DEG: f32 = 90.0;
+const VIEW_AZIMUTH_BINS: usize = 72;
+const VIEW_AZIMUTH_HALF_DEG: f32 = 180.0;
 const VIEW_AZIMUTH_BIN_DEG: f32 = 5.0;
-const FIELD_FORWARD_HALF_DEG: f32 = 90.0;
+const ANTI_SOLAR_AZIMUTH_WEIGHT: f32 = 0.35;
+// Normalize against the forward-hemisphere solid angle (36 bins) so a 100%
+// forward-sky burn still reaches 1.0 (2.50 in cloud_amount_score), while
+// anti-solar clouds contribute a weighted bonus capped at 1.0.
+const VIEW_AZIMUTH_EFFECTIVE_BINS: f32 = 36.0;
+const MATERIAL_REFERENCE_QUALITY: f32 = 0.72;
 const CONTAINING_CELL_MAX_DISTANCE_PER_DEG_KM: f32 = 80.0;
+
+#[inline(always)]
+fn view_azimuth_weight(azimuth_bin: usize) -> f32 {
+    let center_deg = -VIEW_AZIMUTH_HALF_DEG + (azimuth_bin as f32 + 0.5) * VIEW_AZIMUTH_BIN_DEG;
+    if center_deg.abs() <= 90.0 {
+        1.0
+    } else {
+        ANTI_SOLAR_AZIMUTH_WEIGHT
+    }
+}
 // The strongest cloud patch proves that an azimuth can burn; the radial mean
 // prevents one isolated range cell from representing the entire line of sight.
 const VIEW_ELEVATION_BINS: usize = 90;
@@ -290,11 +306,10 @@ const MID_V: usize = 33;
 const LOW_U: usize = 34;
 const LOW_V: usize = 35;
 
-// The observer-field pass is a solar-facing half-plane, not a camera cone. The domain is the
-// complete model cloud field in front of the observer. The field amount is
-// an area-weighted fraction over every grid cell in the half-disk, including
-// clear cells; this is deliberately independent of target ranking and camera
-// solid angle.
+// The observer-field pass covers the full 360-degree sky, not a camera cone.
+// Angular reductions weight the solar-facing hemisphere fully and the
+// anti-solar hemisphere by 0.35, normalized to the forward hemisphere. The
+// field amount includes clear cells and is independent of target ranking.
 // Keep a narrow uncertainty band around the squared-radius boundary. The
 // final hypot comparison preserves the previous f32 inclusion semantics.
 const RADIUS_SQUARED_PREFILTER_MARGIN: f32 = 1.0e-5;
@@ -315,7 +330,7 @@ const MIN_CONNECTED_TARGET_DECK_AMOUNT: f32 = 0.10;
 // The observer return leg is a contrast-response proxy, not a second direct
 // beam. Its exponent is empirical and must remain explicitly separated from
 // the raw Beer-Lambert transmission emitted as a radiometric diagnostic.
-const OBSERVER_CONTRAST_PERCEPTUAL_EXPONENT: f32 = 0.025;
+const OBSERVER_CONTRAST_PERCEPTUAL_EXPONENT: f32 = 0.075;
 const SOLAR_SEMI_DIAMETER_DEG: f32 = 0.2666667;
 const EARTH_RADIUS_KM: f32 = 6371.0;
 const OBSERVER_EFFECTIVE_RADIUS_KM: f32 = EARTH_RADIUS_KM * (7.0 / 6.0);
@@ -1124,30 +1139,18 @@ enum TemporalCacheMode {
 static TEMPORAL_CACHE_MODE: LazyLock<TemporalCacheMode> = LazyLock::new(|| {
     if std::env::var_os("FIRESKY_NATIVE_EXACT_TEMPORAL_KEYS").is_some() {
         TemporalCacheMode::Exact
-    } else if std::env::var_os("FIRESKY_NATIVE_CONSISTENT_TEMPORAL_KEYS").is_some() {
-        TemporalCacheMode::Consistent120
-    } else {
+    } else if std::env::var_os("FIRESKY_NATIVE_LEGACY_QUANTIZED_TEMPORAL_KEYS").is_some() {
         TemporalCacheMode::Quantized120
+    } else {
+        TemporalCacheMode::Consistent120
     }
 });
 
-/// Temporal cache key quantization. Raw f32 bits of weight/seconds differ
-/// per observer even inside one model bracket, exploding the shared cache
-/// key count. Bucketing to 120 s (weight included, expressed through the
-/// bracket span) bounds each temporal input's rounding error to 60 seconds.
-/// This is an approximation, not bitwise reuse of the raw temporal inputs.
-/// `weight_bits` always stores a dimensionless 0..1 weight: the bucketed
-/// seconds are divided back by the bracket span before reconstruction.
-///
-/// `Quantized120` rounds weight, left seconds and right seconds independently,
-/// so the reconstructed seconds need not sum to the bracket span (60/180 s
-/// becomes 0/240 s while the weight becomes 120/3600). `Consistent120` instead
-/// rounds the elapsed time from the bracket start once and derives weight,
-/// left seconds and right seconds from that single value: the bracket sum and
-/// endpoints are preserved exactly and one bucket index drives every temporal
-/// input. It remains an explicit approximation (up to 60 s per side), selected
-/// with FIRESKY_NATIVE_CONSISTENT_TEMPORAL_KEYS; the production default is
-/// unchanged until A/B evidence against the exact mode is recorded.
+/// Temporal cache key quantization. Uses the true physical bracket span from
+/// `left_seconds + right_seconds` (supporting 1h GFS, 3h EC / GFS-f120+, and
+/// 6h brackets) when valid, falling back to `((right - left) * 3600)` only for
+/// degenerate inputs. `Consistent120` (default) rounds elapsed time once so
+/// `left_seconds + right_seconds == span` and `weight == left / span` hold.
 fn temporal_cache_key(
     left: usize,
     right: usize,
@@ -1166,19 +1169,25 @@ fn temporal_cache_key(
         };
     }
     let bucket = |value: f32| (value / 120.0).round_ties_even() * 120.0;
-    // Weight advances one unit per bracket; GFS steps are hourly, so express
-    // it in seconds (3600 per frame index) to align with the seconds buckets.
-    let span = if right > left {
+    let raw_span = if left_seconds.is_finite()
+        && right_seconds.is_finite()
+        && left_seconds >= 0.0
+        && right_seconds >= 0.0
+    {
+        (left_seconds + right_seconds).round()
+    } else {
+        0.0
+    };
+    let span = if raw_span >= 1800.0 {
+        raw_span
+    } else if right > left {
         ((right - left) * 3600) as f32
     } else {
         3600.0
     };
     if mode == TemporalCacheMode::Consistent120 {
-        // Round the elapsed time from the bracket start once. The weight and
-        // both remaining-second sides are derived from that single bucket so
-        // left + right == span holds exactly for every reconstructed input.
         let elapsed = (weight * span).clamp(0.0, span);
-        let bucketed = bucket(elapsed);
+        let bucketed = bucket(elapsed).clamp(0.0, span);
         return LayerCacheKey {
             left,
             right,
@@ -1576,8 +1585,6 @@ struct ObserverCellGeometry {
     cell: usize,
     lat: f32,
     lon: f32,
-    north_km: f32,
-    east_km: f32,
     bearing_deg: f32,
     distance_km: f32,
     area_weight: f32,
@@ -1612,8 +1619,6 @@ struct ObserverPathSpan {
 struct ObserverGeometryTemplateCell {
     col_offset: isize,
     lat: f32,
-    north_km: f32,
-    east_km: f32,
     bearing_deg: f32,
     distance_km: f32,
     area_weight: f32,
@@ -1750,8 +1755,6 @@ impl ObserverGeometryTemplates {
                     template_cells.push(ObserverGeometryTemplateCell {
                         col_offset,
                         lat: target_lat,
-                        north_km,
-                        east_km,
                         bearing_deg: east_km.atan2(north_km).to_degrees().rem_euclid(360.0),
                         distance_km,
                         area_weight: target_lat.to_radians().cos().abs().max(0.2),
@@ -1778,21 +1781,29 @@ impl ObserverGeometryTemplates {
     }
 }
 
+fn solar_rayleigh_reddening_factor(local_solar_elevation_deg: f32) -> f32 {
+    if !local_solar_elevation_deg.is_finite() {
+        return 1.0;
+    }
+    // Below +2 deg, long spherical Rayleigh airmass strongly filters short
+    // blue/green wavelengths, yielding vivid red/orange twilight illumination.
+    // Above +2 deg toward +8 deg, sunlight transitions to neutral white daylight.
+    1.0 - 0.75 * smooth_gate(local_solar_elevation_deg, 2.0, 8.0)
+}
+
 fn fire_cloud_illumination_from_aerosol_tau(optical_depth: f32) -> f32 {
     if !optical_depth.is_finite() {
         return 0.0;
     }
-    // The input transmission is physical Beer-Lambert attenuation. The output
-    // is deliberately a calibrated visibility/exposure response, not a
-    // radiance or probability: the breakpoints encode the finite human/camera
-    // dynamic range and must not be described as a radiative-transfer law.
-    // The raw transmission remains the physical diagnostic used separately.
-    const POINTS: [(f32, f32); 6] = [
+    // Calibrated visibility/exposure response responsive across moderate-to-heavy
+    // haze (tau 0.5..4.0) instead of staying flat at 1.0 until tau = 3.0.
+    const POINTS: [(f32, f32); 7] = [
         (1.0 / 5000.0, 0.0),
-        (1.0 / 1000.0, 0.15),
-        (1.0 / 500.0, 0.35),
-        (1.0 / 50.0, 0.85),
-        (1.0 / 20.0, 1.0),
+        (1.0 / 1000.0, 0.14),
+        (1.0 / 500.0, 0.34),
+        (1.0 / 50.0, 0.72),
+        (1.0 / 10.0, 0.88),
+        (1.0 / 2.5, 0.97),
         (1.0, 1.0),
     ];
     let transmission = (-optical_depth.clamp(0.0, 20.0)).exp();
@@ -1825,7 +1836,7 @@ fn observer_cloud_contrast_from_aerosol_tau(optical_depth: f32) -> f32 {
     let transmission = (-optical_depth.clamp(0.0, 20.0)).exp();
     // Bot's published examples and cross-section diagnostics reduce quality
     // by roughly 6-29% for ordinary AOD scenes rather than multiplying the
-    // result by raw Beer-Lambert transmission. A 0.025 perceptual exponent
+    // result by raw Beer-Lambert transmission. A 0.075 perceptual exponent
     // keeps the return-path correction gradual while the gate below still
     // removes detail when the return beam falls into the per-mille range.
     let adapted_contrast = transmission.powf(OBSERVER_CONTRAST_PERCEPTUAL_EXPONENT);
@@ -1934,11 +1945,15 @@ fn containing_cell_exit_distance_km(
 struct AngularCloudFootprint {
     azimuth_start_deg: f32,
     azimuth_end_deg: f32,
+    wrap_azimuth_start_deg: f32,
+    wrap_azimuth_end_deg: f32,
     remote_base_deg: f32,
     remote_top_deg: f32,
     source_top_m: f32,
     azimuth_bin_start: usize,
     azimuth_bin_end: usize,
+    wrap_azimuth_bin_start: usize,
+    wrap_azimuth_bin_end: usize,
     contains_observer: bool,
 }
 
@@ -1991,17 +2006,39 @@ fn angular_cloud_footprint_with_radius(
         )
         .is_some()
     };
-    let (azimuth_start_deg, azimuth_end_deg) = if contains_observer {
-        (-VIEW_AZIMUTH_HALF_DEG, VIEW_AZIMUTH_HALF_DEG)
-    } else {
-        let half_width = (footprint_radius_km / distance_km.max(1.0))
-            .atan()
-            .to_degrees();
-        (
-            (center_deg - half_width).max(-VIEW_AZIMUTH_HALF_DEG),
-            (center_deg + half_width).min(VIEW_AZIMUTH_HALF_DEG),
-        )
-    };
+    let ((azimuth_start_deg, azimuth_end_deg), (wrap_azimuth_start_deg, wrap_azimuth_end_deg)) =
+        if contains_observer {
+            ((-VIEW_AZIMUTH_HALF_DEG, VIEW_AZIMUTH_HALF_DEG), (0.0, 0.0))
+        } else {
+            let half_width = (footprint_radius_km / distance_km.max(1.0))
+                .atan()
+                .to_degrees()
+                .min(VIEW_AZIMUTH_HALF_DEG);
+            let raw_start = center_deg - half_width;
+            let raw_end = center_deg + half_width;
+            let full_span = 2.0 * VIEW_AZIMUTH_HALF_DEG;
+            if raw_end - raw_start >= full_span {
+                ((-VIEW_AZIMUTH_HALF_DEG, VIEW_AZIMUTH_HALF_DEG), (0.0, 0.0))
+            } else if raw_end > VIEW_AZIMUTH_HALF_DEG {
+                (
+                    (raw_start.max(-VIEW_AZIMUTH_HALF_DEG), VIEW_AZIMUTH_HALF_DEG),
+                    (
+                        -VIEW_AZIMUTH_HALF_DEG,
+                        (raw_end - full_span).min(VIEW_AZIMUTH_HALF_DEG),
+                    ),
+                )
+            } else if raw_start < -VIEW_AZIMUTH_HALF_DEG {
+                (
+                    (-VIEW_AZIMUTH_HALF_DEG, raw_end.min(VIEW_AZIMUTH_HALF_DEG)),
+                    (
+                        (raw_start + full_span).max(-VIEW_AZIMUTH_HALF_DEG),
+                        VIEW_AZIMUTH_HALF_DEG,
+                    ),
+                )
+            } else {
+                ((raw_start, raw_end), (0.0, 0.0))
+            }
+        };
     let far_distance_km = (distance_km + footprint_radius_km).max(1.0);
     let near_distance_km = (distance_km - footprint_radius_km).max(1.0);
     let remote_base_deg = apparent_elevation(far_distance_km, cloud_base_m)
@@ -2012,20 +2049,31 @@ fn angular_cloud_footprint_with_radius(
         apparent_elevation(near_distance_km, cloud_top_m)
             .clamp(VIEW_SUB_HORIZON_FLOOR_DEG, VIEW_ELEVATION_BINS as f32)
     };
-    let azimuth_bin_start = (((azimuth_start_deg + VIEW_AZIMUTH_HALF_DEG) / VIEW_AZIMUTH_BIN_DEG)
-        .floor() as isize)
-        .clamp(0, VIEW_AZIMUTH_BINS as isize) as usize;
-    let azimuth_bin_end = (((azimuth_end_deg + VIEW_AZIMUTH_HALF_DEG) / VIEW_AZIMUTH_BIN_DEG).ceil()
-        as isize)
-        .clamp(0, VIEW_AZIMUTH_BINS as isize) as usize;
+    let bin_range = |start: f32, end: f32| -> (usize, usize) {
+        if end <= start {
+            return (0, 0);
+        }
+        let b_start = (((start + VIEW_AZIMUTH_HALF_DEG) / VIEW_AZIMUTH_BIN_DEG).floor() as isize)
+            .clamp(0, VIEW_AZIMUTH_BINS as isize) as usize;
+        let b_end = (((end + VIEW_AZIMUTH_HALF_DEG) / VIEW_AZIMUTH_BIN_DEG).ceil() as isize)
+            .clamp(0, VIEW_AZIMUTH_BINS as isize) as usize;
+        (b_start, b_end)
+    };
+    let (azimuth_bin_start, azimuth_bin_end) = bin_range(azimuth_start_deg, azimuth_end_deg);
+    let (wrap_azimuth_bin_start, wrap_azimuth_bin_end) =
+        bin_range(wrap_azimuth_start_deg, wrap_azimuth_end_deg);
     AngularCloudFootprint {
         azimuth_start_deg,
         azimuth_end_deg,
+        wrap_azimuth_start_deg,
+        wrap_azimuth_end_deg,
         remote_base_deg,
         remote_top_deg,
         source_top_m: cloud_top_m,
         azimuth_bin_start,
         azimuth_bin_end,
+        wrap_azimuth_bin_start,
+        wrap_azimuth_bin_end,
         contains_observer,
     }
 }
@@ -2064,51 +2112,67 @@ fn for_each_angular_cloud_rect_precomputed(
     latitude_deg: f32,
     mut visit: impl FnMut(usize, AngularRect),
 ) {
-    if footprint.azimuth_end_deg <= footprint.azimuth_start_deg {
-        return;
-    }
-    for azimuth_bin in footprint.azimuth_bin_start..footprint.azimuth_bin_end {
-        let bin_start = -VIEW_AZIMUTH_HALF_DEG + azimuth_bin as f32 * VIEW_AZIMUTH_BIN_DEG;
-        let bin_end = bin_start + VIEW_AZIMUTH_BIN_DEG;
-        let bin_center = 0.5 * (bin_start + bin_end);
-        let x0 = ((footprint.azimuth_start_deg.max(bin_start) - bin_start) / VIEW_AZIMUTH_BIN_DEG)
-            .clamp(0.0, 1.0);
-        let x1 = ((footprint.azimuth_end_deg.min(bin_end) - bin_start) / VIEW_AZIMUTH_BIN_DEG)
-            .clamp(0.0, 1.0);
-        let base = if footprint.contains_observer {
-            let exit_distance_km = containing_cell_exit_distance_km(
-                bearing,
-                distance_km,
-                solar_azimuth + bin_center,
-                cell_spacing_deg,
-                latitude_deg,
-            )
-            .unwrap_or(0.0);
-            apparent_elevation(exit_distance_km.max(0.001), cloud_base_m)
-                .clamp(VIEW_SUB_HORIZON_FLOOR_DEG, VIEW_ELEVATION_BINS as f32)
-        } else {
-            footprint.remote_base_deg
-        };
-        let top = footprint.remote_top_deg;
-        if top <= base || top <= 0.0 || base >= VIEW_ELEVATION_BINS as f32 {
+    let segments = [
+        (
+            footprint.azimuth_start_deg,
+            footprint.azimuth_end_deg,
+            footprint.azimuth_bin_start,
+            footprint.azimuth_bin_end,
+        ),
+        (
+            footprint.wrap_azimuth_start_deg,
+            footprint.wrap_azimuth_end_deg,
+            footprint.wrap_azimuth_bin_start,
+            footprint.wrap_azimuth_bin_end,
+        ),
+    ];
+    for (seg_start_deg, seg_end_deg, bin_start_idx, bin_end_idx) in segments {
+        if seg_end_deg <= seg_start_deg {
             continue;
         }
-        let elevation_start = base.floor().clamp(0.0, VIEW_ELEVATION_BINS as f32) as usize;
-        let elevation_end = top.ceil().clamp(1.0, VIEW_ELEVATION_BINS as f32) as usize;
-        for elevation_bin in elevation_start..elevation_end {
-            let bin_base = elevation_bin as f32;
-            let y0 = (base.max(bin_base) - bin_base).clamp(0.0, 1.0);
-            let rect = AngularRect {
-                x0,
-                x1,
-                y0,
-                y1: (top.min(bin_base + 1.0) - bin_base).clamp(0.0, 1.0),
+        for azimuth_bin in bin_start_idx..bin_end_idx {
+            let bin_start = -VIEW_AZIMUTH_HALF_DEG + azimuth_bin as f32 * VIEW_AZIMUTH_BIN_DEG;
+            let bin_end = bin_start + VIEW_AZIMUTH_BIN_DEG;
+            let bin_center = 0.5 * (bin_start + bin_end);
+            let x0 =
+                ((seg_start_deg.max(bin_start) - bin_start) / VIEW_AZIMUTH_BIN_DEG).clamp(0.0, 1.0);
+            let x1 =
+                ((seg_end_deg.min(bin_end) - bin_start) / VIEW_AZIMUTH_BIN_DEG).clamp(0.0, 1.0);
+            let base = if footprint.contains_observer {
+                let exit_distance_km = containing_cell_exit_distance_km(
+                    bearing,
+                    distance_km,
+                    solar_azimuth + bin_center,
+                    cell_spacing_deg,
+                    latitude_deg,
+                )
+                .unwrap_or(0.0);
+                apparent_elevation(exit_distance_km.max(0.001), cloud_base_m)
+                    .clamp(VIEW_SUB_HORIZON_FLOOR_DEG, VIEW_ELEVATION_BINS as f32)
+            } else {
+                footprint.remote_base_deg
             };
-            if rect.area() <= 0.0 {
+            let top = footprint.remote_top_deg;
+            if top <= base || top <= 0.0 || base >= VIEW_ELEVATION_BINS as f32 {
                 continue;
             }
-            let index = azimuth_bin * VIEW_ELEVATION_BINS + elevation_bin;
-            visit(index, rect);
+            let elevation_start = base.floor().clamp(0.0, VIEW_ELEVATION_BINS as f32) as usize;
+            let elevation_end = top.ceil().clamp(1.0, VIEW_ELEVATION_BINS as f32) as usize;
+            for elevation_bin in elevation_start..elevation_end {
+                let bin_base = elevation_bin as f32;
+                let y0 = (base.max(bin_base) - bin_base).clamp(0.0, 1.0);
+                let rect = AngularRect {
+                    x0,
+                    x1,
+                    y0,
+                    y1: (top.min(bin_base + 1.0) - bin_base).clamp(0.0, 1.0),
+                };
+                if rect.area() <= 0.0 {
+                    continue;
+                }
+                let index = azimuth_bin * VIEW_ELEVATION_BINS + elevation_bin;
+                visit(index, rect);
+            }
         }
     }
 }
@@ -2188,6 +2252,7 @@ struct CloudProjection {
     target_opacity: f32,
     material_quality: f32,
     burnable_fraction: f32,
+    unreddened_burnable_fraction: f32,
     incoming_aerosol_illumination: f32,
     observer_aerosol_contrast: f32,
     observer_aerosol_optical_depth: f32,
@@ -2324,8 +2389,10 @@ pub struct PathAuditSummary {
     target_extension_count_max: u32,
     pb_loss_total: f32,
     pb_decomposition_error: f32,
+    unreddened_burn_solid_angle: f32,
     total_self_loss_solid_angle: f32,
     dominant_self_loss_solid_angle: f32,
+    self_loss_field_scale: f32,
     dominant_projection: Option<CloudProjection>,
     dominant_audit_record: Option<PathAuditRecord>,
 }
@@ -2360,8 +2427,8 @@ impl PathAuditSummary {
         output[PATH_AUDIT_VISIBLE_WEIGHT_OFFSET] = self.visible_weight;
         output[PATH_AUDIT_PB_LOSS_TOTAL_OFFSET] = self.pb_loss_total;
         output[PATH_AUDIT_PB_DECOMPOSITION_ERROR_OFFSET] = self.pb_decomposition_error;
-        let dominant_loss_field = angular_solid_angle_field(self.dominant_self_loss_solid_angle);
-        let total_loss_field = angular_solid_angle_field(self.total_self_loss_solid_angle);
+        let dominant_loss_field = self.dominant_self_loss_solid_angle * self.self_loss_field_scale;
+        let total_loss_field = self.total_self_loss_solid_angle * self.self_loss_field_scale;
         output[PATH_AUDIT_DOMINANT_LOSS_FIELD_OFFSET] = dominant_loss_field;
         output[PATH_AUDIT_DOMINANT_SHARE_OFFSET] = if self.total_self_loss_solid_angle > 1e-6 {
             (self.dominant_self_loss_solid_angle / self.total_self_loss_solid_angle).clamp(0.0, 1.0)
@@ -2397,7 +2464,7 @@ impl PathAuditSummary {
         output[PATH_AUDIT_DOMINANT_TARGET_DEEP_RISK_OFFSET] = projection.target_deep_risk;
         output[PATH_AUDIT_DOMINANT_EFFECTIVE_SELF_TRANSMISSION_OFFSET] =
             if projection.external_path_transmission > 1e-6 {
-                (projection.burnable_fraction / projection.external_path_transmission)
+                (projection.unreddened_burnable_fraction / projection.external_path_transmission)
                     .clamp(0.0, 1.0)
             } else {
                 0.0
@@ -2439,7 +2506,7 @@ fn write_target_audit_records(
             .then_with(|| left.projection.layer.cmp(&right.projection.layer))
     });
     let visible_solid_angle =
-        VIEW_AZIMUTH_BINS as f32 * (VIEW_ELEVATION_BINS as f32).to_radians().sin();
+        VIEW_AZIMUTH_EFFECTIVE_BINS * (VIEW_ELEVATION_BINS as f32).to_radians().sin();
     for (index, record) in records
         .into_iter()
         .take(TARGET_AUDIT_MAX_RECORDS)
@@ -2448,7 +2515,8 @@ fn write_target_audit_records(
         let offset = index * TARGET_AUDIT_FIELDS;
         let projection = record.projection;
         let target_self_transmission = if projection.external_path_transmission > 1e-6 {
-            (projection.burnable_fraction / projection.external_path_transmission).clamp(0.0, 1.0)
+            (projection.unreddened_burnable_fraction / projection.external_path_transmission)
+                .clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -3292,18 +3360,37 @@ struct CloudLayerSample {
     top_m: f32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct SolarCloudBaseLight {
     cloud_transmission: f32,
     geometry_reachable: bool,
     path_cloud_transmission_before_target_self: f32,
     aerosol_optical_depth: f32,
+    rayleigh_reddening: f32,
     target_deck_connected: f32,
     target_deck_attenuated_fraction: f32,
     cloud_optical_depth: f32,
     peak_blocking: f32,
     clear_gap_count: f32,
     audit: PathAuditRecord,
+}
+
+impl Default for SolarCloudBaseLight {
+    fn default() -> Self {
+        Self {
+            cloud_transmission: 0.0,
+            geometry_reachable: false,
+            path_cloud_transmission_before_target_self: 0.0,
+            aerosol_optical_depth: 0.0,
+            rayleigh_reddening: 1.0,
+            target_deck_connected: 0.0,
+            target_deck_attenuated_fraction: 0.0,
+            cloud_optical_depth: 0.0,
+            peak_blocking: 0.0,
+            clear_gap_count: 0.0,
+            audit: PathAuditRecord::default(),
+        }
+    }
 }
 
 impl SolarRayWork {
@@ -3478,6 +3565,7 @@ fn path_audit_record(
 #[derive(Clone, Copy, Default)]
 struct VisibleCloudBaseLight {
     burnable_fraction: f32,
+    unreddened_burnable_fraction: f32,
     observer_burnable_fraction: f32,
     incoming_aerosol_illumination: f32,
     observer_aerosol_contrast: f32,
@@ -3518,7 +3606,12 @@ fn visible_cloud_base_light(
         normalized_observer_return_diagnostics(observer_aerosol_optical_depth);
     // Both resolved and unresolved target-body shielding belong to the
     // incoming solar path, which also supplies their audit optical depth.
-    let cloud_reach = clamp01(external_light.cloud_transmission);
+    // Apply Rayleigh twilight reddening to effective burnable reach rather
+    // than incoming_aerosol_illumination so clean-air high-sun steps are not
+    // misdiagnosed as aerosol extinction in quality::score.
+    let unreddened_cloud_reach = clamp01(external_light.cloud_transmission);
+    let reddening = clamp01(external_light.rayleigh_reddening);
+    let cloud_reach = clamp01(unreddened_cloud_reach * reddening);
     let observer_cloud_reach = clamp01(cloud_reach * clamp01(observer_cloud_transmission));
     // The two optical legs have different jobs. Incoming direct sunlight
     // determines whether the cloud base is illuminated. The return leg changes
@@ -3536,6 +3629,7 @@ fn visible_cloud_base_light(
         // direct-beam factor; otherwise near-extinction paths lose area here
         // and then lose the identical light again in the Python scorer.
         burnable_fraction: cloud_reach,
+        unreddened_burnable_fraction: unreddened_cloud_reach,
         observer_burnable_fraction: observer_cloud_reach,
         incoming_aerosol_illumination: clamp01(incoming_aerosol_illumination),
         observer_aerosol_contrast: clamp01(observer_aerosol_contrast),
@@ -3582,8 +3676,17 @@ fn low_cloud_target_is_eligible(
 
 fn angular_solid_angle_field(occupied_solid_angle: f32) -> f32 {
     let visible_solid_angle =
-        VIEW_AZIMUTH_BINS as f32 * (VIEW_ELEVATION_BINS as f32).to_radians().sin();
+        VIEW_AZIMUTH_EFFECTIVE_BINS * (VIEW_ELEVATION_BINS as f32).to_radians().sin();
     clamp01(occupied_solid_angle / visible_solid_angle.max(1e-6))
+}
+
+fn angular_incoming_block_risk(view_solid_angle: f32, blocked_solid_angle: f32) -> f32 {
+    if !view_solid_angle.is_finite() || view_solid_angle <= 1e-6 {
+        return 0.0;
+    }
+    // Coverage fields saturate against a forward-hemisphere reference, but
+    // this ratio must use the unsaturated 360-degree weighted areas.
+    clamp01(blocked_solid_angle.max(0.0) / view_solid_angle)
 }
 
 #[derive(Default)]
@@ -3619,8 +3722,10 @@ struct AngularReduction {
 fn reduce_angular_fields(buffers: &SkyBuffers) -> AngularReduction {
     let mut reduction = AngularReduction::default();
     for index in 0..VIEW_ANGULAR_CELLS {
+        let azimuth_bin = index / VIEW_ELEVATION_BINS;
         let elevation_bin = index % VIEW_ELEVATION_BINS;
-        let solid_angle_weight = VIEW_ELEVATION_SOLID_ANGLE_WEIGHTS[elevation_bin];
+        let solid_angle_weight =
+            VIEW_ELEVATION_SOLID_ANGLE_WEIGHTS[elevation_bin] * view_azimuth_weight(azimuth_bin);
 
         reduction.candidate_solid_angle += clamp01(buffers.ledger_view[index]) * solid_angle_weight;
         reduction.target_eligible_solid_angle +=
@@ -3698,17 +3803,18 @@ fn dominant_burnable_pressure_family_index(family_burn: [f32; 3]) -> Option<usiz
 fn angular_cloud_coverage(opacity: &[u8; VIEW_ANGULAR_CELLS]) -> f32 {
     let mut occupied_solid_angle = 0.0f32;
     for azimuth_bin in 0..VIEW_AZIMUTH_BINS {
+        let az_weight = view_azimuth_weight(azimuth_bin);
         for elevation_bin in 0..VIEW_ELEVATION_BINS {
             let index = azimuth_bin * VIEW_ELEVATION_BINS + elevation_bin;
             let lower = (elevation_bin as f32).to_radians();
             let upper = ((elevation_bin + 1) as f32).to_radians();
-            let solid_angle_weight = upper.sin() - lower.sin();
+            let solid_angle_weight = (upper.sin() - lower.sin()) * az_weight;
             occupied_solid_angle +=
                 opacity[index] as f32 / VIEW_OPACITY_MAX as f32 * solid_angle_weight;
         }
     }
     let visible_solid_angle =
-        VIEW_AZIMUTH_BINS as f32 * (VIEW_ELEVATION_BINS as f32).to_radians().sin();
+        VIEW_AZIMUTH_EFFECTIVE_BINS * (VIEW_ELEVATION_BINS as f32).to_radians().sin();
     (occupied_solid_angle / visible_solid_angle.max(1e-6)).clamp(0.0, 1.0)
 }
 
@@ -4936,8 +5042,6 @@ impl Batch<'_> {
                     cell,
                     lat: cell_template.lat,
                     lon: self.lon0 + target_col as f32 * self.spacing,
-                    north_km: cell_template.north_km,
-                    east_km: cell_template.east_km,
                     bearing_deg: cell_template.bearing_deg,
                     distance_km: cell_template.distance_km,
                     area_weight: cell_template.area_weight,
@@ -5046,8 +5150,6 @@ impl Batch<'_> {
                     cell,
                     lat,
                     lon,
-                    north_km,
-                    east_km,
                     bearing_deg: east_km.atan2(north_km).to_degrees().rem_euclid(360.0),
                     distance_km,
                     area_weight,
@@ -5108,6 +5210,12 @@ impl Batch<'_> {
     ) -> f32 {
         let a = self.value(left.min(self.time_count - 1), cell, field);
         let b = self.value(right.min(self.time_count - 1), cell, field);
+        if weight <= 0.0 {
+            return a;
+        }
+        if weight >= 1.0 {
+            return b;
+        }
         if a.is_nan() {
             b
         } else if b.is_nan() {
@@ -6175,6 +6283,12 @@ impl Batch<'_> {
         dither: f32,
     ) -> CloudLayerSample {
         let weight = clamp01(weight);
+        if weight <= 0.0 {
+            return left_sample;
+        }
+        if weight >= 1.0 {
+            return right_sample;
+        }
         // Duty-cycle crossing: when exactly one bracket side holds a deck,
         // linear blending dilutes it into a permanent half-wall and erases
         // the burn duration (exp(-0.5*tau) != 0.5*exp(-tau) + 0.5). Select
@@ -9446,7 +9560,8 @@ impl Batch<'_> {
                         );
                         if new_cells[layer] && target_deck_connected[layer] {
                             if extensions[layer].amount < TARGET_DECK_HARD_CLEAR_AMOUNT {
-                                // A real hole in the deck: break immediately.
+                                // A selected clear cell is a gap, including when
+                                // temporal dither selected the clear bracket side.
                                 target_deck_connected[layer] = false;
                                 clear_gap_count[layer] += 1;
                             } else if same_vertical_layer {
@@ -9549,6 +9664,9 @@ impl Batch<'_> {
                             geometry_reachable: true,
                             path_cloud_transmission_before_target_self: 0.0,
                             aerosol_optical_depth: aerosol_optical_depth[layer].max(0.0),
+                            rayleigh_reddening: solar_rayleigh_reddening_factor(
+                                local_solar_elevation.to_degrees(),
+                            ),
                             target_deck_connected: if target_deck_connected[layer] {
                                 1.0
                             } else {
@@ -9616,6 +9734,9 @@ impl Batch<'_> {
                     path_cloud_transmission_before_target_self,
                 ),
                 aerosol_optical_depth: aerosol_optical_depth[layer].max(0.0),
+                rayleigh_reddening: solar_rayleigh_reddening_factor(
+                    local_solar_elevation.to_degrees(),
+                ),
                 target_deck_connected: if target_deck_connected[layer] {
                     1.0
                 } else {
@@ -10061,7 +10182,6 @@ impl Batch<'_> {
                 target_deck_extension_is_connected(target_extension, cloud_base_m, cloud_top_m);
             if new_cell && target_deck_connected {
                 if target_extension.amount < TARGET_DECK_HARD_CLEAR_AMOUNT {
-                    // A real hole in the deck: break immediately.
                     target_deck_connected = false;
                     clear_gap_count += 1;
                 } else if same_vertical_layer {
@@ -10123,6 +10243,9 @@ impl Batch<'_> {
                     geometry_reachable: true,
                     path_cloud_transmission_before_target_self: 0.0,
                     aerosol_optical_depth: aerosol_optical_depth.max(0.0),
+                    rayleigh_reddening: solar_rayleigh_reddening_factor(
+                        local_solar_elevation.to_degrees(),
+                    ),
                     target_deck_connected: if target_deck_connected { 1.0 } else { 0.0 },
                     target_deck_attenuated_fraction: attenuated_target_cells as f32
                         / traced_cloud_cells.max(1) as f32,
@@ -10171,6 +10294,7 @@ impl Batch<'_> {
                 path_cloud_transmission_before_target_self,
             ),
             aerosol_optical_depth: aerosol_optical_depth.max(0.0),
+            rayleigh_reddening: solar_rayleigh_reddening_factor(local_solar_elevation.to_degrees()),
             target_deck_connected: if target_deck_connected { 1.0 } else { 0.0 },
             target_deck_attenuated_fraction: attenuated_target_cells as f32
                 / traced_cloud_cells.max(1) as f32,
@@ -10268,8 +10392,6 @@ impl Batch<'_> {
         let (weight, left_seconds, right_seconds) = temporal_cache_inputs(key);
         buffers.begin_layer_cache_for_key(self.cell_count, key);
         self.ensure_observer_geometry(buffers, observer_index, obs_lat, obs_lon);
-        let az_rad = solar_azimuth.to_radians();
-        let (az_sin, az_cos) = az_rad.sin_cos();
         let solar_illumination_elevation_rad =
             solar_illumination_elevation_deg(solar_elevation).to_radians();
         let observer_cell = buffers.observer_cell;
@@ -10286,15 +10408,10 @@ impl Batch<'_> {
         let mut local_observer_aerosol_contrast = [0.0f32; 3];
         let mut local_observer_aerosol_optical_depth = [0.0f32; 3];
         let mut local_observer_aerosol_transmission = [0.0f32; 3];
-        let mut nearest_distance = f32::INFINITY;
+        let mut nearest_visibility_distance = f32::INFINITY;
+        let mut nearest_precipitation_distance = f32::INFINITY;
         let mut nearest_visibility = 10_000.0f32;
         let mut nearest_precipitation = 0.0f32;
-        // The exact gate below permits the forward hemisphere and keeps a
-        // one-degree boundary band for floating-point parity. Use the radius
-        // bound to skip the opposite half of every observer row before
-        // entering the per-cell scorer.
-        let forward_boundary_margin_km = self.radius_km * 0.0174524;
-
         let mut pending_solar_cells = std::mem::take(&mut buffers.pending_solar_cells);
         macro_rules! process_pending_solar_cell {
             ($external_lights:expr, $pending:expr) => {{
@@ -10311,6 +10428,7 @@ impl Batch<'_> {
                 let target_deep_risks = pending.work.target_deep_risk;
                 let active_solar_layers = pending.work.active_layers();
                 let mut burnable_fraction = [0.0f32; 3];
+                let mut unreddened_burnable_fraction = [0.0f32; 3];
                 let mut observer_burnable_fraction = [0.0f32; 3];
                 let mut incoming_aerosol_illumination = [0.0f32; 3];
                 let mut observer_aerosol_contrast = [0.0f32; 3];
@@ -10478,6 +10596,7 @@ impl Batch<'_> {
                         observer_path.cloud_transmission,
                     );
                     burnable_fraction[layer] = light.burnable_fraction;
+                    unreddened_burnable_fraction[layer] = light.unreddened_burnable_fraction;
                     observer_burnable_fraction[layer] = light.observer_burnable_fraction;
                     incoming_aerosol_illumination[layer] = light.incoming_aerosol_illumination;
                     observer_aerosol_contrast[layer] = light.observer_aerosol_contrast;
@@ -10508,6 +10627,7 @@ impl Batch<'_> {
                         // therefore remains in the projection/ledger. Its
                         // own burn contribution is independently ineligible.
                         burnable_fraction[layer] = 0.0;
+                        unreddened_burnable_fraction[layer] = 0.0;
                         observer_burnable_fraction[layer] = 0.0;
                         incoming_aerosol_illumination[layer] = 0.0;
                         observer_aerosol_contrast[layer] = 0.0;
@@ -10550,6 +10670,13 @@ impl Batch<'_> {
                             0.0
                         } else {
                             burnable_fraction[layer]
+                        },
+                        unreddened_burnable_fraction: if observer_path.terrain_blocked
+                            || cloud.base_m <= obs_elevation_m
+                        {
+                            0.0
+                        } else {
+                            unreddened_burnable_fraction[layer]
                         },
                         incoming_aerosol_illumination: incoming_aerosol_illumination[layer],
                         observer_aerosol_contrast: observer_aerosol_contrast[layer],
@@ -10622,89 +10749,42 @@ impl Batch<'_> {
             if row_geometry.start >= row_geometry.end {
                 continue;
             }
-            let first_geometry = buffers.observer_geometry[row_geometry.start];
-            let observer_col = observer_cell.checked_sub(first_geometry.cell)
-                .filter(|&offset| offset < row_geometry.end - row_geometry.start)
-                .map(|offset| row_geometry.first_col + offset);
-            let east_scale = 111.320 * ((obs_lat + first_geometry.lat) * 0.5).to_radians().cos();
-            let (candidate_col_min, candidate_col_max) = if east_scale.abs() <= 1e-6 {
-                if observer_col.is_none() && first_geometry.north_km * az_cos < -forward_boundary_margin_km {
-                    continue;
-                }
-                (row_geometry.first_col, self.cols.saturating_sub(1))
-            } else if az_sin.abs() <= 1e-5 {
-                if observer_col.is_none() && first_geometry.north_km * az_cos < -forward_boundary_margin_km {
-                    continue;
-                }
-                (row_geometry.first_col, self.cols.saturating_sub(1))
-            } else {
-                let east_threshold_km =
-                    (-forward_boundary_margin_km - first_geometry.north_km * az_cos) / az_sin;
-                let threshold_index = (row_geometry.first_col as f32
-                    + (east_threshold_km - first_geometry.east_km) / (east_scale * self.spacing))
-                    .floor()
-                    .clamp(-1_000_000.0, 1_000_000.0)
-                    as isize;
-                if az_sin > 0.0 {
-                    (
-                        threshold_index.saturating_sub(1).max(0) as usize,
-                        self.cols.saturating_sub(1),
-                    )
-                } else {
-                    (
-                        row_geometry.first_col,
-                        (threshold_index.saturating_add(2).max(0) as usize)
-                            .min(self.cols.saturating_sub(1)),
-                    )
-                }
-            };
+            // Observer geometry is already clipped to the analysis radius.
+            // Keep every azimuth here; weighting belongs to angular reduction.
             let row_col_max = row_geometry.first_col
                 + row_geometry
                     .end
                     .saturating_sub(row_geometry.start)
                     .saturating_sub(1);
-            let col_min = candidate_col_min.min(observer_col.unwrap_or(candidate_col_min)).max(row_geometry.first_col);
-            let col_max = candidate_col_max.max(observer_col.unwrap_or(candidate_col_max)).min(row_col_max);
-            if col_min > col_max {
-                continue;
-            }
-            let geometry_start = row_geometry.start + col_min - row_geometry.first_col;
-            let geometry_end = row_geometry.start + col_max - row_geometry.first_col + 1;
+            let geometry_start = row_geometry.start;
+            let geometry_end = row_geometry.start + row_col_max - row_geometry.first_col + 1;
             for geometry_index in geometry_start..geometry_end {
                 let geometry = buffers.observer_geometry[geometry_index];
                 let cell = geometry.cell;
                 let lat = geometry.lat;
-                let north_km = geometry.north_km;
-                let east_km = geometry.east_km;
                 let distance = geometry.distance_km;
-                // The observer field accepts the solar-facing half-plane.
-                // Use the same local-vector dot product as the angular gate;
-                // the exact bearing is only needed after a cloud survives.
-                let forward_dot = east_km * az_sin + north_km * az_cos;
-                if cell != observer_cell && forward_dot < 0.0 {
-                    let distance_sq = east_km * east_km + north_km * north_km;
-                    // Cells safely outside the forward hemisphere are rejected
-                    // without atan2. Keep the exact sector calculation only in
-                    // the one-degree floating-point boundary band used by the
-                    // old path, preserving its bit-level inclusion semantics.
-                    if forward_dot * forward_dot > 0.000304 * distance_sq {
-                        continue;
-                    }
-                    let sector =
-                        signed_angular_difference(geometry.bearing_deg, solar_azimuth).abs();
-                    if sector > FIELD_FORWARD_HALF_DEG {
-                        continue;
-                    }
-                }
+                // Full 360-degree observer sky: both sun-facing and anti-solar
+                // (反霞) clouds within the analysis radius are traced and
+                // projected, with anti-solar azimuth weighting applied during
+                // angular solid-angle reduction.
                 area_total += geometry.area_weight;
-                if distance < nearest_distance {
-                    nearest_distance = distance;
+                if distance <= MAX_SURFACE_WEATHER_SAMPLE_DISTANCE_KM
+                    && distance < nearest_visibility_distance
+                {
                     let visibility = self.interpolated(left, right, weight, cell, VISIBILITY);
                     if visibility.is_finite() && visibility >= 0.0 {
+                        nearest_visibility_distance = distance;
                         nearest_visibility = visibility;
                     }
-                    nearest_precipitation =
-                        finite(self.interpolated(left, right, weight, cell, PRECIPITATION));
+                }
+                if distance <= MAX_SURFACE_WEATHER_SAMPLE_DISTANCE_KM
+                    && distance < nearest_precipitation_distance
+                {
+                    let precipitation = self.interpolated(left, right, weight, cell, PRECIPITATION);
+                    if precipitation.is_finite() && precipitation >= 0.0 {
+                        nearest_precipitation_distance = distance;
+                        nearest_precipitation = precipitation;
+                    }
                 }
 
                 let observer_cell_sample = cell == observer_cell;
@@ -10973,8 +11053,10 @@ impl Batch<'_> {
                         };
                         if ledger_visible > 0.0 {
                             if let Some(record) = target_accumulators.get_mut(cloud.audit_slot) {
-                                let angular_weight =
-                                    VIEW_ELEVATION_SOLID_ANGLE_WEIGHTS[index % VIEW_ELEVATION_BINS];
+                                let azimuth_bin = index / VIEW_ELEVATION_BINS;
+                                let angular_weight = VIEW_ELEVATION_SOLID_ANGLE_WEIGHTS
+                                    [index % VIEW_ELEVATION_BINS]
+                                    * view_azimuth_weight(azimuth_bin);
                                 record.candidate_overlap_solid_angle +=
                                     ledger_visible * angular_weight;
                             }
@@ -11014,21 +11096,22 @@ impl Batch<'_> {
                             visible * cloud.external_path_transmission;
                         buffers.sky_view[index] += visible;
                         buffers.sky_burn[index] += burn;
-                        buffers.sky_material_load[index] += burn * cloud.material_quality;
+                        let eff_material = cloud.material_quality.min(MATERIAL_REFERENCE_QUALITY);
+                        buffers.sky_material_load[index] += burn * eff_material;
                         buffers.sky_incoming_aerosol_load[index] +=
-                            burn * cloud.material_quality * cloud.incoming_aerosol_illumination;
+                            burn * eff_material * cloud.incoming_aerosol_illumination;
                         buffers.observer_aerosol_optical_depth[index] +=
                             visible * cloud.observer_aerosol_optical_depth;
                         buffers.observer_aerosol_transmission[index] +=
                             visible * cloud.observer_aerosol_transmission;
                         buffers.sky_load[index] += burn
-                            * cloud.material_quality
+                            * eff_material
                             * cloud.incoming_aerosol_illumination
                             * cloud.observer_aerosol_contrast;
                         buffers.layer_view[cloud.layer][index] += visible;
                         buffers.layer_burn[cloud.layer][index] += burn;
                         buffers.incoming_blocked[index] +=
-                            visible * (1.0 - cloud.burnable_fraction);
+                            visible * (1.0 - cloud.unreddened_burnable_fraction);
                         buffers.target_deck_connected[index] +=
                             visible * cloud.target_deck_connected;
                         buffers.target_deck_attenuated[index] +=
@@ -11037,8 +11120,11 @@ impl Batch<'_> {
                         buffers.cloud_optical_depth[index] += visible * cloud.cloud_optical_depth;
                         buffers.peak_blocking[index] += visible * cloud.peak_blocking;
                         buffers.clear_gap_count[index] += visible * cloud.clear_gap_count;
+                        let azimuth_bin = index / VIEW_ELEVATION_BINS;
                         let elevation_bin = index % VIEW_ELEVATION_BINS;
-                        let diagnostic_weight = burn * elevation_solid_angle_weights[elevation_bin];
+                        let diagnostic_weight = burn
+                            * elevation_solid_angle_weights[elevation_bin]
+                            * view_azimuth_weight(azimuth_bin);
                         family_burn_solid_angle[cloud.layer] += diagnostic_weight;
                         family_base_asl_weighted_sum[cloud.layer] +=
                             diagnostic_weight * cloud.target_base_asl_m;
@@ -11070,8 +11156,10 @@ impl Batch<'_> {
                             coverage,
                         );
                         if let Some(record) = target_accumulators.get_mut(cloud.audit_slot) {
-                            let angular_weight =
-                                VIEW_ELEVATION_SOLID_ANGLE_WEIGHTS[index % VIEW_ELEVATION_BINS];
+                            let azimuth_bin = index / VIEW_ELEVATION_BINS;
+                            let angular_weight = VIEW_ELEVATION_SOLID_ANGLE_WEIGHTS
+                                [index % VIEW_ELEVATION_BINS]
+                                * view_azimuth_weight(azimuth_bin);
                             record.candidate_overlap_solid_angle += visible * angular_weight;
                         }
                         if visible > 0.0 {
@@ -11102,6 +11190,7 @@ impl Batch<'_> {
                     None
                 };
                 let mut path_visible_weight = 0.0f32;
+                let mut projection_unreddened_burn_solid_angle = 0.0f32;
                 let mut projection_self_loss_solid_angle = 0.0f32;
                 let mut path_external_tau = 0.0f32;
                 let mut path_target_self_tau = 0.0f32;
@@ -11135,8 +11224,10 @@ impl Batch<'_> {
                         }
                         let burn = visible * cloud.burnable_fraction;
                         if let Some(record) = target_accumulators.get_mut(cloud.audit_slot) {
-                            let angular_weight =
-                                elevation_solid_angle_weights[index % VIEW_ELEVATION_BINS];
+                            let azimuth_bin = index / VIEW_ELEVATION_BINS;
+                            let angular_weight = elevation_solid_angle_weights
+                                [index % VIEW_ELEVATION_BINS]
+                                * view_azimuth_weight(azimuth_bin);
                             record.visible_overlap_solid_angle += visible * angular_weight;
                             record.burn_contribution_solid_angle += burn * angular_weight;
                         }
@@ -11148,21 +11239,22 @@ impl Batch<'_> {
                             visible * cloud.external_path_transmission;
                         buffers.sky_view[index] += visible;
                         buffers.sky_burn[index] += burn;
-                        buffers.sky_material_load[index] += burn * cloud.material_quality;
+                        let eff_material = cloud.material_quality.min(MATERIAL_REFERENCE_QUALITY);
+                        buffers.sky_material_load[index] += burn * eff_material;
                         buffers.sky_incoming_aerosol_load[index] +=
-                            burn * cloud.material_quality * cloud.incoming_aerosol_illumination;
+                            burn * eff_material * cloud.incoming_aerosol_illumination;
                         buffers.observer_aerosol_optical_depth[index] +=
                             visible * cloud.observer_aerosol_optical_depth;
                         buffers.observer_aerosol_transmission[index] +=
                             visible * cloud.observer_aerosol_transmission;
                         buffers.sky_load[index] += burn
-                            * cloud.material_quality
+                            * eff_material
                             * cloud.incoming_aerosol_illumination
                             * cloud.observer_aerosol_contrast;
                         buffers.layer_view[cloud.layer][index] += visible;
                         buffers.layer_burn[cloud.layer][index] += burn;
                         buffers.incoming_blocked[index] +=
-                            visible * (1.0 - cloud.burnable_fraction);
+                            visible * (1.0 - cloud.unreddened_burnable_fraction);
                         buffers.target_deck_connected[index] +=
                             visible * cloud.target_deck_connected;
                         buffers.target_deck_attenuated[index] +=
@@ -11171,13 +11263,18 @@ impl Batch<'_> {
                         buffers.cloud_optical_depth[index] += visible * cloud.cloud_optical_depth;
                         buffers.peak_blocking[index] += visible * cloud.peak_blocking;
                         buffers.clear_gap_count[index] += visible * cloud.clear_gap_count;
+                        let azimuth_bin = index / VIEW_ELEVATION_BINS;
                         let elevation_bin = index % VIEW_ELEVATION_BINS;
                         if path_audit.is_some() {
-                            let angular_weight = elevation_solid_angle_weights[elevation_bin];
+                            let angular_weight = elevation_solid_angle_weights[elevation_bin]
+                                * view_azimuth_weight(azimuth_bin);
                             let weighted_visible = visible * angular_weight;
                             path_visible_weight += weighted_visible;
+                            projection_unreddened_burn_solid_angle +=
+                                weighted_visible * cloud.unreddened_burnable_fraction;
                             projection_self_loss_solid_angle += weighted_visible
-                                * (cloud.external_path_transmission - cloud.burnable_fraction)
+                                * (cloud.external_path_transmission
+                                    - cloud.unreddened_burnable_fraction)
                                     .max(0.0);
                             let path = path_audit.expect("audit path record is present");
                             if let Some(record) = target_accumulators.get_mut(cloud.audit_slot) {
@@ -11198,7 +11295,9 @@ impl Batch<'_> {
                             }
                             path_peak_factor += weighted_visible * path.peak_factor;
                         }
-                        let diagnostic_weight = burn * elevation_solid_angle_weights[elevation_bin];
+                        let diagnostic_weight = burn
+                            * elevation_solid_angle_weights[elevation_bin]
+                            * view_azimuth_weight(azimuth_bin);
                         family_burn_solid_angle[cloud.layer] += diagnostic_weight;
                         family_base_asl_weighted_sum[cloud.layer] +=
                             diagnostic_weight * cloud.target_base_asl_m;
@@ -11211,6 +11310,8 @@ impl Batch<'_> {
                 if let Some(path) = path_audit {
                     if path_visible_weight > 1e-6 {
                         if let Some(summary) = audit.as_deref_mut() {
+                            summary.unreddened_burn_solid_angle +=
+                                projection_unreddened_burn_solid_angle;
                             summary.total_self_loss_solid_angle += projection_self_loss_solid_angle;
                             if projection_self_loss_solid_angle
                                 > summary.dominant_self_loss_solid_angle
@@ -11256,21 +11357,43 @@ impl Batch<'_> {
         let field_view = angular_solid_angle_field(angular.field_view_solid_angle);
         let field_burn = angular_solid_angle_field(angular.field_burn_solid_angle);
         if let Some(summary) = audit.as_deref_mut() {
-            let pb_loss_total = (external_path_transmission_field - field_burn).max(0.0);
+            let unreddened_burn_field =
+                angular_solid_angle_field(summary.unreddened_burn_solid_angle);
+            let pb_loss_total = (external_path_transmission_field - unreddened_burn_field).max(0.0);
+            // Loss is a difference of saturated fields. Normalize each
+            // contributor with that same difference before decomposing it.
+            let transmitted_without_self_loss = angular_solid_angle_field(
+                (angular.external_path_transmission_solid_angle
+                    - summary.total_self_loss_solid_angle)
+                    .max(0.0),
+            );
+            let total_loss_field =
+                (external_path_transmission_field - transmitted_without_self_loss).max(0.0);
+            summary.self_loss_field_scale = if summary.total_self_loss_solid_angle > 1e-6 {
+                total_loss_field / summary.total_self_loss_solid_angle
+            } else {
+                0.0
+            };
             let dominant_loss_field =
-                angular_solid_angle_field(summary.dominant_self_loss_solid_angle);
-            let total_loss_field = angular_solid_angle_field(summary.total_self_loss_solid_angle);
+                summary.dominant_self_loss_solid_angle * summary.self_loss_field_scale;
             let omitted_loss_field = (total_loss_field - dominant_loss_field).max(0.0);
             summary.pb_loss_total = pb_loss_total;
             summary.pb_decomposition_error =
                 pb_loss_total - dominant_loss_field - omitted_loss_field;
         }
-        let field_load = (2.5 * angular_solid_angle_field(angular.field_load_solid_angle)).min(2.5);
+        // Preserve exact load-to-burn ratios even when 360-degree burnable
+        // solid angle saturates field_burn at 1.0.
+        let burn_ratio_scale = if angular.field_burn_solid_angle > 1e-6 {
+            field_burn / angular.field_burn_solid_angle
+        } else {
+            0.0
+        };
+        let field_load = (2.5 * angular.field_load_solid_angle * burn_ratio_scale).clamp(0.0, 2.5);
         let field_material_load =
-            (2.5 * angular_solid_angle_field(angular.field_material_load_solid_angle)).min(2.5);
-        let field_incoming_aerosol_load = (2.5
-            * angular_solid_angle_field(angular.field_incoming_aerosol_load_solid_angle))
-        .min(2.5);
+            (2.5 * angular.field_material_load_solid_angle * burn_ratio_scale).clamp(0.0, 2.5);
+        let field_incoming_aerosol_load =
+            (2.5 * angular.field_incoming_aerosol_load_solid_angle * burn_ratio_scale)
+                .clamp(0.0, 2.5);
         let field_observer_aerosol_optical_depth = if angular.weighted_visible > 1e-6 {
             angular.observer_aerosol_optical_depth_weighted_sum / angular.weighted_visible
         } else {
@@ -11287,13 +11410,10 @@ impl Batch<'_> {
         let high_burn = angular_solid_angle_field(angular.high_burn_solid_angle);
         let mid_burn = angular_solid_angle_field(angular.mid_burn_solid_angle);
         let low_burn = angular_solid_angle_field(angular.low_burn_solid_angle);
-        let incoming_blocked_amount =
-            angular_solid_angle_field(angular.incoming_blocked_solid_angle);
-        let incoming_block_risk = if field_view > 1e-6 {
-            clamp01(incoming_blocked_amount / field_view)
-        } else {
-            0.0
-        };
+        let incoming_block_risk = angular_incoming_block_risk(
+            angular.field_view_solid_angle,
+            angular.incoming_blocked_solid_angle,
+        );
         let target_deck_connected = if angular.weighted_visible > 1e-6 {
             clamp01(angular.target_deck_connected_weighted_sum / angular.weighted_visible)
         } else {
@@ -11343,8 +11463,8 @@ impl Batch<'_> {
             family_terrain_asl_weighted_sum[dominant_family_index],
             dominant_weight,
         );
-        let ratio = if field_view > 1e-6 {
-            clamp01(field_burn / field_view)
+        let ratio = if angular.field_view_solid_angle > 1e-6 {
+            clamp01(angular.field_burn_solid_angle / angular.field_view_solid_angle)
         } else {
             0.0
         };
@@ -11362,16 +11482,18 @@ impl Batch<'_> {
             let burn = visible * local_burnable_fraction[layer];
             local_view += visible;
             local_burn += burn;
-            local_material_load += burn * local_layers[layer].material_quality;
-            local_incoming_aerosol_load += burn
-                * local_layers[layer].material_quality
-                * local_incoming_aerosol_illumination[layer];
+            let local_eff_material = local_layers[layer]
+                .material_quality
+                .min(MATERIAL_REFERENCE_QUALITY);
+            local_material_load += burn * local_eff_material;
+            local_incoming_aerosol_load +=
+                burn * local_eff_material * local_incoming_aerosol_illumination[layer];
             local_return_aerosol_optical_depth +=
                 visible * local_observer_aerosol_optical_depth[layer];
             local_return_aerosol_transmission +=
                 visible * local_observer_aerosol_transmission[layer];
             local_load += burn
-                * local_layers[layer].material_quality
+                * local_eff_material
                 * local_incoming_aerosol_illumination[layer]
                 * local_observer_aerosol_contrast[layer];
             local_remaining *= 1.0 - coverage;
@@ -11389,9 +11511,24 @@ impl Batch<'_> {
         let ground_load = (ground_load_sum / area_total).clamp(0.0, 2.5);
         let visibility_gate = smooth_gate(nearest_visibility, 1500.0, 8000.0);
         let precipitation_mm_h = nearest_precipitation.max(0.0) * 3600.0;
-        let precipitation_gate = 1.0 - smooth_gate(precipitation_mm_h, 0.05, 1.0);
+        // Soften precipitation gate so passing local showers attenuate rather
+        // than hard-vetoing a clearing distant sunset when visibility is decent.
+        let precipitation_gate = 1.0 - 0.85 * smooth_gate(precipitation_mm_h, 0.2, 2.5);
         let surface_weather_gate = clamp01(visibility_gate.min(precipitation_gate));
-        let vividness = clamp01(0.45 + 0.30 * ratio + 0.25 * (0.65 * high_burn + 0.35 * mid_burn));
+        let twilight_reddening = solar_rayleigh_reddening_factor(solar_elevation);
+        let haze_muting = if angular.weighted_visible > 1e-6 {
+            observer_cloud_contrast_from_aerosol_tau(field_observer_aerosol_optical_depth)
+        } else {
+            1.0
+        };
+        let vividness = clamp01(
+            (0.20
+                + 0.35 * ratio
+                + 0.25 * (0.65 * high_burn + 0.35 * mid_burn)
+                + 0.20 * twilight_reddening)
+                * (0.45 + 0.55 * twilight_reddening)
+                * (0.50 + 0.50 * haze_muting),
+        );
 
         out[0] = 1.0;
         out[1] = field_burn;
@@ -12299,14 +12436,7 @@ mod tests {
         }
         assert!(keys.windows(2).all(|pair| pair[0] == pair[1]));
         // A sample past the bucket boundary must produce a different key.
-        let far = temporal_cache_key(
-            0,
-            1,
-            0.5,
-            1800.0,
-            1800.0,
-            TemporalCacheMode::Consistent120,
-        );
+        let far = temporal_cache_key(0, 1, 0.5, 1800.0, 1800.0, TemporalCacheMode::Consistent120);
         assert_ne!(keys[0], far);
     }
 
@@ -12319,8 +12449,7 @@ mod tests {
         // time, so left + right == span and the two keys must differ.
         let consistent =
             temporal_cache_key(0, 1, 0.5, 60.0, 180.0, TemporalCacheMode::Consistent120);
-        let quantized =
-            temporal_cache_key(0, 1, 0.5, 60.0, 180.0, TemporalCacheMode::Quantized120);
+        let quantized = temporal_cache_key(0, 1, 0.5, 60.0, 180.0, TemporalCacheMode::Quantized120);
         let (cw, cl, cr) = temporal_cache_inputs(consistent);
         assert_eq!(cl, 1800.0);
         assert_eq!(cr, 1800.0);
@@ -12485,7 +12614,9 @@ mod tests {
         ] {
             let normalized = longitude_on_grid(lon, batch.lon0, batch.spacing, batch.cols);
             assert_eq!(
-                batch.horizontal_weights(lat, lon).map(|(cell, weight)| (cell, weight.to_bits())),
+                batch
+                    .horizontal_weights(lat, lon)
+                    .map(|(cell, weight)| (cell, weight.to_bits())),
                 batch
                     .horizontal_weights_on_grid(lat, normalized)
                     .map(|(cell, weight)| (cell, weight.to_bits())),
@@ -14465,6 +14596,68 @@ mod tests {
     }
 
     #[test]
+    fn temporal_dither_preserves_model_frame_endpoints() {
+        let clear = CloudLayerSample::default();
+        let deck = CloudLayerSample {
+            amount: 0.85,
+            opacity: 0.7,
+            material_quality: 0.9,
+            base_m: 8_000.0,
+            top_m: 10_000.0,
+        };
+        for (left, right) in [(clear, deck), (deck, clear)] {
+            for dither in [0.0, 0.5, 0.999] {
+                for (weight, expected) in [(0.0, left), (1.0, right)] {
+                    let actual = Batch::blend_cloud_layer_samples(left, right, weight, dither);
+                    let bits = |cloud: CloudLayerSample| {
+                        [
+                            cloud.amount,
+                            cloud.opacity,
+                            cloud.material_quality,
+                            cloud.base_m,
+                            cloud.top_m,
+                        ]
+                        .map(f32::to_bits)
+                    };
+                    assert_eq!(
+                        bits(actual),
+                        bits(expected),
+                        "weight={weight}, dither={dither}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn temporal_scalar_interpolation_preserves_missing_frame_endpoints() {
+        let mut grid = vec![0.0f32; 2 * GRID_FIELDS];
+        grid[HIGH] = f32::NAN;
+        grid[GRID_FIELDS + HIGH] = 0.8;
+        grid[MID] = 0.6;
+        grid[GRID_FIELDS + MID] = f32::NAN;
+        let batch = Batch {
+            grid: &grid,
+            aerosol_profiles: &[],
+            time_count: 2,
+            cell_count: 1,
+            observers: &[],
+            samples: &[],
+            step_count: 0,
+            rows: 1,
+            cols: 1,
+            lat0: 30.0,
+            lon0: 110.0,
+            spacing: 0.25,
+            radius_km: 100.0,
+            observer_geometry_templates: None,
+        };
+
+        assert!(batch.interpolated(0, 1, 0.0, 0, HIGH).is_nan());
+        assert!(batch.interpolated(0, 1, 1.0, 0, MID).is_nan());
+    }
+
+    #[test]
     fn clear_left_endpoint_does_not_dilute_right_cloud_geometry() {
         let mut grid = vec![0.0f32; 2 * GRID_FIELDS];
         grid[HIGH_U] = 10.0;
@@ -14883,9 +15076,18 @@ mod tests {
             &mut batched_buffers,
         );
         for layer in 0..3 {
-            assert_eq!(actual[layer].optical_depth.to_bits(), expected[layer].optical_depth.to_bits());
-            assert_eq!(actual[layer].cloud_transmission.to_bits(), expected[layer].cloud_transmission.to_bits());
-            assert_eq!(actual[layer].terrain_blocked, expected[layer].terrain_blocked);
+            assert_eq!(
+                actual[layer].optical_depth.to_bits(),
+                expected[layer].optical_depth.to_bits()
+            );
+            assert_eq!(
+                actual[layer].cloud_transmission.to_bits(),
+                expected[layer].cloud_transmission.to_bits()
+            );
+            assert_eq!(
+                actual[layer].terrain_blocked,
+                expected[layer].terrain_blocked
+            );
         }
     }
 
@@ -15089,8 +15291,9 @@ mod tests {
     #[test]
     fn aerosol_illumination_has_a_logarithmic_visible_response() {
         assert_eq!(fire_cloud_illumination_from_aerosol_tau(0.0), 1.0);
-        assert!((fire_cloud_illumination_from_aerosol_tau((50.0f32).ln()) - 0.85).abs() < 1e-6);
-        assert!(fire_cloud_illumination_from_aerosol_tau((500.0f32).ln()) >= 0.34);
+        assert!(fire_cloud_illumination_from_aerosol_tau(1.5) < 0.96);
+        assert!((fire_cloud_illumination_from_aerosol_tau((50.0f32).ln()) - 0.72).abs() < 1e-6);
+        assert!(fire_cloud_illumination_from_aerosol_tau((500.0f32).ln()) >= 0.33);
         assert!(fire_cloud_illumination_from_aerosol_tau((1000.0f32).ln()) > 0.0);
         assert_eq!(
             fire_cloud_illumination_from_aerosol_tau((5000.0f32).ln()),
@@ -15103,9 +15306,9 @@ mod tests {
         let ordinary_haze_tau = 3.0;
         let near_extinction_tau = (500.0f32).ln();
 
-        assert!(observer_cloud_contrast_from_aerosol_tau(ordinary_haze_tau) > 0.90);
-        assert!(observer_cloud_contrast_from_aerosol_tau(ordinary_haze_tau) < 0.94);
-        assert!(observer_cloud_contrast_from_aerosol_tau(near_extinction_tau) > 0.70);
+        assert!(observer_cloud_contrast_from_aerosol_tau(ordinary_haze_tau) > 0.75);
+        assert!(observer_cloud_contrast_from_aerosol_tau(ordinary_haze_tau) < 0.85);
+        assert!(observer_cloud_contrast_from_aerosol_tau(near_extinction_tau) > 0.55);
         assert!(
             observer_cloud_contrast_from_aerosol_tau((1000.0f32).ln())
                 < observer_cloud_contrast_from_aerosol_tau(near_extinction_tau)
@@ -15562,6 +15765,25 @@ mod tests {
         );
 
         assert!(light.burnable_fraction > 0.99);
+        assert!(light.unreddened_burnable_fraction > 0.99);
+    }
+
+    #[test]
+    fn high_sun_rayleigh_reddening_does_not_reduce_unreddened_cloud_transmission() {
+        let light = visible_cloud_base_light(
+            SolarCloudBaseLight {
+                cloud_transmission: 1.0,
+                rayleigh_reddening: 0.25,
+                geometry_reachable: true,
+                path_cloud_transmission_before_target_self: 1.0,
+                ..SolarCloudBaseLight::default()
+            },
+            0.0,
+            1.0,
+        );
+
+        assert!((light.burnable_fraction - 0.25).abs() < 1e-6);
+        assert!((light.unreddened_burnable_fraction - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -16343,8 +16565,9 @@ mod tests {
         let geometry = output[VETO_GEOMETRY_REACHABLE_OFFSET];
         let path = output[VETO_EXTERNAL_PATH_TRANSMISSION_OFFSET];
         let upper = output[VETO_UNOCCLUDED_BURN_UPPER_OFFSET];
-        // The refracted geometric footprint is weighted by cloudy-part opacity.
-        let expected = 0.43265393 * grid[HIGH_BLOCKER_OPACITY];
+        // The refracted 360-degree overhead footprint (1.0 forward + 0.35 anti-solar
+        // normalized against the forward hemisphere) is weighted by cloudy-part opacity.
+        let expected = 0.43265393 * (1.0 + ANTI_SOLAR_AZIMUTH_WEIGHT) * grid[HIGH_BLOCKER_OPACITY];
         assert!((view - expected).abs() < 1e-6);
         let self_transmission = geometric_target_self_transmission(
             grid[HIGH_BLOCKER_OPACITY],
@@ -16384,17 +16607,113 @@ mod tests {
             samples[1] = azimuth;
             samples[SAMPLE_VALID] = 1.0;
             let batch = Batch {
-                grid: &grid, aerosol_profiles: &[], time_count: 1, cell_count: 4,
-                observers: &observers, samples: &samples, step_count: 1,
-                rows: 2, cols: 2, lat0: 0.0, lon0: 0.0, spacing: 0.25,
-                radius_km: 200.0, observer_geometry_templates: None,
+                grid: &grid,
+                aerosol_profiles: &[],
+                time_count: 1,
+                cell_count: 4,
+                observers: &observers,
+                samples: &samples,
+                step_count: 1,
+                rows: 2,
+                cols: 2,
+                lat0: 0.0,
+                lon0: 0.0,
+                spacing: 0.25,
+                radius_km: 200.0,
+                observer_geometry_templates: None,
             };
             let mut buffers = SkyBuffers::new();
             let mut output = vec![0.0f32; OUTPUT_FIELDS];
             batch.assess_observer_sky_v2(0, &mut output, &mut buffers);
-            assert!(output[VIEW_DIAGNOSTIC_OFFSET + 11] > 0.0, "lost observer cloud for azimuth {azimuth}");
+            assert!(
+                output[VIEW_DIAGNOSTIC_OFFSET + 11] > 0.0,
+                "lost observer cloud for azimuth {azimuth}"
+            );
             assert_eq!(output[5], 0.0, "zero visibility must veto surface weather");
         }
+    }
+
+    #[test]
+    fn weather_gate_uses_nearest_valid_value_per_field() {
+        fn score(
+            grid: &[f32],
+            rows: usize,
+            cols: usize,
+            spacing: f32,
+            radius_km: f32,
+            observer: [f32; 3],
+        ) -> f32 {
+            let observers = observer;
+            let mut samples = [0.0f32; SAMPLE_FIELDS];
+            samples[0] = 1.0;
+            samples[SAMPLE_VALID] = 1.0;
+            let batch = Batch {
+                grid,
+                aerosol_profiles: &[],
+                time_count: 1,
+                cell_count: rows * cols,
+                observers: &observers,
+                samples: &samples,
+                step_count: 1,
+                rows,
+                cols,
+                lat0: 0.0,
+                lon0: 0.0,
+                spacing,
+                radius_km,
+                observer_geometry_templates: None,
+            };
+            let mut buffers = SkyBuffers::new();
+            let mut output = vec![0.0f32; OUTPUT_FIELDS];
+            batch.assess_observer_sky_v2(0, &mut output, &mut buffers);
+            output[5]
+        }
+
+        let mut visibility_grid = vec![0.0f32; 4 * GRID_FIELDS];
+        for cell in 0..4 {
+            visibility_grid[cell * GRID_FIELDS + VISIBILITY] = f32::NAN;
+            visibility_grid[cell * GRID_FIELDS + PRECIPITATION] = f32::NAN;
+        }
+        visibility_grid[GRID_FIELDS + VISIBILITY] = 0.0;
+        assert_eq!(
+            score(&visibility_grid, 2, 2, 0.25, 200.0, [0.1, 0.1, 0.0]),
+            0.0,
+            "a missing nearest visibility cell must fall back to the nearest valid one"
+        );
+
+        let mut precipitation_grid = vec![0.0f32; 4 * GRID_FIELDS];
+        for cell in 0..4 {
+            precipitation_grid[cell * GRID_FIELDS + VISIBILITY] = f32::NAN;
+            precipitation_grid[cell * GRID_FIELDS + PRECIPITATION] = f32::NAN;
+        }
+        precipitation_grid[GRID_FIELDS + PRECIPITATION] = 0.001;
+        assert!(
+            (score(&precipitation_grid, 2, 2, 0.25, 200.0, [0.1, 0.1, 0.0]) - 0.15).abs() < 1e-6,
+            "a missing nearest precipitation cell must fall back to the nearest valid one"
+        );
+
+        let mut unavailable_grid = vec![0.0f32; 4 * GRID_FIELDS];
+        for cell in 0..4 {
+            unavailable_grid[cell * GRID_FIELDS + VISIBILITY] = f32::NAN;
+            unavailable_grid[cell * GRID_FIELDS + PRECIPITATION] = f32::NAN;
+        }
+        assert_eq!(
+            score(&unavailable_grid, 2, 2, 0.25, 200.0, [0.1, 0.1, 0.0]),
+            1.0,
+            "unavailable surface-weather inputs retain a neutral gate"
+        );
+
+        let mut remote_grid = vec![0.0f32; 3 * GRID_FIELDS];
+        for cell in 0..3 {
+            remote_grid[cell * GRID_FIELDS + VISIBILITY] = f32::NAN;
+            remote_grid[cell * GRID_FIELDS + PRECIPITATION] = f32::NAN;
+        }
+        remote_grid[2 * GRID_FIELDS + PRECIPITATION] = 0.001;
+        assert_eq!(
+            score(&remote_grid, 1, 3, 1.0, 300.0, [0.0, 0.0, 0.0]),
+            1.0,
+            "surface weather farther than the local sampling radius must not gate the observer"
+        );
     }
 
     #[test]
@@ -16929,6 +17248,8 @@ mod tests {
         struct PreviousPendingSolarCell {
             geometry_index: usize,
             geometry: ObserverCellGeometry,
+            // The previous geometry also stored north/east offsets.
+            previous_geometry_offsets: [f32; 2],
             cell: usize,
             observer_cell_sample: bool,
             target_lat: f32,
@@ -17283,7 +17604,7 @@ mod tests {
             radius_km: 300.0,
             observer_geometry_templates: None,
         };
-        let key = temporal_cache_key(0, 1, 0.37, 420.0, 780.0, TemporalCacheMode::Quantized120);
+        let key = temporal_cache_key(0, 1, 0.37, 420.0, 780.0, *TEMPORAL_CACHE_MODE);
         let weight = f32::from_bits(key.weight_bits);
         let left_seconds = f32::from_bits(key.left_seconds_bits);
         let right_seconds = f32::from_bits(key.right_seconds_bits);
@@ -17653,7 +17974,11 @@ mod tests {
             assert_eq!(sets_160.paths[hot].bearing_bits, bits);
         }
         let cached_count = (0..160)
-            .filter(|&b| sets_160.path_for_bearing((200.0 + b as f32).to_bits()).is_some())
+            .filter(|&b| {
+                sets_160
+                    .path_for_bearing((200.0 + b as f32).to_bits())
+                    .is_some()
+            })
             .count();
         assert_eq!(cached_count, 128);
 
@@ -17746,7 +18071,11 @@ mod tests {
         // Compare one observer hitting the hot cache (i = 0) and one observer
         // hitting an uncached rare bearing (find an index whose bearing was not cached).
         let rare_index = (600..observer_count)
-            .find(|&i| node_sets.path_for_bearing(samples[i * SAMPLE_FIELDS + 1].to_bits()).is_none())
+            .find(|&i| {
+                node_sets
+                    .path_for_bearing(samples[i * SAMPLE_FIELDS + 1].to_bits())
+                    .is_none()
+            })
             .expect("at least one rare bearing should be uncached");
         for &observer_index in &[0usize, rare_index] {
             let mut cached_buffers = SkyBuffers::with_shared_caches(

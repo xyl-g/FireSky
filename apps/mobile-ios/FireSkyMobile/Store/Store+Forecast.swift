@@ -109,8 +109,11 @@ extension Store {
 
     func refreshCheck() {
         guard !busy else { return }
+        publicationTask?.cancel()
+        publicationsPending = false
         dismissToken()
         generation = UUID()
+        clearError()
         check(revision: generation)
     }
 
@@ -152,6 +155,9 @@ extension Store {
                 latest: latest,
                 missing: $0["missing_count"] as? Int ?? 0,
                 policy: $0["policy"] as? String ?? "",
+                historicalLocalOnly: $0["historical_local_only"] as? Bool == true
+                    || $0["policy"] as? String == "past-local-cache-only"
+                    || $0["policy"] as? String == "past_local_only",
                 aerosolSource: $0["aerosol_source"] as? String ?? ""
             )
         }
@@ -165,6 +171,7 @@ extension Store {
             defer { if generation == revision { publicationsPending = false } }
             do {
                 let response = try await engine.call("publications", ["session": session])
+                try Task.checkCancellation()
                 guard generation == revision, showPreflight else { return }
                 applyReport(response)
             } catch { /* A publication outage must not invalidate local availability. */ }
@@ -174,6 +181,7 @@ extension Store {
     func prepare() {
         guard let session, !busy else { return }
         publicationTask?.cancel()
+        publicationsPending = false
         busy = true
         checking = true
         ready = false
@@ -193,7 +201,7 @@ extension Store {
     }
 
     var needsCycleAgeConfirmation: Bool {
-        ready && rows.contains { $0.ready && (!$0.verified || !$0.latest) }
+        ready && rows.contains { $0.needsCycleAgeConfirmation }
     }
 
     func confirm() {

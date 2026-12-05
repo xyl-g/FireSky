@@ -130,15 +130,16 @@ pub fn glow_window(
     let [distance, base, top, observer] = args;
     let (maximum, a, b) = match kind {
         0 => {
-            let relative = base - observer;
-            let maximum = (2.0 * RADIUS * relative.max(0.0) / 1000.0).sqrt();
-            if relative <= 0.0 || distance <= 0.0 || distance > maximum {
+            let base_km = base.max(0.0) / 1000.0;
+            let observer_km = observer.max(0.0) / 1000.0;
+            let maximum = (2.0 * RADIUS * observer_km).sqrt() + (2.0 * RADIUS * base_km).sqrt();
+            if base <= observer || base_km <= 0.0 || distance <= 0.0 || distance > maximum {
                 return Ok(None);
             }
             (
                 maximum,
                 geometric_elevation(-(distance / (2.0 * RADIUS)).atan().to_degrees()),
-                geometric_elevation(-(RADIUS / (RADIUS + relative / 1000.0)).acos().to_degrees()),
+                geometric_elevation(-(RADIUS / (RADIUS + base_km.max(0.001))).acos().to_degrees()),
             )
         }
         1 => {
@@ -148,17 +149,17 @@ pub fn glow_window(
             let top_km = base.max(top).max(0.0) / 1000.0;
             let maximum = (2.0 * RADIUS * point.elevation_m.max(0.0) / 1000.0).sqrt()
                 + (2.0 * RADIUS * top_km).sqrt();
-            if top_km <= 0.0 || top <= point.elevation_m || distance <= 0.0 || distance > maximum * 1.08 {
+            if top_km <= 0.0
+                || top <= point.elevation_m
+                || distance <= 0.0
+                || distance > maximum * 1.08
+            {
                 return Ok(None);
             }
             let shadow = |height: f64| {
                 geometric_elevation(-(RADIUS / (RADIUS + height.max(0.001))).acos().to_degrees())
             };
-            (
-                maximum,
-                shadow(base_km.max(0.001)),
-                shadow(top_km),
-            )
+            (maximum, shadow(base_km.max(0.001)), shadow(top_km))
         }
         _ => return Err("unknown solar window kind".into()),
     };
@@ -359,14 +360,33 @@ mod tests {
     #[test]
     fn cloud_illumination_times_use_asl_at_high_elevation() {
         let anchor = DateTime::from_timestamp(1718964000, 0).unwrap();
-        let low = Point { lat: 31.2, lon: 121.5, elevation_m: 0.0 };
-        let high = Point { elevation_m: 3000.0, ..low };
+        let low = Point {
+            lat: 31.2,
+            lon: 121.5,
+            elevation_m: 0.0,
+        };
+        let high = Point {
+            elevation_m: 3000.0,
+            ..low
+        };
         let args = [100.0, 6000.0, 8000.0, 0.0];
         let a = glow_window(low, anchor, false, 1, args).unwrap().unwrap();
         let b = glow_window(high, anchor, false, 1, args).unwrap().unwrap();
         assert_eq!(a.start, b.start);
         assert_eq!(a.end, b.end);
         assert!(b.maximum_distance > a.maximum_distance);
+
+        // Typical deck (kind=0) must also use ASL for Earth shadow and expand
+        // the geometric horizon when observer elevation increases.
+        let typ_low = glow_window(low, anchor, false, 0, [100.0, 6000.0, 0.0, 0.0])
+            .unwrap()
+            .unwrap();
+        let typ_high = glow_window(high, anchor, false, 0, [100.0, 6000.0, 0.0, 3000.0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(typ_low.start, typ_high.start);
+        assert_eq!(typ_low.end, typ_high.end);
+        assert!(typ_high.maximum_distance > typ_low.maximum_distance);
     }
 
     #[test]

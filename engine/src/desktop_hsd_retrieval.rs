@@ -433,7 +433,9 @@ fn validate_prior(prior: &Prior, valid_time: DateTime<Utc>, sample: &Sample) -> 
         || prior.identity.is_empty()
         || !finite(prior.terrain_asl_m)
         || !(-500.0..=9000.0).contains(&prior.terrain_asl_m)
-        || prior.surface_temperature_k.is_some_and(|value| !value.is_finite() || !(150.0..=350.0).contains(&value))
+        || prior
+            .surface_temperature_k
+            .is_some_and(|value| !value.is_finite() || !(150.0..=350.0).contains(&value))
         || !finite(prior.target_lat)
         || !(-90.0..=90.0).contains(&prior.target_lat)
         || !finite(prior.target_lon)
@@ -486,12 +488,16 @@ fn nearest_level(levels: &[Level], height: f64) -> &Level {
 }
 
 fn surface_temperature(prior: &Prior) -> Option<f64> {
-    prior.surface_temperature_k.or_else(|| prior
-        .levels
-        .iter()
-        .filter(|level| level.temperature_k.is_some() && level.height_asl_m >= prior.terrain_asl_m)
-        .min_by(|left, right| left.height_asl_m.total_cmp(&right.height_asl_m))
-        .and_then(|level| level.temperature_k))
+    prior.surface_temperature_k.or_else(|| {
+        prior
+            .levels
+            .iter()
+            .filter(|level| {
+                level.temperature_k.is_some() && level.height_asl_m >= prior.terrain_asl_m
+            })
+            .min_by(|left, right| left.height_asl_m.total_cmp(&right.height_asl_m))
+            .and_then(|level| level.temperature_k)
+    })
 }
 
 fn cloud_top(prior: &Prior, brightness_temperature: f64) -> Option<f64> {
@@ -776,16 +782,25 @@ pub(crate) fn retrieve(
         return Ok(Vec::new());
     };
     let mut cloud_probability = sigmoid((surface_temperature - b13 - 0.8) / 1.5);
-    let sun_elevation = crate::astronomy::position(crate::astronomy::Point {
-        lat: sample.lat, lon: sample.lon, elevation_m: sample.prior.terrain_asl_m,
-    }, valid_time)[0];
-    let inversion_ambiguous = sample.prior.surface_temperature_k.is_none() && sun_elevation < 0.0
-        && cloud_top(&sample.prior, b13).is_some_and(|top| top - sample.prior.terrain_asl_m <= 3500.0)
-    ;
+    let sun_elevation = crate::astronomy::position(
+        crate::astronomy::Point {
+            lat: sample.lat,
+            lon: sample.lon,
+            elevation_m: sample.prior.terrain_asl_m,
+        },
+        valid_time,
+    )[0];
+    let inversion_ambiguous = sample.prior.surface_temperature_k.is_none()
+        && sun_elevation < 0.0
+        && cloud_top(&sample.prior, b13)
+            .is_some_and(|top| top - sample.prior.terrain_asl_m <= 3500.0);
     if inversion_ambiguous {
         // A cold ground surface under a nocturnal inversion can be colder than
         // the lowest pressure level. Require independent evidence in that case.
-        let model_support = sample.prior.levels.iter()
+        let model_support = sample
+            .prior
+            .levels
+            .iter()
             .filter(|level| level.height_asl_m - sample.prior.terrain_asl_m <= 3500.0)
             .filter_map(|level| level.model_cloud_fraction)
             .fold(0.0_f64, f64::max);
@@ -803,7 +818,11 @@ pub(crate) fn retrieve(
             None,
             None,
             BTreeMap::new(),
-            if inversion_ambiguous && !clear { None } else { Some(0.0) },
+            if inversion_ambiguous && !clear {
+                None
+            } else {
+                Some(0.0)
+            },
             if clear { "clear" } else { "unknown" },
             if clear {
                 frame_quality.to_owned()
@@ -916,7 +935,9 @@ mod tests {
         assert_eq!(columns[0].horizontal_cloud_probability, None);
         sample.b07 = Some(277.0);
         let fog = retrieve(&sample, time, "hsd", "high").unwrap();
-        assert!(fog.iter().any(|column| column.horizontal_cloud_probability.unwrap_or(0.0) > 0.8));
+        assert!(fog
+            .iter()
+            .any(|column| column.horizontal_cloud_probability.unwrap_or(0.0) > 0.8));
         sample.prior.surface_temperature_k = Some(282.0);
         assert_eq!(surface_temperature(&sample.prior), Some(282.0));
         sample.prior.surface_temperature_k = Some(f64::NAN);

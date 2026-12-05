@@ -1,4 +1,4 @@
-import { format, numeric, percent, record, type RecordValue } from "./forecast-display";
+import { cloudFieldScopeLabel, format, numeric, percent, record, type RecordValue } from "./forecast-display";
 
 export const familyLabels: Record<string, string> = { high: "高云压力族", middle: "中云压力族", low: "低云压力族" };
 export const genusLabels: Record<string, string> = {
@@ -72,11 +72,12 @@ function rows(data: RecordValue, specs: Spec[]): DetailRow[] {
 export function qualitySections(report: RecordValue | null): DetailSection[] {
   if (!report) return [];
   const q = record(report.quality_components);
+  const scope = cloudFieldScopeLabel(q.forward_sector_half_angle_deg);
   return [
-    { title: "前方与本地云场", rows: rows(q, [
-      ["forward_view_cloud_field_amount_peak", "前方总云场量", "percent"],
-      ["forward_burnable_cloud_field_amount_peak", "前方可烧云量", "percent"],
-      ["forward_burnable_cloud_ratio_peak", "可烧 / 总云量", "percent"],
+    { title: scope + "与本地云场", rows: rows(q, [
+      ["forward_view_cloud_field_amount_peak", scope + "总云场量", "percent"],
+      ["forward_burnable_cloud_field_amount_peak", scope + "可烧云量", "percent"],
+      ["forward_burnable_cloud_ratio_peak", scope + "可烧 / 总云量", "percent"],
       ["forward_burnable_cloud_field_amount_effective", "有效可烧云量", "percent"],
       ["forward_burnable_cloud_load_effective", "有效可烧云载荷"],
       ["forward_burnable_cloud_load_peak", "峰值可烧云载荷"],
@@ -93,7 +94,10 @@ export function qualitySections(report: RecordValue | null): DetailSection[] {
         ["coverage_base_score", "云量基础分"], ["coverage_score", "云量得分"],
         ["duration_minutes", "持续时间", "minutes"], ["duration_factor", "持续时间系数", "factor"],
         ["duration_adjustment", "持续时间修正", "signed"], ["incoming_aod_adjustment", "入射 AOD 修正", "signed"],
-        ["observer_aod_adjustment", "观测 AOD 修正", "signed"], ["raw_quality_index", "修正后原始分"],
+        ["observer_aod_adjustment", "观测 AOD 修正", "signed"],
+        ["material_factor", "材质系数", "factor"], ["material_adjustment", "材质修正", "signed"],
+        ["surface_weather_factor", "近地天气系数", "factor"], ["surface_weather_adjustment", "近地天气修正", "signed"],
+        ["raw_quality_index", "修正后原始分"],
         ["quality_score_cap", "质量分上限"], ["quality_limiting_factor", "当前限制因素", "text"],
       ]),
       { label: "最终质量分 / 2.5", value: format(report.quality_index ?? report.peak_quality_index, 3) },
@@ -106,8 +110,8 @@ export function qualitySections(report: RecordValue | null): DetailSection[] {
         ["observer_return_transmission_mean", "气溶胶回程透过率 T", "percent"],
         ["solar_incoming_block_risk_at_best_cloud", "最佳云入射遮挡", "percent"],
         ["solar_incoming_block_risk_mean", "平均入射遮挡", "percent"],
-        ["forward_field_radius_km", "太阳方向分析范围", "km"],
-        ["forward_sector_half_angle_deg", "太阳方向半角 (°)"], ["quality_coverage_source", "可烧量来源", "text"],
+        ["forward_field_radius_km", "云场分析半径", "km"],
+        ["forward_sector_half_angle_deg", "评分角域半角 (°)"], ["quality_coverage_source", "可烧量来源", "text"],
         ["cloud_optics_source", "云光学来源", "text"], ["effective_radius_source", "有效半径来源", "text"],
         ["cloud_optical_depth_source", "云光学厚度来源", "text"],
       ]),

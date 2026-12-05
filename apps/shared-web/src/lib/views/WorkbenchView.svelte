@@ -5,7 +5,7 @@
   import ForecastResults from "./ForecastResults.svelte";
   import ForecastWelcome from "./ForecastWelcome.svelte";
   import RegionalResults from "./RegionalResults.svelte";
-  import { ForecastSessionController, requiresCycleAgeConfirmation, type ForecastSessionState, type PublishedForecast } from "../forecast-session";
+  import { ForecastSessionController, isHistoricalLocalOnly, isUpdateAvailable, requiresCycleAgeConfirmation, type ForecastSessionState, type PublishedForecast } from "../forecast-session";
   import { onEngineProgress, openReport, rpcRequest, rpcStart } from "../ipc";
   import { localDate, sourceTitle } from "../data-display";
   import { numeric } from "../forecast-display";
@@ -56,10 +56,7 @@
   let previousOnline: boolean | null = null;
   let previousGeneration = -1;
   const busy = $derived(["checking", "preparing", "forecasting", "cancelling"].includes(session.phase));
-  const allDatasetsVerifiedCurrent = $derived(
-    !!session.report?.datasets.length
-    && session.report.datasets.every((row) => row.ready === true && row.verified === true && row.is_latest === true),
-  );
+  const hasConfirmedUpdates = $derived(session.report?.datasets.some(isUpdateAvailable) === true);
   const regionOptions = $derived(regions.filter((item) => typeof item.code === "string" && typeof item.label === "string"));
   const regionTitle = $derived([...regionOptions.filter((item) => selectedRegions.includes(String(item.code))).map((item) => String(item.label)), ...(customRegion ? ["自定义范围"] : [])].join("、"));
   const regionMenuTitle = $derived.by(() => {
@@ -87,7 +84,8 @@
   const published = $derived(session.published[kind] ?? null);
   const cycleAgeConfirmationRequired = $derived(requiresCycleAgeConfirmation(session.report));
   const cycleAgeRows = $derived(session.report?.datasets.filter((row) =>
-    row.ready && (row.verified !== true || row.is_latest !== true)) ?? []);
+    row.ready && !isHistoricalLocalOnly(row)
+      && (row.verified !== true || row.is_latest !== true)) ?? []);
   const cycleAgeConfirmationText = $derived(
     cycleAgeRows.some((row) => row.verified === true && row.is_latest === false)
       ? "已有数据源确认存在更新周期；我了解当前周期较旧，仍使用本次可用数据。"
@@ -114,9 +112,24 @@
     : session.phase === "cancelling" ? "正在取消，等待当前阶段结束"
     : session.report ? session.report.ready ? "本次数据已下载" : "本次数据有缺失"
     : result ? "预测完成" : "");
-  const preflightMessage = $derived(session.phase === "cancelling" ? status
-    : busy ? session.progress?.message || status
-    : session.error ? "数据准备未完成" : status);
+  const preflightMessage = $derived.by(() => {
+    if (session.phase === "cancelling") return status;
+    if (busy) return session.progress?.message || status;
+    if (session.error) return "数据准备未完成";
+    const report = session.report;
+    if (!report) return status;
+    if (!report.ready && historicalCacheMissing()) return "历史缓存不完整，无法预测";
+    const title = (row: NonNullable<ForecastSessionState["report"]>["datasets"][number]) =>
+      sourceTitle(row.source === "cams" && row.aerosol_source === "geos-fp" ? "geos-fp" : row.source);
+    const missing = report.datasets.filter((row) => row.ready !== true).map(title);
+    const updates = report.datasets.filter(isUpdateAvailable).map(title);
+    if (!report.ready) {
+      const required = missing.length ? `需下载 ${missing.join("、")}` : status;
+      return updates.length ? `${required} · 可更新 ${updates.join("、")}` : required;
+    }
+    if (updates.length) return `数据已齐，可更新 ${updates.join("、")}`;
+    return kind === "nowcast" ? "数据已齐，可开始分析" : "数据已齐，可开始预测";
+  });
   const preflightStep = $derived(session.phase === "checking" || !session.report ? 0 : session.report.ready ? 2 : 1);
 
   function chooseDate(value: string) {
@@ -254,6 +267,10 @@
       return `缺少 ${row.missing_count} 项，当前未返回具体标识`;
     }
     return "";
+  }
+  function historicalCacheMissing() {
+    return session.report?.ready !== true
+      && session.report?.datasets.some((row) => isHistoricalLocalOnly(row) && row.ready !== true) === true;
   }
   $effect(() => {
     void session.report;
@@ -511,11 +528,12 @@
   {#if session.report?.datasets.length}
   <div class="preflight-rows">
     {#each session.report?.datasets ?? [] as row}
-      {@const chipState = row.ready !== true ? "pending" : row.verified !== true ? "unverified" : row.is_latest === false ? "stale" : "ready"}
+      {@const historical = isHistoricalLocalOnly(row)}
+      {@const chipState = row.ready !== true ? "pending" : historical ? "ready" : row.verified !== true ? "unverified" : row.is_latest === false ? "stale" : "ready"}
       <div class="preflight-row">{#if row.ready}<CircleCheck size={18} class="dataset-ready" />{:else}<Download size={18} />{/if}<div>
         <strong>{sourceTitle(row.source === "cams" && row.aerosol_source === "geos-fp" ? "geos-fp" : row.source)}</strong>
         <span>所需周期 UTC：{row.request_cycle || "未解析"}</span>
-        <span>{row.ready ? "本地数据完整" : `缺少 ${row.missing_count ?? "--"} 项`}</span>
+        <span>{historical ? (row.ready ? "历史日期仅使用本地缓存" : "历史缓存不完整，无法联网补齐") : row.ready ? "本地数据完整" : `缺少 ${row.missing_count ?? "--"} 项`}</span>
         <span>{row.verified ? `最新发布 UTC：${row.latest_available_cycle ?? "未知"}${row.is_latest ? " · 当前周期" : " · 有更新周期"}` : "最新发布：未核验"}</span>
         {#if !row.ready && missingDetails(row)}<span class="preflight-missing">{missingDetails(row)}</span>{/if}
       </div><span class="preflight-chip {chipState}">{row.ready ? "已齐" : "待下载"}</span></div>
@@ -538,9 +556,9 @@
   <footer><button disabled={session.phase === "cancelling"} onclick={closePreflight}>{session.phase === "cancelling" ? "正在取消…" : busy ? "取消任务" : "返回"}</button><span></span>
     {#if !busy}
       {#if session.error || !session.report}<button class="primary" onclick={() => controller.check(kind, payload, kind === "regional" ? regionTitle : spot.name)}><RefreshCw size={14} />重新检查</button>
-      {:else if !session.report.ready}<button class="primary" disabled={!session.session || session.publicationPending} onclick={prepare}><Download size={14} />下载缺失数据</button>
+      {:else if !session.report.ready}<button class="primary" disabled={!session.session || session.publicationPending || historicalCacheMissing()} onclick={prepare}><Download size={14} />{historicalCacheMissing() ? "历史缓存不完整" : "下载缺失数据"}</button>
       {:else}
-        {#if !allDatasetsVerifiedCurrent}<button disabled={!session.session || session.publicationPending} onclick={prepare}><Download size={14} />更新数据</button>{/if}
+        {#if hasConfirmedUpdates}<button disabled={!session.session || session.publicationPending} onclick={prepare}><Download size={14} />更新数据</button>{/if}
         <button class="primary" disabled={session.publicationPending || !session.session || (cycleAgeConfirmationRequired && !cycleAgeConfirmed)} onclick={forecast}><Play size={14} />{kind === "nowcast" ? "确认分析" : "确认预测"}</button>
       {/if}
     {/if}

@@ -32,12 +32,16 @@ static EC_INDEX_CACHE: std::sync::OnceLock<
 
 const EC_INDEX_CACHE_ENTRIES: usize = 32;
 
-fn global_index_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<(String, std::sync::Arc<Vec<IndexRecord>>)>> {
+fn global_index_cache(
+) -> &'static std::sync::Mutex<std::collections::VecDeque<(String, std::sync::Arc<Vec<IndexRecord>>)>>
+{
     EC_INDEX_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
 }
 
 fn global_index_get(url: &str) -> Option<std::sync::Arc<Vec<IndexRecord>>> {
-    let mut cache = global_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = global_index_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(position) = cache.iter().position(|(cached, _)| cached == url) {
         if let Some((url, records)) = cache.remove(position) {
             let cloned = std::sync::Arc::clone(&records);
@@ -49,7 +53,9 @@ fn global_index_get(url: &str) -> Option<std::sync::Arc<Vec<IndexRecord>>> {
 }
 
 fn global_index_put(url: &str, records: &std::sync::Arc<Vec<IndexRecord>>) {
-    let mut cache = global_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = global_index_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if cache.iter().any(|(cached, _)| cached == url) {
         return;
     }
@@ -63,7 +69,15 @@ fn index_entry_bytes(records: &std::sync::Arc<Vec<IndexRecord>>, url: &str) -> u
     std::mem::size_of::<IndexRecord>() * records.capacity()
         + records
             .iter()
-            .flat_map(|row| [&row.param, &row.request_type, &row.step, &row.levtype, &row.levelist])
+            .flat_map(|row| {
+                [
+                    &row.param,
+                    &row.request_type,
+                    &row.step,
+                    &row.levtype,
+                    &row.levelist,
+                ]
+            })
             .filter_map(|v| v.as_ref())
             .map(String::capacity)
             .sum::<usize>()
@@ -277,7 +291,10 @@ fn cached(
     target: &Path,
 ) -> Result<(Value, bool), String> {
     let has_layer_clouds = cached_layer_clouds(config, cycle, hour, target)?;
-    Ok((ecmwf::probe_basic(codes, target, cycle, hour)?, has_layer_clouds))
+    Ok((
+        ecmwf::probe_basic(codes, target, cycle, hour)?,
+        has_layer_clouds,
+    ))
 }
 
 /// Metadata-only admission for desktop preflight; full GRIB validation still
@@ -298,8 +315,8 @@ pub(crate) fn cached_layer_clouds(
         .take(64 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let stored = serde_json::from_slice::<Value>(&bytes)
-        .map_err(|_| "invalid EC cache metadata JSON")?;
+    let stored =
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| "invalid EC cache metadata JSON")?;
     if bytes.len() > 64 * 1024 || !metadata_matches(&stored, config, cycle, hour) {
         return Err("EC cached basic bundle metadata does not match requested contract".into());
     }
@@ -1049,8 +1066,10 @@ fn execute_with_transfer(params: Params, mut transfer: &mut Transfer) -> Result<
         .iter()
         .map(|target| -> Result<Value, String> {
             let (a, b, w) = source_bracket(cycle, *target)?;
-            Ok(json!({"evaluation_utc":time_contract::iso(*target),"lower":a,"upper":b,"weight":w,
-            "within_public_horizon":*target>=cycle&&*target<=cycle+Duration::hours(360)}))
+            Ok(
+                json!({"evaluation_utc":time_contract::iso(*target),"lower":a,"upper":b,"weight":w,
+            "within_public_horizon":*target>=cycle&&*target<=cycle+Duration::hours(360)}),
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(
@@ -1214,12 +1233,26 @@ mod tests {
         let missing_tcc = vec![row("lcc", "sfc", 100, 50)];
         assert!(Transfer::select_part_ranges(&missing_tcc, 9, "cloud").is_err());
 
-        let surface = vec![row("2t", "sfc", 100, 50), row("2d", "sfc", 150, 50), row("z", "sfc", 300, 50)];
-        assert_eq!(Transfer::select_part_ranges(&surface, 9, "surface").unwrap().0, vec![(100, 100)]);
+        let surface = vec![
+            row("2t", "sfc", 100, 50),
+            row("2d", "sfc", 150, 50),
+            row("z", "sfc", 300, 50),
+        ];
+        assert_eq!(
+            Transfer::select_part_ranges(&surface, 9, "surface")
+                .unwrap()
+                .0,
+            vec![(100, 100)]
+        );
         assert!(Transfer::select_part_ranges(&surface, 0, "surface").is_err());
         let mut terrain = row("z", "sfc", 300, 50);
         terrain.step = Some("0".into());
-        assert_eq!(Transfer::select_part_ranges(&[terrain], 0, "terrain").unwrap().0, vec![(300, 50)]);
+        assert_eq!(
+            Transfer::select_part_ranges(&[terrain], 0, "terrain")
+                .unwrap()
+                .0,
+            vec![(300, 50)]
+        );
     }
 
     #[test]

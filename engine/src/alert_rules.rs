@@ -123,8 +123,8 @@ fn atomic_write_json(path: &Path, value: &impl Serialize) -> Result<(), String> 
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or("alert path has no parent directory")?;
     fs::create_dir_all(parent).map_err(|e| format!("cannot create alert directory: {e}"))?;
-    let bytes =
-        serde_json::to_vec_pretty(value).map_err(|e| format!("cannot serialize alert json: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| format!("cannot serialize alert json: {e}"))?;
     let mut temp = tempfile::Builder::new()
         .prefix(".firesky-alert-")
         .tempfile_in(parent)
@@ -237,7 +237,13 @@ fn validate_and_normalize_rules(params: &Value) -> Result<AlertRules, String> {
             let elevation_m = item["elevation_m"]
                 .as_f64()
                 .filter(|v| v.is_finite() && (-500.0..=9000.0).contains(v));
-            let note = item["note"].as_str().unwrap_or("").trim().chars().take(128).collect();
+            let note = item["note"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(128)
+                .collect();
             spots.push(WatchedSpot {
                 name: name.to_owned(),
                 lat,
@@ -336,7 +342,10 @@ fn post_webhook(
         .send()
         .map_err(|_| "alert webhook request failed (URL redacted)".to_owned())?;
     if !resp.status().is_success() {
-        return Err(format!("alert webhook HTTP status {}", resp.status().as_u16()));
+        return Err(format!(
+            "alert webhook HTTP status {}",
+            resp.status().as_u16()
+        ));
     }
     Ok(())
 }
@@ -370,10 +379,7 @@ pub fn send_test_webhook(workspace: &Path, params: Value) -> Result<Value, Strin
 }
 
 fn spot_dedup_key(date: &str, phenomenon: &str, spot: &WatchedSpot) -> String {
-    format!(
-        "{date}|{phenomenon}|{:.3}|{:.3}",
-        spot.lat, spot.lon
-    )
+    format!("{date}|{phenomenon}|{:.3}|{:.3}", spot.lat, spot.lon)
 }
 
 fn best_model_summary(models: &serde_json::Map<String, Value>) -> Option<(&str, &Value, f64)> {
@@ -411,7 +417,9 @@ fn longitude_timezone(lon: f64) -> String {
 
 fn resolve_spot_timezone(timezone_manifest: Option<&Path>, spot: &WatchedSpot) -> String {
     if let Some(manifest) = timezone_manifest {
-        if let Ok((zones, _)) = crate::timezone_lookup::lookup_batch(manifest, &[[spot.lat, spot.lon]]) {
+        if let Ok((zones, _)) =
+            crate::timezone_lookup::lookup_batch(manifest, &[[spot.lat, spot.lon]])
+        {
             if let Some(zone) = zones.into_iter().next().filter(|z| !z.is_empty()) {
                 return zone;
             }
@@ -457,9 +465,9 @@ pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
     let now_utc: DateTime<Utc> = SystemTime::now().into();
     let cutoff = now_utc - Duration::days(SENT_TTL_DAYS);
     let mut ledger = read_ledger(workspace);
-    ledger.sent.retain(|_, ts| {
-        time_contract::parse_utc(ts).is_ok_and(|parsed| parsed >= cutoff)
-    });
+    ledger
+        .sent
+        .retain(|_, ts| time_contract::parse_utc(ts).is_ok_and(|parsed| parsed >= cutoff));
 
     let runtime = crate::desktop_runtime::Runtime::new(workspace)?;
     let timezone_manifest = crate::app_resources::resolve(workspace)
@@ -508,7 +516,11 @@ pub fn evaluate_after_sync(workspace: &Path) -> Result<Value, String> {
                 }
 
                 triggered += 1;
-                let phen_zh = if phenomenon == "dawn" { "朝霞" } else { "晚霞" };
+                let phen_zh = if phenomenon == "dawn" {
+                    "朝霞"
+                } else {
+                    "晚霞"
+                };
                 let level = report["peak_quality_level"]
                     .as_str()
                     .or_else(|| report["quality_level"].as_str())
@@ -650,8 +662,7 @@ mod tests {
                             }
                             raw.extend_from_slice(&buf[..n]);
                             if expected_total.is_none() {
-                                if let Some(hdr_end) =
-                                    raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
                                 {
                                     let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
                                     let cl = hdr
@@ -732,9 +743,13 @@ mod tests {
             note: String::new(),
         };
         let tz = resolve_spot_timezone(None, &spot);
-        assert!(tz.parse::<chrono_tz::Tz>().is_ok(), "invalid fallback tz: {tz}");
+        assert!(
+            tz.parse::<chrono_tz::Tz>().is_ok(),
+            "invalid fallback tz: {tz}"
+        );
         for phenomenon in ["dusk", "dawn"] {
-            let payload = build_alert_point_payload(&spot, "2026-11-28", phenomenon, &tz, "geos-fp");
+            let payload =
+                build_alert_point_payload(&spot, "2026-11-28", phenomenon, &tz, "geos-fp");
             assert_eq!(payload["phenomenon"], phenomenon);
             assert_eq!(payload["model_source"], "both");
             assert_eq!(payload["aerosol_source"], "geos-fp");

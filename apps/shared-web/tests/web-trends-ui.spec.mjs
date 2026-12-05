@@ -14,6 +14,7 @@ async function fixture(page) {
       model_results: {
         gfs: {
           peak_quality_index: 1, confidence_score: 0, best_time_local: "2026-11-11T18:15:00+08:00",
+          quality_components: { forward_sector_half_angle_deg: 180 },
           steps: [
             step(0, {
               instant_quality_index: 0, quality_aod550: 0,
@@ -81,7 +82,7 @@ test("Web physical trends preserve gaps, zero readings and selectable series and
   await trends.getByRole("slider", { name: "逐时时刻", exact: true }).press("Home");
   await expect(trends.locator("output")).toHaveText("18:00 · 质量 0.000");
   const readings = trends.locator(".readings > div");
-  await expect(readings.filter({ has: page.locator("dt", { hasText: /^前方总云量$/ }) }).locator("dd")).toHaveText("0%");
+  await expect(readings.filter({ has: page.locator("dt", { hasText: /^全天总云量$/ }) }).locator("dd")).toHaveText("0%");
   await expect(readings.filter({ has: page.locator("dt", { hasText: /^AOD550$/ }) }).locator("dd")).toHaveText("0.000");
   await trends.getByRole("button", { name: "下一时次", exact: true }).click();
   await expect(trends.locator("output")).toHaveText("18:05 · 缺测");

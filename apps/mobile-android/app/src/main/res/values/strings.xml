@@ -297,6 +297,7 @@
     <string name="update_data">更新数据</string>
     <string name="preflight_ready">数据已齐，可开始预测</string>
     <string name="preflight_need_download">需下载 %1$s</string>
+    <string name="preflight_missing_and_updatable">需下载 %1$s · 可更新 %2$s</string>
     <string name="cycle_age_title">数据周期确认</string>
     <string name="cycle_age_body">以下本地数据源尚未核验为最新发布周期；使用旧周期可立即出图，但临近起报切换时结果可能略有偏差。</string>
     <string name="cycle_age_update_latest">更新到最新数据</string>
@@ -384,7 +385,7 @@
     <string name="metric_group_optics">大气光学</string>
     <string name="metric_group_reliability">时效与可靠性</string>
     <string name="metric_burnable">有效可烧云量</string>
-    <string name="metric_burnable_caption">前向可烧云占视野比例</string>
+    <string name="metric_burnable_caption">有效可烧云占比</string>
     <string name="metric_material">云质厚度</string>
     <string name="metric_material_caption">云体材质负载</string>
     <string name="metric_brightness">亮度色彩</string>
@@ -595,8 +596,14 @@
     <string name="breakdown_row_duration">持续时间修正</string>
     <string name="breakdown_row_incoming_aod">入射 AOD 修正</string>
     <string name="breakdown_row_observer_aod">观测 AOD 修正</string>
+    <string name="breakdown_row_material">材质修正</string>
+    <string name="breakdown_row_weather">近地天气修正</string>
     <string name="breakdown_effective_load_fmt">有效 %1$s · 载荷 %2$s</string>
-    <string name="breakdown_forward_total_fmt">前方 %1$s / 总云 %2$s</string>
+    <string name="breakdown_forward_total_fmt">%1$s可烧 %2$s / %1$s总云 %3$s</string>
+    <string name="coverage_scope_all_sky">全天</string>
+    <string name="coverage_scope_hemisphere">太阳前向半天</string>
+    <string name="coverage_scope_solar_sector">太阳方向扇区</string>
+    <string name="coverage_scope_forward">前方</string>
     <string name="breakdown_included_in_burnable">已计入可烧量</string>
     <string name="breakdown_duration_fmt">%1$s 分 · ×%2$s</string>
     <string name="breakdown_aod_factor_fmt">AOD %1$s · ×%2$s</string>
@@ -682,6 +689,13 @@
 
     <!-- v2.6.0 Phase 5 补齐文案 -->
     <string name="st_past_local_cache_prefix">旧日期仅本地缓存 · </string>
+    <string name="st_historical_cache">历史缓存</string>
+    <string name="st_historical_cache_missing">历史缓存缺失</string>
+    <string name="st_historical_cache_incomplete">历史缓存不完整，无法预测</string>
+    <string name="st_historical_cache_download_unavailable">本地历史缓存不完整，无法联网补齐</string>
+    <string name="st_historical_cache_unverified">已找到历史缓存，发布周期未核验</string>
+    <string name="st_historical_cache_older">已找到历史缓存，但存在较新发布周期</string>
+    <string name="st_historical_cache_verified">已找到历史缓存，发布周期已核验</string>
     <string name="st_satellite_frames">卫星帧</string>
     <string name="loc_permission_denied">未授予位置权限，请使用位置搜索、收藏点或手动输入坐标。</string>
     <string name="loc_service_disabled">请先在系统设置中开启位置服务，或使用搜索与地图选点。</string>
@@ -692,6 +706,7 @@
     <string name="preflight_before_download_body">首次下载耗时取决于本机缺失的数据集与网络。上方只列本次预测所需文件；已下载文件不会重复下载，过程中可取消，失败项会保留并提示重试。</string>
     <string name="preflight_before_download_cams_note">CAMS Key 未配置时仍可使用本地缓存；如需气溶胶数据，可在设置中配置后重新预检。</string>
     <string name="preflight_ready_updatable">数据已齐，可更新 %1$s</string>
+    <string name="historical_cache_incomplete">历史缓存不完整，无法预测</string>
     <string name="cd_map_zoom_in">放大地图</string>
     <string name="cd_map_zoom_out">缩小地图</string>
     <string name="action_summary_title">行动摘要</string>

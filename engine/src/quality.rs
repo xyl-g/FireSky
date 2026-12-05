@@ -31,6 +31,9 @@ pub struct Params {
 #[serde(deny_unknown_fields)]
 pub struct NowcastParams {
     rows: Vec<Row>,
+    /// The satellite adapter's weather-only gate, separate from its combined visibility score.
+    #[serde(default)]
+    surface_weather_gates: Option<Vec<f64>>,
     #[serde(default = "yes")]
     apply_duration: bool,
     #[serde(default = "yes")]
@@ -105,13 +108,24 @@ fn instant_values(
     mode: Mode,
     force_valid: bool,
     score_ceiling: bool,
+    surface_weather_gates: Option<&[f64]>,
 ) -> Vec<Vec<f64>> {
     rows.iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(index, row)| {
+            let weather_gate = surface_weather_gates.map_or(row[6], |gates| gates[index]);
             let allowed = (force_valid || row[17] >= 0.5)
-                && row[6] >= 0.05
+                && row[6] >= quality::SURFACE_WEATHER_VETO_THRESHOLD
+                && weather_gate >= quality::SURFACE_WEATHER_VETO_THRESHOLD
                 && (mode == Mode::Regional || row[15] >= 0.5);
-            quality::score_instant_with_ceiling(row, allowed, true, score_ceiling).to_vec()
+            quality::score_instant_with_surface_weather_gate(
+                row,
+                allowed,
+                true,
+                score_ceiling,
+                weather_gate,
+            )
+            .to_vec()
         })
         .collect()
 }
@@ -121,24 +135,31 @@ fn instant_ledger(
     mode: Mode,
     force_valid: bool,
     score_ceiling: bool,
+    surface_weather_gates: Option<&[f64]>,
 ) -> Vec<Value> {
-    instant_values(rows, mode, force_valid, score_ceiling)
-        .into_iter()
-        .map(|values| {
-            let mut object = Map::new();
-            for (field, value) in quality::INSTANT_NAMES.iter().zip(values) {
-                object.insert(
-                    (*field).into(),
-                    if *field == "physically_burnable" {
-                        json!(value >= 0.5)
-                    } else {
-                        json!(value)
-                    },
-                );
-            }
-            Value::Object(object)
-        })
-        .collect()
+    instant_values(
+        rows,
+        mode,
+        force_valid,
+        score_ceiling,
+        surface_weather_gates,
+    )
+    .into_iter()
+    .map(|values| {
+        let mut object = Map::new();
+        for (field, value) in quality::INSTANT_NAMES.iter().zip(values) {
+            object.insert(
+                (*field).into(),
+                if *field == "physically_burnable" {
+                    json!(value >= 0.5)
+                } else {
+                    json!(value)
+                },
+            );
+        }
+        Value::Object(object)
+    })
+    .collect()
 }
 
 const NOWCAST_EVENT_FIELDS: [&str; 10] = [
@@ -189,7 +210,12 @@ pub fn execute_nowcast(params: NowcastParams) -> Result<Value, String> {
         apply_duration: false,
         ..options
     };
-    let event = quality::score(&params.rows, options, None)?;
+    let event = quality::score_with_weather_gates(
+        &params.rows,
+        options,
+        None,
+        params.surface_weather_gates.as_deref(),
+    )?;
     let mut instant_event_projection = Vec::with_capacity(params.rows.len());
     if params.parallel_instants && params.rows.len() >= 64 {
         let scores = quality::score_batch_with(
@@ -202,21 +228,43 @@ pub fn execute_nowcast(params: NowcastParams) -> Result<Value, String> {
                 // step is an independent no-duration event ledger, with only
                 // visibility and observation burnability gates still applied.
                 row[17] = 1.0;
-                quality::score(&[row], instant_options, None)
+                let gate = params
+                    .surface_weather_gates
+                    .as_ref()
+                    .map(|gates| [gates[index]]);
+                quality::score_with_weather_gates(
+                    &[row],
+                    instant_options,
+                    None,
+                    gate.as_ref().map(|value| &value[..]),
+                )
             },
         )?;
         instant_event_projection.extend(scores.iter().map(nowcast_event_projection));
     } else {
-        for mut row in params.rows.iter().copied() {
+        for (index, mut row) in params.rows.iter().copied().enumerate() {
             row[17] = 1.0;
-            instant_event_projection.push(nowcast_event_projection(&quality::score(
-                &[row],
-                instant_options,
-                None,
-            )?));
+            let gate = params
+                .surface_weather_gates
+                .as_ref()
+                .map(|gates| [gates[index]]);
+            instant_event_projection.push(nowcast_event_projection(
+                &quality::score_with_weather_gates(
+                    &[row],
+                    instant_options,
+                    None,
+                    gate.as_ref().map(|value| &value[..]),
+                )?,
+            ));
         }
     }
-    let instant = instant_values(&params.rows, options.mode, true, options.score_ceiling);
+    let instant = instant_values(
+        &params.rows,
+        options.mode,
+        true,
+        options.score_ceiling,
+        params.surface_weather_gates.as_deref(),
+    );
     let mut nowcast_metadata = metadata(params.radius_km);
     nowcast_metadata["nowcast_event_fields"] = json!(NOWCAST_EVENT_FIELDS);
     Ok(json!({
@@ -259,7 +307,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
         let aod = params.scalar_aod.as_ref().map(|v| v[i].as_slice());
         let score = quality::score(rows, options, aod)?;
         events.push(render(&score, params.radius_km));
-        let instant = instant_ledger(rows, options.mode, false, options.score_ceiling);
+        let instant = instant_ledger(rows, options.mode, false, options.score_ceiling, None);
         instants.push(instant);
     }
     Ok(json!({"events":events,"instant":instants,"metadata":metadata(params.radius_km)}))
@@ -390,7 +438,11 @@ pub(crate) fn append_with_data(
             let v = &assessment[i * crate::native::NATIONAL_OUTPUT_FIELDS..];
             let s = &samples[i * 9..];
             let row = assessment_row(v, s, i % 20, rising);
-            let instant = quality::score_instant(&row, row[17] >= 0.5 && row[6] >= 0.05, true);
+            let instant = quality::score_instant(
+                &row,
+                row[17] >= 0.5 && row[6] >= quality::SURFACE_WEATHER_VETO_THRESHOLD,
+                true,
+            );
             if retain {
                 marks.push(InstantMark {
                     index: if row[17] >= 0.5 { instant[0] } else { 0.0 },
@@ -453,5 +505,94 @@ mod tests {
         let dusk = assessment_rows(&values, &samples, false).unwrap();
         assert_eq!(dusk[19][8], 75.0);
         assert!(assessment_rows(&values[..82], &samples, false).is_err());
+    }
+    #[test]
+    fn instant_and_event_scoring_share_surface_weather_veto_threshold() {
+        let row: Row = [
+            0.8, 0.8, 2.0, 2.0, 2.0, 0.0, 0.03, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let out = execute_nowcast(NowcastParams {
+            rows: vec![row],
+            surface_weather_gates: None,
+            apply_duration: false,
+            local_columns: false,
+            score_ceiling: false,
+            radius_km: 200.0,
+            parallel_instants: false,
+        })
+        .unwrap();
+        let event_idx = out["event"]["index"].as_f64().unwrap();
+        let instant_idx = out["instant"][0][0].as_f64().unwrap();
+        let proj_idx = out["instant_event_projection"][0][0].as_f64().unwrap();
+        assert!(event_idx > 0.0);
+        assert!((event_idx - instant_idx).abs() < 1e-12);
+        assert!((event_idx - proj_idx).abs() < 1e-12);
+    }
+
+    #[test]
+    fn visibility_veto_does_not_masquerade_as_surface_weather_attenuation() {
+        let row: Row = [
+            0.8, 0.8, 2.0, 2.0, 2.0, 0.0, 0.01, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let out = execute_nowcast(NowcastParams {
+            rows: vec![row],
+            surface_weather_gates: Some(vec![1.0]),
+            apply_duration: false,
+            local_columns: false,
+            score_ceiling: false,
+            radius_km: 200.0,
+            parallel_instants: false,
+        })
+        .unwrap();
+        let weather_field = quality::INSTANT_NAMES
+            .iter()
+            .position(|field| *field == "surface_weather_factor")
+            .unwrap();
+        let instant_factor = out["instant"][0][weather_field].as_f64().unwrap();
+        let event_factor = out["event"]["components"]["surface_weather_factor"]
+            .as_f64()
+            .unwrap();
+        assert_eq!(out["event"]["index"].as_f64(), Some(0.0));
+        assert_eq!(
+            out["event"]["components"]["quality_limiting_factor"],
+            "观测视线与近场低云遮挡"
+        );
+        assert_eq!(instant_factor, 1.0);
+        assert_eq!(event_factor, 1.0);
+    }
+
+    #[test]
+    fn nowcast_surface_weather_gate_attenuates_independently_of_visibility() {
+        let row: Row = [
+            0.8, 0.8, 2.0, 2.0, 2.0, 0.0, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let out = execute_nowcast(NowcastParams {
+            rows: vec![row],
+            surface_weather_gates: Some(vec![0.5]),
+            apply_duration: false,
+            local_columns: false,
+            score_ceiling: false,
+            radius_km: 200.0,
+            parallel_instants: false,
+        })
+        .unwrap();
+        let expected = 0.5_f64.powf(0.65);
+        let weather_field = quality::INSTANT_NAMES
+            .iter()
+            .position(|field| *field == "surface_weather_factor")
+            .unwrap();
+        assert!(out["event"]["index"].as_f64().unwrap() > 0.0);
+        assert!((out["instant"][0][weather_field].as_f64().unwrap() - expected).abs() < 1e-12);
+        assert!(
+            (out["event"]["components"]["surface_weather_factor"]
+                .as_f64()
+                .unwrap()
+                - expected)
+                .abs()
+                < 1e-12
+        );
     }
 }

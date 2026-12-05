@@ -9,7 +9,7 @@ const source = ts.transpileModule(readFileSync(new URL("./forecast-session.ts", 
 }).outputText;
 const exports = {};
 vm.runInNewContext(source, { exports, structuredClone, Error }, { filename: "forecast-session.ts" });
-const { ForecastSessionController } = exports;
+const { ForecastSessionController, isUpdateAvailable, requiresCycleAgeConfirmation } = exports;
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const published = (f, kind = "point") => f.controller.state.published[kind] ?? null;
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -143,6 +143,33 @@ test("complete older or unverified cycles require a separate acknowledgement", a
     await forecasting;
     assert.equal(published(f, "regional").result.model_results.gfs.peak_quality_index, 0);
   }
+});
+
+test("historical cache-only rows preserve publication age without requiring update acknowledgement", () => {
+  const historical = {
+    ready: true,
+    datasets: [{
+      source: "gfs", ready: true, verified: true, is_latest: false,
+      policy: "past-local-cache-only", historical_local_only: true,
+    }],
+  };
+  assert.equal(historical.datasets[0].verified, true);
+  assert.equal(historical.datasets[0].is_latest, false);
+  assert.equal(requiresCycleAgeConfirmation(historical), false);
+  assert.equal(requiresCycleAgeConfirmation({
+    ...historical,
+    datasets: [{ ...historical.datasets[0], historical_local_only: false, policy: "in-window" }],
+  }), true);
+});
+
+test("only a verified newer publication is reported as an available update", () => {
+  assert.equal(isUpdateAvailable({ ready: true, verified: true, is_latest: false }), true);
+  assert.equal(isUpdateAvailable({ ready: true, verified: false, is_latest: false }), false);
+  assert.equal(isUpdateAvailable({ ready: true, verified: true, is_latest: true }), false);
+  assert.equal(isUpdateAvailable({ ready: false, verified: true, is_latest: false }), false);
+  assert.equal(isUpdateAvailable({
+    ready: true, verified: true, is_latest: false, historical_local_only: true,
+  }), false);
 });
 
 test("published results survive draft checks and invalidation and remain isolated by kind", async () => {

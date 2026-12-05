@@ -9,8 +9,9 @@ use crate::desktop_hsd_retrieval::{
     OutputColumn, Prior, Sample,
 };
 use crate::desktop_nowcast_prior::{
-    build_prior, features_at, interpolate, read_cached_decoded_grid, select_geometry, terrain_at,
-    validate_feature, DecodedGrid, PriorContext,
+    build_prior, features_at, interpolate, interpolate_optional_value, read_cached_decoded_grid,
+    select_geometry, surface_temperature_at, terrain_at, validate_feature, DecodedGrid,
+    PriorContext,
 };
 use crate::tensor_bundle::F32Bundle;
 use crate::time_contract;
@@ -454,6 +455,7 @@ fn nearest_pixel(frame: &HsdFrame, target: Point) -> Option<usize> {
             }
         }
     }
+    let cos_lat = target.lat.to_radians().cos().max(1e-6);
     for (bucket, _) in candidates {
         let lower = bucket_latitude_lower_bound(target.lat, bucket);
         let lower_distance = lower * lower;
@@ -464,7 +466,8 @@ fn nearest_pixel(frame: &HsdFrame, target: Point) -> Option<usize> {
         for &candidate in indices {
             let lat = f64::from(frame.latitudes[candidate]);
             let lon = f64::from(frame.longitudes[candidate]);
-            let distance = (lat - target.lat).powi(2) + wrapped_delta(lon, target.lon).powi(2);
+            let dlon = wrapped_delta(lon, target.lon) * cos_lat;
+            let distance = (lat - target.lat).powi(2) + dlon * dlon;
             if distance < best_distance
                 || (distance == best_distance && best.is_none_or(|current| candidate < current))
             {
@@ -533,12 +536,17 @@ fn build_prior_for_target(
     let left_geometry = select_geometry(left, target.lat, target.lon, params.local_radius_km);
     let left_features = features_at(left, &left_geometry)?;
     let left_terrain = terrain_at(left, &left_geometry)?;
-    let (right_features, right_terrain) = match right {
+    let left_surface_temp = surface_temperature_at(left, &left_geometry);
+    let (right_features, right_terrain, right_surface_temp) = match right {
         Some(grid) => {
             let geometry = select_geometry(grid, target.lat, target.lon, params.local_radius_km);
-            (features_at(grid, &geometry)?, terrain_at(grid, &geometry)?)
+            (
+                features_at(grid, &geometry)?,
+                terrain_at(grid, &geometry)?,
+                surface_temperature_at(grid, &geometry),
+            )
         }
-        None => (left_features.clone(), left_terrain),
+        None => (left_features.clone(), left_terrain, left_surface_temp),
     };
     let identity = format!(
         "gfs-prior:{}:f{:03}-{:03}:{}:domain={}:point={:+.5},{:+.5}",
@@ -554,7 +562,7 @@ fn build_prior_for_target(
     for feature in &features {
         validate_feature(feature)?;
     }
-    build_prior(
+    let mut prior = build_prior(
         &PriorContext {
             valid_time,
             cycle_time,
@@ -568,7 +576,13 @@ fn build_prior_for_target(
         right_terrain,
         target.lat,
         target.lon,
-    )
+    )?;
+    prior["surface_temperature_k"] = json!(interpolate_optional_value(
+        left_surface_temp,
+        right_surface_temp,
+        params.fraction,
+    ));
+    Ok(prior)
 }
 
 fn prior_identity(prior: &Prior) -> &str {
@@ -806,7 +820,7 @@ fn features_for_column(
             source_bearing_deg: None,
             surface_visibility_m: None,
             precip_rate_kg_m2_s: None,
-            surface_temperature_k: None,
+            surface_temperature_k: prior.surface_temperature_k,
             surface_dewpoint_k: None,
             footprint_azimuth_width_deg: Some(footprint.0),
             footprint_near_distance_km: Some(footprint.1),
@@ -1115,7 +1129,16 @@ mod tests {
     #[test]
     fn nearest_pixel_searches_both_sides_before_pruning_buckets() {
         let frame = frame_at(vec![9.99, 9.85, 10.05], vec![120.10, 120., 120.]);
-        assert_eq!(nearest_pixel(&frame, Point { lat: 9.99, lon: 120. }), Some(2));
+        assert_eq!(
+            nearest_pixel(
+                &frame,
+                Point {
+                    lat: 9.99,
+                    lon: 120.
+                }
+            ),
+            Some(2)
+        );
     }
 
     fn frame_at(latitudes: Vec<f32>, longitudes: Vec<f32>) -> HsdFrame {
@@ -1208,6 +1231,22 @@ mod tests {
                 },
             ),
             None
+        );
+    }
+
+    #[test]
+    fn nearest_pixel_scales_longitude_by_cos_latitude() {
+        // At 60N, cos(60 deg) = 0.5: dlon=0.12 deg is ~6.7 km, closer than dlat=0.09 deg (~10 km).
+        let frame = frame_at(vec![60.09, 60.0], vec![120.0, 120.12]);
+        assert_eq!(
+            nearest_pixel(
+                &frame,
+                Point {
+                    lat: 60.0,
+                    lon: 120.0,
+                },
+            ),
+            Some(1)
         );
     }
 }

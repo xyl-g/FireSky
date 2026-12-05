@@ -54,6 +54,13 @@ fun statusText(engineTitle: String): String {
     return when (engineTitle) {
         "已完成" -> stringResource(R.string.st_completed)
         "需下载" -> stringResource(R.string.st_download_needed)
+        "历史缓存" -> stringResource(R.string.st_historical_cache)
+        "历史缓存缺失" -> stringResource(R.string.st_historical_cache_missing)
+        "历史缓存不完整，无法预测" -> stringResource(R.string.st_historical_cache_incomplete)
+        "本地历史缓存不完整，无法联网补齐" -> stringResource(R.string.st_historical_cache_download_unavailable)
+        "已找到历史缓存，发布周期未核验" -> stringResource(R.string.st_historical_cache_unverified)
+        "已找到历史缓存，但存在较新发布周期" -> stringResource(R.string.st_historical_cache_older)
+        "已找到历史缓存，发布周期已核验" -> stringResource(R.string.st_historical_cache_verified)
         "可更新" -> stringResource(R.string.st_update_available)
         "已下载" -> stringResource(R.string.st_downloaded)
         "运行中" -> stringResource(R.string.st_running)

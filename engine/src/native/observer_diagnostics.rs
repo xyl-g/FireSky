@@ -56,7 +56,8 @@ pub fn summarize(
         .iter()
         .enumerate()
         .map(|(i, &source)| {
-            let allowed = field(i, 5).clamp(0.0, 1.0) >= 0.05 && gates.is_none_or(|g| g[source]);
+            let allowed = field(i, 5).clamp(0.0, 1.0) >= quality::SURFACE_WEATHER_VETO_THRESHOLD
+                && gates.is_none_or(|g| g[source]);
             let block = field(i, 60).clamp(0.0, 1.0);
             let cap = if block > 1e-9 {
                 (field(i, 43) * (1.0 - block + 0.015)).clamp(0.0, 1.0)

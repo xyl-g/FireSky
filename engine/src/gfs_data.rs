@@ -1092,9 +1092,7 @@ impl GfsClient {
                     }
                     temporary
                         .persist_noclobber(&target)
-                        .map_err(|e| {
-                            format!("gfs: persist {}: {e}", target.display())
-                        })?;
+                        .map_err(|e| format!("gfs: persist {}: {e}", target.display()))?;
                     sync_directory(parent)?;
                     self.metadata(&target, url, cycle, hour, bbox)?;
                     return Ok(

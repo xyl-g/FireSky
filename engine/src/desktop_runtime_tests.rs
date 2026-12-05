@@ -185,6 +185,17 @@ fn ready_unverified_or_older_cycle_requires_separate_confirmation() {
         "ready":true,"verified":false,"is_latest":false,
     }]});
     assert!(needs_cycle_age_confirmation(&unverified));
+
+    let historical = json!({"ready":true,"datasets":[{
+        "ready":true,"verified":true,"is_latest":false,
+        "policy":"past-local-cache-only","historical_local_only":true,
+    }]});
+    assert!(!needs_cycle_age_confirmation(&historical));
+    let legacy_historical = json!({"ready":true,"datasets":[{
+        "ready":true,"verified":false,"is_latest":false,
+        "policy":"past_local_only",
+    }]});
+    assert!(!needs_cycle_age_confirmation(&legacy_historical));
 }
 
 #[test]
@@ -243,6 +254,7 @@ fn native_registry_verifies_report_checksum_and_scope() {
     runtime.point_cache_dir = dir.path().join("point-cache");
     runtime.regional_cache_dir = dir.path().join("regional-cache");
     runtime.map_cache_dir = dir.path().join("map-cache");
+    runtime.inventory.cams_cache_dir = dir.path().join("cams");
     let cycle = "2026-11-11T00:00:00Z";
     let payload =
         json!({"model_source":"gfs","target_date":"2026-11-11","gfs_cycle_override":cycle});
@@ -260,6 +272,9 @@ fn native_registry_verifies_report_checksum_and_scope() {
     fs::create_dir_all(runtime.report_dir.join("native-html")).unwrap();
     fs::write(runtime.report_dir.join("native-html").join(&html_id), html).unwrap();
     let key = cache_key(&payload, false).unwrap();
+    let catalog = runtime
+        .aerosol_catalog_identity(&payload, &AtomicBool::new(false))
+        .unwrap();
     let value = runtime
         .publish_cache(
             &payload,
@@ -268,6 +283,7 @@ fn native_registry_verifies_report_checksum_and_scope() {
             json!({"model_results":{"gfs":{"forecast_mode":"model","cycle_time_utc":cycle,
                 "html_report_url":format!("/api/v1/firesky/reports/{html_id}"),
                 "input_manifest":{"sources":[{"path":source,"identity":identity}]}}},"model_errors":{}}),
+            Some(&catalog),
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -294,6 +310,172 @@ fn native_registry_verifies_report_checksum_and_scope() {
 }
 
 #[test]
+fn native_cache_rejects_newer_aerosol_while_old_inputs_are_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = Runtime::new(dir.path()).unwrap();
+    runtime.report_dir = dir.path().join("reports");
+    runtime.regional_cache_dir = dir.path().join("regional-cache");
+    runtime.inventory.cams_cache_dir = dir.path().join("cams");
+    fs::create_dir_all(&runtime.inventory.cams_cache_dir).unwrap();
+    let cycle = "2026-11-11T00:00:00Z";
+    let payload = json!({"model_source":"gfs","target_date":"2026-11-11",
+        "gfs_cycle_override":cycle,"aerosol_source":"geos-fp"});
+    let area = [32.0, 118.0, 28.0, 122.0];
+    let area_key = crate::cams_cache::area_key(area).unwrap();
+    let write_optics = |clock: &str, lead: u32, aod: f32| {
+        let path = runtime.inventory.cams_cache_dir.join(format!(
+            "geosfp-optics-v1-2026-11-11-{clock}00-{lead:03}-{area_key}.fsopt"
+        ));
+        crate::geos_fp::write_fsopt(
+            &path,
+            &crate::geos_fp::FsoptHeader {
+                contract: "firesky-optics-v1".into(),
+                source: "geos-fp".into(),
+                valid_time_utc: "2026-11-11T12:00:00Z".into(),
+                run_time_utc: format!("2026-11-11T{clock}:00:00Z"),
+                lead_hours: lead,
+                n_lat: 2,
+                n_lon: 2,
+                pressure_levels: crate::native::cams::LEVELS.to_vec(),
+                bounds: area,
+            },
+            &[28.0, 32.0],
+            &[118.0, 122.0],
+            &[aod; 4],
+            &vec![1e-5; 4 * 11],
+        )
+        .unwrap();
+        path
+    };
+    let old = write_optics("00", 12, 0.2);
+    let targets = [time_contract::parse_utc("2026-11-11T12:00:00Z").unwrap()]
+        .into_iter()
+        .collect();
+    let select = || {
+        crate::cams_cache::select_with_key_for_source(
+            &runtime.inventory.cams_cache_dir,
+            area,
+            &targets,
+            &area_key,
+            None,
+            &[],
+            crate::cams_cache::AerosolSource::GeosFp,
+        )
+        .unwrap()
+        .into_values()
+        .next()
+        .unwrap()
+        .path
+    };
+    assert_eq!(select(), old);
+    let old_identity = tensor_bundle::regular_identity(&old).unwrap();
+    let key = cache_key(&payload, true).unwrap();
+    let catalog = runtime
+        .aerosol_catalog_identity(&payload, &AtomicBool::new(false))
+        .unwrap();
+    let result = json!({"model_results":{"gfs":{"cycle_time_utc":cycle,
+        "input_manifest":{"sources":[{"path":old,"identity":old_identity}]}}},
+        "model_errors":{}});
+    runtime
+        .publish_cache(
+            &payload,
+            true,
+            &key,
+            result.clone(),
+            Some(&catalog),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert!(runtime
+        .read_cache(json!({"key":key,"regional":true}))
+        .is_ok());
+    let newer = write_optics("06", 6, 0.6);
+    assert_eq!(select(), newer);
+    assert_eq!(tensor_bundle::regular_identity(&old).unwrap(), old_identity);
+    assert!(runtime
+        .read_cache(json!({"key":key,"regional":true}))
+        .unwrap_err()
+        .contains("aerosol catalog"));
+    // A sync completed while the forecast was computing: publishing must not
+    // label the old result with the newly observed catalog.
+    runtime
+        .publish_cache(
+            &payload,
+            true,
+            &key,
+            result,
+            Some(&catalog),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert!(runtime
+        .read_cache(json!({"key":key,"regional":true}))
+        .unwrap_err()
+        .contains("aerosol catalog"));
+}
+
+#[test]
+fn native_aerosol_catalog_ignores_non_inputs_and_separates_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = Runtime::new(dir.path()).unwrap();
+    runtime.inventory.cams_cache_dir = dir.path().join("cams");
+    fs::create_dir_all(&runtime.inventory.cams_cache_dir).unwrap();
+    let cancel = AtomicBool::new(false);
+    let cams = json!({"aerosol_source":"cams"});
+    let geos = json!({"aerosol_source":"geos-fp"});
+    let cams_before = runtime.aerosol_catalog_identity(&cams, &cancel).unwrap();
+    let geos_before = runtime.aerosol_catalog_identity(&geos, &cancel).unwrap();
+    fs::write(
+        runtime.inventory.cams_cache_dir.join("download.lock"),
+        b"lock",
+    )
+    .unwrap();
+    fs::write(
+        runtime
+            .inventory
+            .cams_cache_dir
+            .join(".cams-area-index.json"),
+        b"{}",
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.aerosol_catalog_identity(&cams, &cancel).unwrap(),
+        cams_before
+    );
+    fs::write(
+        runtime
+            .inventory
+            .cams_cache_dir
+            .join("cams-optics-v2-2026-11-11-0000-012-area.grib"),
+        b"candidate",
+    )
+    .unwrap();
+    assert_ne!(
+        runtime.aerosol_catalog_identity(&cams, &cancel).unwrap(),
+        cams_before
+    );
+    assert_eq!(
+        runtime.aerosol_catalog_identity(&geos, &cancel).unwrap(),
+        geos_before
+    );
+    fs::write(
+        runtime
+            .inventory
+            .cams_cache_dir
+            .join("geosfp-optics-v1-2026-11-11-0000-012-area.fsopt"),
+        b"candidate",
+    )
+    .unwrap();
+    assert_ne!(
+        runtime.aerosol_catalog_identity(&geos, &cancel).unwrap(),
+        geos_before
+    );
+    assert!(runtime
+        .aerosol_catalog_identity(&cams, &AtomicBool::new(true))
+        .is_err());
+}
+
+#[test]
 fn cancelled_result_is_not_published() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(dir.path()).unwrap();
@@ -305,6 +487,7 @@ fn cancelled_result_is_not_published() {
             false,
             &key,
             json!({"model_results":{},"model_errors":{}}),
+            None,
             &AtomicBool::new(true)
         )
         .unwrap_err()
@@ -455,7 +638,11 @@ fn terrain_download_records_workflow_history() {
     // runtime 侧放行 terrain_download、TaskHistory::begin 侧拒绝，
     // GUI 地形下载报 "method does not create workflow history"。
     let task = runtime
-        .begin_task("terrain-req-1", "terrain_download", &json!({"region":"中国"}))
+        .begin_task(
+            "terrain-req-1",
+            "terrain_download",
+            &json!({"region":"中国"}),
+        )
         .unwrap()
         .unwrap();
     task.finish(&Ok(json!({"tile_count": 1})), false).unwrap();
@@ -517,7 +704,10 @@ fn regional_temp_derived_cache_is_reused_by_cloned_city_request_and_cleaned_on_d
     assert_eq!(city_request["derived_cache"], request["derived_cache"]);
     let config: crate::derived_cache::Config =
         serde_json::from_value(city_request["derived_cache"].clone()).unwrap();
-    assert_eq!(config.directory.as_deref(), Some(expected_cache_dir.as_path()));
+    assert_eq!(
+        config.directory.as_deref(),
+        Some(expected_cache_dir.as_path())
+    );
     assert_eq!(config.lock_timeout_seconds, 30.0);
     if let Ok(codes) = crate::grib::EcCodes::load() {
         let source = dir.path().join("frame.grib2");
@@ -537,8 +727,7 @@ fn regional_temp_derived_cache_is_reused_by_cloned_city_request_and_cleaned_on_d
             ec_native_grid_shape: None,
         };
         let mut primary =
-            crate::derived_cache::Session::new(Some(config.clone()), dir.path(), &codes)
-                .unwrap();
+            crate::derived_cache::Session::new(Some(config.clone()), dir.path(), &codes).unwrap();
         primary
             .frame(
                 &source,
@@ -740,4 +929,75 @@ fn apply_prepare_refresh_targets_upgrades_stale_cycles_and_preserves_explicit_ov
         manual_ec["_ec_cycle_override"],
         json!("2026-11-25T12:00:00+00:00")
     );
+}
+
+#[test]
+fn apply_publications_uses_geos_cycle_coverage_per_target() {
+    let early = "2026-12-06T12:00:00Z";
+    let late = "2026-12-12T18:00:00Z";
+    let mut report = json!({
+        "datasets": [{
+            "source": "cams",
+            "aerosol_source": "geos-fp",
+            "ready": true,
+            "verified": false,
+            "is_latest": false,
+            "request_cycle": "2026-12-04 00Z / 2026-12-04 12Z",
+            "aerosol_cycles_by_target": {
+                early: ["2026-12-04T12:00:00Z"],
+                late: ["2026-12-04T00:00:00Z"]
+            }
+        }]
+    });
+    let publications = json!({
+        "cams": {
+            "verified": true,
+            "label": "2026-12-04 00Z / 2026-12-04 12Z",
+            "cycle": "2026-12-04T00:00:00Z",
+            "cycles_utc": ["2026-12-04T00:00:00Z", "2026-12-04T12:00:00Z"],
+            "run_cycles_by_target": {
+                early: "2026-12-04T12:00:00Z",
+                late: "2026-12-04T00:00:00Z"
+            }
+        }
+    });
+    apply_publications(&mut report, &publications);
+    assert_eq!(report["datasets"][0]["is_latest"], true);
+    assert_eq!(report["datasets"][0]["verified"], true);
+    assert_eq!(
+        report["datasets"][0]["latest_available_cycle_utc"],
+        "2026-12-04T00:00:00Z / 2026-12-04T12:00:00Z"
+    );
+
+    report["datasets"][0]["aerosol_cycles_by_target"][early] = json!(["2026-12-04T00:00:00Z"]);
+    apply_publications(&mut report, &publications);
+    assert_eq!(report["datasets"][0]["is_latest"], false);
+}
+
+#[test]
+fn apply_publications_keeps_cycle_freshness_separate_from_missing_data() {
+    let mut report = json!({
+        "datasets": [{
+            "source": "gfs",
+            "ready": false,
+            "verified": false,
+            "is_latest": false,
+            "request_cycle": "2026-12-04 00Z",
+            "missing_count": 2
+        }]
+    });
+    let publications = json!({
+        "gfs": {
+            "verified": true,
+            "label": "2026-12-04 00Z",
+            "cycle": "2026-12-04T00:00:00Z",
+            "cycles_utc": ["2026-12-04T00:00:00Z"]
+        }
+    });
+
+    apply_publications(&mut report, &publications);
+
+    assert_eq!(report["datasets"][0]["ready"], false);
+    assert_eq!(report["datasets"][0]["verified"], true);
+    assert_eq!(report["datasets"][0]["is_latest"], true);
 }

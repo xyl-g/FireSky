@@ -21,6 +21,7 @@ public sealed class PreflightDialog : ContentDialog
         internal required bool Ready { get; init; }
         internal required bool Verified { get; init; }
         internal required bool Latest { get; init; }
+        internal required bool HistoricalLocalOnly { get; init; }
     }
 
     private readonly EngineClient engine;
@@ -159,11 +160,15 @@ public sealed class PreflightDialog : ContentDialog
         {
             if (mode == "cycleage")
             {
-                // 周期龄确认主按钮「更新到最新数据」：回到预检并立即执行 prepare 下载最新数据。
+                // Only a verified newer publication justifies preparing an update.
                 e.Cancel = true;
                 RestorePreflightMode();
                 var deferral = e.GetDeferral();
-                try { await Prepare(); }
+                try
+                {
+                    if (HasConfirmedUpdate) await Prepare();
+                    else await Check();
+                }
                 finally { deferral.Complete(); }
                 return;
             }
@@ -214,7 +219,13 @@ public sealed class PreflightDialog : ContentDialog
 
     /// <summary>镜像引擎 needs_cycle_age_confirmation：就绪数据中存在未核验或非最新发布。</summary>
     private bool NeedsCycleAgeConfirmation =>
-        ready && checkRows.Any(row => row.Ready && (!row.Verified || !row.Latest));
+        ready && checkRows.Any(row => row.Ready && !row.HistoricalLocalOnly && (!row.Verified || !row.Latest));
+
+    private bool HistoricalCacheMissing =>
+        !ready && checkRows.Any(row => row.HistoricalLocalOnly && !row.Ready);
+
+    private bool HasConfirmedUpdate =>
+        checkRows.Any(row => row.Ready && !row.HistoricalLocalOnly && row.Verified && !row.Latest);
 
     /// <summary>周期龄确认弹层：列出过时/未核验数据源，主按钮「更新到最新数据」，
     /// 次按钮「使用当前缓存继续」，返回回到预检（对齐 macOS CycleAgeConfirmSheet）。</summary>
@@ -224,13 +235,13 @@ public sealed class PreflightDialog : ContentDialog
         Title = L10n.T("数据周期确认");
         IsPrimaryButtonEnabled = !working && session != null;
         IsSecondaryButtonEnabled = !working && session != null;
-        PrimaryButtonText = L10n.T("更新到最新数据");
+        PrimaryButtonText = L10n.T(HasConfirmedUpdate ? "更新到最新数据" : "重新检查");
         SecondaryButtonText = L10n.T("使用当前缓存继续");
         CloseButtonText = L10n.T("返回");
         DefaultButton = ContentDialogButton.Primary;
         refresh.IsEnabled = false;
 
-        var flagged = checkRows.Where(row => row.Ready && (!row.Verified || !row.Latest)).ToList();
+        var flagged = checkRows.Where(row => row.Ready && !row.HistoricalLocalOnly && (!row.Verified || !row.Latest)).ToList();
         var body = new StackPanel { Spacing = 14, MinWidth = 460 };
 
         var intro = new Grid { ColumnSpacing = 12 };
@@ -316,18 +327,15 @@ public sealed class PreflightDialog : ContentDialog
         dialogContent.Children.Add(WrapScrollable(body));
     }
 
-    private bool AllVerifiedCurrent =>
-        ready && checkRows.Count > 0 && checkRows.All(row => row.Ready && row.Verified && row.Latest);
-
     private void RestorePreflightMode()
     {
         mode = "preflight";
         Title = isNowcast ? L10n.T("实况准备") : L10n.T("预测准备");
         PrimaryButtonText = ready ? ConfirmTitle : L10n.T("下载缺失数据");
-        SecondaryButtonText = ready ? (AllVerifiedCurrent ? "" : L10n.T("更新数据")) : ConfirmTitle;
+        SecondaryButtonText = ready ? (HasConfirmedUpdate ? L10n.T("更新数据") : "") : ConfirmTitle;
         CloseButtonText = L10n.T("取消");
         IsPrimaryButtonEnabled = !working && session != null;
-        IsSecondaryButtonEnabled = !working && ready && !AllVerifiedCurrent && session != null;
+        IsSecondaryButtonEnabled = !working && ready && HasConfirmedUpdate && session != null;
         DefaultButton = ContentDialogButton.Primary;
         refresh.IsEnabled = !working;
         dialogContent.Children.Clear();
@@ -353,15 +361,16 @@ public sealed class PreflightDialog : ContentDialog
         autoStartCheck.Visibility = mode == "preflight" && !ready && session != null
             ? Visibility.Visible : Visibility.Collapsed;
         autoStartCheck.IsEnabled = !value;
-        PrimaryButtonText = mode == "cycleage" ? L10n.T("更新到最新数据")
+        PrimaryButtonText = mode == "cycleage" ? L10n.T(HasConfirmedUpdate ? "更新到最新数据" : "重新检查")
+            : HistoricalCacheMissing ? L10n.T("历史缓存不完整")
             : ready ? ConfirmTitle
             : autoStartCheck.IsChecked == true
                 ? (isNowcast ? L10n.T("下载并开始分析") : L10n.T("下载并开始预测"))
                 : L10n.T("下载缺失数据");
         SecondaryButtonText = mode == "cycleage" ? L10n.T("使用当前缓存继续")
-            : ready ? (AllVerifiedCurrent ? "" : L10n.T("更新数据")) : ConfirmTitle;
-        IsPrimaryButtonEnabled = !value && session != null;
-        IsSecondaryButtonEnabled = !value && session != null && (mode == "cycleage" || (ready && !AllVerifiedCurrent));
+            : ready ? (HasConfirmedUpdate ? L10n.T("更新数据") : "") : ConfirmTitle;
+        IsPrimaryButtonEnabled = !value && session != null && !HistoricalCacheMissing;
+        IsSecondaryButtonEnabled = !value && session != null && (mode == "cycleage" || (ready && HasConfirmedUpdate));
         if (GetTemplateChild("SecondaryButton") is Button secondary)
         {
             var tip = mode == "cycleage"
@@ -487,24 +496,36 @@ public sealed class PreflightDialog : ContentDialog
             var old = verified && !latest;
             var count = item["missing_count"]?.GetValue<int>() ?? 0;
             var policy = item["policy"]?.GetValue<string>() ?? "";
-            var historicalLocalOnly = policy == "past_local_only"
+            var historicalLocalOnly = policy is "past-local-cache-only" or "past_local_only"
                 || (item["historical_local_only"]?.GetValue<bool>() == true);
-            var baseDetail = !available ? (count > 0 ? L10n.T("本次预测数据不完整") : L10n.T("尚未下载本次预测数据"))
-                : old ? L10n.T("有新发布的数据可更新") : verified ? L10n.T("发布周期已核验") : L10n.T("更新待核验");
+            var baseDetail = historicalLocalOnly
+                ? !available ? L10n.T("本地历史缓存不完整，无法联网补齐")
+                    : !verified ? L10n.T("已找到历史缓存，发布周期未核验")
+                    : !latest ? L10n.T("已找到历史缓存，但存在较新发布周期")
+                    : L10n.T("已找到历史缓存，发布周期已核验")
+                : !available ? (count > 0 ? L10n.T("本次预测数据不完整") : L10n.T("尚未下载本次预测数据"))
+                    : old ? L10n.T("有新发布的数据可更新") : verified ? L10n.T("发布周期已核验") : L10n.T("更新待核验");
+            var selectedCycle = item["request_cycle"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(selectedCycle))
+                selectedCycle = item["latest_local_cycle"]?.GetValue<string>() ?? "";
             var cycleHint = FormatCycleHint(
-                item["latest_local_cycle"]?.GetValue<string>() ?? item["request_cycle"]?.GetValue<string>() ?? "",
+                selectedCycle,
                 item["latest_available_cycle_utc"]?.GetValue<string>() ?? "");
             var coreDetail = cycleHint.Length > 0 ? $"{baseDetail} · {cycleHint}" : baseDetail;
             var detail = historicalLocalOnly ? L10n.T("旧日期仅本地缓存 · ") + coreDetail : coreDetail;
-            var badgeText = !available ? L10n.T("需下载") : old ? L10n.T("可更新") : verified ? L10n.T("已下载") : L10n.T("待核验");
-            var chipState = !available ? "pending" : old ? "update" : verified ? "done" : "unverified";
+            var badgeText = !available
+                ? historicalLocalOnly ? L10n.T("历史缓存缺失") : L10n.T("需下载")
+                : historicalLocalOnly ? L10n.T("历史缓存")
+                : old ? L10n.T("可更新") : verified ? L10n.T("已下载") : L10n.T("待核验");
+            var chipState = !available ? "pending" : historicalLocalOnly ? "done" : old ? "update" : verified ? "done" : "unverified";
             checkRows.Add(new CheckRow
             {
                 Source = source, Title = title, Detail = detail, StatusBadge = badgeText,
                 Old = old, Ready = available, Verified = verified, Latest = latest,
+                HistoricalLocalOnly = historicalLocalOnly,
             });
             if (!available) missing.Add(title);
-            if (available && old) updates.Add(title);
+            if (available && !historicalLocalOnly && verified && !latest) updates.Add(title);
             var line = new Grid { Padding = new Thickness(0, 14, 0, 14), ColumnSpacing = 12 };
             line.ColumnDefinitions.Add(new() { Width = new GridLength(32) });
             line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
@@ -534,9 +555,12 @@ public sealed class PreflightDialog : ContentDialog
                         ["CardStrokeColorDefaultBrush"],
                 });
         }
-        beforeDownloadHint.Visibility = !ready && checkRows.Count > 0
+        beforeDownloadHint.Visibility = !ready && checkRows.Count > 0 && !HistoricalCacheMissing
             ? Visibility.Visible : Visibility.Collapsed;
-        state.Text = !ready ? L10n.T("需下载 ") + string.Join("、", missing)
+        state.Text = !ready && HistoricalCacheMissing ? L10n.T("历史缓存不完整，无法预测")
+            : !ready && missing.Count > 0 && updates.Count > 0
+                ? $"{L10n.T("需下载")} {string.Join("、", missing)} · {L10n.T("可更新")} {string.Join("、", updates)}"
+            : !ready ? L10n.T("需下载") + " " + string.Join("、", missing)
             : updates.Count > 0 ? L10n.T("数据已齐，可更新 ") + string.Join("、", updates)
             : isNowcast ? L10n.T("数据已齐，可开始分析") : L10n.T("数据已齐，可开始预测");
         headerSubtitle.Text = FormatContextSubtitle();
@@ -592,9 +616,11 @@ public sealed class PreflightDialog : ContentDialog
 
     private static string ShortCycleLabel(string raw)
     {
-        var s = raw.Trim();
-        if (s.Length < 13) return s;
-        return $"{s.Substring(5, 5)} {s.Substring(11, 2)}Z";
+        return string.Join(" / ", raw.Split(" / ").Select(part =>
+        {
+            var s = part.Trim();
+            return s.Length < 13 ? s : $"{s.Substring(5, 5)} {s.Substring(11, 2)}Z";
+        }));
     }
 
     private static string FormatCycleHint(string localCycle, string latestCycle)
@@ -602,11 +628,13 @@ public sealed class PreflightDialog : ContentDialog
         var l = ShortCycleLabel(localCycle);
         var r = ShortCycleLabel(latestCycle);
         if (l.Length > 0 && r.Length > 0 && l != r)
-            return L10n.IsEnglish ? $"Local {l} / Latest {r}" : $"本地 {l} / 最新 {r}";
+            return L10n.IsEnglish
+                ? $"Selected forecast cycle {l} / Latest published cycle {r}"
+                : $"本次预测周期 {l} / 最新发布周期 {r}";
         if (l.Length > 0)
-            return L10n.IsEnglish ? $"Cycle {l}" : $"周期 {l}";
+            return L10n.IsEnglish ? $"Selected forecast cycle {l}" : $"本次预测周期 {l}";
         if (r.Length > 0)
-            return L10n.IsEnglish ? $"Latest {r}" : $"最新 {r}";
+            return L10n.IsEnglish ? $"Latest published cycle {r}" : $"最新发布周期 {r}";
         return "";
     }
 }

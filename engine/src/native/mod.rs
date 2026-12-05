@@ -147,7 +147,11 @@ fn clamp01(value: f64) -> f64 {
 }
 
 pub(crate) fn humidity_support(rh: f64, floor: f64, range: f64) -> f64 {
-    if rh.is_finite() { ((rh - floor) / range).clamp(0.0, 1.0) } else { 0.0 }
+    if rh.is_finite() {
+        ((rh - floor) / range).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// `scoring.clamp(value, low, high)` semantics: `max(low, min(high, value))`.
@@ -470,7 +474,13 @@ pub(crate) fn solar_ray_height(
     sample_distance_km: f64,
     solar_elevation_deg: f64,
 ) -> f64 {
-    solar_ray_height_in_sector(target_distance_km, target_height_m, sample_distance_km, solar_elevation_deg, 0.0)
+    solar_ray_height_in_sector(
+        target_distance_km,
+        target_height_m,
+        sample_distance_km,
+        solar_elevation_deg,
+        0.0,
+    )
 }
 
 fn solar_ray_height_in_sector(
@@ -1349,12 +1359,28 @@ fn sample_grid(
     result
 }
 
+fn interpolate_scalar(left: f64, right: f64, weight: f64) -> f64 {
+    if weight <= 0.0 {
+        return left;
+    }
+    if weight >= 1.0 {
+        return right;
+    }
+    left + (right - left) * weight
+}
+
 fn interpolate_optional(left: f64, right: f64, weight: f64) -> f64 {
+    if weight <= 0.0 {
+        return left;
+    }
+    if weight >= 1.0 {
+        return right;
+    }
     match (left.is_nan(), right.is_nan()) {
         (true, true) => f64::NAN,
         (true, false) => right,
         (false, true) => left,
-        (false, false) => left + (right - left) * weight,
+        (false, false) => interpolate_scalar(left, right, weight),
     }
 }
 
@@ -1476,9 +1502,8 @@ pub unsafe extern "C" fn firesky_interpolate_features(
         result[DISTANCE] = target[DISTANCE];
         result[BEARING] = target[BEARING];
         result[PRESSURE] = left_feature[PRESSURE];
-        result[HEIGHT] =
-            left_feature[HEIGHT] + (right_feature[HEIGHT] - left_feature[HEIGHT]) * weight;
-        result[RH] = left_feature[RH] + (right_feature[RH] - left_feature[RH]) * weight;
+        result[HEIGHT] = interpolate_scalar(left_feature[HEIGHT], right_feature[HEIGHT], weight);
+        result[RH] = interpolate_scalar(left_feature[RH], right_feature[RH], weight);
         for field in [
             TEMPERATURE,
             OMEGA,
@@ -1666,9 +1691,8 @@ pub unsafe extern "C" fn firesky_interpolate_features_indexed(
         result[DISTANCE] = target[DISTANCE];
         result[BEARING] = target[BEARING];
         result[PRESSURE] = left_feature[PRESSURE];
-        result[HEIGHT] =
-            left_feature[HEIGHT] + (right_feature[HEIGHT] - left_feature[HEIGHT]) * weight;
-        result[RH] = left_feature[RH] + (right_feature[RH] - left_feature[RH]) * weight;
+        result[HEIGHT] = interpolate_scalar(left_feature[HEIGHT], right_feature[HEIGHT], weight);
+        result[RH] = interpolate_scalar(left_feature[RH], right_feature[RH], weight);
         for field in [
             TEMPERATURE,
             OMEGA,
@@ -2397,8 +2421,9 @@ mod aerosol_tests {
 
     #[test]
     fn off_axis_solar_rays_use_the_solar_direction_projection() {
-        let expected = 8000. + (solar_illumination_elevation_deg(-2.).to_radians()
-            + 250. / EARTH_RADIUS_KM).tan() * 100_000.
+        let expected = 8000.
+            + (solar_illumination_elevation_deg(-2.).to_radians() + 250. / EARTH_RADIUS_KM).tan()
+                * 100_000.
             + 100_000.0_f64.powi(2) / (2. * EARTH_RADIUS_KM * 1000.);
         let actual = solar_ray_height_in_sector(500., 8000., 600., -2., 60.);
         assert!((actual - expected).abs() < 1e-8);
@@ -3505,6 +3530,16 @@ mod national_ffi_tests {
 #[cfg(test)]
 mod feature_row_v2_tests {
     use super::*;
+
+    #[test]
+    fn temporal_optional_interpolation_preserves_exact_endpoint_missingness() {
+        assert!(interpolate_optional(f64::NAN, 0.4, 0.0).is_nan());
+        assert!(interpolate_optional(0.4, f64::NAN, 1.0).is_nan());
+        assert_eq!(interpolate_optional(f64::NAN, 0.4, 0.5), 0.4);
+        assert!((interpolate_optional(0.4, 0.8, 0.5) - 0.6).abs() < 1e-12);
+        assert_eq!(interpolate_scalar(0.4, f64::NAN, 0.0), 0.4);
+        assert_eq!(interpolate_scalar(f64::NAN, 0.8, 1.0), 0.8);
+    }
 
     #[test]
     fn missing_humidity_never_creates_a_cloud_or_an_opaque_blocker() {

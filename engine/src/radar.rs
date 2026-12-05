@@ -531,7 +531,13 @@ mod tests {
         let metrics = image_metrics(&radar, &coverage, &palette, 30.0, 120.0, 270.0, 6).unwrap();
         let path_ratio = metrics["path_precip_ratio"].as_f64().unwrap();
         let conv_ratio = metrics["convective_ratio"].as_f64().unwrap();
-        assert!(path_ratio > 0.0 && path_ratio < 0.05, "path_ratio={path_ratio}");
-        assert!(conv_ratio > 0.0 && conv_ratio < 0.01, "conv_ratio={conv_ratio}");
+        assert!(
+            path_ratio > 0.0 && path_ratio < 0.05,
+            "path_ratio={path_ratio}"
+        );
+        assert!(
+            conv_ratio > 0.0 && conv_ratio < 0.01,
+            "conv_ratio={conv_ratio}"
+        );
     }
 }

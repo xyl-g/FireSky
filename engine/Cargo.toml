@@ -50,6 +50,12 @@ lto = true
 codegen-units = 1
 strip = true
 
-# Restore full variable debugging with CARGO_PROFILE_DEV_DEBUG=2.
+# Debug builds emit one .rcgu.o per codegen unit and the engine is big enough
+# that full DWARF made each object ~23 MB. Cargo never prunes superseded
+# fingerprint dirs, so ten days of `cargo test` grew target/debug to 47 GB.
+# Line tables keep usable panic backtraces and sampleable profiles while
+# shrinking those objects by roughly an order of magnitude.
+# Stepping through variables in lldb needs the full set: build once with
+#   CARGO_PROFILE_DEV_DEBUG=2 cargo test --manifest-path engine/Cargo.toml --locked
 [profile.dev]
 debug = "line-tables-only"

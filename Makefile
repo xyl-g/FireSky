@@ -120,3 +120,10 @@ clean:
 	rm -rf $(FRONTEND_BUILD_DIR) apps/shared-web/.vite \
 		$(NATIVE_RELEASE_DIR) build .pytest_cache tests/__pycache__
 	@echo "已清理构建产物（缓存目录保留）"
+
+# Reclaim cargo debug build residue that cargo itself never prunes. Dry-run
+# first with FIRESKY_BUILD_RESIDUE_DRY=1, and tune the retained generations per
+# crate with FIRESKY_BUILD_RESIDUE_KEEP (default 2). Release artifacts, the
+# .cache datasets and reports/ are left alone.
+prune-build:
+	@bash scripts/prune_cargo_debug_residue.sh engine/target engine-mobile/target

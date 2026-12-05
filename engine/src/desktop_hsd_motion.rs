@@ -616,13 +616,28 @@ fn sample_frame_bilinear(
     let v01 = values[y0 * width + x1];
     let v10 = values[y1 * width + x0];
     let v11 = values[y1 * width + x1];
-    if !v00.is_finite() || !v01.is_finite() || !v10.is_finite() || !v11.is_finite() {
+    let samples = [
+        (v00, (1.0 - wy) * (1.0 - wx)),
+        (v01, (1.0 - wy) * wx),
+        (v10, wy * (1.0 - wx)),
+        (v11, wy * wx),
+    ];
+    if samples
+        .iter()
+        .any(|(value, weight)| *weight > 0.0 && !value.is_finite())
+    {
         return f64::NAN;
     }
-    (1.0 - wy) * (1.0 - wx) * v00
-        + (1.0 - wy) * wx * v01
-        + wy * (1.0 - wx) * v10
-        + wy * wx * v11
+    let value = samples
+        .iter()
+        .filter(|(_, weight)| *weight > 0.0)
+        .map(|(value, weight)| value * weight)
+        .sum::<f64>();
+    if value.is_finite() {
+        value
+    } else {
+        f64::NAN
+    }
 }
 
 /// Local sub-pixel shift for one block, estimated as a residual around the
@@ -1190,8 +1205,7 @@ fn execute_uncached(params: &Params) -> Result<Value, String> {
         dy,
         params.min_correlation,
     );
-    let lagrangian_trend =
-        lagrangian_b13_trend(&frames, &pairs, &consistent_indices, dx, dy);
+    let lagrangian_trend = lagrangian_b13_trend(&frames, &pairs, &consistent_indices, dx, dy);
     Ok(json!({
         "contract": "rust-desktop-nowcast-hsd-motion-v1",
         "runtime_python_used": false,
@@ -1214,6 +1228,20 @@ mod tests {
     use super::*;
     use crate::tensor_bundle::{source_identity, BundleWriter};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn frame_bilinear_ignores_nonfinite_zero_weight_neighbors() {
+        let values = [1.0, f64::NAN, f64::NAN, f64::NAN];
+        assert_eq!(sample_frame_bilinear(&values, 2, 2, 0.0, 0.0), 1.0);
+        assert!(sample_frame_bilinear(&values, 2, 2, 0.0, 1.0).is_nan());
+    }
+
+    #[test]
+    fn frame_bilinear_rejects_missing_positive_weight_neighbors() {
+        let values = [1.0, f64::NAN, 3.0, 4.0];
+        assert!(sample_frame_bilinear(&values, 2, 2, 0.0, 0.25).is_nan());
+        assert_eq!(sample_frame_bilinear(&values, 2, 2, 1.0, 0.0), 3.0);
+    }
 
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     const SHAPE: [usize; 2] = [256, 256];

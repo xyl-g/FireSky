@@ -6,14 +6,20 @@ struct PreflightView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var typeSize
     private var actions: PreparationActions {
-        PreparationActions(ready: store.ready, busy: store.busy, hasSession: store.session != nil)
+        PreparationActions(
+            ready: store.ready, busy: store.busy, hasSession: store.session != nil,
+            historicalCacheMissing: store.rows.contains { $0.historicalLocalOnly && !$0.ready }
+        )
     }
     private var summary: String {
         if !store.ready {
+            if actions.historicalCacheMissing { return L10n.t("历史缓存不完整，无法预测") }
             let missing = store.rows.filter { !$0.ready }.map(\.title).joined(separator: "、")
-            return missing.isEmpty ? store.status : L10n.tf("需下载 %@", missing)
+            let updates = store.rows.filter(\.updateAvailable).map(\.title).joined(separator: "、")
+            let required = missing.isEmpty ? store.status : L10n.tf("需下载 %@", missing)
+            return updates.isEmpty ? required : required + " · " + L10n.tf("可更新 %@", updates)
         }
-        let updates = store.rows.filter(\.old).map(\.title).joined(separator: "、")
+        let updates = store.rows.filter(\.updateAvailable).map(\.title).joined(separator: "、")
         return updates.isEmpty ? L10n.t("数据已齐，可开始预测") : L10n.tf("数据已齐，可更新 %@", updates)
     }
     var body: some View {
@@ -103,6 +109,7 @@ struct PreflightView: View {
                     .padding(.vertical, 8)
                     if row.id != store.rows.last?.id { Divider() }
                 }
+                if !actions.historicalCacheMissing {
                 VStack(alignment: .leading, spacing: 4) {
                     Label(L10n.t("下载前先知道"), systemImage: "info.circle")
                         .font(.caption.weight(.semibold)).foregroundStyle(.primary)
@@ -119,6 +126,7 @@ struct PreflightView: View {
                 .background(Color.primary.opacity(scheme == .dark ? 0.06 : 0.04), in: RoundedRectangle(cornerRadius: 10))
                 .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(warm.opacity(0.22), lineWidth: 1) }
                 .padding(.top, 10)
+                }
             }
             VStack(alignment: .leading, spacing: 8) {
                 if store.checking {
@@ -165,13 +173,13 @@ struct PreflightView: View {
     }
 
     private var hasUpdatableDatasets: Bool {
-        !store.rows.isEmpty && store.rows.contains { $0.old || !$0.verified || !$0.latest }
+        store.rows.contains { $0.updateAvailable }
     }
 
     private var actionBar: some View {
         VStack(spacing: 12) {
             if actions.primary == .download {
-                AccentButton(title: L10n.t("下载缺失数据"),
+                AccentButton(title: L10n.status(actions.downloadTitle),
                              systemImage: "arrow.down.to.line", disabled: !actions.canDownload) { store.prepare() }
             } else {
                 AccentButton(title: L10n.t("确定预测"),
@@ -237,7 +245,7 @@ struct PreflightView: View {
 
     private func rowStatus(_ row: DataRow) -> some View {
         StatusChip(
-            status: !row.ready ? "pending" : row.old ? "interrupted" : "done",
+            status: !row.ready ? "pending" : row.old && !row.historicalLocalOnly ? "interrupted" : "done",
             title: L10n.status(row.status)
         )
         .fixedSize(horizontal: true, vertical: false)
@@ -262,7 +270,11 @@ struct CycleAgeConfirmSheet: View {
     @Environment(\.colorScheme) private var scheme
 
     private var flaggedRows: [DataRow] {
-        store.rows.filter { $0.ready && (!$0.verified || !$0.latest) }
+        store.rows.filter(\.needsCycleAgeConfirmation)
+    }
+
+    private var hasConfirmedUpdate: Bool {
+        flaggedRows.contains(where: \.updateAvailable)
     }
 
     var body: some View {
@@ -299,7 +311,7 @@ struct CycleAgeConfirmSheet: View {
                             Text(L10n.status(row.detail)).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        StatusChip(status: row.old ? "interrupted" : "pending", title: L10n.status(row.status))
+                        StatusChip(status: row.updateAvailable ? "interrupted" : "pending", title: L10n.status(row.status))
                     }
                     .padding(.horizontal, 14).padding(.vertical, 12)
                     if index < flaggedRows.count - 1 { Divider().opacity(0.5) }
@@ -310,11 +322,11 @@ struct CycleAgeConfirmSheet: View {
             Spacer(minLength: 0)
 
             VStack(spacing: 10) {
-                AccentButton(title: L10n.text("更新到最新数据", "Update to Latest"),
-                             systemImage: "arrow.down.circle.fill",
+                AccentButton(title: L10n.t(hasConfirmedUpdate ? "更新到最新数据" : "重新检查"),
+                             systemImage: hasConfirmedUpdate ? "arrow.down.circle.fill" : "arrow.clockwise",
                              disabled: store.busy) {
                     store.showCycleAgeConfirm = false
-                    store.prepare()
+                    if hasConfirmedUpdate { store.prepare() } else { store.refreshCheck() }
                 }
                 Button {
                     store.confirmCycleAgeAndForecast()

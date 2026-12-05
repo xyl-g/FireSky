@@ -1637,6 +1637,8 @@ public sealed partial class MainWindow
             L10n.T("持续时间修正"),
             L10n.T("入射 AOD 修正"),
             L10n.T("观测 AOD 修正"),
+            L10n.T("材质修正"),
+            L10n.T("近地天气修正"),
         ];
 
         (string Primary, string Detail, Brush PrimaryBrush) CellContent(int idx, JsonObject report)
@@ -1652,9 +1654,19 @@ public sealed partial class MainWindow
                     return (delta, $"有效 {RatioText(c["burnable_cloud_coverage_effective"])} · 载荷 {load}", DeltaBrush(delta));
                 }
                 case 1:
+                {
+                    var halfAngle = DoubleValue(c["forward_sector_half_angle_deg"]);
+                    var scope = halfAngle is { } angle
+                        ? angle >= 179.5 ? "全天"
+                            : angle >= 89.5 ? "太阳前向半天"
+                            : "太阳方向扇区"
+                        : "前方";
+                    var burnable = L10n.T(scope + "可烧");
+                    var total = L10n.T(scope + "总云");
                     return (RatioText(c["forward_burnable_cloud_ratio_peak"]),
-                        $"前方可烧 {RatioText(c["forward_burnable_cloud_field_amount_peak"])} / 总云 {RatioText(c["forward_view_cloud_field_amount_peak"])}",
+                        $"{burnable} {RatioText(c["forward_burnable_cloud_field_amount_peak"])} / {total} {RatioText(c["forward_view_cloud_field_amount_peak"])}",
                         primaryDefault);
+                }
                 case 2:
                     return (RatioText(c["solar_incoming_block_risk_at_best_cloud"] ?? c["solar_incoming_block_risk_mean"]),
                         L10n.T("已计入可烧量"),
@@ -1670,10 +1682,17 @@ public sealed partial class MainWindow
                     var delta = SignedDelta(c["incoming_aod_adjustment"]);
                     return (delta, $"AOD {QualityText(c["quality_aod550"], 3)} · ×{QualityText(c["incoming_aod_illumination_factor"], 3)}", DeltaBrush(delta));
                 }
-                default:
+                case 5:
                 {
                     var delta = SignedDelta(c["observer_aod_adjustment"]);
                     return (delta, $"对比 ×{QualityText(c["observer_aod_contrast_factor"], 3)}", DeltaBrush(delta));
+                }
+                default:
+                {
+                    var key = idx == 6 ? "material_adjustment" : "surface_weather_adjustment";
+                    var factor = idx == 6 ? "material_factor" : "surface_weather_factor";
+                    var delta = SignedDelta(c[key]);
+                    return (delta, $"×{QualityText(c[factor], 3)}", DeltaBrush(delta));
                 }
             }
         }

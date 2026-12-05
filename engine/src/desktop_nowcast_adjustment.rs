@@ -459,6 +459,7 @@ fn sample_hsd_bands(
     let mut sampled = Vec::with_capacity(targets.len());
     for (_, _, target) in targets {
         let target_bucket = (target.lat / LATITUDE_BUCKET_DEG).floor() as i64;
+        let cos_lat = target.lat.to_radians().cos().max(1e-6);
         let mut best: Option<(usize, f64)> = None;
         for bucket in (target_bucket - search_span)..=(target_bucket + search_span) {
             let Some(indices) = buckets.get(&bucket) else {
@@ -467,7 +468,7 @@ fn sample_hsd_bands(
             for &idx in indices {
                 let lat = f64::from(latitudes[idx]);
                 let lon = f64::from(longitudes[idx]);
-                let dlon = (lon - target.lon + 180.0).rem_euclid(360.0) - 180.0;
+                let dlon = ((lon - target.lon + 180.0).rem_euclid(360.0) - 180.0) * cos_lat;
                 let dist2 = (lat - target.lat).powi(2) + dlon.powi(2);
                 if best.is_none_or(|(_, old)| dist2 < old) {
                     best = Some((idx, dist2));
@@ -496,19 +497,23 @@ fn sample_hsd_bands(
 }
 
 fn surface_temperature_k(prior: &Prior) -> Option<f64> {
-    prior.surface_temperature_k.or_else(|| prior
-        .levels
-        .iter()
-        .filter(|level| level.temperature_k.is_some() && level.height_asl_m >= prior.terrain_asl_m)
-        .min_by(|a, b| a.height_asl_m.total_cmp(&b.height_asl_m))
-        .and_then(|level| level.temperature_k))
+    prior.surface_temperature_k.or_else(|| {
+        prior
+            .levels
+            .iter()
+            .filter(|level| {
+                level.temperature_k.is_some() && level.height_asl_m >= prior.terrain_asl_m
+            })
+            .min_by(|a, b| a.height_asl_m.total_cmp(&b.height_asl_m))
+            .and_then(|level| level.temperature_k)
+    })
 }
 
 fn level_prior_support(level: &Level, rh_floor: f64) -> f64 {
     let cloud = level.model_cloud_fraction.unwrap_or(0.0).clamp(0.0, 1.0);
-    let rh = level
-        .rh_percent
-        .map_or(0.0, |v| ((v - rh_floor) / (100.0 - rh_floor)).clamp(0.0, 1.0));
+    let rh = level.rh_percent.map_or(0.0, |v| {
+        ((v - rh_floor) / (100.0 - rh_floor)).clamp(0.0, 1.0)
+    });
     cloud.max(rh)
 }
 
@@ -583,6 +588,29 @@ fn refine_multispectral_sample(
                     .top_asl_m
                     .map_or(peak_height, |old| old.max(peak_height)),
             );
+            if primary_col.base_p50_asl_m.is_none() {
+                let base_p50 = (peak_height - 800.0).max(terrain + 4500.0).min(peak_height);
+                let base_p10 = (base_p50 - 600.0).max(terrain + 4000.0).min(base_p50);
+                let base_p90 = (base_p50 + 400.0).min(peak_height);
+                primary_col.base_p10_asl_m = Some(
+                    primary_col
+                        .base_p10_asl_m
+                        .map_or(base_p10, |old| old.min(base_p10)),
+                );
+                primary_col.base_p50_asl_m = Some(base_p50);
+                primary_col.base_p90_asl_m = Some(
+                    primary_col
+                        .base_p90_asl_m
+                        .map_or(base_p90, |old| old.max(base_p90)),
+                );
+            }
+            let existing_low_deck = primary_col.low_cloud_state == "detected";
+            let existing_water_deck = primary_col.phase == "water";
+            if existing_water_deck {
+                primary_col.phase = "mixed".into();
+            } else if primary_col.phase == "unknown" && !existing_low_deck {
+                primary_col.phase = "ice".into();
+            }
             if primary_col.retrieval_quality == "unknown" {
                 primary_col.retrieval_quality = if cirrus_prob >= 0.35 && max_upper_prior >= 0.35 {
                     "medium".into()
@@ -590,7 +618,9 @@ fn refine_multispectral_sample(
                     "low".into()
                 };
             }
-            if primary_col.cloud_type == "unknown" || primary_col.cloud_type == "clear" {
+            if existing_low_deck || existing_water_deck {
+                primary_col.cloud_type = "multilayer_proxy".into();
+            } else if primary_col.cloud_type == "unknown" || primary_col.cloud_type == "clear" {
                 primary_col.cloud_type = "high_thin_cirrus_proxy".into();
             }
             if primary_col.base_source == "none" || primary_col.base_source == "unknown" {
@@ -600,8 +630,7 @@ fn refine_multispectral_sample(
                 primary_col.low_cloud_state = "unknown".into();
             }
             for level in &upper_levels {
-                let vertical =
-                    (-0.5 * ((level.height_asl_m - peak_height) / 1800.0).powi(2)).exp();
+                let vertical = (-0.5 * ((level.height_asl_m - peak_height) / 1800.0).powi(2)).exp();
                 let support = level_prior_support(level, 45.0).max(0.22);
                 let add_prob = (cirrus_prob * vertical * support).clamp(0.0, new_horiz);
                 if add_prob >= 0.08 {
@@ -625,22 +654,29 @@ fn refine_multispectral_sample(
     let low_levels: Vec<&Level> = prior
         .levels
         .iter()
-        .filter(|level| {
-            level.height_asl_m >= terrain && level.height_asl_m - terrain <= 3500.0
-        })
+        .filter(|level| level.height_asl_m >= terrain && level.height_asl_m - terrain <= 3500.0)
         .collect();
     let max_low_prior = low_levels
         .iter()
         .map(|level| level_prior_support(level, 60.0))
         .fold(0.0, f64::max);
     let solar_elevation = time_contract::parse_utc(&prior.valid_time_utc)
-        .map(|time| crate::astronomy::position(crate::astronomy::Point {
-            lat: prior.target_lat, lon: prior.target_lon, elevation_m: terrain,
-        }, time)[0])
+        .map(|time| {
+            crate::astronomy::position(
+                crate::astronomy::Point {
+                    lat: prior.target_lat,
+                    lon: prior.target_lon,
+                    elevation_m: terrain,
+                },
+                time,
+            )[0]
+        })
         .unwrap_or(f64::NAN);
     let night_fog_signal = if solar_elevation <= -3.0 {
         ((-btd_swir - 1.5) / 2.5).clamp(0.0, 1.0)
-    } else { 0.0 };
+    } else {
+        0.0
+    };
     let day_stratus_signal = if solar_elevation >= 10.0 && (sfc_temp - b13) >= -1.0 {
         ((btd_swir - 4.0) / 6.0).clamp(0.0, 1.0)
     } else {
@@ -671,6 +707,35 @@ fn refine_multispectral_sample(
                     .top_asl_m
                     .map_or(peak_height, |old| old.max(peak_height)),
             );
+            // Base quantiles describe the lowest supported deck, including
+            // low cloud recovered after a thin-cirrus estimate above.
+            let lower_base = primary_col
+                .base_p50_asl_m
+                .is_none_or(|base| base > peak_height);
+            if lower_base {
+                let base_p50 = (peak_height - 250.0).max(terrain).min(peak_height);
+                let base_p10 = (base_p50 - 250.0).max(terrain).min(base_p50);
+                let base_p90 = (base_p50 + 200.0).min(peak_height);
+                primary_col.base_p10_asl_m = Some(
+                    primary_col
+                        .base_p10_asl_m
+                        .map_or(base_p10, |old| old.min(base_p10)),
+                );
+                primary_col.base_p50_asl_m = Some(base_p50);
+                primary_col.base_p90_asl_m = Some(
+                    primary_col
+                        .base_p90_asl_m
+                        .map_or(base_p90, |old| old.min(base_p90)),
+                );
+            }
+            if primary_col.phase == "unknown" {
+                primary_col.phase = "water".into();
+            } else if primary_col.phase == "ice" {
+                primary_col.phase = "mixed".into();
+            }
+            if primary_col.cloud_type == "high_thin_cirrus_proxy" {
+                primary_col.cloud_type = "multilayer_proxy".into();
+            }
             if primary_col.retrieval_quality == "unknown" {
                 primary_col.retrieval_quality = if low_prob >= 0.45 && max_low_prior >= 0.55 {
                     "medium".into()
@@ -678,18 +743,22 @@ fn refine_multispectral_sample(
                     "low".into()
                 };
             }
-            if low_prob >= 0.50 && max_low_prior >= 0.55 && primary_col.low_cloud_state != "detected"
+            if low_prob >= 0.50
+                && max_low_prior >= 0.55
+                && primary_col.low_cloud_state != "detected"
             {
                 primary_col.low_cloud_state = "detected".into();
             } else if primary_col.low_cloud_state == "clear" {
                 primary_col.low_cloud_state = "unknown".into();
             }
-            if primary_col.base_source == "none" || primary_col.base_source == "unknown" {
+            if lower_base
+                || primary_col.base_source == "none"
+                || primary_col.base_source == "unknown"
+            {
                 primary_col.base_source = "hsd-b07-b13-low-contrast+gfs-low-prior".into();
             }
             for level in &low_levels {
-                let vertical =
-                    (-0.5 * ((level.height_asl_m - peak_height) / 950.0).powi(2)).exp();
+                let vertical = (-0.5 * ((level.height_asl_m - peak_height) / 950.0).powi(2)).exp();
                 let support = level_prior_support(level, 60.0).max(0.25);
                 let add_prob = (low_prob * vertical * support).clamp(0.0, new_horiz);
                 if add_prob >= 0.08 {
@@ -768,7 +837,7 @@ fn refine_multispectral_sample(
                         source_bearing_deg: None,
                         surface_visibility_m: None,
                         precip_rate_kg_m2_s: None,
-                        surface_temperature_k: None,
+                        surface_temperature_k: prior.surface_temperature_k,
                         surface_dewpoint_k: None,
                         footprint_azimuth_width_deg: Some(footprint.0),
                         footprint_near_distance_km: Some(footprint.1),
@@ -787,7 +856,8 @@ fn refine_multispectral_sample(
         .filter_map(|c| c.horizontal_cloud_probability)
         .filter(|v| v.is_finite())
         .fold(0.0, f64::max);
-    let is_thin = usable && horiz >= 0.20 && (btd_split >= 1.5 || (horiz < 0.60 && btd_split >= 1.0));
+    let is_thin =
+        usable && horiz >= 0.20 && (btd_split >= 1.5 || (horiz < 0.60 && btd_split >= 1.0));
     let is_thick = usable && horiz >= 0.65 && btd_split < 1.2;
     (updated, is_thin, is_thick, usable)
 }
@@ -824,7 +894,11 @@ fn refine_multispectral_frame(
         let d_idx = distances
             .binary_search_by(|v| v.total_cmp(&distance_km))
             .unwrap_or(0);
-        let prev_d = if d_idx == 0 { 0.0 } else { distances[d_idx - 1] };
+        let prev_d = if d_idx == 0 {
+            0.0
+        } else {
+            distances[d_idx - 1]
+        };
         let next_d = distances.get(d_idx + 1).copied().unwrap_or(radius_km);
         let near = if d_idx == 0 {
             0.0
@@ -877,10 +951,8 @@ fn refine_multispectral_frame(
                     .map(|c| c.low_cloud_state.as_str()),
             );
         }
-        let grouped: Vec<Vec<OutputColumn>> = column_sets
-            .iter()
-            .map(|set| set.columns.clone())
-            .collect();
+        let grouped: Vec<Vec<OutputColumn>> =
+            column_sets.iter().map(|set| set.columns.clone()).collect();
         *metrics = horizontal_metrics(&grouped, azimuth_deg);
     }
     if usable_count > 0 {
@@ -903,8 +975,8 @@ fn compute_trend_score(
     primary: &RetrievedFrame,
 ) -> f64 {
     let m = &primary.metrics;
-    let overcast_regime = ((m.local_cloud_ratio.max(m.cloud_blanket_score) - 0.55) / 0.25)
-        .clamp(0.0, 1.0);
+    let overcast_regime =
+        ((m.local_cloud_ratio.max(m.cloud_blanket_score) - 0.55) / 0.25).clamp(0.0, 1.0);
     let horizon_blocking_regime = ((m.horizon_cloud_ratio - 0.55) / 0.25).clamp(0.0, 1.0);
     let blocking_regime = overcast_regime.max(horizon_blocking_regime);
 
@@ -928,12 +1000,11 @@ fn compute_trend_score(
         let latest = results.iter().max_by_key(|frame| frame.valid_time);
         match (earliest, latest) {
             (Some(first), Some(last)) => {
-                let dt_hours =
-                    (last.valid_time - first.valid_time).num_seconds() as f64 / 3600.0;
+                let dt_hours = (last.valid_time - first.valid_time).num_seconds() as f64 / 3600.0;
                 if dt_hours >= 1.0 / 60.0 {
-                    let d_horizon_per_h =
-                        (last.metrics.horizon_cloud_ratio - first.metrics.horizon_cloud_ratio)
-                            / dt_hours;
+                    let d_horizon_per_h = (last.metrics.horizon_cloud_ratio
+                        - first.metrics.horizon_cloud_ratio)
+                        / dt_hours;
                     let horizon_term = (-d_horizon_per_h / 0.40).tanh() * 0.22;
 
                     let before_err = (first.metrics.far_projected - 0.42).abs();
@@ -941,9 +1012,9 @@ fn compute_trend_score(
                     let target_improvement_per_h = (before_err - after_err) / dt_hours;
                     let far_term = (target_improvement_per_h / 0.35).tanh() * 0.20;
 
-                    let d_local_per_h =
-                        (last.metrics.local_cloud_ratio - first.metrics.local_cloud_ratio)
-                            / dt_hours;
+                    let d_local_per_h = (last.metrics.local_cloud_ratio
+                        - first.metrics.local_cloud_ratio)
+                        / dt_hours;
                     let blanket_term =
                         if last.metrics.local_cloud_ratio > 0.72 && d_local_per_h > 0.0 {
                             -(d_local_per_h / 0.40).tanh() * 0.12
@@ -2035,7 +2106,10 @@ mod tests {
         // Antipodal points must remain finite (pi * R) rather than producing NaN.
         let antipode = haversine_km(
             PointValue { lat: 0.0, lon: 0.0 },
-            PointValue { lat: 0.0, lon: 180.0 },
+            PointValue {
+                lat: 0.0,
+                lon: 180.0,
+            },
         );
         assert!(antipode.is_finite());
         assert!((antipode - std::f64::consts::PI * EARTH_RADIUS_KM).abs() < 1e-6);
@@ -2327,14 +2401,24 @@ mod tests {
         assert!(usable);
         assert!(is_thin);
         assert!(!is_thick);
+        assert_eq!(cirrus_col.phase, "ice");
+        assert!(cirrus_col
+            .base_p50_asl_m
+            .is_some_and(|v| (4510.0..=9300.0).contains(&v)));
         assert!(
-            cirrus_col.cloud_probability_by_height.get("9300").copied().unwrap_or(0.0) > 0.25,
+            cirrus_col
+                .cloud_probability_by_height
+                .get("9300")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.25,
             "expected upper-level thin cirrus posterior at 9300 m, got {:?}",
             cirrus_col.cloud_probability_by_height
         );
         assert!(
-            cirrus_features.iter().any(|f| f.pressure_hpa == 300
-                && f.cloud_fraction_percent.is_some_and(|v| v > 25.0)),
+            cirrus_features.iter().any(
+                |f| f.pressure_hpa == 300 && f.cloud_fraction_percent.is_some_and(|v| v > 25.0)
+            ),
             "expected synchronized 300 hPa cirrus feature record"
         );
 
@@ -2365,26 +2449,143 @@ mod tests {
         assert!(updated_fog);
         assert!(usable_fog);
         assert_eq!(fog_col.low_cloud_state, "detected");
+        assert_eq!(fog_col.phase, "water");
+        assert!(fog_col
+            .base_p50_asl_m
+            .is_some_and(|v| (10.0..=780.0).contains(&v)));
         assert!(
-            fog_col.cloud_probability_by_height.get("780").copied().unwrap_or(0.0) > 0.25,
+            fog_col
+                .cloud_probability_by_height
+                .get("780")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.25,
             "expected low-level warm cloud posterior at 780 m, got {:?}",
             fog_col.cloud_probability_by_height
         );
         assert!(
-            fog_features.iter().any(|f| f.pressure_hpa == 925
-                && f.cloud_fraction_percent.is_some_and(|v| v > 25.0)),
+            fog_features.iter().any(
+                |f| f.pressure_hpa == 925 && f.cloud_fraction_percent.is_some_and(|v| v > 25.0)
+            ),
             "expected synchronized 925 hPa low-cloud feature record"
+        );
+        let low_base = fog_col.base_p50_asl_m;
+        let mut unknown_phase_low = fog_col.clone();
+        unknown_phase_low.phase = "unknown".into();
+        refine_multispectral_sample(
+            &mut [&mut unknown_phase_low],
+            &mut Vec::new(),
+            &fog_prior,
+            [284.0, 285.0, 281.8],
+            (15.0, 15.0, 50.0),
+        );
+        assert_eq!(unknown_phase_low.phase, "unknown");
+        assert_eq!(unknown_phase_low.cloud_type, "multilayer_proxy");
+        refine_multispectral_sample(
+            &mut [&mut fog_col],
+            &mut fog_features,
+            &fog_prior,
+            [284.0, 285.0, 281.8],
+            (15.0, 15.0, 50.0),
+        );
+        assert_eq!(fog_col.phase, "mixed");
+        assert_eq!(fog_col.cloud_type, "multilayer_proxy");
+        assert_eq!(fog_col.base_p50_asl_m, low_base);
+        assert_eq!(
+            fog_col.base_source,
+            "hsd-b07-b13-low-contrast+gfs-low-prior"
+        );
+        assert!(
+            fog_col
+                .cloud_probability_by_height
+                .get("780")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.25
+        );
+        assert!(
+            fog_col
+                .cloud_probability_by_height
+                .get("9300")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.25
+        );
+        let mut mixed = OutputColumn::unknown(
+            time_contract::parse_utc(&fog_prior.valid_time_utc).unwrap(),
+            prior.target_lat,
+            prior.target_lon,
+            30.0,
+            25.0,
+            Some(10.0),
+            "noaa-himawari9-hsd-calibrated:fixture",
+            &prior.identity,
+            &prior.source,
+            0.0,
+            0.0,
+        );
+        let mut mixed_features = Vec::new();
+        refine_multispectral_sample(
+            &mut [&mut mixed],
+            &mut mixed_features,
+            &fog_prior,
+            [283.0, 287.0, 283.8],
+            (15.0, 15.0, 50.0),
+        );
+        assert_eq!(mixed.low_cloud_state, "detected");
+        assert_eq!(mixed.phase, "mixed");
+        assert_eq!(mixed.cloud_type, "multilayer_proxy");
+        assert_eq!(mixed.base_source, "hsd-b07-b13-low-contrast+gfs-low-prior");
+        let [p10, p50, p90] = [
+            mixed.base_p10_asl_m.unwrap(),
+            mixed.base_p50_asl_m.unwrap(),
+            mixed.base_p90_asl_m.unwrap(),
+        ];
+        assert!(p10 <= p50 && p50 <= p90 && p90 <= 780.0);
+        assert!(
+            mixed
+                .cloud_probability_by_height
+                .get("9300")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.25
+        );
+        assert!(
+            mixed
+                .cloud_probability_by_height
+                .get("780")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.25
         );
         for time in ["2026-11-10T20:00:00Z", "2026-11-10T09:00:00Z"] {
             let mut twilight_prior = prior.clone();
             twilight_prior.valid_time_utc = time.into();
-            let mut column = OutputColumn::unknown(time_contract::parse_utc(time).unwrap(),
-                prior.target_lat, prior.target_lon, 30.0, 25.0, Some(10.0),
-                "noaa-himawari9-hsd-calibrated:fixture", &prior.identity, &prior.source, 0.0, 0.0);
+            let mut column = OutputColumn::unknown(
+                time_contract::parse_utc(time).unwrap(),
+                prior.target_lat,
+                prior.target_lon,
+                30.0,
+                25.0,
+                Some(10.0),
+                "noaa-himawari9-hsd-calibrated:fixture",
+                &prior.identity,
+                &prior.source,
+                0.0,
+                0.0,
+            );
             let mut features = Vec::new();
-            refine_multispectral_sample(&mut [&mut column], &mut features, &twilight_prior,
-                [295.0, 287.0, 286.6], (15.0, 15.0, 50.0));
-            assert!(!features.iter().any(|f| f.pressure_hpa >= 750), "false low cloud at {time}");
+            refine_multispectral_sample(
+                &mut [&mut column],
+                &mut features,
+                &twilight_prior,
+                [295.0, 287.0, 286.6],
+                (15.0, 15.0, 50.0),
+            );
+            assert!(
+                !features.iter().any(|f| f.pressure_hpa >= 750),
+                "false low cloud at {time}"
+            );
         }
     }
 }

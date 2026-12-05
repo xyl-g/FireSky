@@ -20,14 +20,27 @@ use std::{
 fn response_provenance(provenance: &serde_json::Value) -> serde_json::Value {
     json!({
         "model_source":"ec","contract":provenance["contract"],"cycle_utc":provenance["cycle_utc"],
-        "files":provenance["files"],"gfs_cache_used":false,"cams_cache_used":true,"observation_used":false,
+        "files":provenance["files"],"gfs_cache_used":false,
+        "aerosol_cache_used":provenance["aerosol_cache_used"],
+        "aerosol_source":provenance["aerosol_source"],
+        "aerosol_files":provenance["aerosol_files"],
+        "aerosol_consumed_valid_times_utc":provenance["aerosol_consumed_valid_times_utc"],
+        "cams_cache_used":provenance["cams_cache_used"],"geos_fp_cache_used":provenance["geos_fp_cache_used"],
+        "observation_used":false,
         "confidence_semantics":ecmwf_point::CONFIDENCE,"cams_files":provenance["cams_files"],
+        "geos_fp_files":provenance["geos_fp_files"],
         "cams_valid_times_utc":provenance["cams_valid_times_utc"],
+        "geos_fp_valid_times_utc":provenance["geos_fp_valid_times_utc"],
         "cloud_semantics":provenance["cloud_semantics"],
         "cloud_phase_semantics":provenance["cloud_phase_semantics"],
         "unsupported_reasons":provenance["unsupported_reasons"],
         "cloud_source_fields":provenance["cloud_source_fields"],
         "surface_weather_gate":provenance["surface_weather_gate"],
+        "surface_weather_gate_status":provenance["surface_weather_gate_status"],
+        "surface_weather_gate_visibility_available":provenance["surface_weather_gate_visibility_available"],
+        "surface_weather_gate_precipitation_available":provenance["surface_weather_gate_precipitation_available"],
+        "surface_weather_gate_neutral_is_not_clear_weather_evidence":
+            provenance["surface_weather_gate_neutral_is_not_clear_weather_evidence"],
     })
 }
 
@@ -39,11 +52,21 @@ mod provenance_tests {
     fn public_response_preserves_layered_and_legacy_ec_limitations() {
         for semantics in ["layer-hcc-mcc-lcc-occupancy", "tcc-horizontal-occupancy"] {
             let original = json!({
+                "aerosol_source": "geos-fp",
+                "aerosol_cache_used": true,
+                "cams_cache_used": false,
+                "geos_fp_cache_used": true,
+                "aerosol_files": ["geos-fp-aerosol.nc"],
+                "geos_fp_files": ["geos-fp-aerosol.nc"],
                 "cloud_semantics": semantics,
                 "cloud_phase_semantics": "unknown_without_model_level_clwc_ciwc",
                 "unsupported_reasons": ["unsupported_missing_model_level_cloud_fields", "future_reason"],
                 "cloud_source_fields": {"cloud_ice": "unavailable_in_public_basic_contract"},
                 "surface_weather_gate": {"status": "unavailable", "visibility_available": false},
+                "surface_weather_gate_status": "unavailable",
+                "surface_weather_gate_visibility_available": false,
+                "surface_weather_gate_precipitation_available": false,
+                "surface_weather_gate_neutral_is_not_clear_weather_evidence": true,
             });
             let public = response_provenance(&original);
             for key in [
@@ -56,6 +79,10 @@ mod provenance_tests {
                 assert_eq!(public[key], original[key], "public EC field {key}");
             }
             assert_eq!(public["observation_used"], false);
+            assert_eq!(public["aerosol_source"], "geos-fp");
+            assert_eq!(public["cams_cache_used"], false);
+            assert_eq!(public["geos_fp_cache_used"], true);
+            assert_eq!(public["surface_weather_gate_status"], "unavailable");
         }
     }
 }
@@ -83,6 +110,23 @@ fn z(time: DateTime<Utc>) -> String {
 fn round3(value: f64) -> f64 {
     format!("{value:.3}").parse().unwrap()
 }
+
+fn attach_surface_weather_gate_provenance(provenance: &mut Value) {
+    let gate = json!({
+        "status":"unavailable",
+        "visibility_available":false,
+        "precipitation_available":false,
+        "neutral_gate_is_not_clear_weather_evidence":true
+    });
+    provenance["surface_weather_gate_status"] = gate["status"].clone();
+    provenance["surface_weather_gate_visibility_available"] = gate["visibility_available"].clone();
+    provenance["surface_weather_gate_precipitation_available"] =
+        gate["precipitation_available"].clone();
+    provenance["surface_weather_gate_neutral_is_not_clear_weather_evidence"] =
+        gate["neutral_gate_is_not_clear_weather_evidence"].clone();
+    provenance["surface_weather_gate"] = gate;
+}
+
 pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<Value, String> {
     let started = Instant::now();
     let Context {
@@ -163,6 +207,19 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
                 ]),
             )
         };
+    let aerosol_source = plan["aerosol_source"].as_str().unwrap_or_else(|| {
+        evidence["cams_source_descriptions"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(Value::as_str)
+            .filter(|source| *source == "geos-fp")
+            .unwrap_or("cams")
+    });
+    let aerosol_files = evidence["cams_files"].clone();
+    let aerosol_times = evidence["cams_consumed_valid_times_utc"].clone();
+    let aerosol_valid_times = json!(optical_times);
+    let cams_source = aerosol_source == "cams";
+    let geos_source = aerosol_source == "geos-fp";
     let mut provenance = json!({
         "model_source":"ec","model":"ifs","member":provider["member"],"contract":"public-open-data/basic",
         "resolution":provider["resolution"],"source":provider["source"],"cycle_utc":z(cycle),
@@ -173,10 +230,6 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
         "native_derived_cache":evidence["native_derived_cache"],
         "native_core":"national_assess_batch+build_national_frame_payloads",
         "legacy_assess_timestep_used":false,"native_quality_index":quality["quality_index"],
-        "surface_weather_gate":{
-            "status":"unavailable", "visibility_available":false, "precipitation_available":false,
-            "neutral_gate_is_not_clear_weather_evidence":true
-        },
         "native_point_core_version":8,"dominant_burnable":dominant,"native_frame_version":103,
         "cloud_source_fields":{
             "total_cloud_cover":"EC surface TCC (%)",
@@ -190,23 +243,52 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
             "native_solar_trace_radius_km":plan["native_solar_trace_radius_km"],
             "target_domain_radius_km":plan["source_domain_radius_km"],
             "target_grid_halo_semantics":"candidate_plus_native_solar_trace; native cloud-family wind advection uses EC PL u/v"},
-        "cams_aerosol_semantics":"cams-aerext532-11level-vertical-profile-native-interpolation",
-        "cams_files":evidence["cams_files"],"cams_source_descriptions":evidence["cams_source_descriptions"],
-        "cams_valid_times_utc":optical_times,"cams_profile_validated":true,"cams_profile_consumed":true,
-        "cams_profile_mode":"native-11level-vertical-extinction",
+        "aerosol_source":aerosol_source,"aerosol_semantics":if geos_source {
+            "geos-fp-11level-vertical-profile-native-interpolation"
+        } else {
+            "cams-aerext532-11level-vertical-profile-native-interpolation"
+        },
+        "aerosol_files":aerosol_files,"aerosol_source_descriptions":evidence["cams_source_descriptions"],
+        "aerosol_valid_times_utc":aerosol_valid_times,
+        "aerosol_profile_validated":true,"aerosol_profile_consumed":true,
+        "aerosol_profile_mode":"native-11level-vertical-extinction",
+        "cams_aerosol_semantics":if cams_source {
+            json!("cams-aerext532-11level-vertical-profile-native-interpolation")
+        } else {
+            Value::Null
+        },
+        "cams_files":if cams_source {aerosol_files.clone()} else {json!([])},
+        "geos_fp_files":if geos_source {aerosol_files.clone()} else {json!([])},
+        "cams_source_descriptions":if cams_source {evidence["cams_source_descriptions"].clone()} else {json!([])},
+        "geos_fp_source_descriptions":if geos_source {evidence["cams_source_descriptions"].clone()} else {json!([])},
+        "cams_valid_times_utc":if cams_source {aerosol_valid_times.clone()} else {json!([])},
+        "geos_fp_valid_times_utc":if geos_source {aerosol_valid_times.clone()} else {json!([])},
+        "cams_profile_validated":cams_source,"cams_profile_consumed":cams_source,
+        "geos_fp_profile_validated":geos_source,"geos_fp_profile_consumed":geos_source,
+        "cams_profile_mode":if cams_source {json!("native-11level-vertical-extinction")} else {Value::Null},
+        "geos_fp_profile_mode":if geos_source {json!("native-11level-vertical-extinction")} else {Value::Null},
         "cloud_semantics":cloud_semantics,
         "cloud_phase_semantics":"unknown_without_model_level_clwc_ciwc",
         "unsupported_reasons":unsupported_reasons,
-        "gfs_cache_used":false,"cams_cache_used":true,"observation_used":false,
+        "gfs_cache_used":false,"aerosol_cache_used":true,"cams_cache_used":cams_source,
+        "geos_fp_cache_used":geos_source,"observation_used":false,
         "confidence_score":0.42,"confidence_semantics":ecmwf_point::CONFIDENCE,
         "timing":evidence["timing"],
         "native_provenance_contract":"rust-ecmwf-service-provenance-v1",
         "native_profile_source":profile,"native_runtime":"rust",
         "consumed_source_identities":evidence["consumed_source_identities"],
-        "cams_consumed_valid_times_utc":evidence["cams_consumed_valid_times_utc"],
-        "cams_valid_times_semantics":"legacy-all-model-source-hour-brackets; consumed times recorded separately",
+        "aerosol_consumed_valid_times_utc":aerosol_times,
+        "cams_consumed_valid_times_utc":if cams_source {evidence["cams_consumed_valid_times_utc"].clone()} else {json!([])},
+        "geos_fp_consumed_valid_times_utc":if geos_source {evidence["cams_consumed_valid_times_utc"].clone()} else {json!([])},
+        "cams_valid_times_semantics":if cams_source {
+            json!("legacy-all-model-source-hour-brackets; consumed times recorded separately")
+        } else {
+            Value::Null
+        },
+        "aerosol_valid_times_semantics":"legacy-all-model-source-hour-brackets; consumed times recorded separately",
         "timing_scope":"native input/scoring/frame/point phases including durable tensor output; excludes service export",
     });
+    attach_surface_weather_gate_provenance(&mut provenance);
     let mut report = ec["report"].clone();
     report["html_report_path"] = json!(output.join("report.html"));
     let generated = html_report::host_generated_label()?;
@@ -215,7 +297,8 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
     let html_descriptor =
         json!({"file":"report.html","identity":html_identity,"contract":"rust-html-report-v1"});
     let mut response = ecmwf_point::web_payload(&report, quality, point.elevation_m);
-    response["source_roles"] = json!({"primary":"ec_numerical_model","auxiliary":"cams_aerosol"});
+    response["source_roles"] =
+        json!({"primary":"ec_numerical_model","auxiliary":"aerosol_profile"});
     response["confidence_score_semantics"] = json!(ecmwf_point::CONFIDENCE);
     for (suffix, key) in [
         ("pressure_family", "pressure_family"),
@@ -303,6 +386,35 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
         "service_assembly_serialization_and_output_ms":started.elapsed().as_secs_f64()*1000.0,
         "public_forecast_complete":false}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_weather_gate_provenance_exposes_unavailable_inputs_to_flat_consumers() {
+        let mut provenance = json!({});
+        attach_surface_weather_gate_provenance(&mut provenance);
+
+        assert_eq!(provenance["surface_weather_gate_status"], "unavailable");
+        assert_eq!(
+            provenance["surface_weather_gate_visibility_available"],
+            false
+        );
+        assert_eq!(
+            provenance["surface_weather_gate_precipitation_available"],
+            false
+        );
+        assert_eq!(
+            provenance["surface_weather_gate_neutral_is_not_clear_weather_evidence"],
+            true
+        );
+        assert_eq!(
+            provenance["surface_weather_gate"]["neutral_gate_is_not_clear_weather_evidence"],
+            true
+        );
+    }
 }
 
 #[derive(Deserialize)]

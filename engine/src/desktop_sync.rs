@@ -138,7 +138,12 @@ fn settings_path(workspace: &Path) -> PathBuf {
                 .map(|dir| PathBuf::from(dir).join("data_sync.json"))
         })
         .unwrap_or_else(|| {
-            crate::paths::resolve(workspace, "", ".firesky/settings/data_sync.json", "settings/data_sync.json")
+            crate::paths::resolve(
+                workspace,
+                "",
+                ".firesky/settings/data_sync.json",
+                "settings/data_sync.json",
+            )
         });
     if configured.is_absolute() {
         configured
@@ -397,9 +402,18 @@ impl State {
 fn state_path(workspace: &Path) -> PathBuf {
     if let Some(dir) = std::env::var_os("FIRESKY_STATE_DIR") {
         let path = PathBuf::from(dir).join("data-sync.json");
-        return if path.is_absolute() { path } else { workspace.join(path) };
+        return if path.is_absolute() {
+            path
+        } else {
+            workspace.join(path)
+        };
     }
-    crate::paths::resolve(workspace, "", ".firesky/state/data-sync.json", "state/data-sync.json")
+    crate::paths::resolve(
+        workspace,
+        "",
+        ".firesky/state/data-sync.json",
+        "state/data-sync.json",
+    )
 }
 
 /// The state file is advisory bookkeeping: a corrupted, oversized or
@@ -513,7 +527,10 @@ fn write_source_progress(path: &Path, event: &Value) {
         return;
     };
     let _ = fs::create_dir_all(parent);
-    if let Ok(mut tmp) = tempfile::Builder::new().prefix(".sync-prog-").tempfile_in(parent) {
+    if let Ok(mut tmp) = tempfile::Builder::new()
+        .prefix(".sync-prog-")
+        .tempfile_in(parent)
+    {
         if tmp.write_all(&bytes).is_ok() {
             let _ = tmp.persist(path);
         }
@@ -550,7 +567,13 @@ fn next_retry_at(state: &SourceState, interval_minutes: u32) -> Option<DateTime<
         .last_attempt_utc
         .as_deref()
         .and_then(|value| time_contract::parse_utc(value).ok())?;
-    Some(attempt + Duration::minutes(cooldown_minutes(state.consecutive_failures, interval_minutes)))
+    Some(
+        attempt
+            + Duration::minutes(cooldown_minutes(
+                state.consecutive_failures,
+                interval_minutes,
+            )),
+    )
 }
 
 /// Per-source attempt bookkeeping, executed when that source actually starts:
@@ -672,8 +695,7 @@ pub(crate) fn manual_yield_guard(workspace: &Path) -> ManualYieldGuard {
             Err(poisoned) => poisoned.into_inner(),
         };
         while !*stopped {
-            let (next, _) = match cvar
-                .wait_timeout(stopped, std::time::Duration::from_millis(1000))
+            let (next, _) = match cvar.wait_timeout(stopped, std::time::Duration::from_millis(1000))
             {
                 Ok(result) => result,
                 Err(poisoned) => poisoned.into_inner(),
@@ -1396,7 +1418,9 @@ fn sync_cams(
             )?;
             let missing = &result["missing_valid_times"];
             if missing.as_array().is_some_and(|rows| !rows.is_empty()) {
-                return Err(format!("GEOS-FP sync is incomplete: missing_valid_times={missing}"));
+                return Err(format!(
+                    "GEOS-FP sync is incomplete: missing_valid_times={missing}"
+                ));
             }
             cache_hits += result["cache_hits"].as_u64().unwrap_or(0) as usize;
             if let Some(files) = result["files"].as_array() {
@@ -1424,7 +1448,9 @@ fn sync_cams(
             target_utcs: targets,
             target_utc: None,
             config: crate::ads::Config {
-                job_ledger_path: Some(state_path(context.workspace).with_file_name("ads-jobs.json")),
+                job_ledger_path: Some(
+                    state_path(context.workspace).with_file_name("ads-jobs.json"),
+                ),
                 ..Default::default()
             },
             allow_download: true,
@@ -1585,8 +1611,8 @@ where
                 match fetch(&items[index]) {
                     Ok((row, item_bytes)) => {
                         rows.lock().unwrap()[index] = Some(row);
-                        let total_bytes = bytes.fetch_add(item_bytes, Ordering::AcqRel)
-                            + item_bytes;
+                        let total_bytes =
+                            bytes.fetch_add(item_bytes, Ordering::AcqRel) + item_bytes;
                         let finished = done.fetch_add(1, Ordering::AcqRel) + 1;
                         if file_progress(finished as u64, total, total_bytes).is_err() {
                             cancel.store(true, Ordering::Release);
@@ -1665,7 +1691,10 @@ where
             value["downloaded_bytes"].as_u64().unwrap_or(0) as usize,
             Ordering::AcqRel,
         );
-        let _ = brackets.lock().unwrap().get_or_insert(value["brackets"].clone());
+        let _ = brackets
+            .lock()
+            .unwrap()
+            .get_or_insert(value["brackets"].clone());
         let hour_bytes = value["downloaded_bytes"].as_u64().unwrap_or(0);
         let files = value["files"].take();
         Ok((files, hour_bytes))
@@ -1709,7 +1738,10 @@ pub fn run(
     if !settings.enabled {
         return Err("data sync is not enabled".into());
     }
-    let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let force = params
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let requested = requested_sources(&params)?;
     for name in &requested {
         if !settings.sources.toggle(name) {
@@ -2087,7 +2119,14 @@ pub fn run(
                         cancel,
                     ),
                     "gfs" => sync_gfs(context, &anchor, cycle, horizon, cancel, &file_progress),
-                    _ => sync_ec(context, cycle, horizon, &ecmwf_source, cancel, &file_progress),
+                    _ => sync_ec(
+                        context,
+                        cycle,
+                        horizon,
+                        &ecmwf_source,
+                        cancel,
+                        &file_progress,
+                    ),
                 }
             }
         };
@@ -2104,15 +2143,16 @@ pub fn run(
         // When CAMS falls back from a prematurely advertised cycle to the
         // previous archived cycle, record the actual downloaded run_time_utc
         // so the next round still upgrades once the newer cycle lands in MARS.
-        let effective_cycle = if status == "synced" && *name == "cams" && aerosol_source != "geos-fp" {
-            outcome
-                .as_ref()
-                .ok()
-                .and_then(synced_cycle_from_files)
-                .or_else(|| publication.as_ref().and_then(|p| p.cycle))
-        } else {
-            publication.as_ref().and_then(|p| p.cycle)
-        };
+        let effective_cycle =
+            if status == "synced" && *name == "cams" && aerosol_source != "geos-fp" {
+                outcome
+                    .as_ref()
+                    .ok()
+                    .and_then(synced_cycle_from_files)
+                    .or_else(|| publication.as_ref().and_then(|p| p.cycle))
+            } else {
+                publication.as_ref().and_then(|p| p.cycle)
+            };
         let effective_cycle_json = effective_cycle
             .map(|cycle| json!(time_contract::iso(cycle)))
             .unwrap_or_else(|| cycle_json.clone());
@@ -2285,8 +2325,16 @@ mod tests {
         assert_eq!(value["settings"]["enabled"], false);
         // 全新工作区 → 可见布局；旧布局存在时仍解析到 .firesky（Legacy）。
         let legacy = workspace.path().join(".firesky").exists();
-        let settings_suffix = if legacy { ".firesky/settings/data_sync.json" } else { "settings/data_sync.json" };
-        let state_suffix = if legacy { ".firesky/state/data-sync.json" } else { "state/data-sync.json" };
+        let settings_suffix = if legacy {
+            ".firesky/settings/data_sync.json"
+        } else {
+            "settings/data_sync.json"
+        };
+        let state_suffix = if legacy {
+            ".firesky/state/data-sync.json"
+        } else {
+            "state/data-sync.json"
+        };
         assert!(settings_path(workspace.path()).ends_with(settings_suffix));
         assert!(state_path(workspace.path()).ends_with(state_suffix));
     }
@@ -3075,18 +3123,32 @@ mod tests {
             suspended: true,
             consecutive_failures: 3,
             last_attempt_utc: Some(time_contract::iso(now - Duration::minutes(20))),
-            last_result: Some(json!({"status": "failed", "errors": ["ADS job ended with status failed"]})),
+            last_result: Some(
+                json!({"status": "failed", "errors": ["ADS job ended with status failed"]}),
+            ),
             ..Default::default()
         };
         // Still inside 30-minute cooldown -> stays paused.
         assert_eq!(
-            due_for_source(&state, 15, Some(&publication(Some(cycle), true)), now, false),
+            due_for_source(
+                &state,
+                15,
+                Some(&publication(Some(cycle), true)),
+                now,
+                false
+            ),
             (false, "suspended_failures".into())
         );
         // Past 30-minute cooldown -> half-open auto-retry!
         let past = now + Duration::minutes(11);
         assert_eq!(
-            due_for_source(&state, 15, Some(&publication(Some(cycle), true)), past, false),
+            due_for_source(
+                &state,
+                15,
+                Some(&publication(Some(cycle), true)),
+                past,
+                false
+            ),
             (true, "new_cycle:2026-11-13 12Z".into())
         );
         // Even if publication probe is temporarily unverified, real failure auto-retries after cooldown.
@@ -3151,7 +3213,8 @@ mod tests {
                             lon,
                             elevation_m: 0.0,
                             timezone: format!("Etc/GMT{:+}", -(lon / 15.0).round() as i32)
-                                .parse().unwrap(),
+                                .parse()
+                                .unwrap(),
                         });
                     }
                 }
@@ -3198,7 +3261,11 @@ mod tests {
     fn ec_fingerprint_is_stable_across_open_data_mirrors() {
         let make = |mirror: &str| Settings {
             enabled: true,
-            sources: SourceToggles { cams: false, gfs: false, ec: true },
+            sources: SourceToggles {
+                cams: false,
+                gfs: false,
+                ec: true,
+            },
             interval_minutes: Some(60),
             anchor_region: Some("china".into()),
             lead_horizon_hours: Some(120),
@@ -3254,7 +3321,9 @@ mod tests {
         fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
         {
             let _held = crate::cache_lock::Lock::acquire(&lock_path, 0.0).unwrap();
-            let _guard = SourceProgressGuard { path: prog_path.clone() };
+            let _guard = SourceProgressGuard {
+                path: prog_path.clone(),
+            };
             write_source_progress(
                 &prog_path,
                 &json!({
@@ -3325,14 +3394,19 @@ mod tests {
         let cycle = synced_cycle_from_files(&json!({"files": [
             {"run_time_utc": time_contract::iso(newer)},
             {"run_time_utc": time_contract::iso(older)}
-        ]})).unwrap();
+        ]}))
+        .unwrap();
         assert_eq!(cycle, older);
         let state = SourceState {
             last_cycle: Some(time_contract::iso(cycle)),
             ..Default::default()
         };
         let (due, reason) = due_for_source(
-            &state, 15, Some(&publication(Some(newer), true)), newer, true,
+            &state,
+            15,
+            Some(&publication(Some(newer), true)),
+            newer,
+            true,
         );
         assert!(due, "{reason}");
         assert!(reason.starts_with("new_cycle:"), "{reason}");

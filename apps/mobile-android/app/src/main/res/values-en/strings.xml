@@ -297,6 +297,7 @@
     <string name="update_data">Update data</string>
     <string name="preflight_ready">Data ready — start the forecast</string>
     <string name="preflight_need_download">Download needed: %1$s</string>
+    <string name="preflight_missing_and_updatable">Download needed: %1$s · update available: %2$s</string>
     <string name="cycle_age_title">Confirm Data Cycle</string>
     <string name="cycle_age_body">The datasets below are unverified or behind the latest published cycle. Continuing now uses local cache and may slightly differ near a cycle switch.</string>
     <string name="cycle_age_update_latest">Update to Latest</string>
@@ -384,7 +385,7 @@
     <string name="metric_group_optics">Atmospheric optics</string>
     <string name="metric_group_reliability">Timing &amp; reliability</string>
     <string name="metric_burnable">Effective burnable cloud</string>
-    <string name="metric_burnable_caption">Forward burnable cloud share of view</string>
+    <string name="metric_burnable_caption">Effective burnable cloud share</string>
     <string name="metric_material">Cloud material</string>
     <string name="metric_material_caption">Cloud material load</string>
     <string name="metric_brightness">Brightness &amp; color</string>
@@ -595,8 +596,14 @@
     <string name="breakdown_row_duration">Duration Adj.</string>
     <string name="breakdown_row_incoming_aod">Incoming AOD</string>
     <string name="breakdown_row_observer_aod">Observer AOD</string>
+    <string name="breakdown_row_material">Material Adjustment</string>
+    <string name="breakdown_row_weather">Surface Weather</string>
     <string name="breakdown_effective_load_fmt">Eff. %1$s · Load %2$s</string>
-    <string name="breakdown_forward_total_fmt">Fwd %1$s / Total %2$s</string>
+    <string name="breakdown_forward_total_fmt">%1$s burnable %2$s / %1$s total cloud %3$s</string>
+    <string name="coverage_scope_all_sky">All-sky</string>
+    <string name="coverage_scope_hemisphere">Solar-facing hemisphere</string>
+    <string name="coverage_scope_solar_sector">Solar-direction sector</string>
+    <string name="coverage_scope_forward">Forward</string>
     <string name="breakdown_included_in_burnable">Included in burnable</string>
     <string name="breakdown_duration_fmt">%1$s m · ×%2$s</string>
     <string name="breakdown_aod_factor_fmt">AOD %1$s · ×%2$s</string>
@@ -682,6 +689,13 @@
 
     <!-- v2.6.0 Phase 5 strings -->
     <string name="st_past_local_cache_prefix">Past date local cache only · </string>
+    <string name="st_historical_cache">Historical cache</string>
+    <string name="st_historical_cache_missing">Historical cache missing</string>
+    <string name="st_historical_cache_incomplete">Historical cache incomplete; forecast unavailable</string>
+    <string name="st_historical_cache_download_unavailable">Historical cache incomplete; download unavailable</string>
+    <string name="st_historical_cache_unverified">Historical cache found; publication unverified</string>
+    <string name="st_historical_cache_older">Historical cache found; a newer cycle exists</string>
+    <string name="st_historical_cache_verified">Historical cache found; publication verified</string>
     <string name="st_satellite_frames">Satellite</string>
     <string name="loc_permission_denied">Location permission denied; use search, favorites, or manual coordinates.</string>
     <string name="loc_service_disabled">Enable Location Services in system settings, or use search / map picker.</string>
@@ -692,6 +706,7 @@
     <string name="preflight_before_download_body">First-download time depends on missing datasets and network speed. Only files needed for this forecast are listed; existing files are skipped, you can cancel anytime, and failed items stay listed for retry.</string>
     <string name="preflight_before_download_cams_note">Local caches remain usable without a CAMS key. Configure it in Settings and re-check if you need aerosol data.</string>
     <string name="preflight_ready_updatable">Data ready — can update %1$s</string>
+    <string name="historical_cache_incomplete">Historical cache incomplete; forecast unavailable</string>
     <string name="cd_map_zoom_in">Zoom in map</string>
     <string name="cd_map_zoom_out">Zoom out map</string>
     <string name="action_summary_title">Decision Summary</string>

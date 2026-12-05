@@ -462,13 +462,15 @@ impl TaskHistory {
         });
         let total = records.len();
         if let Some((cursor_ts, cursor_id)) = parsed_cursor {
-            records.retain(|record| match record.created_at_utc.as_str().cmp(cursor_ts) {
-                std::cmp::Ordering::Less => true,
-                std::cmp::Ordering::Equal => {
-                    cursor_id.is_some_and(|id| record.task_id.as_str() < id)
-                }
-                std::cmp::Ordering::Greater => false,
-            });
+            records.retain(
+                |record| match record.created_at_utc.as_str().cmp(cursor_ts) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Equal => {
+                        cursor_id.is_some_and(|id| record.task_id.as_str() < id)
+                    }
+                    std::cmp::Ordering::Greater => false,
+                },
+            );
         }
         let has_more = records.len() > limit;
         records.truncate(limit);
@@ -891,7 +893,10 @@ mod tests {
         task.progress(&json!({"stage":"forecast","percent":20,"message":"token=secret","probe":{"key":"secret"}})).unwrap();
         task.finish(&Ok(json!({"session":"secret","report_url":format!("/api/v1/firesky/reports/{}.html","a".repeat(64))})), false).unwrap();
         drop(history);
-        let recovered = TaskHistory::open(root.path()).unwrap().list(20, None).unwrap();
+        let recovered = TaskHistory::open(root.path())
+            .unwrap()
+            .list(20, None)
+            .unwrap();
         assert_eq!(recovered["tasks"][0]["status"], "done");
         assert_eq!(
             recovered["tasks"][0]["retry_request"]["payload"]["lat"],
@@ -950,7 +955,10 @@ mod tests {
             .finish(&Ok(result), false)
             .unwrap();
         drop(history);
-        let rows = TaskHistory::open(root.path()).unwrap().list(10, None).unwrap();
+        let rows = TaskHistory::open(root.path())
+            .unwrap()
+            .list(10, None)
+            .unwrap();
         let reference = &rows["tasks"][0]["result_ref"];
         assert_eq!(reference["cache"]["key"], "a".repeat(64));
         assert_eq!(reference["cache"]["regional"], true);
@@ -996,7 +1004,10 @@ mod tests {
         let first = TaskHistory::open(root.path()).unwrap();
         let task = first.begin("request", "prepare", request()).unwrap();
         let second = TaskHistory::open(root.path()).unwrap();
-        assert_eq!(second.list(10, None).unwrap()["tasks"][0]["status"], "running");
+        assert_eq!(
+            second.list(10, None).unwrap()["tasks"][0]["status"],
+            "running"
+        );
         task.finish(&Ok(json!({})), false).unwrap();
         assert_eq!(second.list(10, None).unwrap()["tasks"][0]["status"], "done");
     }
@@ -1151,7 +1162,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let observer = TaskHistory::open(&root.path().join("store")).unwrap();
-        assert_eq!(observer.list(10, None).unwrap()["tasks"][0]["status"], "running");
+        assert_eq!(
+            observer.list(10, None).unwrap()["tasks"][0]["status"],
+            "running"
+        );
         child.0.kill().unwrap();
         assert!(!child.0.wait().unwrap().success());
         let recovered = observer.list(10, None).unwrap();
@@ -1201,7 +1215,10 @@ mod tests {
         assert_eq!(history.read(&task.id).unwrap().status, "running");
         fs::remove_file(&owner_path).unwrap();
         fs::rename(&held_path, &owner_path).unwrap();
-        assert_eq!(observer.list(10, None).unwrap()["tasks"][0]["status"], "running");
+        assert_eq!(
+            observer.list(10, None).unwrap()["tasks"][0]["status"],
+            "running"
+        );
         task.finish(&Ok(json!({})), false).unwrap();
     }
 
@@ -1305,7 +1322,11 @@ mod pagination_tests {
         let dir = tempfile::tempdir().unwrap();
         let history = TaskHistory::open(dir.path()).unwrap();
         // 3 条不同时间戳的历史（手动注入 record 文件，绕过 begin_task 的实时时钟）。
-        let stamps = ["2026-11-20T10:00:00Z", "2026-11-20T11:00:00Z", "2026-11-20T12:00:00Z"];
+        let stamps = [
+            "2026-11-20T10:00:00Z",
+            "2026-11-20T11:00:00Z",
+            "2026-11-20T12:00:00Z",
+        ];
         for (index, stamp) in stamps.iter().enumerate() {
             let id = format!("{:064x}", index + 1);
             let record = json!({
@@ -1320,7 +1341,8 @@ mod pagination_tests {
             fs::write(
                 dir.path().join("jobs").join(format!("{id}.json")),
                 serde_json::to_vec(&record).unwrap(),
-            ).unwrap();
+            )
+            .unwrap();
         }
         let first = history.list(2, None).unwrap();
         eprintln!("issues={:?}", first["issues"]);

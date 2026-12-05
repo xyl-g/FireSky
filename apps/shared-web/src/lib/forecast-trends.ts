@@ -1,3 +1,5 @@
+import { cloudFieldScopeLabel } from "./forecast-display";
+
 export type TrendKey = "cloud" | "coverage" | "burnable" | "ratio" | "transmission" | "blocking";
 export type TrendValueKey = TrendKey | "aod";
 export interface TrendDefinition {
@@ -8,13 +10,34 @@ export interface TrendDefinition {
   dash: string;
 }
 export const TREND_SERIES: TrendDefinition[] = [
-  { key: "cloud", field: "forward_view_cloud_field_amount", label: "前方总云量", color: "var(--fs-chart-coverage)", dash: "" },
+  { key: "cloud", field: "forward_view_cloud_field_amount", label: "总云量", color: "var(--fs-chart-coverage)", dash: "" },
   { key: "coverage", field: "burnable_cloud_coverage", label: "可烧云占比", color: "var(--fs-chart-coverage)", dash: "7 3" },
-  { key: "burnable", field: "forward_burnable_cloud_field_amount", label: "前方可烧云量", color: "var(--fs-chart-illumination)", dash: "2 3" },
+  { key: "burnable", field: "forward_burnable_cloud_field_amount", label: "可烧云量", color: "var(--fs-chart-illumination)", dash: "2 3" },
   { key: "ratio", field: "forward_burnable_cloud_ratio", label: "可烧比例", color: "var(--fs-chart-illumination)", dash: "8 3 2 3" },
   { key: "transmission", field: "observer_return_transmission", label: "气溶胶回程 T", color: "var(--fs-chart-transmission)", dash: "" },
   { key: "blocking", field: "solar_incoming_block_risk", label: "太阳入射阻挡", color: "var(--fs-error)", dash: "4 3" },
 ];
+export function trendDefinitionsForReport(
+  report: Record<string, unknown> | null,
+  nowcast = false,
+): TrendDefinition[] {
+  const components = report?.quality_components;
+  const scope = cloudFieldScopeLabel(
+    components !== null && typeof components === "object"
+      ? (components as Record<string, unknown>).forward_sector_half_angle_deg
+      : null,
+  );
+  const scoped = TREND_SERIES.map((item) => ({
+    ...item,
+    label: item.key === "cloud" ? scope + "总云量"
+      : item.key === "burnable" ? scope + "可烧云量"
+        : item.key === "coverage" ? scope + "有效可烧云占比"
+          : item.key === "ratio" ? scope + "可烧比例" : item.label,
+  }));
+  return nowcast
+    ? scoped.filter((item) => ["coverage", "ratio", "transmission"].includes(item.key))
+    : scoped;
+}
 export interface TrendSample {
   utc: string | null;
   time: number | null;

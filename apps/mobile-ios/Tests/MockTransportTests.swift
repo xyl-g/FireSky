@@ -200,8 +200,12 @@ final class MockTransportTests: XCTestCase {
         store.rows = [
             DataRow(source: "gfs", ready: true, old: false, verified: true, latest: true, missing: 0),
             DataRow(source: "ecmwf", ready: true, old: true, verified: true, latest: false, missing: 0),
+            DataRow(source: "cams", ready: true, old: true, verified: false, latest: false, missing: 0),
         ]
         XCTAssertTrue(store.needsCycleAgeConfirmation)
+        XCTAssertFalse(store.rows[2].updateAvailable)
+        XCTAssertEqual(store.rows[2].status, "待核验")
+        XCTAssertEqual(store.rows[2].detail, "更新待核验")
 
         store.rows = [
             DataRow(source: "gfs", ready: true, old: false, verified: true, latest: true, missing: 0),

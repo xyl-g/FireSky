@@ -6,15 +6,38 @@ import ts from "typescript";
 
 const exports = {};
 const timeExports = {};
+const displayExports = {};
+vm.runInNewContext(ts.transpileModule(readFileSync(new URL("./forecast-display.ts", import.meta.url), "utf8"), {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText, { exports: displayExports, Date, Set });
 vm.runInNewContext(ts.transpileModule(readFileSync(new URL("./forecast-time.ts", import.meta.url), "utf8"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText, { exports: timeExports, Date, Set });
 vm.runInNewContext(ts.transpileModule(readFileSync(new URL("./forecast-trends.ts", import.meta.url), "utf8"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-}).outputText, { exports, Date, Set, Intl, require: (id) => { assert.equal(id, "./forecast-time"); return timeExports; } });
+}).outputText, { exports, Date, Set, Intl, require: (id) => {
+  if (id === "./forecast-time") return timeExports;
+  assert.equal(id, "./forecast-display");
+  return displayExports;
+} });
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const step = (minute, extra = {}) => ({
   valid: true, valid_time_local: `2026-11-11T18:${String(minute).padStart(2, "0")}:00+08:00`, ...extra,
+});
+
+test("trend labels follow the report's all-sky or satellite-sector scoring scope", () => {
+  const allSky = exports.trendDefinitionsForReport({
+    quality_components: { forward_sector_half_angle_deg: 180 },
+  });
+  assert.equal(allSky.find((item) => item.key === "cloud").label, "全天总云量");
+  assert.equal(allSky.find((item) => item.key === "burnable").label, "全天可烧云量");
+
+  const satellite = exports.trendDefinitionsForReport({
+    quality_components: { forward_sector_half_angle_deg: 60 },
+  }, true);
+  assert.deepEqual(plain(satellite.map((item) => item.key)), ["coverage", "ratio", "transmission"]);
+  assert.equal(satellite.find((item) => item.key === "coverage").label, "太阳方向扇区有效可烧云占比");
+  assert.equal(satellite.find((item) => item.key === "ratio").label, "太阳方向扇区可烧比例");
 });
 
 test("auxiliary trends use actual Web fields, preserve numeric zero and reject coerced missing values", () => {

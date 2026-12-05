@@ -546,10 +546,10 @@ fn referenced_maps(report_roots: &[PathBuf], map_root: &Path) -> Result<BTreeSet
     let mut refs = BTreeSet::new();
     static FRAME_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static TOKEN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let frame_re = FRAME_RE
-        .get_or_init(|| Regex::new(r"map-frame-v25-([0-9a-f]{24})\.json\.gz").unwrap());
-    let token_re = TOKEN_RE
-        .get_or_init(|| Regex::new(r#""map_token"\s*:\s*"([0-9a-f]{24})""#).unwrap());
+    let frame_re =
+        FRAME_RE.get_or_init(|| Regex::new(r"map-frame-v25-([0-9a-f]{24})\.json\.gz").unwrap());
+    let token_re =
+        TOKEN_RE.get_or_init(|| Regex::new(r#""map_token"\s*:\s*"([0-9a-f]{24})""#).unwrap());
     for root in report_roots {
         for path in walk(root)? {
             if path.extension().and_then(|v| v.to_str()) != Some("json") {
@@ -560,7 +560,10 @@ fn referenced_maps(report_roots: &[PathBuf], map_root: &Path) -> Result<BTreeSet
                 _ => continue,
             };
             let text = String::from_utf8_lossy(&bytes);
-            for captures in frame_re.captures_iter(&text).chain(token_re.captures_iter(&text)) {
+            for captures in frame_re
+                .captures_iter(&text)
+                .chain(token_re.captures_iter(&text))
+            {
                 refs.insert(
                     map_root
                         .join("native-map-v1")
@@ -1106,7 +1109,11 @@ mod tests {
             fs::write(path.with_extension("grib2.lock"), b"").unwrap();
         }
         let result = model_cycles(&cache, "ecmwf", 1).unwrap();
-        assert!(result.failed.is_empty(), "unexpected failures: {:?}", result.failed);
+        assert!(
+            result.failed.is_empty(),
+            "unexpected failures: {:?}",
+            result.failed
+        );
         assert!(result.deferred.is_empty());
         assert_eq!(result.removed.len(), 2);
         assert!(!old.exists());
@@ -1128,7 +1135,11 @@ mod tests {
         fs::write(&new, b"new-grib").unwrap();
         fs::write(&geos_old, b"old-fsopt").unwrap();
         let result = model_cycles(&cache, "cams", 1).unwrap();
-        assert!(result.failed.is_empty(), "unexpected failures: {:?}", result.failed);
+        assert!(
+            result.failed.is_empty(),
+            "unexpected failures: {:?}",
+            result.failed
+        );
         assert!(result.deferred.is_empty());
         assert_eq!(result.removed.len(), 2);
         assert!(!old.exists());
@@ -1163,9 +1174,15 @@ mod tests {
         assert!(!hsd_advection.exists());
         assert!(result["freed_bytes"].as_u64().unwrap() > 0);
         let removed = result["removed"].as_array().unwrap();
-        assert!(removed.iter().any(|v| v.as_str().unwrap().ends_with("gfs/derived")));
-        assert!(removed.iter().any(|v| v.as_str().unwrap().ends_with(".rust-bundles")));
-        assert!(removed.iter().any(|v| v.as_str().unwrap().ends_with(".rust-advection")));
+        assert!(removed
+            .iter()
+            .any(|v| v.as_str().unwrap().ends_with("gfs/derived")));
+        assert!(removed
+            .iter()
+            .any(|v| v.as_str().unwrap().ends_with(".rust-bundles")));
+        assert!(removed
+            .iter()
+            .any(|v| v.as_str().unwrap().ends_with(".rust-advection")));
     }
 
     #[test]

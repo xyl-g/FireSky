@@ -64,15 +64,21 @@ fn observer_cloud_transmission(
     blocking.iter().map(|&amount| 1.0 - amount).product()
 }
 
-fn sight_height_range(observer: f64, target: f64, distance: f64, left: f64, right: f64) -> (f64, f64) {
+fn sight_height_range(
+    observer: f64,
+    target: f64,
+    distance: f64,
+    left: f64,
+    right: f64,
+) -> (f64, f64) {
     let a = sight_height(observer, target, distance, left);
     let b = sight_height(observer, target, distance, right);
     let mut low = a.min(b);
     // The chord can pass below both endpoints within a wide sampled interval.
     let radius = OBSERVER_RADIUS_KM * 1000.0;
     let angle = distance / OBSERVER_RADIUS_KM;
-    let slope = ((radius + target) * angle.cos() - (radius + observer))
-        / ((radius + target) * angle.sin());
+    let slope =
+        ((radius + target) * angle.cos() - (radius + observer)) / ((radius + target) * angle.sin());
     let minimum_distance = (-slope).atan() * OBSERVER_RADIUS_KM;
     if minimum_distance > left && minimum_distance < right {
         low = low.min(sight_height(observer, target, distance, minimum_distance));
@@ -114,14 +120,78 @@ fn layer_bounds(profile: &[[f32; 24]], row: usize, terrain_m: f64) -> Option<(f6
         .map(|value| f64::from(value[1]))
         .filter(|&height| height.is_finite() && height > center)
         .min_by(f64::total_cmp);
-    let bottom = below
+    let mut bottom = below
         .map_or(terrain_m, |height| (height + center) * 0.5)
         .max(terrain_m);
-    let top = above.map_or_else(
+    let mut top = above.map_or_else(
         || center + (center - bottom).max(500.0) * 0.5,
         |height| (height + center) * 0.5,
     );
+    let cloud_family = profile_family(profile, row);
+    if let Some((base, ceiling)) = family_bounds(profile, cloud_family, terrain_m) {
+        let cloudy_heights: Vec<_> = profile
+            .iter()
+            .enumerate()
+            .filter(|(index, p)| {
+                profile_family(profile, *index) == cloud_family
+                    && crate::native::cloud::effective_profile(p)[0] >= MIN_PATH_CLOUD_AMOUNT
+                    && p[1].is_finite()
+                    && f64::from(p[1]) > terrain_m
+            })
+            .map(|(_, p)| f64::from(p[1]))
+            .collect();
+        if !cloudy_heights.iter().any(|&height| height < center) {
+            bottom = base;
+        }
+        if !cloudy_heights.iter().any(|&height| height > center) {
+            top = ceiling;
+        }
+        bottom = bottom.max(base);
+        top = top.min(ceiling);
+    }
     (top > bottom).then_some((bottom, top))
+}
+
+fn profile_family(profile: &[[f32; 24]], row: usize) -> usize {
+    let pressure = profile[row][14];
+    if pressure != 400.0 {
+        return family(pressure);
+    }
+    let amount = |p: &[f32; 24]| crate::native::cloud::effective_profile(p)[0];
+    let max_where = |condition: &dyn Fn(f32) -> bool| {
+        profile
+            .iter()
+            .filter(|p| condition(p[14]))
+            .map(amount)
+            .fold(0.0_f32, f32::max)
+    };
+    let upper = max_where(&|p| p <= 300.0);
+    let middle = max_where(&|p| p > 400.0 && p <= 700.0);
+    let boundary = max_where(&|p| p == 400.0);
+    let pair = if [250.0, 300.0]
+        .iter()
+        .all(|level| profile.iter().any(|p| p[14] == *level))
+    {
+        profile
+            .iter()
+            .filter(|p| p[14] == 250.0 || p[14] == 300.0)
+            .map(amount)
+            .fold(1.0_f32, f32::min)
+    } else {
+        0.0
+    };
+    usize::from(upper >= 0.30 && !(boundary >= 0.60 && (middle < 0.40 || pair >= 0.80)))
+}
+
+fn family_bounds(profile: &[[f32; 24]], cloud_family: usize, terrain_m: f64) -> Option<(f64, f64)> {
+    let field = 17 + cloud_family * 2;
+    let base = mean(profile, field);
+    let top = mean(profile, field + 1);
+    if !base.is_finite() || !top.is_finite() {
+        return None;
+    }
+    let base = base.max(terrain_m);
+    (top > base).then_some((base, top))
 }
 
 fn smooth_unit(value: f64) -> f64 {
@@ -218,6 +288,10 @@ fn cloud_path_diagnostics(
                     f64::from(distances[blocker]),
                     solar_elevation_deg,
                 );
+                if terrain[blocker].is_finite() && path_height <= terrain[blocker] {
+                    optical_depth = 7.0;
+                    break;
+                }
                 let mut transmission = 1.0_f32;
                 for blocker_row in 0..level_count {
                     let Some((blocker_bottom, blocker_top)) = bounds[blocker][blocker_row] else {
@@ -271,17 +345,33 @@ struct Geometry {
 }
 
 fn family(level: f32) -> usize {
-    if level <= 400.0 { 0 } else if level <= 700.0 { 1 } else { 2 }
+    if level <= 400.0 {
+        0
+    } else if level <= 700.0 {
+        1
+    } else {
+        2
+    }
 }
 
 fn profile_wind(profile: &[[f32; 24]], levels: &[f32], cloud_family: usize) -> [f32; 2] {
     let mut cloud = [0.0; 3];
     let mut fallback = [0.0; 3];
     for (row, &level) in profile.iter().zip(levels) {
-        if family(level) != cloud_family || !row[4].is_finite() || !row[5].is_finite() { continue; }
+        if family(level) != cloud_family || !row[4].is_finite() || !row[5].is_finite() {
+            continue;
+        }
         let amount = crate::native::cloud::effective_profile(row)[0];
-        let weight = if amount.is_finite() { amount.max(0.0) } else { 0.0 };
-        let rh = if row[0].is_finite() { (row[0] / 100.).clamp(0., 1.) } else { 0.0 };
+        let weight = if amount.is_finite() {
+            amount.max(0.0)
+        } else {
+            0.0
+        };
+        let rh = if row[0].is_finite() {
+            (row[0] / 100.).clamp(0., 1.)
+        } else {
+            0.0
+        };
         let fallback_weight = amount.max(rh).max(1e-6);
         for (sum, w) in [(&mut cloud, weight), (&mut fallback, fallback_weight)] {
             sum[0] += row[4] * w;
@@ -290,66 +380,148 @@ fn profile_wind(profile: &[[f32; 24]], levels: &[f32], cloud_family: usize) -> [
         }
     }
     let sum = if cloud[2] > 0. { cloud } else { fallback };
-    if sum[2] > 0. { [sum[0] / sum[2], sum[1] / sum[2]] } else { [0.; 2] }
+    if sum[2] > 0. {
+        [sum[0] / sum[2], sum[1] / sum[2]]
+    } else {
+        [0.; 2]
+    }
 }
 
 fn displaced_stencil(
-    geometry: &Geometry, point: [f32; 2], wind: [f32; 2], seconds: f32,
+    geometry: &Geometry,
+    point: [f32; 2],
+    wind: [f32; 2],
+    seconds: f32,
 ) -> Result<Stencil, String> {
-    let lat = (point[0] + (wind[1] * seconds / (RADIUS_KM as f32 * 1000.)).to_degrees()).clamp(-89.9, 89.9);
-    let lon = point[1] + (wind[0] * seconds / (RADIUS_KM as f32 * 1000.
-        * point[0].to_radians().cos().abs().max(0.2))).to_degrees();
-    Stencil::new([lat, lon], [geometry.lat0, geometry.lon0], geometry.spacing, geometry.rows, geometry.cols)
+    let lat = (point[0] + (wind[1] * seconds / (RADIUS_KM as f32 * 1000.)).to_degrees())
+        .clamp(-89.9, 89.9);
+    let lon = point[1]
+        + (wind[0] * seconds
+            / (RADIUS_KM as f32 * 1000. * point[0].to_radians().cos().abs().max(0.2)))
+        .to_degrees();
+    Stencil::new_bounded(
+        [lat, lon],
+        [geometry.lat0, geometry.lon0],
+        geometry.spacing,
+        geometry.rows,
+        geometry.cols,
+    )
 }
 
-fn sample_profiles(tensor: &ProfileTensor, stencils: &[Stencil], levels: usize) -> Result<Vec<Vec<[f32; 24]>>, String> {
+fn sample_profiles(
+    tensor: &ProfileTensor,
+    stencils: &[Stencil],
+    levels: usize,
+) -> Result<Vec<Vec<[f32; 24]>>, String> {
     let mut selected: Vec<_> = stencils.iter().flat_map(Stencil::cells).collect();
     selected.sort_unstable();
     selected.dedup();
     let values = tensor.load_cells(&selected)?;
-    stencils.iter().map(|stencil| {
-        let stencil = stencil.remapped(|cell| selected.binary_search(&cell).unwrap());
-        let mut profile = vec![[f32::NAN; 24]; levels];
-        stencil.sample_with_missing(0., profile.as_flattened_mut(), f32::NAN, |_, cell, field| values[cell * levels * 24 + field])?;
-        Ok(profile)
-    }).collect()
+    stencils
+        .iter()
+        .map(|stencil| {
+            let stencil = stencil.remapped(|cell| selected.binary_search(&cell).unwrap());
+            let mut profile = vec![[f32::NAN; 24]; levels];
+            stencil.sample_with_missing(
+                0.,
+                profile.as_flattened_mut(),
+                f32::NAN,
+                |_, cell, field| values[cell * levels * 24 + field],
+            )?;
+            Ok(profile)
+        })
+        .collect()
 }
 
 fn advected_profiles(
-    tensor: &ProfileTensor, geometry: &Geometry, points: &[[f32; 2]], levels: &[f32],
-    stationary: Vec<Vec<[f32; 24]>>, seconds: f32,
+    tensor: &ProfileTensor,
+    geometry: &Geometry,
+    points: &[[f32; 2]],
+    levels: &[f32],
+    stationary: Vec<Vec<[f32; 24]>>,
+    seconds: f32,
 ) -> Result<Vec<Vec<[f32; 24]>>, String> {
-    if seconds == 0.0 { return Ok(stationary); }
+    if seconds == 0.0 {
+        return Ok(stationary);
+    }
     let mut midpoints = Vec::with_capacity(points.len() * 3);
     for (point, profile) in points.iter().zip(&stationary) {
         for cloud_family in 0..3 {
-            midpoints.push(displaced_stencil(geometry, *point, profile_wind(profile, levels, cloud_family), seconds * 0.5)?);
+            midpoints.push(displaced_stencil(
+                geometry,
+                *point,
+                profile_wind(profile, levels, cloud_family),
+                seconds * 0.5,
+            )?);
         }
     }
     let midpoint_profiles = sample_profiles(tensor, &midpoints, levels.len())?;
     let mut departures = Vec::with_capacity(midpoints.len());
     for (i, point) in points.iter().enumerate() {
         for cloud_family in 0..3 {
-            departures.push(displaced_stencil(geometry, *point,
-                profile_wind(&midpoint_profiles[i * 3 + cloud_family], levels, cloud_family), seconds)?);
+            departures.push(displaced_stencil(
+                geometry,
+                *point,
+                profile_wind(
+                    &midpoint_profiles[i * 3 + cloud_family],
+                    levels,
+                    cloud_family,
+                ),
+                seconds,
+            )?);
         }
     }
     let sampled = sample_profiles(tensor, &departures, levels.len())?;
-    Ok(stationary.into_iter().enumerate().map(|(i, mut profile)| {
-        for (j, &level) in levels.iter().enumerate() {
-            let terrain = profile[j][23];
-            profile[j] = sampled[i * 3 + family(level)][j];
-            profile[j][23] = terrain;
-            for cloud_family in 0..3 {
-                profile[j][[7, 15, 16][cloud_family]] = mean(&sampled[i * 3 + cloud_family], [7, 15, 16][cloud_family]) as f32;
-                for field in 17 + cloud_family * 2..19 + cloud_family * 2 {
-                    profile[j][field] = mean(&sampled[i * 3 + cloud_family], field) as f32;
+    Ok(stationary
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut profile)| {
+            for (j, &level) in levels.iter().enumerate() {
+                let terrain = profile[j][23];
+                profile[j] = sampled[i * 3 + family(level)][j];
+                profile[j][23] = terrain;
+                for cloud_family in 0..3 {
+                    profile[j][[7, 15, 16][cloud_family]] =
+                        mean(&sampled[i * 3 + cloud_family], [7, 15, 16][cloud_family]) as f32;
+                    for field in 17 + cloud_family * 2..19 + cloud_family * 2 {
+                        profile[j][field] = mean(&sampled[i * 3 + cloud_family], field) as f32;
+                    }
                 }
             }
-        }
-        profile
-    }).collect())
+            profile
+        })
+        .collect())
 }
+
+fn radar_advected_profiles(
+    tensor: &ProfileTensor,
+    geometry: &Geometry,
+    points: &[[f32; 2]],
+    levels: &[f32],
+    stationary: Vec<Vec<[f32; 24]>>,
+    seconds: f32,
+) -> Result<Vec<Vec<[f32; 24]>>, String> {
+    match advected_profiles(
+        tensor,
+        geometry,
+        points,
+        levels,
+        stationary.clone(),
+        seconds,
+    ) {
+        Ok(profiles) => Ok(profiles),
+        Err(_) => points
+            .iter()
+            .zip(stationary)
+            .map(|(&point, profile)| {
+                advected_profiles(tensor, geometry, &[point], levels, vec![profile], seconds)?
+                    .pop()
+                    .ok_or_else(|| "azimuth radar advection returned no profile".to_owned())
+            })
+            .collect(),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Frame {
@@ -453,7 +625,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
             .map_err(|_| "unknown IANA timezone")?,
     };
     // Validate geometry even when the requested path has only its origin.
-    Stencil::new(
+    Stencil::new_bounded(
         [point.lat as f32, point.lon as f32],
         [geometry.lat0, geometry.lon0],
         geometry.spacing,
@@ -526,7 +698,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
             f64::from(distance),
         );
         coordinates.push([lat as f32, lon as f32]);
-        stencils.push(Stencil::new(
+        stencils.push(Stencil::new_bounded(
             [lat as f32, lon as f32],
             [geometry.lat0, geometry.lon0],
             geometry.spacing,
@@ -537,41 +709,81 @@ pub fn execute(params: Params) -> Result<Value, String> {
     let mut selected: Vec<_> = stencils.iter().flat_map(Stencil::cells).collect();
     selected.sort_unstable();
     selected.dedup();
-    let first = open(left)?;
-    let first_values = first.load_cells(&selected)?;
-    let second = if right == left {
-        None
-    } else {
-        Some(open(right)?)
-    };
+    let first = (weight < 1.0).then(|| open(left)).transpose()?;
+    let second = (right != left && weight > 0.0)
+        .then(|| open(right))
+        .transpose()?;
+    let first_values = first
+        .as_ref()
+        .map(|tensor| tensor.load_cells(&selected))
+        .transpose()?;
     let second_values = second
         .as_ref()
-        .map(|s| s.load_cells(&selected))
+        .map(|tensor| tensor.load_cells(&selected))
         .transpose()?;
-    let frames = [
-        &first_values[..],
-        second_values.as_deref().unwrap_or(&first_values),
-    ];
-    let mut side_profiles = Vec::with_capacity(2);
-    for (side, tensor) in [&first, second.as_ref().unwrap_or(&first)].into_iter().enumerate() {
-        let stationary = stencils.iter().map(|stencil| {
-            let stencil = stencil.remapped(|cell| selected.binary_search(&cell).unwrap());
-            let mut profile = vec![[f32::NAN; 24]; levels.len()];
-            stencil.sample_with_missing(0., profile.as_flattened_mut(), f32::NAN,
-                |_, cell, field| frames[side][cell * levels.len() * 24 + field])?;
-            Ok(profile)
-        }).collect::<Result<Vec<_>, String>>()?;
-        let seconds = if side == 0 { -sample[7].max(0.) } else { sample[8].max(0.) };
-        side_profiles.push(advected_profiles(tensor, geometry, &coordinates, levels, stationary, seconds)?);
+    let left_values = first_values
+        .as_deref()
+        .or(second_values.as_deref())
+        .ok_or("cross-section has no selected profile frame")?;
+    let right_values = second_values
+        .as_deref()
+        .or(first_values.as_deref())
+        .ok_or("cross-section has no selected profile frame")?;
+    let frames = [left_values, right_values];
+    let sides: &[usize] = if weight <= 0.0 {
+        &[0]
+    } else if weight >= 1.0 {
+        &[1]
+    } else {
+        &[0, 1]
+    };
+    let mut side_profiles: [Option<Vec<Vec<[f32; 24]>>>; 2] = [None, None];
+    for &side in sides {
+        let tensor = if side == 0 {
+            first.as_ref().ok_or("missing left profile frame")?
+        } else {
+            second.as_ref().ok_or("missing right profile frame")?
+        };
+        let frame_values = frames[side];
+        let stationary = stencils
+            .iter()
+            .map(|stencil| {
+                let stencil = stencil.remapped(|cell| selected.binary_search(&cell).unwrap());
+                let mut profile = vec![[f32::NAN; 24]; levels.len()];
+                stencil.sample_with_missing(
+                    0.,
+                    profile.as_flattened_mut(),
+                    f32::NAN,
+                    |_, cell, field| frame_values[cell * levels.len() * 24 + field],
+                )?;
+                Ok(profile)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let seconds = if side == 0 {
+            -sample[7].max(0.)
+        } else {
+            sample[8].max(0.)
+        };
+        side_profiles[side] = Some(advected_profiles(
+            tensor,
+            geometry,
+            &coordinates,
+            levels,
+            stationary,
+            seconds,
+        )?);
     }
     let mut values = Vec::with_capacity(count);
     let mut terrain = Vec::with_capacity(count);
     for (index, stencil) in stencils.into_iter().enumerate() {
         let stencil = stencil.remapped(|cell| selected.binary_search(&cell).unwrap());
         let mut profile = vec![[0.0; 24]; levels.len()];
-        stencil.sample_with_missing(weight, profile.as_flattened_mut(), f32::NAN, |second, cell, field| {
-            frames[usize::from(second)][cell * levels.len() * 24 + field]
-        })?;
+        stencil.sample_with_missing(
+            weight,
+            profile.as_flattened_mut(),
+            f32::NAN,
+            |second, cell, field| frames[usize::from(second)][cell * levels.len() * 24 + field],
+        )?;
         let supported = stencil.has_finite_support(levels.len(), |second, cell, level| {
             frames[usize::from(second)][(cell * levels.len() + level) * 24 + 23]
         });
@@ -593,10 +805,13 @@ pub fn execute(params: Params) -> Result<Value, String> {
         });
         for (level, row) in profile.iter_mut().enumerate() {
             for field in 0..23 {
-                let a = side_profiles[0][index][level][field];
-                let b = side_profiles[1][index][level][field];
-                row[field] = if a.is_finite() && b.is_finite() { a + (b-a)*weight }
-                    else if a.is_finite() { a } else { b };
+                let a = side_profiles[0]
+                    .as_ref()
+                    .map_or(f32::NAN, |profiles| profiles[index][level][field]);
+                let b = side_profiles[1]
+                    .as_ref()
+                    .map_or(f32::NAN, |profiles| profiles[index][level][field]);
+                row[field] = blend_profile_value(a, b, weight);
             }
         }
         values.push(profile);
@@ -616,7 +831,9 @@ pub fn execute(params: Params) -> Result<Value, String> {
             point.timezone,
         )?,
     );
-    first.revalidate()?;
+    if let Some(first) = first {
+        first.revalidate()?;
+    }
     if let Some(second) = second {
         second.revalidate()?;
     }
@@ -624,6 +841,20 @@ pub fn execute(params: Params) -> Result<Value, String> {
         return Err("cross-section source changed during execution".into());
     }
     Ok(result)
+}
+
+fn blend_profile_value(left: f32, right: f32, weight: f32) -> f32 {
+    if weight <= 0.0 {
+        left
+    } else if weight >= 1.0 {
+        right
+    } else if left.is_finite() && right.is_finite() {
+        left + (right - left) * weight
+    } else if left.is_finite() {
+        left
+    } else {
+        right
+    }
 }
 
 // NumPy's contiguous float32 pairwise reduction (including its eight lanes).
@@ -671,11 +902,15 @@ fn rounded(value: f64, places: i32) -> Value {
 /// such request. On-grid offsets still resolve to their exact step.
 fn nearest_evaluation_index(evaluation: &[f64], anchor: f64, offset_minutes: f64) -> Option<usize> {
     let target = anchor + offset_minutes * 60.0;
-    evaluation
+    let (index, distance) = evaluation
         .iter()
         .enumerate()
-        .min_by(|a, b| (a.1 - target).abs().total_cmp(&(b.1 - target).abs()))
-        .map(|(index, _)| index)
+        .map(|(index, &time)| (index, (time - target).abs()))
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    // A report anchor may differ from the timeline anchor by seconds, and
+    // callers may round its offset. Do not turn a request outside the event
+    // window into a forecast for the first or last available step.
+    (distance <= 150.0).then_some(index)
 }
 
 /// Snap a report-derived offset onto the event's five-minute evaluation grid.
@@ -807,37 +1042,37 @@ fn assemble(
             let mut base = cloudy
                 .iter()
                 // A lone cloudy pressure level still represents a layer. Use
-                // its lower pressure-cell edge instead of collapsing base and
-                // top to the same height (which also hides it in native UIs).
+                // its pressure-cell edges instead of collapsing base and top
+                // to the same height (which also hides it in native UIs).
                 .filter_map(|&i| layer_bounds(profile, i, terrain[distance_index]))
                 .map(|(bottom, _)| bottom)
                 .fold(f64::INFINITY, f64::min);
             let mut top = cloudy
                 .iter()
-                .map(|&i| profile[i][1])
-                .fold(f32::NAN, f32::max) as f64;
-            let aggregate_base = mean(profile, base_field);
-            let aggregate_top = mean(profile, base_field + 1);
-            if aggregate_base.is_finite()
-                && aggregate_top.is_finite()
-                && aggregate_top > aggregate_base
-                && !(code == 1
-                    && adaptive
-                    && levels.contains(&400.0)
-                    && (aggregate_base < base - 1500.0 || aggregate_top > top + 1500.0))
+                .filter_map(|&i| layer_bounds(profile, i, terrain[distance_index]))
+                .map(|(_, upper)| upper)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if let Some((aggregate_base, aggregate_top)) =
+                family_bounds(profile, (base_field - 17) / 2, terrain[distance_index])
             {
-                base = base.min(aggregate_base);
-                top = top.max(aggregate_top);
+                base = aggregate_base;
+                top = aggregate_top;
             }
-            if !base.is_finite() || !top.is_finite() {
+            if !base.is_finite() || !top.is_finite() || top <= base {
                 continue;
             }
-            let coverage = cloudy.iter().map(|&i| {
-                let optics = crate::native::cloud::effective_profile(&profile[i]);
-                (optics[0] * optics[2]).clamp(0.0, 1.0)
-            }).fold(0.0_f32, f32::max);
+            let coverage = cloudy
+                .iter()
+                .map(|&i| {
+                    let optics = crate::native::cloud::effective_profile(&profile[i]);
+                    (optics[0] * optics[2]).clamp(0.0, 1.0)
+                })
+                .fold(0.0_f32, f32::max);
             decks[distance_index].push(ObserverCloudDeck {
-                family: code, base_m: base, top_m: top, coverage,
+                family: code,
+                base_m: base,
+                top_m: top,
+                coverage,
             });
             let lit_base = base.max(f64::from(shadow[distance_index]));
             let lit = top > lit_base;
@@ -930,12 +1165,24 @@ fn assemble(
     let mut observer_transmission = vec![vec![Value::Null; levels.len()]; profiles.len()];
     for (target, &(column, family, visible_height)) in targets.iter_mut().zip(&target_indices) {
         let transmission = observer_cloud_transmission(
-            distances, &decks, observer.elevation_m, column, family, visible_height,
+            distances,
+            &decks,
+            observer.elevation_m,
+            column,
+            family,
+            visible_height,
         );
         target["observer_cloud_transmission"] = rounded(f64::from(transmission), 4);
-        target["cloud_effective_coverage"] = rounded(f64::from(
-            decks[column].iter().find(|deck| deck.family == family).unwrap().coverage,
-        ), 4);
+        target["cloud_effective_coverage"] = rounded(
+            f64::from(
+                decks[column]
+                    .iter()
+                    .find(|deck| deck.family == family)
+                    .unwrap()
+                    .coverage,
+            ),
+            4,
+        );
         target["status_scope"] = json!("illumination-and-terrain-only");
         if target["status"] == "burnable" {
             target["status_reason"] = json!(format!(
@@ -960,16 +1207,27 @@ fn assemble(
             .collect()
     };
     // Reuse the exact family coverage used by the return-path diagnostic.
-    let effective_coverage: Vec<Vec<Value>> = family_rows.iter().enumerate().map(|(column, families)| {
-        families.iter().enumerate().map(|(row, &family)| {
-            if base_rows[column][row].is_null() {
-                Value::Null
-            } else {
-                decks[column].iter().find(|deck| deck.family == family)
-                    .map(|deck| rounded(f64::from(deck.coverage), 4)).unwrap_or(Value::Null)
-            }
-        }).collect()
-    }).collect();
+    let effective_coverage: Vec<Vec<Value>> = family_rows
+        .iter()
+        .enumerate()
+        .map(|(column, families)| {
+            families
+                .iter()
+                .enumerate()
+                .map(|(row, &family)| {
+                    if base_rows[column][row].is_null() {
+                        Value::Null
+                    } else {
+                        decks[column]
+                            .iter()
+                            .find(|deck| deck.family == family)
+                            .map(|deck| rounded(f64::from(deck.coverage), 4))
+                            .unwrap_or(Value::Null)
+                    }
+                })
+                .collect()
+        })
+        .collect();
     json!({
         "model_source":source.model_source,"terrain_source":source.terrain_source,
         "observer":{"lat":observer.lat,"lon":observer.lon,"elevation_asl_m":observer.elevation_m},
@@ -1040,12 +1298,14 @@ fn sight_height(observer: f64, target: f64, distance: f64, sample: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{cloud_path_diagnostics, nearest_evaluation_index, observer_cloud_transmission,
-        sight_height, sight_height_range, ObserverCloudDeck};
+    use super::{
+        cloud_path_diagnostics, nearest_evaluation_index, observer_cloud_transmission,
+        sight_height, sight_height_range, ObserverCloudDeck,
+    };
 
     #[test]
     fn profile_advection_moves_each_family_and_keeps_local_terrain() {
-        use crate::tensor_bundle::{BundleWriter, source_identity, ProfileTensor};
+        use crate::tensor_bundle::{source_identity, BundleWriter, ProfileTensor};
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         std::fs::write(&source, b"advection-fixture").unwrap();
@@ -1064,41 +1324,135 @@ mod tests {
                 values.extend(row);
             }
         }
-        let mut writer = BundleWriter::create(&dir.path().join("bundle"), "regional-profiles-v1",
-            source_identity(&source).unwrap(), serde_json::json!({
+        let mut writer = BundleWriter::create(
+            &dir.path().join("bundle"),
+            "regional-profiles-v1",
+            source_identity(&source).unwrap(),
+            serde_json::json!({
                 "frame_index":0,"hour":0,"pressure_levels":levels,"profile_fields":24,
-            })).unwrap();
+            }),
+        )
+        .unwrap();
         writer.f32("profiles", &[3, 2, 24], values).unwrap();
         let path = writer.commit(&source).unwrap();
         let tensor = ProfileTensor::open(&path, source_identity(&path).unwrap(), 3, 2).unwrap();
-        let geometry = super::Geometry { rows: 1, cols: 3, lat0: 0.0, lon0: 0.0, spacing: 1.0 };
+        let geometry = super::Geometry {
+            rows: 1,
+            cols: 3,
+            lat0: 0.0,
+            lon0: 0.0,
+            spacing: 1.0,
+        };
         let stencil = super::Stencil::new([0.0, 1.0], [0.0, 0.0], 1.0, 1, 3).unwrap();
         let stationary = super::sample_profiles(&tensor, &[stencil], 2).unwrap();
-        let moved = super::advected_profiles(&tensor, &geometry, &[[0.0, 1.0]], &levels, stationary, -3600.0).unwrap();
+        let moved = super::advected_profiles(
+            &tensor,
+            &geometry,
+            &[[0.0, 1.0]],
+            &levels,
+            stationary,
+            -3600.0,
+        )
+        .unwrap();
         assert!(moved[0][0][6] < 0.01);
         assert!(moved[0][1][6] > 79.99);
         assert_eq!(moved[0][0][23], 100.0);
         assert!(moved[0][0][11].is_nan());
     }
 
+    #[test]
+    fn radar_advection_failure_does_not_reuse_stationary_profiles() {
+        use crate::tensor_bundle::{source_identity, BundleWriter, ProfileTensor};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"radar-advection-fixture").unwrap();
+        let levels = [300.0, 850.0];
+        let mut values = Vec::new();
+        for _ in 0..3 {
+            for pressure in levels {
+                let mut row = [0.0; 24];
+                row[1] = if pressure <= 700.0 { 9_000.0 } else { 1_500.0 };
+                row[4] = 100.0;
+                row[6] = 50.0;
+                row[14] = pressure;
+                row[23] = 0.0;
+                values.extend(row);
+            }
+        }
+        let mut writer = BundleWriter::create(
+            &dir.path().join("bundle"),
+            "regional-profiles-v1",
+            source_identity(&source).unwrap(),
+            serde_json::json!({
+                "frame_index":0,"hour":0,"pressure_levels":levels,"profile_fields":24,
+            }),
+        )
+        .unwrap();
+        writer.f32("profiles", &[3, 2, 24], values).unwrap();
+        let path = writer.commit(&source).unwrap();
+        let tensor = ProfileTensor::open(&path, source_identity(&path).unwrap(), 3, 2).unwrap();
+        let geometry = super::Geometry {
+            rows: 1,
+            cols: 3,
+            lat0: 0.0,
+            lon0: 0.0,
+            spacing: 1.0,
+        };
+        let point = [0.0, 1.0];
+        let stencil = super::Stencil::new(point, [0.0, 0.0], 1.0, 1, 3).unwrap();
+        let stationary = super::sample_profiles(&tensor, &[stencil], levels.len()).unwrap();
+        let result = super::radar_advected_profiles(
+            &tensor,
+            &geometry,
+            &[point],
+            &levels,
+            stationary,
+            -3_600.0,
+        );
+        assert!(
+            result.is_err(),
+            "out-of-grid advection must not reuse stationary data"
+        );
+    }
+
     fn deck(family: u8, base_m: f64, top_m: f64, coverage: f32) -> ObserverCloudDeck {
-        ObserverCloudDeck { family, base_m, top_m, coverage }
+        ObserverCloudDeck {
+            family,
+            base_m,
+            top_m,
+            coverage,
+        }
     }
 
     #[test]
     fn observer_vertical_target_is_blocked_by_local_low_cloud_not_itself() {
         let high = deck(1, 9000.0, 12000.0, 1.0);
         let low = deck(3, 100.0, 2000.0, 1.0);
-        assert_eq!(observer_cloud_transmission(&[0.0], &[vec![high]], 20.0, 0, 1, 9000.0), 1.0);
-        assert_eq!(observer_cloud_transmission(&[0.0], &[vec![high, low]], 20.0, 0, 1, 9000.0), 0.0);
+        assert_eq!(
+            observer_cloud_transmission(&[0.0], &[vec![high]], 20.0, 0, 1, 9000.0),
+            1.0
+        );
+        assert_eq!(
+            observer_cloud_transmission(&[0.0], &[vec![high, low]], 20.0, 0, 1, 9000.0),
+            0.0
+        );
         // A cloud below a mountain observer does not block the upward ray.
-        assert_eq!(observer_cloud_transmission(&[0.0], &[vec![high, low]], 3000.0, 0, 1, 9000.0), 1.0);
+        assert_eq!(
+            observer_cloud_transmission(&[0.0], &[vec![high, low]], 3000.0, 0, 1, 9000.0),
+            1.0
+        );
     }
 
     #[test]
     fn observer_partial_cover_combines_families_once() {
-        let decks = vec![vec![deck(3, 100.0, 2000.0, 0.75), deck(2, 3000.0, 6000.0, 0.5)]];
-        assert_eq!(observer_cloud_transmission(&[0.0], &decks, 20.0, 0, 1, 9000.0), 0.125);
+        let decks = vec![vec![
+            deck(3, 100.0, 2000.0, 0.75),
+            deck(2, 3000.0, 6000.0, 0.5),
+        ]];
+        assert_eq!(
+            observer_cloud_transmission(&[0.0], &decks, 20.0, 0, 1, 9000.0),
+            0.125
+        );
     }
 
     #[test]
@@ -1109,25 +1463,52 @@ mod tests {
             "hours": [21.0], "pressure_levels": [200.0, 250.0, 300.0, 850.0, 925.0],
             "geometry": {"rows": 1, "cols": 1, "lat0": 30.25, "lon0": 120.25, "spacing": 0.25},
             "profile_bundles": []
-        })).unwrap();
-        let profile: Vec<_> = [(200., 12230., 0.), (250., 10775., 78.), (300., 9534., 0.),
-            (850., 1572., 48.), (925., 865., 64.)].into_iter().map(|(pressure, height, fraction)| {
-                let mut row = [f32::NAN; 24];
-                row[0] = 95.; row[1] = height; row[6] = fraction;
-                row[13] = fraction / 100.; row[14] = pressure;
-                row
-            }).collect();
-        let section = super::assemble(&source,
-            super::Point {lat: 30.25, lon: 120.25, elevation_m: 14., timezone: chrono_tz::Asia::Shanghai},
-            25., &[0., 25.], &[14., 14.], &[profile.clone(), profile],
-            -2.89, 246., 10, "2026-12-03T17:08:51+08:00".into());
+        }))
+        .unwrap();
+        let profile: Vec<_> = [
+            (200., 12230., 0.),
+            (250., 10775., 78.),
+            (300., 9534., 0.),
+            (850., 1572., 48.),
+            (925., 865., 64.),
+        ]
+        .into_iter()
+        .map(|(pressure, height, fraction)| {
+            let mut row = [f32::NAN; 24];
+            row[0] = 95.;
+            row[1] = height;
+            row[6] = fraction;
+            row[13] = fraction / 100.;
+            row[14] = pressure;
+            row
+        })
+        .collect();
+        let section = super::assemble(
+            &source,
+            super::Point {
+                lat: 30.25,
+                lon: 120.25,
+                elevation_m: 14.,
+                timezone: chrono_tz::Asia::Shanghai,
+            },
+            25.,
+            &[0., 25.],
+            &[14., 14.],
+            &[profile.clone(), profile],
+            -2.89,
+            246.,
+            10,
+            "2026-12-03T17:08:51+08:00".into(),
+        );
         let high = &section["theoretical_targets"][0];
         assert_eq!(high["pressure_family"], "high");
         assert_eq!(high["status"], "burnable");
         assert!((high["cloud_base_asl_m"].as_f64().unwrap() - 10154.5).abs() < 0.1);
-        assert_eq!(high["cloud_top_asl_m"], 10775.);
-        assert!(high["observer_cloud_transmission"].as_f64().unwrap() < 0.6,
-            "local low cloud must still attenuate the high layer");
+        assert!((high["cloud_top_asl_m"].as_f64().unwrap() - 11502.5).abs() < 0.1);
+        assert!(
+            high["observer_cloud_transmission"].as_f64().unwrap() < 0.6,
+            "local low cloud must still attenuate the high layer"
+        );
         assert_eq!(section["theoretical_targets"][1]["status"], "not_burnable");
     }
 
@@ -1154,21 +1535,45 @@ mod tests {
             let high = profile(9000.0, 0.8);
             let low = profile(1000.0, 0.1);
             let thick_low = profile(1000.0, 1.0);
-            let section = super::assemble(&source,
-                super::Point {lat: 30.0, lon: 120.0, elevation_m: 20.0, timezone: chrono_tz::Asia::Shanghai}, 25.0,
-                &[0.0, 25.0], &[0.0, 0.0],
+            let section = super::assemble(
+                &source,
+                super::Point {
+                    lat: 30.0,
+                    lon: 120.0,
+                    elevation_m: 20.0,
+                    timezone: chrono_tz::Asia::Shanghai,
+                },
+                25.0,
+                &[0.0, 25.0],
+                &[0.0, 0.0],
                 &[vec![high, low, low], vec![high, thick_low, thick_low]],
-                1.0, 245.0, 0, "2026-12-02T16:58:00+08:00".into());
+                1.0,
+                245.0,
+                0,
+                "2026-12-02T16:58:00+08:00".into(),
+            );
             let fields = &section["fields"];
             let coverage = fields["cloud_effective_coverage"][0][1].as_f64().unwrap();
             assert!(coverage > 0.0 && coverage <= 0.1);
-            assert_eq!(fields["cloud_effective_coverage"][0][1], fields["cloud_effective_coverage"][0][2]);
+            assert_eq!(
+                fields["cloud_effective_coverage"][0][1],
+                fields["cloud_effective_coverage"][0][2]
+            );
             assert!(fields["cloud_effective_coverage"][1][1].as_f64().unwrap() > coverage * 5.0);
-            let returning = fields["observer_cloud_transmission"][0][0].as_f64().unwrap();
+            let returning = fields["observer_cloud_transmission"][0][0]
+                .as_f64()
+                .unwrap();
             assert!((returning - (1.0 - coverage)).abs() <= 0.00011);
-            let target = section["theoretical_targets"].as_array().unwrap().iter()
-                .find(|t| t["distance_km"] == 0.0 && t["pressure_family"] == "low").unwrap();
-            assert_eq!(target["cloud_effective_coverage"], fields["cloud_effective_coverage"][0][1]);
+            let target = section["theoretical_targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["distance_km"] == 0.0 && t["pressure_family"] == "low")
+                .unwrap();
+            assert_eq!(
+                target["cloud_effective_coverage"],
+                fields["cloud_effective_coverage"][0][1]
+            );
         }
     }
 
@@ -1176,17 +1581,41 @@ mod tests {
     fn observer_cloud_intersection_includes_origin_interval_and_excludes_far_cloud() {
         // At the 25-km node the ray is already above this low deck; the ray
         // crosses it inside the observer's 0..12.5-km column interval.
-        let decks = vec![vec![deck(3, 100.0, 500.0, 1.0)], vec![], vec![], vec![deck(2, 0.0, 15000.0, 1.0)]];
-        assert_eq!(observer_cloud_transmission(&[0.0, 25.0, 50.0, 75.0], &decks, 20.0, 2, 1, 9000.0), 0.0);
-        let decks = vec![vec![], vec![deck(3, 100.0, 500.0, 1.0)], vec![], vec![deck(2, 0.0, 15000.0, 1.0)]];
-        assert_eq!(observer_cloud_transmission(&[0.0, 25.0, 50.0, 75.0], &decks, 20.0, 2, 1, 9000.0), 1.0);
+        let decks = vec![
+            vec![deck(3, 100.0, 500.0, 1.0)],
+            vec![],
+            vec![],
+            vec![deck(2, 0.0, 15000.0, 1.0)],
+        ];
+        assert_eq!(
+            observer_cloud_transmission(&[0.0, 25.0, 50.0, 75.0], &decks, 20.0, 2, 1, 9000.0),
+            0.0
+        );
+        let decks = vec![
+            vec![],
+            vec![deck(3, 100.0, 500.0, 1.0)],
+            vec![],
+            vec![deck(2, 0.0, 15000.0, 1.0)],
+        ];
+        assert_eq!(
+            observer_cloud_transmission(&[0.0, 25.0, 50.0, 75.0], &decks, 20.0, 2, 1, 9000.0),
+            1.0
+        );
     }
 
     #[test]
     fn observer_same_family_coverage_does_not_depend_on_repeated_samples() {
         let low = deck(3, 0.0, 10000.0, 0.6);
-        let sparse = observer_cloud_transmission(&[0.0, 50.0], &[vec![low], vec![low]], 20.0, 1, 1, 9000.0);
-        let dense = observer_cloud_transmission(&[0.0, 25.0, 50.0], &[vec![low], vec![low, low], vec![low]], 20.0, 2, 1, 9000.0);
+        let sparse =
+            observer_cloud_transmission(&[0.0, 50.0], &[vec![low], vec![low]], 20.0, 1, 1, 9000.0);
+        let dense = observer_cloud_transmission(
+            &[0.0, 25.0, 50.0],
+            &[vec![low], vec![low, low], vec![low]],
+            20.0,
+            2,
+            1,
+            9000.0,
+        );
         assert_eq!(sparse, dense);
         assert!((dense - 0.4).abs() < 1e-6);
     }
@@ -1198,8 +1627,26 @@ mod tests {
         assert!((low - center).abs() < 1e-6);
         assert_eq!(high, 5000.0);
         assert!(low < 3000.0);
-        let decks = vec![vec![deck(3, 0.0, 3000.0, 1.0)], vec![deck(3, 0.0, 3000.0, 1.0)]];
-        assert_eq!(observer_cloud_transmission(&[0.0, 400.0], &decks, 5000.0, 1, 1, 5000.0), 0.0);
+        let decks = vec![
+            vec![deck(3, 0.0, 3000.0, 1.0)],
+            vec![deck(3, 0.0, 3000.0, 1.0)],
+        ];
+        assert_eq!(
+            observer_cloud_transmission(&[0.0, 400.0], &decks, 5000.0, 1, 1, 5000.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn profile_temporal_blend_preserves_exact_endpoint_missingness() {
+        assert_eq!(super::blend_profile_value(4.0, f32::NAN, 0.0), 4.0);
+        assert!(super::blend_profile_value(f32::NAN, 4.0, 0.0).is_nan());
+        assert_eq!(super::blend_profile_value(f32::NAN, 5.0, 1.0), 5.0);
+        assert!(super::blend_profile_value(5.0, f32::NAN, 1.0).is_nan());
+        assert_eq!(
+            super::blend_profile_value(-f32::MAX, f32::MAX, 0.0),
+            -f32::MAX
+        );
     }
 
     #[test]
@@ -1233,6 +1680,8 @@ mod tests {
             nearest_evaluation_index(&evaluation, anchor, -20.0),
             Some(16)
         );
+        assert_eq!(nearest_evaluation_index(&evaluation, anchor, -105.0), None);
+        assert_eq!(nearest_evaluation_index(&evaluation, anchor, 20.0), None);
         assert_eq!(nearest_evaluation_index(&[], anchor, 0.0), None);
     }
 
@@ -1251,6 +1700,20 @@ mod tests {
         assert_eq!(radar["best_azimuth_deg"], 225.0);
         assert_eq!(radar["best_direction_zh"], "西南");
         assert_eq!(radar["best_direction_en"], "SW");
+    }
+
+    #[test]
+    fn azimuth_radar_does_not_recommend_when_no_samples_are_supported() {
+        let samples = [None; 16 * 4];
+        assert!(super::compute_radar_payload(230.0, &samples).is_null());
+    }
+
+    #[test]
+    fn azimuth_radar_requires_complete_direction_and_range_coverage() {
+        let mut complete = [Some((0.2, 0.1)); 16 * 4];
+        assert!(super::has_complete_radar_coverage(&complete));
+        complete[63] = None;
+        assert!(!super::has_complete_radar_coverage(&complete));
     }
 
     #[test]
@@ -1285,6 +1748,241 @@ mod tests {
         );
         assert_eq!(unlit.0[0][1], None);
         assert_eq!(unlit.1[0][1], None);
+    }
+
+    #[test]
+    fn cloud_path_diagnostic_blocks_solar_ray_hitting_distant_terrain() {
+        let profile = |height: f32, fraction: f32| {
+            let mut row = [0.0_f32; 24];
+            row[0] = 95.0;
+            row[1] = height;
+            row[6] = fraction;
+            row[11] = 1e-3;
+            row[13] = fraction / 100.0;
+            row[14] = 500.0;
+            row[23] = 0.0;
+            row
+        };
+        let profiles = vec![
+            vec![profile(8_000.0, 0.0), profile(4_000.0, 100.0)],
+            vec![profile(8_000.0, 0.0), profile(4_000.0, 0.0)],
+        ];
+        let (clear, _) =
+            cloud_path_diagnostics(&[0.0, 25.0], &profiles, &[0.0, 0.0], &[0.0, 0.0], -2.0);
+        assert_eq!(clear[0][1], Some(1.0));
+
+        let (blocked, _) =
+            cloud_path_diagnostics(&[0.0, 25.0], &profiles, &[0.0, 4_500.0], &[0.0, 0.0], -2.0);
+        assert_eq!(blocked[0][1], Some(0.0));
+    }
+
+    #[test]
+    fn assemble_uses_the_same_family_bounds_as_the_scoring_column() {
+        let source: super::Source = serde_json::from_value(serde_json::json!({
+            "contract": super::CONTRACT, "model_source": "ec", "terrain_source": null,
+            "target_date": "2026-12-03", "phenomenon": "dusk", "cycle_utc": "2026-12-02T12:00:00Z",
+            "hours": [21.0], "pressure_levels": [200.0, 250.0, 300.0],
+            "geometry": {"rows": 1, "cols": 1, "lat0": 30.25, "lon0": 120.25, "spacing": 0.25},
+            "profile_bundles": []
+        }))
+        .unwrap();
+        let profile: Vec<_> = [(200., 12230., 0.), (250., 10775., 78.), (300., 9534., 0.)]
+            .into_iter()
+            .map(|(pressure, height, fraction)| {
+                let mut row = [f32::NAN; 24];
+                row[0] = 95.;
+                row[1] = height;
+                row[6] = fraction;
+                row[13] = fraction / 100.;
+                row[14] = pressure;
+                row[17] = 6000.;
+                row[18] = 14000.;
+                row
+            })
+            .collect();
+        let section = super::assemble(
+            &source,
+            super::Point {
+                lat: 30.25,
+                lon: 120.25,
+                elevation_m: 14.,
+                timezone: chrono_tz::Asia::Shanghai,
+            },
+            25.,
+            &[0.],
+            &[14.],
+            &[profile],
+            -2.89,
+            246.,
+            10,
+            "2026-12-03T17:08:51+08:00".into(),
+        );
+        let high = &section["theoretical_targets"][0];
+        assert_eq!(high["cloud_base_asl_m"], 6000.0);
+        assert_eq!(high["cloud_top_asl_m"], 14000.0);
+    }
+
+    #[test]
+    fn missing_family_bounds_preserve_pressure_cell_fallback() {
+        let mut profile = vec![[f32::NAN; 24]; 3];
+        for (row, height) in profile.iter_mut().zip([12000., 10000., 8000.]) {
+            row[1] = height;
+            row[6] = 80.;
+            row[13] = 0.8;
+            row[14] = 300.;
+            row[18] = 15000.;
+        }
+        assert_eq!(super::family_bounds(&profile, 0, 0.), None);
+        assert_eq!(super::layer_bounds(&profile, 1, 0.), Some((9000., 11000.)));
+        for row in &mut profile {
+            row[17] = 6000.;
+        }
+        assert_eq!(super::layer_bounds(&profile, 0, 0.), Some((11000., 15000.)));
+        assert_eq!(super::layer_bounds(&profile, 2, 0.), Some((6000., 9000.)));
+    }
+
+    #[test]
+    fn adaptive_400_hpa_cloud_uses_middle_family_bounds_in_light_paths() {
+        let mut profile = vec![[f32::NAN; 24]; 4];
+        for (row, (pressure, height, amount)) in profile.iter_mut().zip([
+            (250., 11000., 0.8),
+            (300., 9000., 0.8),
+            (400., 6000., 0.3),
+            (500., 4000., 0.6),
+        ]) {
+            row[1] = height;
+            row[6] = amount * 100.;
+            row[13] = amount;
+            row[14] = pressure;
+            row[17..21].copy_from_slice(&[8000., 12000., 3500., 6500.]);
+        }
+        assert_eq!(super::profile_family(&profile, 2), 1);
+        assert_eq!(super::layer_bounds(&profile, 2, 0.), Some((5000., 6500.)));
+        assert_eq!(super::layer_bounds(&profile, 1, 0.), Some((8000., 10000.)));
+    }
+
+    #[test]
+    fn radar_profile_metrics_scales_low_cloud_blocking_by_opacity() {
+        let levels = [300.0_f32, 850.0];
+        let mut high = [f32::NAN; 24];
+        high[0] = 90.0;
+        high[1] = 9500.0;
+        high[6] = 80.0;
+        high[13] = 0.8;
+        high[14] = 300.0;
+        high[23] = 0.0;
+
+        let mut thin_low = [f32::NAN; 24];
+        thin_low[0] = 88.0;
+        thin_low[1] = 1500.0;
+        thin_low[6] = 80.0;
+        thin_low[11] = 1e-6;
+        thin_low[12] = 0.0;
+        thin_low[13] = 0.8;
+        thin_low[14] = 850.0;
+        thin_low[23] = 0.0;
+
+        let mut thick_low = thin_low;
+        thick_low[11] = 1e-3;
+
+        let (mid_high_thin, low_thin) =
+            super::radar_profile_metrics(&levels, &[high, thin_low]).unwrap();
+        let (mid_high_thick, low_thick) =
+            super::radar_profile_metrics(&levels, &[high, thick_low]).unwrap();
+        assert!((mid_high_thin - mid_high_thick).abs() < 1e-6);
+        assert!(
+            low_thin < low_thick,
+            "thin low cloud ({low_thin}) should block less than thick low cloud ({low_thick})"
+        );
+    }
+
+    #[test]
+    fn radar_profile_metrics_distinguishes_missing_cloud_fields_from_clear_sky() {
+        let levels = [300.0_f32, 850.0];
+        let mut missing = [[f32::NAN; 24]; 2];
+        for (row, (&pressure, height)) in missing
+            .iter_mut()
+            .zip(levels.iter().zip([9_500.0, 1_500.0]))
+        {
+            row[1] = height;
+            row[14] = pressure;
+            row[23] = 0.0;
+        }
+        assert_eq!(super::radar_profile_metrics(&levels, &missing), None);
+
+        for (row, (&pressure, height)) in missing
+            .iter_mut()
+            .zip(levels.iter().zip([9_500.0, 1_500.0]))
+        {
+            row[1] = height;
+            row[6] = 0.0;
+            row[14] = pressure;
+            row[23] = 0.0;
+        }
+        assert_eq!(
+            super::radar_profile_metrics(&levels, &missing),
+            Some((0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn radar_temporal_blend_preserves_terrain_support() {
+        let levels = [300.0_f32, 850.0];
+        let mut high = [f32::NAN; 24];
+        high[0] = 90.0;
+        high[1] = 9_500.0;
+        high[6] = 80.0;
+        high[11] = 1e-3;
+        high[13] = 0.8;
+        high[14] = 300.0;
+        high[23] = 0.0;
+        let mut low = [f32::NAN; 24];
+        low[0] = 88.0;
+        low[1] = 1_500.0;
+        low[6] = 80.0;
+        low[11] = 1e-3;
+        low[13] = 0.8;
+        low[14] = 850.0;
+        low[23] = 0.0;
+
+        let blended = super::blend_radar_profiles(&[high, low], &[high, low], 0.5);
+        assert_eq!(blended[0][23], 0.0);
+        assert_eq!(blended[1][23], 0.0);
+        assert!(super::radar_profile_metrics(&levels, &blended).is_some());
+    }
+
+    #[test]
+    fn radar_temporal_blend_keeps_exact_endpoint_cloud_support() {
+        let profile = |pressure: f32, height: f32, fraction: Option<f32>| {
+            let mut row = [f32::NAN; 24];
+            row[0] = 90.0;
+            row[1] = height;
+            row[6] = fraction.map_or(f32::NAN, |value| value * 100.0);
+            row[13] = fraction.unwrap_or(f32::NAN);
+            row[14] = pressure;
+            row[23] = 0.0;
+            row
+        };
+        let levels = [300.0_f32, 850.0];
+        let clear_high = profile(300.0, 9_500.0, None);
+        let cloudy_high = profile(300.0, 9_500.0, Some(0.8));
+        let clear_low = profile(850.0, 1_500.0, Some(0.0));
+
+        let at_left =
+            super::blend_radar_profiles(&[clear_high, clear_low], &[cloudy_high, clear_low], 0.0);
+        assert_eq!(
+            super::radar_profile_metrics(&levels, &at_left),
+            None,
+            "a future-frame cloud must not fill a missing exact left endpoint"
+        );
+
+        let at_right =
+            super::blend_radar_profiles(&[cloudy_high, clear_low], &[clear_high, clear_low], 1.0);
+        assert_eq!(
+            super::radar_profile_metrics(&levels, &at_right),
+            None,
+            "a past-frame cloud must not fill a missing exact right endpoint"
+        );
     }
 }
 
@@ -1374,23 +2072,29 @@ pub(crate) fn azimuth_radar(
     let left = sample[2] as usize;
     let right = sample[3] as usize;
     let weight = sample[4];
-    if right < left || right > left + 1 || right >= source.hours.len() {
+    if right < left
+        || right > left + 1
+        || right >= source.hours.len()
+        || !weight.is_finite()
+        || !(0.0..=1.0).contains(&weight)
+        || (left == right && weight != 0.0)
+    {
         return Err("invalid azimuth radar time interpolation".into());
     }
 
-    let mut valid_stencils: Vec<(usize, usize, Stencil)> = Vec::with_capacity(64);
+    let mut valid_stencils: Vec<(usize, usize, [f32; 2], Stencil)> = Vec::with_capacity(64);
     for bearing_idx in 0..16usize {
         let deg = bearing_idx as f64 * 22.5;
         for (ring_idx, &dist_km) in RADAR_RINGS_KM.iter().enumerate() {
             let (lat, lon) = crate::native::destination_point(point.lat, point.lon, deg, dist_km);
-            if let Ok(stencil) = Stencil::new(
+            if let Ok(stencil) = Stencil::new_bounded(
                 [lat as f32, lon as f32],
                 [geometry.lat0, geometry.lon0],
                 geometry.spacing,
                 geometry.rows,
                 geometry.cols,
             ) {
-                valid_stencils.push((bearing_idx, ring_idx, stencil));
+                valid_stencils.push((bearing_idx, ring_idx, [lat as f32, lon as f32], stencil));
             }
         }
     }
@@ -1413,45 +2117,187 @@ pub(crate) fn azimuth_radar(
         };
         let mut selected: Vec<_> = valid_stencils
             .iter()
-            .flat_map(|(_, _, s)| Stencil::cells(s))
+            .flat_map(|(_, _, _, s)| Stencil::cells(s))
             .collect();
         selected.sort_unstable();
         selected.dedup();
-        let first = open(left)?;
-        let first_values = first.load_cells(&selected)?;
-        let second = if right == left { None } else { Some(open(right)?) };
-        let second_values = second.as_ref().map(|s| s.load_cells(&selected)).transpose()?;
-        let frames = [
-            &first_values[..],
-            second_values.as_deref().unwrap_or(&first_values),
-        ];
-        for (bearing_idx, ring_idx, stencil) in valid_stencils {
-            let remapped = stencil.remapped(|cell| selected.binary_search(&cell).unwrap());
-            let mut profile = vec![[0.0; 24]; levels.len()];
-            remapped.sample_with_missing(weight, profile.as_flattened_mut(), f32::NAN, |second, cell, field| {
-                frames[usize::from(second)][cell * levels.len() * 24 + field]
-            })?;
-            let mut mid_high = 0.0_f32;
-            let mut low = 0.0_f32;
-            for (lvl, p) in levels.iter().zip(&profile) {
-                let amount = crate::native::cloud::effective_profile(p)[0];
-                if !amount.is_finite() {
-                    continue;
-                }
-                if *lvl <= 700.0 {
-                    mid_high = mid_high.max(amount);
-                } else {
-                    low = low.max(amount);
-                }
-            }
-            ring_metrics[bearing_idx * 4 + ring_idx] = Some((mid_high.clamp(0.0, 1.0), low.clamp(0.0, 1.0)));
+        let first = (weight < 1.0).then(|| open(left)).transpose()?;
+        let second = (right != left && weight > 0.0)
+            .then(|| open(right))
+            .transpose()?;
+        let first_values = first
+            .as_ref()
+            .map(|tensor| tensor.load_cells(&selected))
+            .transpose()?;
+        let second_values = second
+            .as_ref()
+            .map(|tensor| tensor.load_cells(&selected))
+            .transpose()?;
+        let left_values = first_values
+            .as_deref()
+            .or(second_values.as_deref())
+            .ok_or("azimuth radar has no selected profile frame")?;
+        let right_values = second_values
+            .as_deref()
+            .or(first_values.as_deref())
+            .ok_or("azimuth radar has no selected profile frame")?;
+        let frames = [left_values, right_values];
+        let coordinates: Vec<[f32; 2]> = valid_stencils.iter().map(|(_, _, c, _)| *c).collect();
+        let sides: &[usize] = if weight <= 0.0 {
+            &[0]
+        } else if weight >= 1.0 {
+            &[1]
+        } else {
+            &[0, 1]
+        };
+        let mut side_profiles: [Option<Vec<Vec<[f32; 24]>>>; 2] = [None, None];
+        for &side in sides {
+            let tensor = if side == 0 {
+                first.as_ref().ok_or("missing left radar profile frame")?
+            } else {
+                second.as_ref().ok_or("missing right radar profile frame")?
+            };
+            let stationary = valid_stencils
+                .iter()
+                .map(|(_, _, _, stencil)| {
+                    let remapped = stencil.remapped(|cell| selected.binary_search(&cell).unwrap());
+                    let mut profile = vec![[f32::NAN; 24]; levels.len()];
+                    remapped.sample_with_missing(
+                        0.0,
+                        profile.as_flattened_mut(),
+                        f32::NAN,
+                        |_, cell, field| frames[side][cell * levels.len() * 24 + field],
+                    )?;
+                    Ok(profile)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let seconds = if side == 0 {
+                -sample[7].max(0.0)
+            } else {
+                sample[8].max(0.0)
+            };
+            let advected = radar_advected_profiles(
+                tensor,
+                geometry,
+                &coordinates,
+                levels,
+                stationary,
+                seconds,
+            )?;
+            side_profiles[side] = Some(advected);
         }
+        for (idx, (bearing_idx, ring_idx, _, _)) in valid_stencils.into_iter().enumerate() {
+            let profile = if weight <= 0.0 {
+                side_profiles[0]
+                    .as_ref()
+                    .ok_or("missing left radar profile result")?[idx]
+                    .clone()
+            } else if weight >= 1.0 {
+                side_profiles[1]
+                    .as_ref()
+                    .ok_or("missing right radar profile result")?[idx]
+                    .clone()
+            } else {
+                blend_radar_profiles(
+                    &side_profiles[0]
+                        .as_ref()
+                        .ok_or("missing left radar profile result")?[idx],
+                    &side_profiles[1]
+                        .as_ref()
+                        .ok_or("missing right radar profile result")?[idx],
+                    weight,
+                )
+            };
+            ring_metrics[bearing_idx * 4 + ring_idx] = radar_profile_metrics(levels, &profile);
+        }
+        if let Some(first) = first {
+            first.revalidate()?;
+        }
+        if let Some(second) = second {
+            second.revalidate()?;
+        }
+    }
+
+    if !has_complete_radar_coverage(&ring_metrics) {
+        return Ok(Value::Null);
     }
 
     Ok(compute_radar_payload(solar_azimuth_deg, &ring_metrics))
 }
 
+fn blend_radar_profiles(left: &[[f32; 24]], right: &[[f32; 24]], weight: f32) -> Vec<[f32; 24]> {
+    if weight <= 0.0 {
+        return left.to_vec();
+    }
+    if weight >= 1.0 {
+        return right.to_vec();
+    }
+    left.iter()
+        .zip(right)
+        .map(|(a, b)| {
+            let mut row = [f32::NAN; 24];
+            for field in 0..23 {
+                row[field] = if a[field].is_finite() && b[field].is_finite() {
+                    a[field] + (b[field] - a[field]) * weight
+                } else if a[field].is_finite() {
+                    a[field]
+                } else {
+                    b[field]
+                };
+            }
+            row[23] = if a[23].is_finite() && b[23].is_finite() {
+                a[23] + (b[23] - a[23]) * weight
+            } else if a[23].is_finite() {
+                a[23]
+            } else {
+                b[23]
+            };
+            row
+        })
+        .collect()
+}
+
+fn radar_profile_metrics(levels: &[f32], profile: &[[f32; 24]]) -> Option<(f32, f32)> {
+    let mut mid_high = 0.0_f32;
+    let mut low = 0.0_f32;
+    let mut has_mid_high_support = false;
+    let mut has_low_support = false;
+    for (lvl, p) in levels.iter().zip(profile) {
+        let optics = crate::native::cloud::effective_profile(p);
+        let above_terrain = p[1].is_finite() && p[23].is_finite() && p[1] > p[23] + 25.0;
+        if !above_terrain || optics[4] <= 0.0 {
+            continue;
+        }
+        let amount = optics[0];
+        if !amount.is_finite() {
+            continue;
+        }
+        if *lvl <= 700.0 {
+            has_mid_high_support = true;
+            mid_high = mid_high.max(amount);
+        } else {
+            has_low_support = true;
+            let opacity = optics[2];
+            let effective_low = if opacity.is_finite() {
+                (amount * opacity).clamp(0.0, 1.0)
+            } else {
+                amount
+            };
+            low = low.max(effective_low);
+        }
+    }
+    (has_mid_high_support && has_low_support)
+        .then_some((mid_high.clamp(0.0, 1.0), low.clamp(0.0, 1.0)))
+}
+
+fn has_complete_radar_coverage(samples: &[Option<(f32, f32)>; 64]) -> bool {
+    samples.iter().all(Option::is_some)
+}
+
 fn compute_radar_payload(solar_azimuth_deg: f64, samples: &[Option<(f32, f32)>; 64]) -> Value {
+    if samples.iter().all(Option::is_none) {
+        return Value::Null;
+    }
     let mut bearings = Vec::with_capacity(16);
     let mut best_idx = 0usize;
     let mut best_score = -1.0_f64;
@@ -1473,14 +2319,22 @@ fn compute_radar_payload(solar_azimuth_deg: f64, samples: &[Option<(f32, f32)>; 
                 }
             }
         }
-        let canvas = if c_wt > 0.0 { (c_sum / c_wt).clamp(0.0, 1.0) } else { 0.0 };
-        let low_block = if b_wt > 0.0 { (b_sum / b_wt).clamp(0.0, 1.0) } else { 0.0 };
+        let canvas = if c_wt > 0.0 {
+            (c_sum / c_wt).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let low_block = if b_wt > 0.0 {
+            (b_sum / b_wt).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let diff = (deg - solar_azimuth_deg).rem_euclid(360.0);
         let ang_diff = diff.min(360.0 - diff);
-        let sector =
-            0.20 + 0.80 * (0.5 * (1.0 + (std::f64::consts::PI * (ang_diff / 135.0).min(1.0)).cos()));
+        let sector = 0.20
+            + 0.80 * (0.5 * (1.0 + (std::f64::consts::PI * (ang_diff / 135.0).min(1.0)).cos()));
         let score = (canvas * (1.0 - 0.65 * low_block) * sector).clamp(0.0, 1.0);
-        if score > best_score {
+        if c_wt > 0.0 && b_wt > 0.0 && score > best_score {
             best_score = score;
             best_idx = idx;
         }
@@ -1492,6 +2346,10 @@ fn compute_radar_payload(solar_azimuth_deg: f64, samples: &[Option<(f32, f32)>; 
             "canvas": (canvas * 1000.0).round() / 1000.0,
             "low_block": (low_block * 1000.0).round() / 1000.0,
         }));
+    }
+
+    if best_score < 0.0 {
+        return Value::Null;
     }
 
     let best_deg = best_idx as f64 * 22.5;

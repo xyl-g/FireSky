@@ -2,7 +2,7 @@
   import ChevronLeft from "@lucide/svelte/icons/chevron-left";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import UPlotChart from "./UPlotChart.svelte";
-  import { TREND_SERIES, trendSamples, trendSegments, trendSummary, trendTime, trendValue, type TrendKey, type TrendValueKey } from "../forecast-trends";
+  import { TREND_SERIES, trendDefinitionsForReport, trendSamples, trendSegments, trendSummary, trendTime, trendValue, type TrendKey, type TrendValueKey } from "../forecast-trends";
 
   let { report, timezone, selectedUtc = null, onSelect = () => {}, aodField = "quality_aod550", aodLabel = "AOD550", nowcast = false }: {
     report: Record<string, unknown> | null; timezone: string; selectedUtc?: string | null; onSelect?: (utc: string) => void;
@@ -11,7 +11,7 @@
   let enabled = $state<TrendKey[]>(TREND_SERIES.map((series) => series.key));
   const samples = $derived(trendSamples(report, aodField));
   const summary = $derived(trendSummary(samples));
-  const definitions = $derived(nowcast ? TREND_SERIES.filter((item) => ["coverage", "ratio", "transmission"].includes(item.key)) : TREND_SERIES);
+  const definitions = $derived(trendDefinitionsForReport(report, nowcast));
   const series = $derived(definitions.filter((item) => enabled.includes(item.key)).map((item) => ({
     ...item, segments: trendSegments(samples, item.key),
   })));

@@ -250,7 +250,7 @@ resolved_elevation_asl_m（可提供时）
 | 指标组 | 主要字段 |
 | --- | --- |
 | 云量基础 | `candidate_cloud_coverage_peak`、`view_cloud_coverage_peak`、`burnable_cloud_coverage_peak`、`burnable_cloud_coverage_mean`、`burnable_cloud_coverage_effective` |
-| 前方云场 | `forward_view_cloud_field_amount_peak/mean`、`forward_burnable_cloud_field_amount_peak/mean/effective`、`forward_burnable_cloud_ratio_peak/mean` |
+| 评分角域云场 | `forward_view_cloud_field_amount_peak/mean`、`forward_burnable_cloud_field_amount_peak/mean/effective`、`forward_burnable_cloud_ratio_peak/mean`。字段名前缀为兼容保留；主预报的 `forward_sector_half_angle_deg=180` 表示 360° 全天，反太阳半天按 0.35 权重计入。 |
 | 可烧载荷 | `forward_burnable_cloud_load_peak/effective`，以及实际返回的材质、入射气溶胶载荷分项 |
 | 本地云场 | `observer_local_cloud_field_amount_peak/mean`、`observer_local_burnable_cloud_field_amount_peak/mean`、`observer_column_quality_index` |
 | 入射阻挡 | `solar_incoming_block_risk_mean/peak/at_best_cloud` |
@@ -271,7 +271,7 @@ resolved_elevation_asl_m（可提供时）
 - 时间和有效性：`valid_time_local`、`valid`；实况路径还提供 `cloud_source_times_utc`。
 - 太阳与质量：`solar_elevation_deg`、`instant_quality_index`、`instant_quality_level`、`burn_score`。
 - 可烧判定：`physically_burnable`；部分路径含 `observation_burnable`。
-- 前方云量、可烧云量、载荷与比例：`forward_view_cloud_field_amount`、`forward_burnable_cloud_field_amount`、`forward_burnable_cloud_load`、`forward_burnable_cloud_ratio`。
+- 评分角域云量、可烧云量、载荷与比例：`forward_view_cloud_field_amount`、`forward_burnable_cloud_field_amount`、`forward_burnable_cloud_load`、`forward_burnable_cloud_ratio`。兼容字段保留 `forward_` 前缀；读取 `quality_components.forward_sector_half_angle_deg` 判断角域，主预报的 `180` 表示 360° 全天。
 - 阶段性排除指标：`forward_candidate_cloud_field_amount`、`forward_target_eligible_cloud_field_amount`、`forward_solar_geometry_reachable_cloud_field_amount`、`forward_external_cloud_path_transmitted_field_amount`、`forward_unoccluded_burn_potential_upper_bound`。
 - 遮挡与返程：`solar_incoming_block_risk`、`observer_return_optical_depth`、`observer_return_transmission`，以及本地返程分项。
 - 高 / 中 / 低云场及可烧分项：`forward_high_cloud_amount`、`forward_mid_cloud_amount`、`forward_low_cloud_amount` 和对应 `*_burnable_amount`。
@@ -422,9 +422,9 @@ const pointObjects = payload.points.map(row =>
 | 9 | `confidence_score` | 输入支持诊断，`0..1`，不是命中率 |
 | 10 | `best_time_local` | 带偏移的当地最佳时间或 `null` |
 | 11 | `burnable_cloud_coverage_effective` | 有效可烧云覆盖指标，`0..1` |
-| 12 | `forward_view_cloud_field_amount_peak` | 前方可见云场量峰值，`0..1` |
-| 13 | `forward_burnable_cloud_field_amount_peak` | 前方可烧云场量峰值，`0..1` |
-| 14 | `forward_burnable_cloud_ratio_peak` | 前方可烧云量比例峰值，`0..1` |
+| 12 | `forward_view_cloud_field_amount_peak` | 可见云场量峰值，角域由 `quality_components.forward_sector_half_angle_deg` 指定；主预报为 360° 全天，`0..1` |
+| 13 | `forward_burnable_cloud_field_amount_peak` | 可烧云场量峰值，角域由 `quality_components.forward_sector_half_angle_deg` 指定；主预报为 360° 全天，`0..1` |
+| 14 | `forward_burnable_cloud_ratio_peak` | 可烧云量比例峰值，角域由 `quality_components.forward_sector_half_angle_deg` 指定；主预报为 360° 全天，`0..1` |
 | 15 | `burnable_duration_minutes` | 可烧时长，分钟 |
 | 16 | `local_aod550` | 当地 550 nm AOD |
 | 17 | `quality_aod550` | 质量计算采用的 AOD 指标 |
@@ -866,7 +866,7 @@ Rust 引擎的 JSON-lines 能力也不等于新增了 HTTP API。桌面能调用
 1. **以真实路由为准**：区域 `/summary` 是 GET，不是旧 README 曾列出的 POST。未知 GET 可能落到 SPA 返回 HTML，调用方要检查 HTTP 状态和 `Content-Type`，不能把 200 一律当 API JSON 成功。
 2. **以响应来源为准**：HTTP 每次只预测一个模式，桌面自动双模式属于 IPC 编排，不是 HTTP 自动融合。
 3. **以运行时版本为准**：前端 `types.ts` 仍有 GFS 摘要 `version:53`、旧任务状态和部分旧字段；后端实际摘要为 55。不要把旧类型声明直接复制成服务端事实。
-4. **实况通用溯源字段有待统一**：当前通用结果包装仍可能返回 `data_provenance.model_source=gfs`、`observation_used=false`，虽然主路径实际上是卫星实况。识别实况应结合顶层 `forecast_mode` / `model_source`、`nowcast` 扫描与云柱证据，不要只读这两个通用字段。
+4. **实况溯源字段按运行路径区分**：这条限制针对旧 FastAPI 通用包装；当前 Rust 桌面实况结果在顶层返回 `model_source=satellite`、`forecast_mode=nowcast`，并以 `source_roles.primary=satellite_observation` 标识输入，不生成通用 `data_provenance` 对象。旧服务部署若仍使用旧包装，应以其实际响应为准。
 5. **`source_roles` 不是完整观测审计**：GFS 模式结果可能仍列 `auxiliary=satellite_observation`，但普通模式入口已关闭卫星。是否真正使用观测必须结合执行路径和实际来源证据。
 6. **EC 剖面路由不是通用区域剖面读取器**：当前分支依赖 EC 单点响应键，见第 7.1 节。
 7. **实况覆盖率要显式判断**：当前没有一致的 80% 硬门槛保证，见第 6.4 节。

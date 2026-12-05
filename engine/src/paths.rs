@@ -90,23 +90,71 @@ struct Move {
 }
 
 const MIGRATION_MOVES: &[Move] = &[
-    Move { from: ".cache/gfs", to: "gfs" },
-    Move { from: ".cache/ecmwf", to: "ecmwf" },
-    Move { from: ".cache/cams", to: "cams" },
-    Move { from: ".cache/himawari-hsd", to: "himawari-hsd" },
-    Move { from: ".cache/srtm", to: "srtm" },
-    Move { from: ".cache/locations.json", to: "locations.json" },
-    Move { from: ".cache/profiles", to: "profiles" },
-    Move { from: ".cache/map-frames", to: "map-frames" },
-    Move { from: ".cache/point-forecasts", to: "point-forecasts" },
-    Move { from: ".cache/regional-forecasts", to: "regional-forecasts" },
+    Move {
+        from: ".cache/gfs",
+        to: "gfs",
+    },
+    Move {
+        from: ".cache/ecmwf",
+        to: "ecmwf",
+    },
+    Move {
+        from: ".cache/cams",
+        to: "cams",
+    },
+    Move {
+        from: ".cache/himawari-hsd",
+        to: "himawari-hsd",
+    },
+    Move {
+        from: ".cache/srtm",
+        to: "srtm",
+    },
+    Move {
+        from: ".cache/locations.json",
+        to: "locations.json",
+    },
+    Move {
+        from: ".cache/profiles",
+        to: "profiles",
+    },
+    Move {
+        from: ".cache/map-frames",
+        to: "map-frames",
+    },
+    Move {
+        from: ".cache/point-forecasts",
+        to: "point-forecasts",
+    },
+    Move {
+        from: ".cache/regional-forecasts",
+        to: "regional-forecasts",
+    },
     // 报告：reports/web → reports（web 目录语义不变，内容上移一层）。
-    Move { from: "reports/web", to: "reports" },
-    Move { from: ".firesky/state/tasks", to: "state/tasks" },
-    Move { from: ".firesky/state/data-sync.json", to: "state/data-sync.json" },
-    Move { from: ".firesky/state/ads-jobs.json", to: "state/ads-jobs.json" },
-    Move { from: ".firesky/state/alert-sent.json", to: "state/alert-sent.json" },
-    Move { from: ".firesky/settings", to: "settings" },
+    Move {
+        from: "reports/web",
+        to: "reports",
+    },
+    Move {
+        from: ".firesky/state/tasks",
+        to: "state/tasks",
+    },
+    Move {
+        from: ".firesky/state/data-sync.json",
+        to: "state/data-sync.json",
+    },
+    Move {
+        from: ".firesky/state/ads-jobs.json",
+        to: "state/ads-jobs.json",
+    },
+    Move {
+        from: ".firesky/state/alert-sent.json",
+        to: "state/alert-sent.json",
+    },
+    Move {
+        from: ".firesky/settings",
+        to: "settings",
+    },
 ];
 
 /// 目录树大小（迁移预览用；跳过符号链接）。
@@ -541,12 +589,50 @@ pub fn inventory_categories(workspace: &Path, cancel: &AtomicBool) -> Result<Val
         Ok((files, bytes))
     }
     let categories: Vec<(&str, PathBuf)> = vec![
-        ("satellite", resolve(workspace, "FIRESKY_HSD_CACHE_DIR", ".cache/himawari-hsd", "himawari-hsd")),
-        ("srtm", resolve(workspace, "FIRESKY_SRTM_CACHE_DIR", ".cache/srtm", "srtm")),
-        ("reports", resolve(workspace, "FIRESKY_REPORT_DIR", "reports/web", "reports")),
-        ("map-frames", resolve(workspace, "FIRESKY_MAP_CACHE_DIR", ".cache/map-frames", "map-frames")),
-        ("point-forecasts", resolve(workspace, "FIRESKY_POINT_CACHE_DIR", ".cache/point-forecasts", "point-forecasts")),
-        ("regional-forecasts", resolve(workspace, "FIRESKY_REGIONAL_CACHE_DIR", ".cache/regional-forecasts", "regional-forecasts")),
+        (
+            "satellite",
+            resolve(
+                workspace,
+                "FIRESKY_HSD_CACHE_DIR",
+                ".cache/himawari-hsd",
+                "himawari-hsd",
+            ),
+        ),
+        (
+            "srtm",
+            resolve(workspace, "FIRESKY_SRTM_CACHE_DIR", ".cache/srtm", "srtm"),
+        ),
+        (
+            "reports",
+            resolve(workspace, "FIRESKY_REPORT_DIR", "reports/web", "reports"),
+        ),
+        (
+            "map-frames",
+            resolve(
+                workspace,
+                "FIRESKY_MAP_CACHE_DIR",
+                ".cache/map-frames",
+                "map-frames",
+            ),
+        ),
+        (
+            "point-forecasts",
+            resolve(
+                workspace,
+                "FIRESKY_POINT_CACHE_DIR",
+                ".cache/point-forecasts",
+                "point-forecasts",
+            ),
+        ),
+        (
+            "regional-forecasts",
+            resolve(
+                workspace,
+                "FIRESKY_REGIONAL_CACHE_DIR",
+                ".cache/regional-forecasts",
+                "regional-forecasts",
+            ),
+        ),
     ];
     let mut rows = Vec::new();
     for (category, path) in categories {

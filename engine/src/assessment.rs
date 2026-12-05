@@ -626,7 +626,7 @@ impl OpticalCatalog {
                     let paths = self
                         .files
                         .get(&time)
-                        .ok_or_else(|| format!("missing frozen CAMS bracket at {time}"))?;
+                        .ok_or_else(|| format!("missing frozen aerosol bracket at {time}"))?;
                     let mut loaded_sources = Vec::with_capacity(paths.len());
                     for (index, path) in paths.iter().enumerate() {
                         cancelled(cancel)?;
@@ -638,12 +638,12 @@ impl OpticalCatalog {
                     cancelled(cancel)?;
                     let optics = decoder.call(|codes| cams::decode_many(codes, paths))?;
                     if optics.valid_time != time {
-                        return Err("CAMS actual valid time differs from stored catalog".into());
+                        return Err("aerosol actual valid time differs from stored catalog".into());
                     }
                     cancelled(cancel)?;
                     let mapped = crate::native::cams::map(&optics.grid(), lats, lons)?;
                     if mapped.covered.iter().any(|v| !v) {
-                        return Err("CAMS full profile does not cover every model cell".into());
+                        return Err("aerosol full profile does not cover every model cell".into());
                     }
                     for source in &loaded_sources {
                         source.revalidate()?;
@@ -680,7 +680,7 @@ impl OpticalCatalog {
         let paths = self
             .files
             .get(&time)
-            .ok_or_else(|| format!("missing frozen CAMS bracket at {time}"))?;
+            .ok_or_else(|| format!("missing frozen aerosol bracket at {time}"))?;
         let mut loaded_sources = Vec::with_capacity(paths.len());
         for (index, path) in paths.iter().enumerate() {
             loaded_sources.push(Source::capture(
@@ -690,11 +690,11 @@ impl OpticalCatalog {
         }
         let optics = cams::decode_many(codes, paths)?;
         if optics.valid_time != time {
-            return Err("CAMS actual valid time differs from stored catalog".into());
+            return Err("aerosol actual valid time differs from stored catalog".into());
         }
         let mapped = crate::native::cams::map(&optics.grid(), lats, lons)?;
         if mapped.covered.iter().any(|v| !v) {
-            return Err("CAMS full profile does not cover every model cell".into());
+            return Err("aerosol full profile does not cover every model cell".into());
         }
         for source in &loaded_sources {
             source.revalidate()?;
@@ -866,12 +866,9 @@ fn prepare_frame(
                     Some((cycle, hour)),
                     bbox,
                 ),
-                None => codes.decode_gfs_frame(
-                    path,
-                    4096,
-                    derivation::MAX_CELLS,
-                    Some((cycle, hour)),
-                ),
+                None => {
+                    codes.decode_gfs_frame(path, 4096, derivation::MAX_CELLS, Some((cycle, hour)))
+                }
             })?
         }
         Model::EcmwfBasic => {
@@ -1069,7 +1066,9 @@ fn run_input(
         || input.radius_km > 20000.0
         || input.frames.windows(2).any(|p| p[0].hour >= p[1].hour)
     {
-        return Err("invalid assessment points, frames, CAMS catalog, radius or ordering".into());
+        return Err(
+            "invalid assessment points, frames, aerosol catalog, radius or ordering".into(),
+        );
     }
     if with_frames
         && (input.include_point_core && input.points.len() != 1
@@ -1132,7 +1131,9 @@ fn run_input(
                 )
                 .is_some()
         {
-            return Err("CAMS frozen catalog requires unique exact three-hour valid times".into());
+            return Err(
+                "aerosol frozen catalog requires unique exact three-hour valid times".into(),
+            );
         }
     }
     let hours: Vec<_> = input.frames.iter().map(|f| f64::from(f.hour)).collect();
@@ -1217,7 +1218,11 @@ fn run_input(
                         format!("model:f{:03}:part{}", frame.hour, part_index + 1),
                     )?);
                 }
-                Ok((source, extra_sources, phase.elapsed().as_secs_f64() * 1000.0))
+                Ok((
+                    source,
+                    extra_sources,
+                    phase.elapsed().as_secs_f64() * 1000.0,
+                ))
             })
             .collect::<Result<Vec<_>, String>>()?;
         cancelled(cancel)?;
@@ -1333,9 +1338,10 @@ fn run_input(
                 proxy_coverage.push(coverage);
             }
             if with_service {
-                let layer_cloud_cover_available = data.derived.profiles.first().is_some_and(|p| {
-                    p[7].is_finite() && p[15].is_finite() && p[16].is_finite()
-                });
+                let layer_cloud_cover_available =
+                    data.derived.profiles.first().is_some_and(|p| {
+                        p[7].is_finite() && p[15].is_finite() && p[16].is_finite()
+                    });
                 ec_source_metadata.push(json!({
                     "file":source.path.canonicalize().map_err(|e|e.to_string())?,
                     "valid_time_utc":(cycle+chrono::Duration::hours(i64::from(frame.hour))).to_rfc3339_opts(chrono::SecondsFormat::Secs,true),
@@ -1883,26 +1889,25 @@ fn run_input(
                 "numpy_blas_tie_parity_proven":false,"public_forecast_complete":false});
             if let Some(plan) = &plan {
                 let is_geos_fp = catalog.aerosol_source.as_deref() == Some("geos-fp");
-                artifact["automatic_input_selection_scope"] =
-                    json!(if is_geos_fp {
-                        if matches!(input.model, Model::EcmwfBasic) {
-                            "EC-event-hours-and-GEOS-FP"
-                        } else {
-                            "GFS-event-hours-and-GEOS-FP"
-                        }
-                    } else if plan["cams_download_enabled"] == true {
-                        if matches!(input.model, Model::EcmwfBasic) {
-                            "EC-event-hours-and-CAMS-ADS"
-                        } else {
-                            "GFS-event-hours-and-CAMS-ADS"
-                        }
+                artifact["automatic_input_selection_scope"] = json!(if is_geos_fp {
+                    if matches!(input.model, Model::EcmwfBasic) {
+                        "EC-event-hours-and-GEOS-FP"
                     } else {
-                        if matches!(input.model, Model::EcmwfBasic) {
-                            "EC-event-hours-and-local-CAMS"
-                        } else {
-                            "GFS-event-hours-and-local-CAMS"
-                        }
-                    });
+                        "GFS-event-hours-and-GEOS-FP"
+                    }
+                } else if plan["cams_download_enabled"] == true {
+                    if matches!(input.model, Model::EcmwfBasic) {
+                        "EC-event-hours-and-CAMS-ADS"
+                    } else {
+                        "GFS-event-hours-and-CAMS-ADS"
+                    }
+                } else {
+                    if matches!(input.model, Model::EcmwfBasic) {
+                        "EC-event-hours-and-local-CAMS"
+                    } else {
+                        "GFS-event-hours-and-local-CAMS"
+                    }
+                });
             }
             point_artifact = Some(artifact);
         }
@@ -2018,7 +2023,7 @@ fn run_input(
         "aerosol_anchor_bracket_fields":["left_epoch","right_epoch","right_weight"],
         "point_quality":aerosol_quality,"optical_profile_coverage":1.0,
         "native_step_range":[step_start,step_stop],"native_abi":crate::native::NATIVE_ABI_VERSION,
-        "compute_backend":"cpu","source_scope":"consumed-model-and-CAMS-files",
+        "compute_backend":"cpu","source_scope":"consumed-model-and-aerosol-files",
         "timezone_database":chrono_tz::IANA_TZDB_VERSION,"polar_policy":"legacy-hour-angle-clamp",
         "ec_basic_proxy_coverage":proxy_coverage,
         "derived_cache":derived_cache.metadata(),
@@ -2137,7 +2142,10 @@ mod tests {
         let mut west = gfs::GfsGrid::new(vec![0.0, 1.0], vec![179.0, 179.0]);
         west.fields
             .insert(("surface".into(), 0, "orog".into()), vec![100.0, 100.0]);
-        let mut east = gfs::GfsGrid::new(vec![0.0, 0.0, 1.0, 1.0], vec![-180.0, -179.0, -180.0, -179.0]);
+        let mut east = gfs::GfsGrid::new(
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![-180.0, -179.0, -180.0, -179.0],
+        );
         east.fields.insert(
             ("surface".into(), 0, "orog".into()),
             vec![200.0, 300.0, 200.0, 300.0],

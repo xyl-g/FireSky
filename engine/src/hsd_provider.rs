@@ -252,7 +252,8 @@ fn download(
     let target = root.join(name);
     let metadata_path = target.with_extension("bz2.json");
     let lock_path = target.with_extension("bz2.lock");
-    let _lock = crate::cache_lock::Lock::acquire_checked(&lock_path, 120.0, || check_cancel(cancel))?;
+    let _lock =
+        crate::cache_lock::Lock::acquire_checked(&lock_path, 120.0, || check_cancel(cancel))?;
     let identity = object_identity(item);
     if let Ok(metadata) = fs::read(&metadata_path)
         .ok()

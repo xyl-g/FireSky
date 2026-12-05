@@ -766,7 +766,10 @@ fn retrieve_group_inner(
             .open(&temporary)
             .and_then(|f| f.sync_all())
         {
-            eprintln!("cams: temp fsync skipped for {}: {error}", temporary.display());
+            eprintln!(
+                "cams: temp fsync skipped for {}: {error}",
+                temporary.display()
+            );
         }
         temporary
             .persist(&path)
@@ -827,8 +830,7 @@ fn single(
                     }
                 }
                 Err(error)
-                    if is_unavailable_run_error(&error)
-                        && round + 1 < MAX_RUN_FALLBACK_ROUNDS =>
+                    if is_unavailable_run_error(&error) && round + 1 < MAX_RUN_FALLBACK_ROUNDS =>
                 {
                     availability.exclude_run(&run);
                     last_unavailable_error = Some(error);
@@ -1049,7 +1051,11 @@ fn run<'a>(
         // 大头（等待分钟级），读取期携带字节量。Box 必须定义在
         // with_shared_cancel 之外：client 里的 &'a 引用随 session 移出
         // 作用域，Box 若在闭包内声明会先于引用死亡（E0521）。
-        let stage = if params.operation == "resolve" { "prepare" } else { "sync" };
+        let stage = if params.operation == "resolve" {
+            "prepare"
+        } else {
+            "sync"
+        };
         let ads_sink: Option<Box<dyn Fn(Value) -> Result<(), String> + Sync + 'a>> =
             progress.map(|outer| {
                 Box::new(move |event: Value| -> Result<(), String> {
@@ -1156,10 +1162,9 @@ fn run<'a>(
                                 })
                                 .collect();
                             if params.all_leads {
-                                let constraints = availability
-                                    .days
-                                    .get(&run.day)
-                                    .ok_or("missing CAMS day constraints for full-cycle download")?;
+                                let constraints = availability.days.get(&run.day).ok_or(
+                                    "missing CAMS day constraints for full-cycle download",
+                                )?;
                                 for value in strings(constraints.get("leadtime_hour"), &[])? {
                                     let lead: u32 = value
                                         .parse()
@@ -1480,12 +1485,12 @@ mod tests {
         let west = Area::from_bounds(parts[0]);
         let east_key = cams_cache::area_key(parts[1]).unwrap();
         let target = Utc.with_ymd_and_hms(2026, 11, 26, 12, 0, 0).unwrap();
-        let older = root
-            .join("2026-11-26/00Z")
-            .join(format!("geosfp-optics-v1-2026-11-26-0000-012-{east_key}.fsopt"));
-        let newer = root
-            .join("2026-11-26/06Z")
-            .join(format!("geosfp-optics-v1-2026-11-26-0600-006-{east_key}.fsopt"));
+        let older = root.join("2026-11-26/00Z").join(format!(
+            "geosfp-optics-v1-2026-11-26-0000-012-{east_key}.fsopt"
+        ));
+        let newer = root.join("2026-11-26/06Z").join(format!(
+            "geosfp-optics-v1-2026-11-26-0600-006-{east_key}.fsopt"
+        ));
         fs::create_dir_all(older.parent().unwrap()).unwrap();
         fs::create_dir_all(newer.parent().unwrap()).unwrap();
         fs::write(&older, b"old").unwrap();
@@ -1505,9 +1510,15 @@ mod tests {
     #[test]
     fn unavailable_run_error_detector_matches_ads_and_mars_failures() {
         assert!(is_unavailable_run_error(crate::ads::UNAVAILABLE_RUN_ERROR));
-        assert!(!is_unavailable_run_error("ADS job ended with status failed"));
-        assert!(!is_unavailable_run_error("ADS job ended with status rejected"));
-        assert!(!is_unavailable_run_error("MarsRuntimeError: invalid request"));
+        assert!(!is_unavailable_run_error(
+            "ADS job ended with status failed"
+        ));
+        assert!(!is_unavailable_run_error(
+            "ADS job ended with status rejected"
+        ));
+        assert!(!is_unavailable_run_error(
+            "MarsRuntimeError: invalid request"
+        ));
         assert!(!is_unavailable_run_error("desktop operation cancelled"));
         assert!(!is_unavailable_run_error("ADS API HTTP status 403"));
     }
@@ -1522,10 +1533,7 @@ mod tests {
             d29,
             json!({"time": ["00:00", "12:00"], "leadtime_hour": leads}),
         );
-        days.insert(
-            d30,
-            json!({"time": ["00:00"], "leadtime_hour": leads}),
-        );
+        days.insert(d30, json!({"time": ["00:00"], "leadtime_hour": leads}));
         let mut availability = Availability {
             base: json!({}),
             constrained: json!({"date": ["2026-11-29/2026-11-30"]}),

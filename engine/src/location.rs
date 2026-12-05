@@ -437,8 +437,16 @@ impl Config {
             allow,
         )?;
         Ok((
-            elevation(payload["elevation"].as_f64().ok_or("missing provider elevation")?)?,
-            zone(payload["timezone"].as_str().ok_or("missing provider timezone")?)?,
+            elevation(
+                payload["elevation"]
+                    .as_f64()
+                    .ok_or("missing provider elevation")?,
+            )?,
+            zone(
+                payload["timezone"]
+                    .as_str()
+                    .ok_or("missing provider timezone")?,
+            )?,
         ))
     }
     fn meteo(&self, query: &str, timeout: f64, allow: bool) -> Result<Option<Located>, String> {
@@ -694,8 +702,8 @@ impl Config {
                         return Err((false, message));
                     }
                     last_error = message;
-                    let delay = (self.retry_seconds.max(0.1) * (1u32 << attempt.min(3)) as f64)
-                        .min(8.0);
+                    let delay =
+                        (self.retry_seconds.max(0.1) * (1u32 << attempt.min(3)) as f64).min(8.0);
                     let deadline = Instant::now() + Duration::from_secs_f64(delay);
                     while Instant::now() < deadline {
                         self.check_cancelled().map_err(|e| (false, e))?;
@@ -734,11 +742,11 @@ impl Config {
             "SRTM provider returned non-success status",
         )
         .map_err(|e| (false, e))?;
-        let total = response
-            .content_length()
-            .filter(|n| *n <= MAX_COMPRESSED);
+        let total = response.content_length().filter(|n| *n <= MAX_COMPRESSED);
         require(
-            response.content_length().is_none_or(|n| n <= MAX_COMPRESSED),
+            response
+                .content_length()
+                .is_none_or(|n| n <= MAX_COMPRESSED),
             "SRTM compressed tile exceeds bound",
         )
         .map_err(|e| (false, e))?;
@@ -1098,8 +1106,7 @@ impl Config {
                                 // Free-disk guardrail: stop early instead of
                                 // filling the volume; finished tiles persist.
                                 if downloaded.load(Ordering::Relaxed) % 32 == 0 {
-                                    let available =
-                                        fs2::available_space(&self.srtm_cache_dir).ok();
+                                    let available = fs2::available_space(&self.srtm_cache_dir).ok();
                                     if available.is_some_and(|space| space < 2_000_000_000) {
                                         disk_stopped.store(true, Ordering::Release);
                                     }
@@ -1586,7 +1593,8 @@ mod tests {
     const TILE_ELEVATION: i16 = 1500;
 
     fn timezone_manifest() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../resources/app-data/timezones/manifest.json")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../resources/app-data/timezones/manifest.json")
     }
 
     fn offline_config(root: &Path) -> Config {
@@ -1656,9 +1664,15 @@ mod tests {
 
     fn assert_local_srtm(value: &Value) {
         assert_eq!(value["source"], "local-timezone+srtm");
-        assert_eq!(value["elevation_m"].as_f64().unwrap(), f64::from(TILE_ELEVATION));
+        assert_eq!(
+            value["elevation_m"].as_f64().unwrap(),
+            f64::from(TILE_ELEVATION)
+        );
         assert_eq!(value["timezone_name"], "Asia/Shanghai");
-        assert!(value["srtm_path"].as_str().unwrap().ends_with(&format!("{TILE_NAME}.hgt")));
+        assert!(value["srtm_path"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("{TILE_NAME}.hgt")));
     }
 
     #[test]
@@ -1714,12 +1728,19 @@ mod tests {
         let mut config = offline_config(dir.path());
         config.metadata_url = format!("{base}/v1/forecast");
         // auto：本地瓦片命中 → 直接用 SRTM，不再访问 provider。
-        let value = config.point_metadata(LAT, LON, 2.0, true, ElevationSource::Auto).unwrap();
+        let value = config
+            .point_metadata(LAT, LON, 2.0, true, ElevationSource::Auto)
+            .unwrap();
         assert_eq!(value["source"], "local-timezone+srtm");
-        assert_eq!(value["elevation_m"].as_f64().unwrap(), f64::from(TILE_ELEVATION));
+        assert_eq!(
+            value["elevation_m"].as_f64().unwrap(),
+            f64::from(TILE_ELEVATION)
+        );
         assert_eq!(value["timezone_name"], "Asia/Shanghai");
         // http 档不受 auto 语义影响：仍走 provider。
-        let value = config.point_metadata(LAT, LON, 2.0, true, ElevationSource::Http).unwrap();
+        let value = config
+            .point_metadata(LAT, LON, 2.0, true, ElevationSource::Http)
+            .unwrap();
         assert_eq!(value["source"], "open-meteo-point-metadata");
         assert_eq!(value["elevation_m"], json!(9999.0));
         assert_eq!(value["timezone_name"], json!("UTC"));
@@ -1732,18 +1753,30 @@ mod tests {
         let base = spawn_json_server(json!({"timezone":"UTC","elevation":9999.0}));
         let mut config = offline_config(dir.path());
         config.metadata_url = format!("{base}/v1/forecast");
-        let value = config.point_metadata(LAT, LON, 2.0, true, ElevationSource::Auto).unwrap();
+        let value = config
+            .point_metadata(LAT, LON, 2.0, true, ElevationSource::Auto)
+            .unwrap();
         assert_eq!(value["source"], "open-meteo-point-metadata");
         assert_eq!(value["elevation_m"].as_f64().unwrap(), 9999.0);
-        assert!(!dir.path().join("srtm").join(format!("{TILE_NAME}.hgt")).exists());
+        assert!(!dir
+            .path()
+            .join("srtm")
+            .join(format!("{TILE_NAME}.hgt"))
+            .exists());
         // provider 失败且允许下载 → 落回 SRTM 下载发布。
         let tile_base = spawn_tile_server(dir.path());
         config.srtm_base_url = format!("{tile_base}/skadi");
         config.metadata_url = "http://127.0.0.1:1/v1/forecast".into();
-        let value = config.point_metadata(LAT, LON, 2.0, true, ElevationSource::Auto).unwrap();
+        let value = config
+            .point_metadata(LAT, LON, 2.0, true, ElevationSource::Auto)
+            .unwrap();
         assert_eq!(value["source"], "local-timezone+srtm");
         assert_eq!(value["elevation_m"], json!(f64::from(TILE_ELEVATION)));
-        assert!(dir.path().join("srtm").join(format!("{TILE_NAME}.hgt")).is_file());
+        assert!(dir
+            .path()
+            .join("srtm")
+            .join(format!("{TILE_NAME}.hgt"))
+            .is_file());
         // 不允许下载且本地瓦片已删、provider 失败 → 明确报错（不冒充）。
         fs::remove_file(dir.path().join("srtm").join(format!("{TILE_NAME}.hgt"))).unwrap();
         let error = config
@@ -1836,7 +1869,10 @@ mod tests {
         params["elevation_source"] = json!("srtm");
         let result =
             desktop_dispatch("metadata", &params, &config, false, cancellation.clone()).unwrap();
-        assert_eq!(result["elevation_m"].as_f64().unwrap(), f64::from(TILE_ELEVATION));
+        assert_eq!(
+            result["elevation_m"].as_f64().unwrap(),
+            f64::from(TILE_ELEVATION)
+        );
         assert_eq!(result["timezone_name"], "Asia/Shanghai");
         assert_eq!(result["source"], "local-timezone+srtm");
         // 缺省与 null 均按 auto：HTTP 不可用/禁下载时落 local-timezone+srtm。
@@ -1846,15 +1882,19 @@ mod tests {
             value
         }] {
             let result =
-                desktop_dispatch("metadata", &params, &config, false, cancellation.clone()).unwrap();
-            assert_eq!(result["elevation_m"].as_f64().unwrap(), f64::from(TILE_ELEVATION));
+                desktop_dispatch("metadata", &params, &config, false, cancellation.clone())
+                    .unwrap();
+            assert_eq!(
+                result["elevation_m"].as_f64().unwrap(),
+                f64::from(TILE_ELEVATION)
+            );
             assert_eq!(result["source"], "local-timezone+srtm");
         }
         // http 档：禁下载时直接报错，即使瓦片就绪也不落 SRTM。
         let mut params = point;
         params["elevation_source"] = json!("http");
-        let error =
-            desktop_dispatch("metadata", &params, &config, false, cancellation.clone()).unwrap_err();
+        let error = desktop_dispatch("metadata", &params, &config, false, cancellation.clone())
+            .unwrap_err();
         assert!(error.contains("location downloads disabled"), "{error}");
     }
 
@@ -1873,7 +1913,10 @@ mod tests {
             .search("北京", 2.0, false, true, true, ElevationSource::Srtm)
             .unwrap();
         assert_eq!(value["source"], "nominatim-openstreetmap");
-        assert_eq!(value["elevation_m"].as_f64().unwrap(), f64::from(TILE_ELEVATION));
+        assert_eq!(
+            value["elevation_m"].as_f64().unwrap(),
+            f64::from(TILE_ELEVATION)
+        );
         assert_eq!(value["timezone_name"], "Asia/Shanghai");
         // http 档：metadata URL 不可达 → search 透传错误（refresh 绕过缓存）。
         let error = config
@@ -1982,7 +2025,10 @@ mod tests {
         format!("http://{addr}")
     }
 
-    fn progress_collector() -> (Arc<Mutex<Vec<Value>>>, impl Fn(Value) -> Result<(), String> + Send + Sync) {
+    fn progress_collector() -> (
+        Arc<Mutex<Vec<Value>>>,
+        impl Fn(Value) -> Result<(), String> + Send + Sync,
+    ) {
         let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         let callback = move |event: Value| {
@@ -2019,7 +2065,9 @@ mod tests {
         assert_eq!(value["coverage_ok"], false);
         assert!(value.get("tile").is_none());
         // 无效坐标是错误。
-        assert!(config.terrain_inventory(&json!({"lat": 200.0, "lon": 0.0})).is_err());
+        assert!(config
+            .terrain_inventory(&json!({"lat": 200.0, "lon": 0.0}))
+            .is_err());
     }
 
     #[test]
@@ -2032,7 +2080,10 @@ mod tests {
             .unwrap();
         assert_eq!(value["status"], "exists");
         assert_eq!(value["tile"], TILE_NAME);
-        assert_eq!(value["elevation_m"].as_f64().unwrap(), f64::from(TILE_ELEVATION));
+        assert_eq!(
+            value["elevation_m"].as_f64().unwrap(),
+            f64::from(TILE_ELEVATION)
+        );
     }
 
     #[test]
@@ -2057,7 +2108,10 @@ mod tests {
             .unwrap();
         assert_eq!(value["status"], "downloaded");
         assert_eq!(value["tile"], TILE_NAME);
-        assert_eq!(value["elevation_m"].as_f64().unwrap(), f64::from(TILE_ELEVATION));
+        assert_eq!(
+            value["elevation_m"].as_f64().unwrap(),
+            f64::from(TILE_ELEVATION)
+        );
         let target = dir.path().join("srtm").join(format!("{TILE_NAME}.hgt"));
         assert!(target.is_file());
         assert!(config
@@ -2092,7 +2146,11 @@ mod tests {
             .terrain_download(&json!({"lat": LAT, "lon": LON}), &|_| Ok(()))
             .unwrap_err();
         assert!(error.contains("cancelled"), "{error}");
-        assert!(!dir.path().join("srtm").join(format!("{TILE_NAME}.hgt")).exists());
+        assert!(!dir
+            .path()
+            .join("srtm")
+            .join(format!("{TILE_NAME}.hgt"))
+            .exists());
     }
 
     #[test]
@@ -2103,10 +2161,13 @@ mod tests {
         config.srtm_base_url = format!("{base}/skadi");
         // 候选 2x2 = S01E000/S01E001/N00E000/N00E001；服务器只服务 N00E000。
         let value = config
-            .terrain_download(&json!({
-                "mode": "global",
-                "bounds": {"south": -1, "north": 0, "west": 0, "east": 1},
-            }), &|_| Ok(()))
+            .terrain_download(
+                &json!({
+                    "mode": "global",
+                    "bounds": {"south": -1, "north": 0, "west": 0, "east": 1},
+                }),
+                &|_| Ok(()),
+            )
             .unwrap();
         assert_eq!(value["status"], "done");
         assert_eq!(value["candidates"], 4);
@@ -2117,10 +2178,13 @@ mod tests {
         assert!(target.is_file());
         // 断点续传：重跑时已有瓦片直接跳过，不再下载。
         let again = config
-            .terrain_download(&json!({
-                "mode": "global",
-                "bounds": {"south": -1, "north": 0, "west": 0, "east": 1},
-            }), &|_| Ok(()))
+            .terrain_download(
+                &json!({
+                    "mode": "global",
+                    "bounds": {"south": -1, "north": 0, "west": 0, "east": 1},
+                }),
+                &|_| Ok(()),
+            )
             .unwrap();
         assert_eq!(again["existing"], 1);
         assert_eq!(again["downloaded"], 0);
@@ -2135,10 +2199,13 @@ mod tests {
         config.srtm_base_url = format!("{base}/skadi");
         config.cancellation = Some(Arc::new(AtomicBool::new(true)));
         let value = config
-            .terrain_download(&json!({
-                "mode": "global",
-                "bounds": {"south": -1, "north": 0, "west": 0, "east": 1},
-            }), &|_| Ok(()))
+            .terrain_download(
+                &json!({
+                    "mode": "global",
+                    "bounds": {"south": -1, "north": 0, "west": 0, "east": 1},
+                }),
+                &|_| Ok(()),
+            )
             .unwrap();
         assert_eq!(value["status"], "cancelled");
         assert_eq!(value["downloaded"], 0);
@@ -2172,7 +2239,9 @@ mod tests {
         assert_eq!(value["global"]["bounds"]["north"], 20);
         assert_eq!(value["global"]["existing"], 0);
         // 缺省 bounds 仍是全球候选集。
-        let value = config.terrain_inventory(&json!({"estimate_global": true})).unwrap();
+        let value = config
+            .terrain_inventory(&json!({"estimate_global": true}))
+            .unwrap();
         assert_eq!(value["global"]["candidates"], 41760);
         // 非法 bounds 报错。
         assert!(config

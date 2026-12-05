@@ -8,6 +8,8 @@ export interface DataRow {
   latest_available_cycle?: string | null;
   verified?: boolean;
   is_latest?: boolean;
+  historical_local_only?: boolean;
+  policy?: string;
   missing_count?: number;
   missing_hours?: number[];
   missing_valid_times?: string[];

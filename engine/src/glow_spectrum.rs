@@ -87,15 +87,24 @@ fn airmass(sun_elev_deg: f64, cloud_base_km: f64) -> (f64, f64) {
     // integral is normalized by its vertical sea-level column scale height.
     let mut mass = [0.0; 2];
     let mut previous_distance = 0.0;
-    let mut previous_density = [(-h / RAYLEIGH_SCALE_HEIGHT_KM).exp(), (-h / AEROSOL_SCALE_HEIGHT_KM).exp()];
+    let mut previous_density = [
+        (-h / RAYLEIGH_SCALE_HEIGHT_KM).exp(),
+        (-h / AEROSOL_SCALE_HEIGHT_KM).exp(),
+    ];
     for i in 1..=512 {
         let distance = 2000.0 * (i as f64 / 512.0).powi(2);
-        let path_radius = (radius * radius + distance * distance
-            + 2.0 * radius * distance * elevation.sin()).sqrt();
-        let altitude = h + distance * (distance + 2.0 * radius * elevation.sin()) / (path_radius + radius);
-        for (j, scale) in [RAYLEIGH_SCALE_HEIGHT_KM, AEROSOL_SCALE_HEIGHT_KM].into_iter().enumerate() {
+        let path_radius =
+            (radius * radius + distance * distance + 2.0 * radius * distance * elevation.sin())
+                .sqrt();
+        let altitude =
+            h + distance * (distance + 2.0 * radius * elevation.sin()) / (path_radius + radius);
+        for (j, scale) in [RAYLEIGH_SCALE_HEIGHT_KM, AEROSOL_SCALE_HEIGHT_KM]
+            .into_iter()
+            .enumerate()
+        {
             let density = (-altitude / scale).exp();
-            mass[j] += 0.5 * (previous_density[j] + density) * (distance - previous_distance) / scale;
+            mass[j] +=
+                0.5 * (previous_density[j] + density) * (distance - previous_distance) / scale;
             previous_density[j] = density;
         }
         previous_distance = distance;
@@ -184,7 +193,8 @@ fn sky_gradient(peak: SpectralSample, sun_elev_deg: f64) -> Vec<String> {
     let zenith_g = (52.0 * (1.0 - twilight) + 22.0 * twilight).round() as u8;
     let zenith_b = (108.0 * (1.0 - twilight) + 56.0 * twilight).round() as u8;
 
-    let mid_r = ((f64::from(zenith_r) * 0.45 + f64::from(peak.r) * 0.55).round() as u8).max(zenith_r);
+    let mid_r =
+        ((f64::from(zenith_r) * 0.45 + f64::from(peak.r) * 0.55).round() as u8).max(zenith_r);
     let mid_g = (f64::from(zenith_g) * 0.55 + f64::from(peak.g) * 0.45).round() as u8;
     let mid_b = (f64::from(zenith_b) * 0.55 + f64::from(peak.b) * 0.45).round() as u8;
 
@@ -210,8 +220,11 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
     }
     let cloud_base_km = result["dominant_burnable_cloud_base_asl_mean_m"]
         .as_f64()
-        .or_else(|| result["dominant_burnable_cloud_base_agl_mean_m"].as_f64()
-            .map(|height| height + result["observer_elevation_asl_m"].as_f64().unwrap_or(0.0)))
+        .or_else(|| {
+            result["dominant_burnable_cloud_base_agl_mean_m"]
+                .as_f64()
+                .map(|height| height + result["observer_elevation_asl_m"].as_f64().unwrap_or(0.0))
+        })
         .filter(|v| v.is_finite() && *v > 100.0)
         .map(|m| m / 1000.0)
         .unwrap_or(5.0);
@@ -231,12 +244,22 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
             .as_f64()
             .filter(|v| v.is_finite())
             .unwrap_or(default_aod);
-        let mut sample = compute_color(elev, aod, cloud_base_km);
         let q = step["instant_quality_index"].as_f64().unwrap_or(0.0);
+        let step_base_km = step["dominant_burnable_cloud_base_asl_mean_m"]
+            .as_f64()
+            .filter(|height| height.is_finite() && *height > 100.0)
+            .map_or(cloud_base_km, |height| height / 1000.0);
+        // No target distance/bearing is available here. Never substitute an
+        // invented horizon target for the observer's solar angle.
+        let mut sample = compute_color(elev, aod, step_base_km);
         if q <= 0.0 {
             sample = SpectralSample {
-                r: 28, g: 32, b: 44, luminance: 0.0,
-                label_zh: "无可见霞光", label_en: "No Visible Glow",
+                r: 28,
+                g: 32,
+                b: 44,
+                luminance: 0.0,
+                label_zh: "无可见霞光",
+                label_en: "No Visible Glow",
             };
         } else if sample.luminance < 0.0005 {
             // This idealized incoming spectrum uses one representative height
@@ -267,6 +290,10 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
         .as_f64()
         .filter(|v| v.is_finite())
         .unwrap_or(default_aod);
+    let peak_base_km = peak_step["dominant_burnable_cloud_base_asl_mean_m"]
+        .as_f64()
+        .filter(|height| height.is_finite() && *height > 100.0)
+        .map_or(cloud_base_km, |height| height / 1000.0);
 
     let step_rows: Vec<Value> = step_colors
         .iter()
@@ -296,6 +323,7 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
     result["spectral_color"] = json!({
         "contract": "firesky-spectral-color-v1",
         "scope": "representative-cloud-incoming-spectrum-not-observer-visibility",
+        "solar_geometry_source": "observer-angle-at-representative-cloud-height",
         "peak_hex": peak_sample.hex(),
         "peak_label_zh": peak_sample.label_zh,
         "peak_label_en": peak_sample.label_en,
@@ -303,7 +331,7 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
         "sky_gradient_hex": sky_gradient(peak_sample, peak_elev),
         "solar_elevation_deg": (peak_elev * 100.0).round() / 100.0,
         "solar_azimuth_deg": (peak_az * 100.0).round() / 100.0,
-        "cloud_base_km": (cloud_base_km * 100.0).round() / 100.0,
+        "cloud_base_km": (peak_base_km * 100.0).round() / 100.0,
         "aod550": (peak_aod * 1000.0).round() / 1000.0,
         "steps": step_rows,
     });
@@ -324,7 +352,12 @@ mod tests {
         });
         enrich_point_report(&mut payload);
         assert_eq!(payload["spectral_color"]["peak_label_zh"], "入射光谱极弱");
-        assert!(payload["spectral_color"]["steps"][0]["luminance"].as_f64().unwrap() > 0.0);
+        assert!(
+            payload["spectral_color"]["steps"][0]["luminance"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
     }
 
     #[test]
@@ -339,10 +372,32 @@ mod tests {
     }
 
     #[test]
+    fn deep_twilight_spectrum_does_not_invent_a_distant_sunlit_target() {
+        let mut payload = json!({
+            "dominant_burnable_cloud_base_asl_mean_m": 5000.0,
+            "aerosol": { "aod550": 0.20 },
+            "steps": [
+                {
+                    "solar_elevation_deg": -3.0,
+                    "instant_quality_index": 1.2
+                }
+            ]
+        });
+        enrich_point_report(&mut payload);
+        let step = &payload["spectral_color"]["steps"][0];
+        assert_eq!(step["luminance"], 0.0);
+        assert_eq!(step["label_en"], "Very Weak Incident Spectrum");
+        assert_ne!(step["label_en"], "No Visible Glow");
+    }
+
+    #[test]
     fn zero_quality_report_has_no_glowing_color_label() {
         let mut payload = json!({"steps":[{"solar_elevation_deg":-1.,"instant_quality_index":0.}]});
         enrich_point_report(&mut payload);
-        assert_eq!(payload["spectral_color"]["peak_label_en"], "No Visible Glow");
+        assert_eq!(
+            payload["spectral_color"]["peak_label_en"],
+            "No Visible Glow"
+        );
         assert_eq!(payload["spectral_color"]["steps"][0]["luminance"], 0.);
     }
 

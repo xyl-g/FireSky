@@ -221,6 +221,12 @@ pub fn blend(left: &[f32], right: &[f32], weight: f32) -> Result<Vec<f32>, Strin
     {
         return Err("invalid CAMS temporal interpolation dimensions or weight".into());
     }
+    if weight <= 0.0 {
+        return Ok(left.to_vec());
+    }
+    if weight >= 1.0 {
+        return Ok(right.to_vec());
+    }
     Ok(left
         .iter()
         .zip(right)
@@ -415,12 +421,14 @@ mod tests {
         assert!(!mapped.covered[1]);
     }
     #[test]
-    fn temporal_preserves_f32_arithmetic_and_nonfinite_behavior() {
+    fn temporal_preserves_f32_arithmetic_and_exact_endpoints() {
         assert_eq!(
             blend(&[0.1], &[0.3], 0.5).unwrap(),
             [0.1f32 + (0.3f32 - 0.1f32) * 0.5]
         );
-        assert!(blend(&[f32::INFINITY], &[f32::INFINITY], 0.).unwrap()[0].is_nan());
+        assert_eq!(blend(&[2.0], &[f32::NAN], 0.0).unwrap(), [2.0]);
+        assert_eq!(blend(&[f32::INFINITY], &[3.0], 1.0).unwrap(), [3.0]);
+        assert!(blend(&[f32::NAN], &[3.0], 0.0).unwrap()[0].is_nan());
         assert!(blend(&[], &[], f32::NAN).is_err());
     }
     #[test]
