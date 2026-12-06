@@ -90,6 +90,11 @@ struct WorkRegionPage: View {
             if store.busy {
                 HStack {
                     ProgressView(value: store.percent, total: 100).frame(width: 130)
+                    if store.percent > 0 {
+                        Text("\(Int(store.percent))%")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                     Text(store.status).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
                     Button { store.cancel() } label: { Image(systemName: "xmark") }.help("取消任务").accessibilityLabel("取消任务")

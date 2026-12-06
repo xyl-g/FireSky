@@ -755,17 +755,52 @@ pub fn frames_to_files(path: &Path, output: &Path) -> Result<PathBuf, String> {
     run(path, output, Output::Frames)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AssessmentProgress {
+    DecodeFrames { completed: usize, total: usize },
+    AerosolProfiles { completed: usize, total: usize },
+    AlignAnchors,
+    Batch(crate::native::BatchProgressUpdate),
+}
+
+impl AssessmentProgress {
+    fn permille(self) -> u128 {
+        match self {
+            Self::DecodeFrames { completed, total } => {
+                1000 * completed as u128 / total.max(1) as u128
+            }
+            Self::AerosolProfiles { completed, total } => {
+                1000 + 200 * completed as u128 / total.max(1) as u128
+            }
+            Self::AlignAnchors => 1400,
+            Self::Batch(update) => update.permille,
+        }
+    }
+}
+
 /// Cancellable variant for desktop regional runs: the flag is checked
 /// between frames, CAMS brackets and inside the native observer batch.
+#[allow(dead_code)]
 pub(crate) fn frames_to_files_cancellable(
     path: &Path,
     output: &Path,
     cancel: &AtomicBool,
     progress: &(dyn Fn(u128) + Sync),
 ) -> Result<PathBuf, String> {
+    frames_to_files_cancellable_detailed(path, output, cancel, &|update| {
+        progress(update.permille())
+    })
+}
+
+pub(crate) fn frames_to_files_cancellable_detailed(
+    path: &Path,
+    output: &Path,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(AssessmentProgress) + Sync),
+) -> Result<PathBuf, String> {
     let started = Instant::now();
     let (input, source): (Input, _) = request_file::read(path, 64 * 1024 * 1024)?;
-    run_input(
+    run_input_detailed(
         path,
         output,
         Output::Frames,
@@ -1028,7 +1063,33 @@ fn estimate_main_bundle_bytes(
         + 65536
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_input(
+    path: &Path,
+    output: &Path,
+    level: Output,
+    input: Input,
+    request_source: SourceIdentity,
+    plan: Option<serde_json::Value>,
+    started: Instant,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(u128) + Sync),
+) -> Result<PathBuf, String> {
+    run_input_detailed(
+        path,
+        output,
+        level,
+        input,
+        request_source,
+        plan,
+        started,
+        cancel,
+        &|update| progress(update.permille()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_input_detailed(
     path: &Path,
     output: &Path,
     level: Output,
@@ -1037,7 +1098,7 @@ fn run_input(
     plan: Option<serde_json::Value>,
     started: Instant,
     cancel: &AtomicBool,
-    progress: &(dyn Fn(u128) + Sync),
+    progress: &(dyn Fn(AssessmentProgress) + Sync),
 ) -> Result<PathBuf, String> {
     cancelled(cancel)?;
     let with_quality = !matches!(level, Output::Assessment);
@@ -1223,7 +1284,10 @@ fn run_input(
         cancelled(cancel)?;
         let chunk_end = (chunk_start + frame_batch_size).min(total_frames);
         let chunk = &input.frames[chunk_start..chunk_end];
-        progress(1000 * chunk_start as u128 / total_frames as u128);
+        progress(AssessmentProgress::DecodeFrames {
+            completed: chunk_start,
+            total: total_frames,
+        });
         let captured = chunk
             .par_iter()
             .map(|frame| {
@@ -1468,7 +1532,10 @@ fn run_input(
             grid.extend(derived.columns);
             sources.push(source);
             sources.extend(extra_sources);
-            progress(1000 * (index + 1) as u128 / total_frames as u128);
+            progress(AssessmentProgress::DecodeFrames {
+                completed: index + 1,
+                total: total_frames,
+            });
         }
     }
     derived_cache
@@ -1565,7 +1632,10 @@ fn run_input(
             required_cams_times.push(right);
         }
     }
-    progress(1000);
+    progress(AssessmentProgress::AerosolProfiles {
+        completed: 0,
+        total: input.frames.len().max(1),
+    });
     catalog.preload_parallel(
         &required_cams_times,
         &decoder,
@@ -1576,7 +1646,10 @@ fn run_input(
     )?;
     for index in time_indices {
         cancelled(cancel)?;
-        progress(1000 + 200 * index as u128 / input.frames.len().max(1) as u128);
+        progress(AssessmentProgress::AerosolProfiles {
+            completed: index,
+            total: input.frames.len().max(1),
+        });
         let target = cycle
             .checked_add_signed(Duration::hours(i64::from(input.frames[index].hour)))
             .ok_or("forecast time overflow")?;
@@ -1594,7 +1667,7 @@ fn run_input(
         }
     }
     let mut anchor_brackets = Vec::with_capacity(points.len());
-    progress(1400);
+    progress(AssessmentProgress::AlignAnchors);
     for (row, sample_row) in solar.rows.iter().zip(samples.iter_mut()) {
         cancelled(cancel)?;
         let target = from_epoch(row.anchor)?;
@@ -1656,8 +1729,15 @@ fn run_input(
     let mut result = vec![0.0; points.len() * timeline::STEPS * NATIONAL_OUTPUT_FIELDS];
     let span = step_stop - step_start;
     cancelled(cancel)?;
-    progress(1600);
-    crate::native::assess_batch_with_cancel_progress(
+    progress(AssessmentProgress::Batch(
+        crate::native::BatchProgressUpdate {
+            phase: crate::native::BatchProgressPhase::SharedPathNodes,
+            permille: 1600,
+            completed: 0,
+            total: cells.max(1),
+        },
+    ));
+    crate::native::assess_batch_with_cancel_detailed_progress(
         grid.as_slice().as_flattened(),
         aerosol.as_slice().as_flattened(),
         11,
@@ -1678,7 +1758,7 @@ fn run_input(
         // AtomicBool::load only needs a shared borrow, so the batch can
         // observe the desktop cancel flag without taking ownership.
         &crate::native::BatchCancel::from_ref(cancel),
-        progress,
+        &|update| progress(AssessmentProgress::Batch(update)),
     )
     .map_err(|e| match e {
         crate::native::NationalAssessmentError::Cancelled => "assessment cancelled".to_string(),

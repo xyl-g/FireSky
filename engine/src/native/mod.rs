@@ -10,8 +10,9 @@ use std::slice;
 
 mod national;
 pub use national::{
-    assess_batch_with_cancel, assess_batch_with_cancel_progress, assess_batch_with_status,
-    BatchCancel, NationalAssessmentError, OUTPUT_FIELDS as NATIONAL_OUTPUT_FIELDS,
+    assess_batch_with_cancel, assess_batch_with_cancel_detailed_progress,
+    assess_batch_with_cancel_progress, assess_batch_with_status, BatchCancel, BatchProgressPhase,
+    BatchProgressUpdate, NationalAssessmentError, OUTPUT_FIELDS as NATIONAL_OUTPUT_FIELDS,
 };
 pub(crate) use national::{cloud_optical_depth_increment, cloud_transmission_from_path};
 pub mod astronomy;

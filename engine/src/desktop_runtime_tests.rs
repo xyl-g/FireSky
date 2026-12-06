@@ -1030,3 +1030,46 @@ fn apply_publications_keeps_cycle_freshness_separate_from_missing_data() {
     assert_eq!(report["datasets"][0]["verified"], true);
     assert_eq!(report["datasets"][0]["is_latest"], true);
 }
+
+#[test]
+fn regional_progress_weights_raytrace_and_reports_live_observer_counts() {
+    let start = format_regional_progress_event(
+        assessment::AssessmentProgress::Batch(crate::native::BatchProgressUpdate {
+            phase: crate::native::BatchProgressPhase::Raytrace,
+            permille: 1880,
+            completed: 0,
+            total: 1000,
+        }),
+        20,
+        65,
+        "光线追踪评估",
+    );
+    let mid = format_regional_progress_event(
+        assessment::AssessmentProgress::Batch(crate::native::BatchProgressUpdate {
+            phase: crate::native::BatchProgressPhase::Raytrace,
+            permille: 1940,
+            completed: 500,
+            total: 1000,
+        }),
+        20,
+        65,
+        "光线追踪评估",
+    );
+    let end = format_regional_progress_event(
+        assessment::AssessmentProgress::Batch(crate::native::BatchProgressUpdate {
+            phase: crate::native::BatchProgressPhase::Raytrace,
+            permille: 2000,
+            completed: 1000,
+            total: 1000,
+        }),
+        20,
+        65,
+        "光线追踪评估",
+    );
+    assert_eq!(start["percent"], 47);
+    assert_eq!(mid["percent"], 66);
+    assert_eq!(end["percent"], 85);
+    assert_eq!(mid["completed"], 500);
+    assert_eq!(mid["total"], 1000);
+    assert_eq!(mid["message"], "光线追踪评估 · 500/1000（50%）");
+}

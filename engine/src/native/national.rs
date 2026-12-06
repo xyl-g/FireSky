@@ -241,6 +241,10 @@ const VIEW_AZIMUTH_BINS: usize = 72;
 const VIEW_AZIMUTH_HALF_DEG: f32 = 180.0;
 const VIEW_AZIMUTH_BIN_DEG: f32 = 5.0;
 const ANTI_SOLAR_AZIMUTH_WEIGHT: f32 = 0.35;
+// Anti-solar (反霞) clouds carry 0.35 azimuth weight and beyond 400 km even
+// high cirrus tops sit below ~0.4 deg apparent elevation; capping anti-solar
+// candidate tracing at 400 km avoids tracing the outer 400..1000 km back ring.
+const ANTI_SOLAR_MAX_RADIUS_KM: f32 = 400.0;
 // Normalize against the forward-hemisphere solid angle (36 bins) so a 100%
 // forward-sky burn still reaches 1.0 (2.50 in cloud_amount_score), while
 // anti-solar clouds contribute a weighted bonus capped at 1.0.
@@ -3904,25 +3908,60 @@ struct Batch<'a> {
     observer_geometry_templates: Option<ObserverGeometryTemplates>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BatchProgressPhase {
+    SharedPathNodes,
+    SharedPathNodeSets,
+    SharedWinds,
+    SharedMotion,
+    SharedTerrain,
+    SharedPathSamples,
+    SharedPathSampleSets,
+    Raytrace,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchProgressUpdate {
+    pub phase: BatchProgressPhase,
+    pub permille: u128,
+    pub completed: usize,
+    pub total: usize,
+}
+
 struct PhaseProgress<'a> {
-    callback: &'a (dyn Fn(u128) + Sync),
+    phase: BatchProgressPhase,
+    callback: &'a (dyn Fn(BatchProgressUpdate) + Sync),
     start: u128,
     span: u128,
+    steps: usize,
     total: AtomicUsize,
     completed: AtomicUsize,
-    reported: AtomicUsize,
+    reported_step: AtomicUsize,
     callback_lock: Mutex<()>,
 }
 
 impl<'a> PhaseProgress<'a> {
-    fn new(callback: &'a (dyn Fn(u128) + Sync), start: u128, span: u128, total: usize) -> Self {
+    fn new(
+        phase: BatchProgressPhase,
+        callback: &'a (dyn Fn(BatchProgressUpdate) + Sync),
+        start: u128,
+        span: u128,
+        total: usize,
+    ) -> Self {
+        let steps = if phase == BatchProgressPhase::Raytrace {
+            (span as usize).max(200)
+        } else {
+            (span as usize).max(1)
+        };
         Self {
+            phase,
             callback,
             start,
             span,
+            steps,
             total: AtomicUsize::new(total.max(1)),
             completed: AtomicUsize::new(0),
-            reported: AtomicUsize::new(0),
+            reported_step: AtomicUsize::new(0),
             callback_lock: Mutex::new(()),
         }
     }
@@ -3942,41 +3981,54 @@ impl<'a> PhaseProgress<'a> {
             .fetch_add(amount, AtomicOrdering::Relaxed)
             .saturating_add(amount)
             .min(total);
-        let target = ((completed as u128 * self.span) / total as u128) as usize;
-        self.emit(target);
+        let step = ((completed as u128 * self.steps as u128) / total as u128) as usize;
+        self.emit(step, completed, total);
     }
 
     fn finish(&self) {
-        self.emit(self.span as usize);
+        let total = self.total.load(AtomicOrdering::Relaxed);
+        self.emit(self.steps, total, total);
     }
 
-    fn emit(&self, target: usize) {
-        if target <= self.reported.load(AtomicOrdering::Relaxed) {
+    fn emit(&self, step: usize, completed: usize, total: usize) {
+        if step <= self.reported_step.load(AtomicOrdering::Relaxed) {
             return;
         }
         let _guard = self
             .callback_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = self.reported.load(AtomicOrdering::Relaxed);
-        if target > previous {
-            self.reported.store(target, AtomicOrdering::Relaxed);
-            (self.callback)(self.start + target as u128);
+        let previous = self.reported_step.load(AtomicOrdering::Relaxed);
+        if step > previous {
+            self.reported_step.store(step, AtomicOrdering::Relaxed);
+            let target = ((step as u128 * self.span) / self.steps as u128).min(self.span);
+            (self.callback)(BatchProgressUpdate {
+                phase: self.phase,
+                permille: self.start + target,
+                completed: completed.min(total),
+                total,
+            });
         }
     }
 }
 
 #[cfg(test)]
 mod phase_progress_tests {
-    use super::PhaseProgress;
+    use super::{BatchProgressPhase, PhaseProgress};
     use std::sync::{Arc, Mutex};
 
     #[test]
     fn concurrent_ticks_emit_monotonic_bounded_progress() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
-        let callback = move |value| captured.lock().unwrap().push(value);
-        let progress = PhaseProgress::new(&callback, 1600, 40, 4096);
+        let callback = move |update| captured.lock().unwrap().push(update);
+        let progress = PhaseProgress::new(
+            BatchProgressPhase::SharedPathNodes,
+            &callback,
+            1600,
+            40,
+            4096,
+        );
 
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -3991,9 +4043,15 @@ mod phase_progress_tests {
         progress.finish();
 
         let events = events.lock().unwrap();
-        assert_eq!(events.last(), Some(&1640));
-        assert!(events.iter().all(|value| (1600..=1640).contains(value)));
-        assert!(events.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(events.last().map(|e| e.permille), Some(1640));
+        assert_eq!(
+            events.last().map(|e| (e.completed, e.total)),
+            Some((4096, 4096))
+        );
+        assert!(events.iter().all(|e| (1600..=1640).contains(&e.permille)));
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].permille < pair[1].permille));
     }
 }
 
@@ -10940,6 +10998,12 @@ impl Batch<'_> {
             }};
         }
 
+        let horizon_cull_enabled = !buffers.audit_enabled && target_output.is_none();
+        let containing_cell_cutoff_km = if self.spacing.is_finite() {
+            self.spacing.abs() * CONTAINING_CELL_MAX_DISTANCE_PER_DEG_KM
+        } else {
+            0.0
+        };
         let observer_geometry_row_count = buffers.observer_geometry_rows.len();
         for row_index in 0..observer_geometry_row_count {
             let row_geometry = buffers.observer_geometry_rows[row_index];
@@ -10960,10 +11024,17 @@ impl Batch<'_> {
                 let cell = geometry.cell;
                 let lat = geometry.lat;
                 let distance = geometry.distance_km;
+                let observer_cell_sample = cell == observer_cell;
                 // Full 360-degree observer sky: both sun-facing and anti-solar
-                // (反霞) clouds within the analysis radius are traced and
-                // projected, with anti-solar azimuth weighting applied during
-                // angular solid-angle reduction.
+                // (反霞) clouds are traced, with anti-solar tracing capped at
+                // ANTI_SOLAR_MAX_RADIUS_KM where far back-sky clouds sit near
+                // or below the horizon and carry 0.35 azimuth weight.
+                if !observer_cell_sample
+                    && distance > ANTI_SOLAR_MAX_RADIUS_KM
+                    && signed_angular_difference(geometry.bearing_deg, solar_azimuth).abs() > 90.0
+                {
+                    continue;
+                }
                 area_total += geometry.area_weight;
                 if distance <= MAX_SURFACE_WEATHER_SAMPLE_DISTANCE_KM
                     && distance < nearest_visibility_distance
@@ -10984,7 +11055,6 @@ impl Batch<'_> {
                     }
                 }
 
-                let observer_cell_sample = cell == observer_cell;
                 let target_lat = if observer_cell_sample { obs_lat } else { lat };
                 let target_lon = if observer_cell_sample {
                     obs_lon
@@ -10992,6 +11062,17 @@ impl Batch<'_> {
                     geometry.lon
                 };
                 let target_distance = if observer_cell_sample { 0.0 } else { distance };
+                let horizon_drop_m = if horizon_cull_enabled
+                    && !observer_cell_sample
+                    && target_distance > containing_cell_cutoff_km
+                {
+                    let near_distance_km =
+                        (target_distance - geometry.local_cell_radius_km).max(1.0);
+                    near_distance_km * near_distance_km * 1000.0
+                        / (2.0 * OBSERVER_EFFECTIVE_RADIUS_KM)
+                } else {
+                    -f32::INFINITY
+                };
                 buffers.begin_observer_geometry_path(geometry_index);
                 let sampled_layers = if observer_cell_sample {
                     self.cloud_horizontal_weights(target_lat, target_lon)
@@ -11020,6 +11101,7 @@ impl Batch<'_> {
                 };
                 let mut layers = [CloudLayerSample::default(); 3];
                 let mut target_deep_risks = [0.0f32; 3];
+                let mut any_layer_above_horizon = false;
                 for layer in 0..3 {
                     let mut cloud = sampled_layers[layer];
                     if observer_cell_sample && layer == 0 {
@@ -11037,10 +11119,19 @@ impl Batch<'_> {
                         );
                         cloud.amount = cloud.amount.max(clamp01(finite(local_upper_support)));
                     }
-                    layers[layer] = cloud;
                     if cloud.amount < 0.001 || cloud.top_m <= obs_elevation_m {
+                        layers[layer] = cloud;
                         continue;
                     }
+                    // Lossless geometric horizon cull: when even the near edge
+                    // of the cell's cloud top has apparent_elevation <= 0 deg,
+                    // `for_each_angular_cloud_rect_precomputed` emits zero
+                    // sky-bin rects, so skip solar and return-leg raytracing.
+                    if (cloud.top_m - obs_elevation_m) <= horizon_drop_m {
+                        continue;
+                    }
+                    any_layer_above_horizon = true;
+                    layers[layer] = cloud;
                     let target_body_risk_field = match layer {
                         HIGH => HIGH_TARGET_BODY_RISK,
                         MID => MID_TARGET_BODY_RISK,
@@ -11090,9 +11181,20 @@ impl Batch<'_> {
                     };
                     target_deep_risks[layer] = clamp01(finite(target_deep_risk));
                 }
-                if layers.iter().all(|cloud| cloud.amount == 0.0) {
+                if !any_layer_above_horizon {
                     if observer_cell_sample {
                         local_layers = layers;
+                    } else if sampled_layers.iter().any(|cloud| cloud.amount > 0.0) {
+                        let mut remaining = 1.0f32;
+                        let mut column_view = 0.0f32;
+                        for layer in [2usize, 1, 0] {
+                            let coverage = clamp01(
+                                sampled_layers[layer].amount * sampled_layers[layer].opacity,
+                            );
+                            column_view += remaining * coverage;
+                            remaining *= 1.0 - coverage;
+                        }
+                        ground_view_sum += geometry.area_weight * clamp01(column_view);
                     }
                     continue;
                 }
@@ -12073,6 +12175,51 @@ pub fn assess_batch_with_cancel_progress(
     cancel: &BatchCancel,
     progress: &(dyn Fn(u128) + Sync),
 ) -> Result<(), NationalAssessmentError> {
+    assess_batch_with_cancel_detailed_progress(
+        grid,
+        aerosol_profiles,
+        aerosol_level_count,
+        time_count,
+        cell_count,
+        observers,
+        observer_count,
+        samples,
+        sample_count,
+        step_count,
+        rows,
+        cols,
+        lat0,
+        lon0,
+        spacing,
+        radius_km,
+        output,
+        cancel,
+        &|update| progress(update.permille),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn assess_batch_with_cancel_detailed_progress(
+    grid: &[f32],
+    aerosol_profiles: &[f32],
+    aerosol_level_count: usize,
+    time_count: usize,
+    cell_count: usize,
+    observers: &[f32],
+    observer_count: usize,
+    samples: &[f32],
+    sample_count: usize,
+    step_count: usize,
+    rows: usize,
+    cols: usize,
+    lat0: f32,
+    lon0: f32,
+    spacing: f32,
+    radius_km: f32,
+    output: &mut [f32],
+    cancel: &BatchCancel,
+    progress: &(dyn Fn(BatchProgressUpdate) + Sync),
+) -> Result<(), NationalAssessmentError> {
     assess_batch_internal(
         grid,
         aerosol_profiles,
@@ -12116,7 +12263,7 @@ fn assess_batch_internal(
     radius_km: f32,
     output: &mut [f32],
     cancel: &BatchCancel,
-    progress: Option<&(dyn Fn(u128) + Sync)>,
+    progress: Option<&(dyn Fn(BatchProgressUpdate) + Sync)>,
 ) -> Result<(), NationalAssessmentError> {
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
@@ -12200,8 +12347,15 @@ fn assess_batch_internal(
         *started = std::time::Instant::now();
     };
     let mut phase_start = phase_timer;
-    let shared_nodes_progress =
-        progress.map(|callback| PhaseProgress::new(callback, 1600, 40, cell_count));
+    let shared_nodes_progress = progress.map(|callback| {
+        PhaseProgress::new(
+            BatchProgressPhase::SharedPathNodes,
+            callback,
+            1600,
+            40,
+            cell_count,
+        )
+    });
     let shared_solar_path_nodes =
         batch.build_shared_solar_path_nodes_with_progress(shared_nodes_progress.as_ref());
     phase_log("shared_solar_path_nodes", &mut phase_start);
@@ -12212,8 +12366,15 @@ fn assess_batch_internal(
         progress.finish();
     }
 
-    let node_sets_progress =
-        progress.map(|callback| PhaseProgress::new(callback, 1640, 40, cell_count));
+    let node_sets_progress = progress.map(|callback| {
+        PhaseProgress::new(
+            BatchProgressPhase::SharedPathNodeSets,
+            callback,
+            1640,
+            40,
+            cell_count,
+        )
+    });
     let shared_solar_path_node_sets =
         batch.build_shared_solar_path_node_sets_with_progress(node_sets_progress.as_ref());
     phase_log("shared_solar_path_node_sets", &mut phase_start);
@@ -12224,7 +12385,8 @@ fn assess_batch_internal(
         progress.finish();
     }
 
-    let wind_progress = progress.map(|callback| PhaseProgress::new(callback, 1680, 40, 1));
+    let wind_progress = progress
+        .map(|callback| PhaseProgress::new(BatchProgressPhase::SharedWinds, callback, 1680, 40, 1));
     let shared_winds = batch.build_shared_wind_cache();
     phase_log("shared_winds", &mut phase_start);
     if cancel.is_cancelled() {
@@ -12234,8 +12396,15 @@ fn assess_batch_internal(
         progress.finish();
     }
 
-    let motion_progress =
-        progress.map(|callback| PhaseProgress::new(callback, 1720, 40, cell_count));
+    let motion_progress = progress.map(|callback| {
+        PhaseProgress::new(
+            BatchProgressPhase::SharedMotion,
+            callback,
+            1720,
+            40,
+            cell_count,
+        )
+    });
     let shared_motion =
         batch.build_shared_motion_cache_with_progress(cancel, motion_progress.as_ref());
     phase_log("shared_motion", &mut phase_start);
@@ -12246,7 +12415,9 @@ fn assess_batch_internal(
         progress.finish();
     }
 
-    let terrain_progress = progress.map(|callback| PhaseProgress::new(callback, 1760, 40, 1));
+    let terrain_progress = progress.map(|callback| {
+        PhaseProgress::new(BatchProgressPhase::SharedTerrain, callback, 1760, 40, 1)
+    });
     let shared_terrain = batch.build_shared_terrain_cache();
     phase_log("shared_terrain", &mut phase_start);
     if cancel.is_cancelled() {
@@ -12256,8 +12427,15 @@ fn assess_batch_internal(
         progress.finish();
     }
 
-    let solar_samples_progress =
-        progress.map(|callback| PhaseProgress::new(callback, 1800, 40, cell_count));
+    let solar_samples_progress = progress.map(|callback| {
+        PhaseProgress::new(
+            BatchProgressPhase::SharedPathSamples,
+            callback,
+            1800,
+            40,
+            cell_count,
+        )
+    });
     let shared_solar_path_samples = batch.build_shared_solar_path_samples_with_progress(
         shared_solar_path_nodes.as_ref(),
         shared_motion.as_ref(),
@@ -12274,8 +12452,15 @@ fn assess_batch_internal(
         progress.finish();
     }
 
-    let sample_sets_progress =
-        progress.map(|callback| PhaseProgress::new(callback, 1840, 40, cell_count));
+    let sample_sets_progress = progress.map(|callback| {
+        PhaseProgress::new(
+            BatchProgressPhase::SharedPathSampleSets,
+            callback,
+            1840,
+            40,
+            cell_count,
+        )
+    });
     let shared_solar_path_sample_sets = batch.build_shared_solar_path_sample_sets_with_progress(
         shared_solar_path_node_sets.as_ref(),
         shared_motion.as_ref(),
@@ -12314,8 +12499,15 @@ fn assess_batch_internal(
     let observer_output_stride = step_count * OUTPUT_FIELDS;
     output.fill(0.0);
     let cancelled_during_work = AtomicBool::new(false);
-    let observer_work_progress =
-        progress.map(|callback| PhaseProgress::new(callback, 1880, 120, observer_count));
+    let observer_work_progress = progress.map(|callback| {
+        PhaseProgress::new(
+            BatchProgressPhase::Raytrace,
+            callback,
+            1880,
+            120,
+            observer_count,
+        )
+    });
     let observer_progress = observer_work_progress.as_ref();
     output
         .par_chunks_mut(step_count * OUTPUT_FIELDS)
@@ -18406,5 +18598,135 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn horizon_cull_preserves_all_angular_sky_fields_bitwise() {
+        let rows = 1;
+        let cols = 45;
+        let mut grid = vec![0.0f32; cols * GRID_FIELDS];
+        for col in 0..cols {
+            let cell = &mut grid[col * GRID_FIELDS..][..GRID_FIELDS];
+            cell[VISIBILITY] = 20_000.0;
+            // Place low, mid, and high clouds across 0..1000 km along the sun azimuth.
+            if col >= 2 {
+                cell[LOW] = 0.7;
+                cell[LOW_BLOCKER_OPACITY] = 0.5;
+                cell[LOW_MATERIAL] = 0.6;
+                cell[LOW_BASE] = 1200.0;
+                cell[LOW_TOP] = 2200.0;
+
+                cell[MID] = 0.6;
+                cell[MID_BLOCKER_OPACITY] = 0.4;
+                cell[MID_MATERIAL] = 0.7;
+                cell[MID_BASE] = 4500.0;
+                cell[MID_TOP] = 6000.0;
+
+                cell[HIGH] = 0.5;
+                cell[HIGH_BLOCKER_OPACITY] = 0.35;
+                cell[HIGH_MATERIAL] = 0.85;
+                cell[HIGH_BASE] = 9500.0;
+                cell[HIGH_TOP] = 11_500.0;
+            }
+        }
+        let observers = [0.0f32, 0.0, 0.0];
+        let mut samples = [0.0f32; SAMPLE_FIELDS];
+        samples[0] = -0.5;
+        samples[1] = 90.0;
+        samples[SAMPLE_VALID] = 1.0;
+        let batch = Batch {
+            grid: &grid,
+            aerosol_profiles: &[],
+            time_count: 1,
+            cell_count: cols,
+            observers: &observers,
+            samples: &samples,
+            step_count: 1,
+            rows,
+            cols,
+            lat0: 0.0,
+            lon0: 0.0,
+            spacing: 0.25,
+            radius_km: 1000.0,
+            observer_geometry_templates: None,
+        };
+        let mut culled_buffers = SkyBuffers::new();
+        let mut culled_out = [0.0f32; OUTPUT_FIELDS];
+        batch.assess_observer_sky_v2(0, &mut culled_out, &mut culled_buffers);
+
+        // Audit mode disables horizon pre-culling; every angular sky field must match bitwise.
+        let mut reference_buffers = SkyBuffers::new();
+        let mut reference_out = [0.0f32; OUTPUT_FIELDS];
+        let mut audit = PathAuditSummary::default();
+        batch.assess_observer_sky_v2_with_audit(
+            0,
+            &mut reference_out,
+            &mut reference_buffers,
+            &mut audit,
+        );
+        for offset in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 19, 27, 28, 29, 30, 31] {
+            let idx = VIEW_DIAGNOSTIC_OFFSET + offset;
+            assert_eq!(
+                culled_out[idx].to_bits(),
+                reference_out[idx].to_bits(),
+                "angular diagnostic offset {offset} diverged: culled={} ref={}",
+                culled_out[idx],
+                reference_out[idx]
+            );
+        }
+        assert!(culled_out[VIEW_DIAGNOSTIC_OFFSET] > 0.0);
+    }
+
+    #[test]
+    fn detailed_progress_reports_live_raytrace_observer_counts() {
+        let grid = vec![0.0f32; 4 * GRID_FIELDS];
+        let aerosol_profiles = vec![0.0f32; 4 * AEROSOL_PROFILE_LEVELS];
+        let observer_count = 32;
+        let mut observers = Vec::with_capacity(observer_count * OBSERVER_FIELDS);
+        let mut samples = Vec::with_capacity(observer_count * SAMPLE_FIELDS);
+        for idx in 0..observer_count {
+            observers.extend_from_slice(&[0.0, 0.25 * (idx % 2) as f32, 0.0]);
+            samples.extend_from_slice(&[-0.5, 90.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        }
+        let mut output = vec![0.0f32; observer_count * OUTPUT_FIELDS];
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        assess_batch_with_cancel_detailed_progress(
+            &grid,
+            &aerosol_profiles,
+            AEROSOL_PROFILE_LEVELS,
+            1,
+            4,
+            &observers,
+            observer_count,
+            &samples,
+            observer_count,
+            1,
+            2,
+            2,
+            0.0,
+            0.0,
+            0.25,
+            200.0,
+            &mut output,
+            &BatchCancel::default(),
+            &move |update| captured.lock().unwrap().push(update),
+        )
+        .expect("batch should succeed");
+
+        let events = events.lock().unwrap();
+        let raytrace: Vec<_> = events
+            .iter()
+            .copied()
+            .filter(|e| e.phase == BatchProgressPhase::Raytrace)
+            .collect();
+        assert!(!raytrace.is_empty());
+        assert_eq!(
+            raytrace.last().map(|e| (e.completed, e.total)),
+            Some((observer_count, observer_count))
+        );
+        assert!(raytrace
+            .windows(2)
+            .all(|w| w[0].completed <= w[1].completed));
     }
 }
