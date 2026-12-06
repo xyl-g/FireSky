@@ -1,7 +1,7 @@
 import L from "leaflet";
 import { gridColor } from "./map-grid";
 import type { GridCell } from "./map-grid";
-import { gridSampler, regionalFill, type GridStyle } from "./grid-interpolation";
+import { gridSampler, regionalFill, writeRegionalFill, type GridStyle } from "./grid-interpolation";
 
 /** One viewport canvas for all cells, following desktop/assets/map.html:608-697. */
 export class ForecastGridLayer extends L.Layer {
@@ -46,7 +46,7 @@ export class ForecastGridLayer extends L.Layer {
         const lon = west - half + (x + .5) / raster.width * (east - west + this.spacing);
         const value = sample(lat, lon);
         if (value === null) continue;
-        pixels.data.set(regionalFill(value), (y * raster.width + x) * 4);
+        writeRegionalFill(value, pixels.data, (y * raster.width + x) * 4);
       }
     }
     ctx.putImageData(pixels, 0, 0); this.raster = raster;
@@ -76,14 +76,20 @@ export class ForecastGridLayer extends L.Layer {
     const map = this.owner, canvas = this.canvas;
     if (!map || !canvas) return;
     const size = map.getSize(), ratio = window.devicePixelRatio || 1;
-    canvas.width = Math.round(size.x * ratio);
-    canvas.height = Math.round(size.y * ratio);
-    canvas.style.width = `${size.x}px`;
-    canvas.style.height = `${size.y}px`;
+    const targetWidth = Math.round(size.x * ratio);
+    const targetHeight = Math.round(size.y * ratio);
+    const resized = canvas.width !== targetWidth || canvas.height !== targetHeight;
+    if (resized) {
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      canvas.style.width = `${size.x}px`;
+      canvas.style.height = `${size.y}px`;
+    }
     L.DomUtil.setPosition(canvas, map.containerPointToLayerPoint([0, 0]));
     const ctx = canvas.getContext("2d");
     if (!ctx) { this.onError(); return; }
-    ctx.scale(ratio, ratio);
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    if (!resized) ctx.clearRect(0, 0, size.x, size.y);
     const bounds = map.getBounds(), half = this.spacing / 2;
     if (this.style.smooth) this.smoothRaster();
     const interpolated = this.style.smooth && this.raster && this.rasterBounds;

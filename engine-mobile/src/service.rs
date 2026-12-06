@@ -9,13 +9,175 @@
 //! in-flight request ids so `fsm_cancel` keeps its synchronous 0/1 contract.
 
 use crate::pipe::{self, PipeWriter};
-use serde_json::{json, Value};
+use serde_json::json;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+
+/// Scan a top-level JSON object for up to two string fields without building a
+/// `serde_json::Value` DOM tree, stopping as soon as both fields are found so
+/// multi-MB `"result"` payloads are never allocated or even traversed when
+/// `"id"` and `"type"` appear before `"result"`.
+fn extract_top_level_str_fields<'a>(
+    input: &'a str,
+    key_a: &str,
+    key_b: &str,
+) -> (Option<Cow<'a, str>>, Option<Cow<'a, str>>) {
+    let bytes = input.as_bytes();
+    let mut pos = skip_ws(bytes, 0);
+    if bytes.get(pos) != Some(&b'{') {
+        return (None, None);
+    }
+    pos += 1;
+    let mut val_a: Option<Cow<'a, str>> = None;
+    let mut val_b: Option<Cow<'a, str>> = None;
+
+    loop {
+        pos = skip_ws(bytes, pos);
+        match bytes.get(pos) {
+            Some(&b'}') | None => break,
+            Some(&b'"') => {}
+            Some(_) => return (None, None),
+        }
+        let Some((key, next_pos)) = parse_json_string(input, bytes, pos) else {
+            return (None, None);
+        };
+        pos = skip_ws(bytes, next_pos);
+        if bytes.get(pos) != Some(&b':') {
+            return (None, None);
+        }
+        pos = skip_ws(bytes, pos + 1);
+
+        let match_a = val_a.is_none() && key.as_ref() == key_a;
+        let match_b = val_b.is_none() && key.as_ref() == key_b;
+        if (match_a || match_b) && bytes.get(pos) == Some(&b'"') {
+            let Some((val, after_val)) = parse_json_string(input, bytes, pos) else {
+                return (None, None);
+            };
+            if match_a {
+                val_a = Some(val);
+            } else {
+                val_b = Some(val);
+            }
+            pos = after_val;
+            if val_a.is_some() && val_b.is_some() {
+                break;
+            }
+        } else {
+            let Some(after_val) = skip_json_value(bytes, pos) else {
+                return (None, None);
+            };
+            pos = after_val;
+        }
+
+        pos = skip_ws(bytes, pos);
+        match bytes.get(pos) {
+            Some(&b',') => pos += 1,
+            Some(&b'}') => break,
+            _ => return (None, None),
+        }
+    }
+    (val_a, val_b)
+}
+
+fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(&b) = bytes.get(pos) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn parse_json_string<'a>(
+    input: &'a str,
+    bytes: &[u8],
+    start: usize,
+) -> Option<(Cow<'a, str>, usize)> {
+    debug_assert_eq!(bytes.get(start), Some(&b'"'));
+    let mut pos = start + 1;
+    let mut has_escape = false;
+    while let Some(&b) = bytes.get(pos) {
+        match b {
+            b'"' => {
+                let raw = &input[start..=pos];
+                let decoded = if has_escape {
+                    Cow::Owned(serde_json::from_str::<String>(raw).ok()?)
+                } else {
+                    Cow::Borrowed(&input[start + 1..pos])
+                };
+                return Some((decoded, pos + 1));
+            }
+            b'\\' => {
+                has_escape = true;
+                pos += 2;
+            }
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    match first {
+        b'"' => {
+            let mut pos = start + 1;
+            while let Some(&b) = bytes.get(pos) {
+                match b {
+                    b'"' => return Some(pos + 1),
+                    b'\\' => pos += 2,
+                    _ => pos += 1,
+                }
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut pos = start;
+            let mut in_string = false;
+            while let Some(&b) = bytes.get(pos) {
+                if in_string {
+                    match b {
+                        b'"' => in_string = false,
+                        b'\\' => pos += 1,
+                        _ => {}
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(pos + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                pos += 1;
+            }
+            None
+        }
+        _ => {
+            let mut pos = start;
+            while let Some(&b) = bytes.get(pos) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                pos += 1;
+            }
+            (pos > start).then_some(pos)
+        }
+    }
+}
 
 /// Frame sink: one serialized JSON frame per call, without trailing newline.
 pub type FrameSink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -38,32 +200,46 @@ struct FrameWriter {
     sink: FrameSink,
     active: Arc<Mutex<BTreeMap<String, usize>>>,
     buffer: Vec<u8>,
+    read_pos: usize,
 }
 
 impl Write for FrameWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.buffer.extend_from_slice(bytes);
-        while let Some(position) = self.buffer.iter().position(|&byte| byte == b'\n') {
-            let line: Vec<u8> = self.buffer.drain(..=position).collect();
-            let text = String::from_utf8_lossy(&line[..line.len() - 1]);
-            if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                if matches!(value["type"].as_str(), Some("result" | "error")) {
-                    if let Some(id) = value["id"].as_str() {
-                        let mut active = self
-                            .active
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let Some(count) = active.get_mut(id) {
-                            if *count <= 1 {
-                                active.remove(id);
-                            } else {
-                                *count -= 1;
-                            }
+        while let Some(rel_pos) = self.buffer[self.read_pos..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        {
+            let line_end = self.read_pos + rel_pos;
+            let text = String::from_utf8_lossy(&self.buffer[self.read_pos..line_end]);
+            let (kind, id) = extract_top_level_str_fields(&text, "type", "id");
+            if matches!(kind.as_deref(), Some("result" | "error")) {
+                if let Some(id) = id.as_deref() {
+                    let mut active = self
+                        .active
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(count) = active.get_mut(id) {
+                        if *count <= 1 {
+                            active.remove(id);
+                        } else {
+                            *count -= 1;
                         }
                     }
                 }
             }
             (self.sink)(&text);
+            self.read_pos = line_end + 1;
+        }
+        if self.read_pos == self.buffer.len() {
+            self.buffer.clear();
+            self.read_pos = 0;
+            if self.buffer.capacity() > 256 * 1024 {
+                self.buffer.shrink_to(64 * 1024);
+            }
+        } else if self.read_pos > 64 * 1024 {
+            self.buffer.drain(..self.read_pos);
+            self.read_pos = 0;
         }
         Ok(bytes.len())
     }
@@ -87,6 +263,7 @@ pub fn start(workspace: &Path, sink: FrameSink) -> Result<Started, String> {
         sink,
         active: active.clone(),
         buffer: Vec::new(),
+        read_pos: 0,
     };
     let thread = std::thread::Builder::new()
         .name("fsmobile-desktop".into())
@@ -112,14 +289,12 @@ impl Started {
     pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
         const MAX_FRAME_BYTES: usize = 1024 * 1024;
         let tracked_id = if bytes.len() <= MAX_FRAME_BYTES {
-            serde_json::from_slice::<Value>(bytes)
-                .ok()
-                .and_then(|value| {
-                    let method = value["method"].as_str().unwrap_or_default();
-                    let id = value["id"].as_str()?;
-                    (!id.is_empty() && !matches!(method, "hello" | "cancel"))
-                        .then(|| id.to_string())
-                })
+            std::str::from_utf8(bytes).ok().and_then(|text| {
+                let (method, id) = extract_top_level_str_fields(text, "method", "id");
+                let method = method.as_deref().unwrap_or_default();
+                let id = id.as_deref()?;
+                (!id.is_empty() && !matches!(method, "hello" | "cancel")).then(|| id.to_string())
+            })
         } else {
             None
         };
@@ -196,5 +371,38 @@ impl Drop for Started {
     fn drop(&mut self) {
         // EOF unblocks the wire loop even if `stop` was never called.
         self.writer.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_top_level_fields_ignores_nested_keys_and_handles_escapes() {
+        let frame = r#"{"result":{"type":"nested","id":"wrong"},"type":"result","id":"req\"1"}"#;
+        let (kind, id) = extract_top_level_str_fields(frame, "type", "id");
+        assert_eq!(kind.as_deref(), Some("result"));
+        assert_eq!(id.as_deref(), Some(r#"req"1"#));
+    }
+
+    #[test]
+    fn frame_writer_cursor_retires_active_ids_across_chunks() {
+        let active = Arc::new(Mutex::new(BTreeMap::from([("req-1".to_string(), 1usize)])));
+        let frames = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_frames = frames.clone();
+        let mut writer = FrameWriter {
+            sink: Arc::new(move |line| sink_frames.lock().unwrap().push(line.to_string())),
+            active: active.clone(),
+            buffer: Vec::new(),
+            read_pos: 0,
+        };
+        writer.write_all(br#"{"id":"req-1","type":"#).unwrap();
+        assert_eq!(frames.lock().unwrap().len(), 0);
+        writer
+            .write_all(b"\"result\",\"result\":{\"ok\":true}}\n")
+            .unwrap();
+        assert_eq!(frames.lock().unwrap().len(), 1);
+        assert!(!active.lock().unwrap().contains_key("req-1"));
     }
 }
