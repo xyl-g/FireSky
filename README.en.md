@@ -7,7 +7,7 @@ native desktop clients**. The physics follows the methodology of the
 
 > 中文文档：[README.md](README.md)
 
-> v2.6.9 hardens macOS updater, local HTTP server, and pipe lifecycles, and delivers lossless hot-path optimizations for macOS regional heatmap rendering and satellite HSD decode/advection. See [CHANGELOG.md](CHANGELOG.md).
+> v2.6.9 adds concurrent cross-source background sync, hardens macOS updater/local HTTP server/pipe lifecycles, and delivers lossless hot-path optimizations for macOS regional heatmap rendering and satellite HSD decode/advection. See [CHANGELOG.md](CHANGELOG.md).
 >
 > Current release **v2.6.9** (see [Download & install](#download--install-releases)):
 > macOS DMGs (dual arch), Windows zip + installer (x64/ARM64), universal Android

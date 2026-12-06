@@ -10,6 +10,8 @@ Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
 ## v2.6.9 (2026-12-06)
 
+- **后台数据同步支持跨数据源并发下载**：将 `desktop_sync::run()` 由 `gfs → ec → cams` 串行循环升级为 `std::thread::scope` 跨源并发执行（单源内部维持 4 并发文件池，各源独立锁与进度文件隔离），显著缩短多源同步总耗时（CAMS 排队/GEOS-FP 下载不再等待 GFS/EC 全部结束），同时保持轮次总进度汇总、手动优先秒级让路与状态合并契约一致。
+  **Concurrent cross-source background sync**: upgrades `desktop_sync::run()` from serial `gfs → ec → cams` execution to concurrent execution via `std::thread::scope` (keeping 4-worker per-source file pools and isolated per-source locks/progress files), reducing multi-source sync wall time while preserving aggregate progress, manual-yield priority, and state/retention contracts.
 - **macOS 原生更新器、本地服务与管道稳定性加固**：修复 `Updater.installArchive` 中 `defer` LIFO 顺序反转导致临时挂载点无法卸载清理的问题及取消更新检查误报失败的问题；消除 `LocalServerController.start` 重复并发终止旧进程的竞态，并为健康检查超时补充 `SIGKILL` 兜底；将 `EngineClient` JSONL 管道接收改为游标扫描批量回收。
   **macOS updater, local HTTP server & pipe hardening**: fixes reversed LIFO `defer` order in `Updater.installArchive` (preventing stale mountpoints) and cancellation handling in `checkForUpdates`; removes duplicate concurrent termination of prior server processes in `LocalServerController.start` and adds `SIGKILL` fallback on startup timeout; replaces per-line `Data` shifting in `EngineClient` stdout reading with cursor-based batch reclamation.
 - **macOS 区域平滑热力图与卫星解码/平流无损性能优化**：常量化 `RegionalPalette` 色阶并展开 `RegionalMapLayers.buildSmoothOverlay` 双线性累加，消除每帧约 730 万次临时堆分配；为 `hsd_raw` 增加红外辐射定标 `u16` 懒加载 LUT 与静止轨道投影行列三角函数预计算；在 `desktop_hsd_advection` 中将行不变量外提并展开双线性四邻域热循环（所有输出与像素逐比特一致）。

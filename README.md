@@ -7,7 +7,7 @@ A burning-sunset prediction stack: **native Rust prediction engine and HTTP serv
 
 > English documentation: [README.en.md](README.en.md)
 
-> v2.6.9 加固 macOS 更新器/本地服务/管道生命周期，并无损优化 macOS 区域热力图渲染与卫星 HSD 解码/平流热路径，详见 [CHANGELOG.md](CHANGELOG.md)。
+> v2.6.9 支持多数据源并发同步下载、加固 macOS 更新器/本地服务/管道生命周期，并无损优化 macOS 区域热力图渲染与卫星 HSD 解码/平流热路径，详见 [CHANGELOG.md](CHANGELOG.md)。
 >
 > 当前版本 **v2.6.9**（见[下载安装](#下载安装releases)）：macOS DMG（双架构）、
 > Windows zip + 安装器（x64/ARM64）、Android 通用 APK 与 iOS 未签名 IPA

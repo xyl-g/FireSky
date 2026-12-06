@@ -1873,14 +1873,27 @@ pub fn run(
         }
     };
 
-    let mut results = Map::new();
-    let mut outcomes: Vec<RoundOutcome> = Vec::new();
-    let mut stop = cancel.load(Ordering::Acquire);
+    let stop = AtomicBool::new(cancel.load(Ordering::Acquire));
+    if !stop.load(Ordering::Acquire) && take_manual_yield(context.workspace) {
+        stop.store(true, Ordering::Release);
+        cancel.store(true, Ordering::Release);
+    }
     let total = requested.len();
-    for (index, name) in requested.iter().enumerate() {
+    let source_percents: Vec<AtomicUsize> = (0..total).map(|_| AtomicUsize::new(0)).collect();
+    let aggregate_percent = || -> usize {
+        let sum: usize = source_percents
+            .iter()
+            .map(|p| p.load(Ordering::Acquire).min(100))
+            .sum();
+        (sum / total.max(1)).min(100)
+    };
+    let run_one_source = |index: usize,
+                          name: &'static str|
+     -> Result<(String, Value, Option<RoundOutcome>), String> {
         // v1.9.7：源边界让路——手动 prepare/forecast 等待期间不再启动新源。
-        if take_manual_yield(context.workspace) {
-            stop = true;
+        if !stop.load(Ordering::Acquire) && take_manual_yield(context.workspace) {
+            stop.store(true, Ordering::Release);
+            cancel.store(true, Ordering::Release);
         }
         let publication = publications
             .get(publication_name(name))
@@ -1906,28 +1919,28 @@ pub fn run(
                 "publication_verified": verified,
                 "error": error,
                 "retention": Value::Null,
-                "task_id": task_json,
+                "task_id": task_json.clone(),
             });
-            if *name == "cams" {
+            if name == "cams" {
                 row["aerosol_source"] = json!(aerosol_source);
             }
             row
         };
-        if stop {
+        if stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+            source_percents[index].store(100, Ordering::Release);
             let source = cancelled_row(Value::Null);
-            outcomes.push(RoundOutcome {
-                name: (*name).to_owned(),
+            let outcome = RoundOutcome {
+                name: name.to_owned(),
                 status: "cancelled",
                 last_cycle: None,
                 coverage_fingerprint: None,
                 source: source.clone(),
-            });
-            results.insert((*name).to_owned(), source);
-            continue;
+            };
+            return Ok((name.to_owned(), source, Some(outcome)));
         }
         // Per-source cross-process lock (`sync-{name}.lock`): guarantees the same
-        // source is never downloaded twice concurrently while letting unlocked fast
-        // sources (`gfs`/`ec`) run freely even when `cams` is queued in ADS.
+        // source is never downloaded twice concurrently while letting unlocked
+        // sources run concurrently in parallel.
         let lock_path = source_lock_path(&state_file, name);
         if let Some(parent) = lock_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1959,17 +1972,18 @@ pub fn run(
                     "retention": Value::Null,
                     "task_id": task_json.clone(),
                 });
-                if *name == "cams" {
+                if name == "cams" {
                     source["aerosol_source"] = json!(aerosol_source);
                 }
+                source_percents[index].store(100, Ordering::Release);
                 let _ = progress(json!({
                     "stage": "sync",
-                    "percent": (index + 1) * 100 / total,
+                    "percent": aggregate_percent(),
+                    "source_percent": 100,
                     "source": name,
                     "message": message,
                 }));
-                results.insert((*name).to_owned(), source);
-                continue;
+                return Ok((name.to_owned(), source, None));
             }
         };
         let progress_path = source_progress_path(&state_file, name);
@@ -1977,33 +1991,37 @@ pub fn run(
             path: progress_path.clone(),
         };
         let message = format!("正在同步 {} 最新周期", label_for(name));
-        let init_event = json!({"stage":"sync","percent":index * 100 / total,"source_percent":0,"source":name,"message":message});
+        let init_event = json!({
+            "stage": "sync",
+            "percent": aggregate_percent().min(99),
+            "source_percent": 0,
+            "source": name,
+            "message": message,
+        });
         write_source_progress(&progress_path, &init_event);
         if progress(init_event).is_err() {
-            stop = true;
+            stop.store(true, Ordering::Release);
+            cancel.store(true, Ordering::Release);
+            source_percents[index].store(100, Ordering::Release);
             let source = cancelled_row(Value::Null);
-            outcomes.push(RoundOutcome {
-                name: (*name).to_owned(),
+            let outcome = RoundOutcome {
+                name: name.to_owned(),
                 status: "cancelled",
                 last_cycle: None,
                 coverage_fingerprint: None,
                 source: source.clone(),
-            });
-            results.insert((*name).to_owned(), source);
-            continue;
+            };
+            return Ok((name.to_owned(), source, Some(outcome)));
         }
         // This source actually starts now: manual runs reset the breaker
         // immediately; automatic cooldown retries keep consecutive_failures
         // intact so repeated failures escalate cleanly (`30m -> 60m -> 120m -> 240m`).
-        let source_state = match commit_source_attempt(
+        let source_state = commit_source_attempt(
             &state_file,
             name,
             DateTime::<Utc>::from(SystemTime::now()),
             !auto_tick,
-        ) {
-            Ok(snapshot) => snapshot,
-            Err(error) => return Err(error),
-        };
+        )?;
 
         let mut is_current = false;
         let footprint = expected_fingerprint(name, &settings).ok();
@@ -2038,7 +2056,7 @@ pub fn run(
                     "elapsed_ms": 0.0,
                     "current_cycle": time_contract::iso(last),
                 }))
-            } else if *name == "gfs"
+            } else if name == "gfs"
                 && last.is_some_and(|last| cycle <= last)
                 && gfs_cache_complete(context, &anchor, cycle, horizon)?
             {
@@ -2057,15 +2075,26 @@ pub fn run(
                 // New cycle, or the same cycle with a stale/untracked
                 // footprint: re-run the provider; per-lead resolve reuses
                 // covering cache files and only downloads what is missing.
-                // v1.9.6：把本源在轮内的百分比区间细分为文件进度——长下载
-                // （GFS 20+ min）期间 UI 不再停在源起点百分比不动。
-                let base_percent = index * 100 / total;
-                let span_percent = 100 / total.max(1);
                 let source_key: &str = name;
                 let source_started = Instant::now();
                 let yield_workspace = context.workspace.to_path_buf();
                 let last_disk_ms = AtomicU64::new(0);
-                let persisted_progress = |event: Value| -> Result<(), String> {
+                let persisted_progress = |mut event: Value| -> Result<(), String> {
+                    if let Some(obj) = event.as_object_mut() {
+                        if let Some(src_pct) = obj
+                            .get("source_percent")
+                            .or_else(|| obj.get("percent"))
+                            .and_then(Value::as_f64)
+                        {
+                            let clamped = (src_pct.round().clamp(0.0, 99.0)) as usize;
+                            source_percents[index].store(clamped, Ordering::Release);
+                            obj.entry("source_percent".to_owned())
+                                .or_insert_with(|| json!(clamped));
+                            obj.insert("percent".into(), json!(aggregate_percent().min(99)));
+                        }
+                        obj.entry("source".to_owned())
+                            .or_insert_with(|| json!(source_key));
+                    }
                     let now_ms = source_started.elapsed().as_millis() as u64;
                     let prev_ms = last_disk_ms.load(Ordering::Acquire);
                     if now_ms.saturating_sub(prev_ms) >= 800
@@ -2075,23 +2104,26 @@ pub fn run(
                     {
                         write_source_progress(&progress_path, &event);
                     }
-                    progress(event)
+                    if let Err(err) = progress(event) {
+                        stop.store(true, Ordering::Release);
+                        cancel.store(true, Ordering::Release);
+                        return Err(err);
+                    }
+                    Ok(())
                 };
                 let file_progress = |done: u64, total_files: u64, bytes: u64| {
-                    // 手动优先：文件粒度让路（秒级生效），错误会置取消位。
+                    // 手动优先：文件粒度让路（秒级生效），错误会置取消位并通知同轮其他并发源。
                     if take_manual_yield(&yield_workspace) {
+                        stop.store(true, Ordering::Release);
+                        cancel.store(true, Ordering::Release);
                         return Err("manual prepare/forecast takes priority".into());
                     }
-                    let within = if total_files == 0 {
-                        0
-                    } else {
-                        done.min(total_files) * span_percent as u64 / total_files
-                    };
                     let source_percent = if total_files == 0 {
                         0
                     } else {
                         (done.min(total_files) * 100 / total_files).min(99) as usize
                     };
+                    source_percents[index].store(source_percent, Ordering::Release);
                     // v1.9.7：吞吐随事件计算（MB/s）；v2.0.0：全缓存命中时明确标注
                     // 「校验缓存」而非「正在下载 0.0 MB/s」，并输出单源独立百分比 source_percent。
                     let source_elapsed_ms = source_started.elapsed().as_secs_f64() * 1000.0;
@@ -2118,7 +2150,7 @@ pub fn run(
                     };
                     persisted_progress(json!({
                         "stage": "sync",
-                        "percent": (base_percent + within as usize).min(99),
+                        "percent": aggregate_percent().min(99),
                         "source_percent": source_percent,
                         "source": source_key,
                         "message": message,
@@ -2128,7 +2160,7 @@ pub fn run(
                         "elapsed_ms": source_elapsed_ms,
                     }))
                 };
-                match *name {
+                match name {
                     "cams" => sync_cams(
                         context,
                         &persisted_progress,
@@ -2150,8 +2182,8 @@ pub fn run(
                 }
             }
         };
-        let was_cancelled = cancel.load(Ordering::Acquire);
-        let status: &str = if was_cancelled || stop {
+        let was_cancelled = cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire);
+        let status: &str = if was_cancelled {
             "cancelled"
         } else if outcome.is_err() {
             "failed"
@@ -2163,7 +2195,7 @@ pub fn run(
         // When CAMS falls back from a prematurely advertised cycle to the
         // previous archived cycle, record the actual downloaded run_time_utc
         // so the next round still upgrades once the newer cycle lands in MARS.
-        let effective_cycle = if status == "synced" && *name == "cams" {
+        let effective_cycle = if status == "synced" && name == "cams" {
             outcome
                 .as_ref()
                 .ok()
@@ -2207,11 +2239,11 @@ pub fn run(
             }),
         };
         source["status"] = json!(status);
-        if *name == "cams" {
+        if name == "cams" {
             source["aerosol_source"] = json!(aerosol_source);
         }
-        outcomes.push(RoundOutcome {
-            name: (*name).to_owned(),
+        let round_outcome = RoundOutcome {
+            name: name.to_owned(),
             status,
             last_cycle: if status == "synced" {
                 effective_cycle.map(time_contract::iso)
@@ -2224,24 +2256,66 @@ pub fn run(
                 None
             },
             source: source.clone(),
-        });
-        if !stop {
-            let label = if *name == "cams" {
+        };
+        source_percents[index].store(100, Ordering::Release);
+        if !stop.load(Ordering::Acquire) {
+            let label = if name == "cams" {
                 aerosol_label(&settings)
             } else {
                 source_label(name)
             };
             let message = format!("{} 同步{}", label, sync_status_label(status));
-            if progress(
-                json!({"stage":"sync","percent":(index + 1) * 100 / total,"source_percent":100,"source":name,"message":message}),
-            )
+            if progress(json!({
+                "stage": "sync",
+                "percent": aggregate_percent(),
+                "source_percent": 100,
+                "source": name,
+                "message": message,
+            }))
             .is_err()
             {
-                stop = true;
+                stop.store(true, Ordering::Release);
+                cancel.store(true, Ordering::Release);
             }
         }
-        results.insert((*name).to_owned(), source);
+        Ok((name.to_owned(), source, Some(round_outcome)))
+    };
+
+    let per_source_results: Vec<Result<(String, Value, Option<RoundOutcome>), String>> =
+        if total <= 1 {
+            requested
+                .iter()
+                .enumerate()
+                .map(|(index, &name)| run_one_source(index, name))
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = requested
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &name)| scope.spawn(move || run_one_source(index, name)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("data sync source worker panicked".into()))
+                    })
+                    .collect()
+            })
+        };
+
+    let mut results = Map::new();
+    let mut outcomes: Vec<RoundOutcome> = Vec::new();
+    for entry in per_source_results {
+        let (name, source, outcome) = entry?;
+        if let Some(outcome) = outcome {
+            outcomes.push(outcome);
+        }
+        results.insert(name, source);
     }
+    let stop = stop.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
     let statuses: Vec<String> = results
         .values()
         .filter_map(|source| source["status"].as_str().map(str::to_owned))
