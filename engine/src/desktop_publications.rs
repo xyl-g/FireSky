@@ -320,7 +320,7 @@ fn query(
 
 fn cached(source: &str, now: DateTime<Utc>) -> Option<Value> {
     let key = format!("{source}:{}", now.format("%Y%m%d%H"));
-    let mut values = cache().lock().unwrap();
+    let mut values = cache().lock().unwrap_or_else(|e| e.into_inner());
     let (created, value) = values.get(&key)?.clone();
     if created.elapsed() < CACHE_TTL {
         return Some(value);
@@ -334,7 +334,7 @@ fn store(source: &str, now: DateTime<Utc>, value: Value) -> Value {
         return value;
     }
     let key = format!("{source}:{}", now.format("%Y%m%d%H"));
-    let mut values = cache().lock().unwrap();
+    let mut values = cache().lock().unwrap_or_else(|e| e.into_inner());
     values.retain(|_, (created, _)| created.elapsed() < CACHE_TTL);
     values.insert(key, (Instant::now(), value.clone()));
     value

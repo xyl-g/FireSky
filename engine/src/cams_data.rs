@@ -48,7 +48,7 @@ impl Slot {
             (Mutex::new(0), Condvar::new(), limit)
         });
         let deadline = Instant::now() + StdDuration::from_secs_f64(seconds);
-        let mut value = active.lock().unwrap();
+        let mut value = active.lock().unwrap_or_else(|e| e.into_inner());
         while *value >= *limit {
             check_cancelled(cancel)?;
             let left = deadline.saturating_duration_since(Instant::now());
@@ -57,7 +57,7 @@ impl Slot {
             }
             value = cond
                 .wait_timeout(value, left.min(StdDuration::from_millis(50)))
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
         check_cancelled(cancel)?;
@@ -67,9 +67,11 @@ impl Slot {
 }
 impl Drop for Slot {
     fn drop(&mut self) {
-        let (active, cond, _) = SLOTS.get().unwrap();
-        *active.lock().unwrap() -= 1;
-        cond.notify_one();
+        if let Some((active, cond, _)) = SLOTS.get() {
+            let mut value = active.lock().unwrap_or_else(|e| e.into_inner());
+            *value = value.saturating_sub(1);
+            cond.notify_one();
+        }
     }
 }
 

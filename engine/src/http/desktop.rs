@@ -177,7 +177,7 @@ impl Registry {
     }
 
     fn snapshot(&self, request_id: &str) -> ApiResult {
-        let mut jobs = self.jobs.lock().unwrap();
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut jobs);
         let job = jobs.get(request_id).ok_or_else(missing_job)?;
         Ok(Json(snapshot_value(request_id, &self.instance_id, job)))
@@ -190,7 +190,7 @@ impl Registry {
     }
 
     fn mark_cancel(&self, request_id: &str) -> Result<bool, ApiError> {
-        let mut jobs = self.jobs.lock().unwrap();
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut jobs);
         let job = jobs.get_mut(request_id).ok_or_else(missing_job)?;
         let requested = job.completed.is_none();
@@ -201,7 +201,7 @@ impl Registry {
     }
 
     fn release(&self, request_id: &str) -> ApiResult {
-        let mut jobs = self.jobs.lock().unwrap();
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut jobs);
         if jobs
             .get(request_id)
@@ -216,7 +216,7 @@ impl Registry {
     }
 
     fn progress(&self, request_id: &str, progress: Value) -> Result<(), String> {
-        let mut jobs = self.jobs.lock().unwrap();
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let job = jobs
             .get_mut(request_id)
             .ok_or("desktop HTTP job disappeared")?;
@@ -244,7 +244,7 @@ impl Registry {
         mut outcome: Result<Value, String>,
         task: Option<crate::task_history::Task>,
     ) {
-        let mut jobs = self.jobs.lock().unwrap();
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = jobs.get_mut(request_id) {
             let cancelled = job.cancel.load(Ordering::Acquire);
             if let Some(task) = task {
@@ -373,7 +373,11 @@ async fn start(
         .into());
     }
     let (permit, cancel) = {
-        let mut jobs = app.desktop_jobs.jobs.lock().unwrap();
+        let mut jobs = app
+            .desktop_jobs
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         prune(&mut jobs);
         if jobs.contains_key(&request.request_id) {
             return Err(ApiError(
@@ -415,7 +419,7 @@ async fn start(
             app.desktop_jobs
                 .jobs
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&request.request_id);
             return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, message).into());
         }
@@ -559,7 +563,11 @@ async fn events(
 ) -> Result<Response, Error> {
     app.desktop_jobs.check_instance(&instance.instance_id)?;
     let (rx, snapshot) = {
-        let mut jobs = app.desktop_jobs.jobs.lock().unwrap();
+        let mut jobs = app
+            .desktop_jobs
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         prune(&mut jobs);
         let job = jobs.get(&request_id).ok_or_else(missing_job)?;
         // Subscribe before reading the snapshot so no event between snapshot and

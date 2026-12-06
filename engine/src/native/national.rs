@@ -3743,9 +3743,73 @@ struct AngularReduction {
     clear_gap_count_weighted_sum: f32,
 }
 
-fn reduce_angular_fields(buffers: &SkyBuffers) -> AngularReduction {
+#[inline(always)]
+fn accumulate_angular_cell(buffers: &SkyBuffers, reduction: &mut AngularReduction, index: usize) {
+    let azimuth_bin = index / VIEW_ELEVATION_BINS;
+    let elevation_bin = index % VIEW_ELEVATION_BINS;
+    let solid_angle_weight =
+        VIEW_ELEVATION_SOLID_ANGLE_WEIGHTS[elevation_bin] * view_azimuth_weight(azimuth_bin);
+
+    reduction.candidate_solid_angle += clamp01(buffers.ledger_view[index]) * solid_angle_weight;
+    reduction.target_eligible_solid_angle +=
+        clamp01(buffers.ledger_target_eligible[index]) * solid_angle_weight;
+    reduction.geometry_reachable_solid_angle +=
+        clamp01(buffers.ledger_geometry_reachable[index]) * solid_angle_weight;
+    reduction.external_path_transmission_solid_angle +=
+        clamp01(buffers.ledger_external_path_transmission[index]) * solid_angle_weight;
+    reduction.unoccluded_burn_upper_solid_angle +=
+        clamp01(buffers.unoccluded_burn_upper[index]) * solid_angle_weight;
+    reduction.field_view_solid_angle += clamp01(buffers.sky_view[index]) * solid_angle_weight;
+    reduction.field_burn_solid_angle += clamp01(buffers.sky_burn[index]) * solid_angle_weight;
+    reduction.field_load_solid_angle += clamp01(buffers.sky_load[index]) * solid_angle_weight;
+    reduction.field_material_load_solid_angle +=
+        clamp01(buffers.sky_material_load[index]) * solid_angle_weight;
+    reduction.field_incoming_aerosol_load_solid_angle +=
+        clamp01(buffers.sky_incoming_aerosol_load[index]) * solid_angle_weight;
+    reduction.high_view_solid_angle +=
+        clamp01(buffers.layer_view[HIGH][index]) * solid_angle_weight;
+    reduction.mid_view_solid_angle += clamp01(buffers.layer_view[MID][index]) * solid_angle_weight;
+    reduction.low_view_solid_angle += clamp01(buffers.layer_view[LOW][index]) * solid_angle_weight;
+    reduction.high_burn_solid_angle +=
+        clamp01(buffers.layer_burn[HIGH][index]) * solid_angle_weight;
+    reduction.mid_burn_solid_angle += clamp01(buffers.layer_burn[MID][index]) * solid_angle_weight;
+    reduction.low_burn_solid_angle += clamp01(buffers.layer_burn[LOW][index]) * solid_angle_weight;
+    reduction.incoming_blocked_solid_angle +=
+        clamp01(buffers.incoming_blocked[index]) * solid_angle_weight;
+
+    let visible_weight = buffers.sky_view[index].max(0.0) * solid_angle_weight;
+    reduction.weighted_visible += visible_weight;
+    reduction.observer_aerosol_optical_depth_weighted_sum +=
+        buffers.observer_aerosol_optical_depth[index].max(0.0) * solid_angle_weight;
+    reduction.observer_aerosol_transmission_weighted_sum +=
+        buffers.observer_aerosol_transmission[index].max(0.0) * solid_angle_weight;
+    reduction.target_deck_connected_weighted_sum +=
+        buffers.target_deck_connected[index].max(0.0) * solid_angle_weight;
+    reduction.target_deck_attenuated_weighted_sum +=
+        buffers.target_deck_attenuated[index].max(0.0) * solid_angle_weight;
+    reduction.target_deep_risk_weighted_sum +=
+        buffers.target_deep_risk[index].max(0.0) * solid_angle_weight;
+    reduction.cloud_optical_depth_weighted_sum +=
+        buffers.cloud_optical_depth[index].max(0.0) * solid_angle_weight;
+    reduction.peak_blocking_weighted_sum +=
+        buffers.peak_blocking[index].max(0.0) * solid_angle_weight;
+    reduction.clear_gap_count_weighted_sum +=
+        buffers.clear_gap_count[index].max(0.0) * solid_angle_weight;
+}
+
+fn reduce_angular_fields(buffers: &mut SkyBuffers) -> AngularReduction {
+    const SPARSE_REDUCTION_THRESHOLD: usize = 2048;
     let mut reduction = AngularReduction::default();
     if buffers.touched_angular_cells.is_empty() {
+        return reduction;
+    }
+    if buffers.touched_angular_cells.len() < SPARSE_REDUCTION_THRESHOLD {
+        // Sort touched indices ascending so floating-point accumulation order
+        // stays bitwise-identical to the dense 0..VIEW_ANGULAR_CELLS scan.
+        buffers.touched_angular_cells.sort_unstable();
+        for &index in &buffers.touched_angular_cells {
+            accumulate_angular_cell(buffers, &mut reduction, index as usize);
+        }
         return reduction;
     }
     let generation = buffers.angular_generation;
@@ -3753,60 +3817,7 @@ fn reduce_angular_fields(buffers: &SkyBuffers) -> AngularReduction {
         if buffers.angular_cell_generation[index] != generation {
             continue;
         }
-        let azimuth_bin = index / VIEW_ELEVATION_BINS;
-        let elevation_bin = index % VIEW_ELEVATION_BINS;
-        let solid_angle_weight =
-            VIEW_ELEVATION_SOLID_ANGLE_WEIGHTS[elevation_bin] * view_azimuth_weight(azimuth_bin);
-
-        reduction.candidate_solid_angle += clamp01(buffers.ledger_view[index]) * solid_angle_weight;
-        reduction.target_eligible_solid_angle +=
-            clamp01(buffers.ledger_target_eligible[index]) * solid_angle_weight;
-        reduction.geometry_reachable_solid_angle +=
-            clamp01(buffers.ledger_geometry_reachable[index]) * solid_angle_weight;
-        reduction.external_path_transmission_solid_angle +=
-            clamp01(buffers.ledger_external_path_transmission[index]) * solid_angle_weight;
-        reduction.unoccluded_burn_upper_solid_angle +=
-            clamp01(buffers.unoccluded_burn_upper[index]) * solid_angle_weight;
-        reduction.field_view_solid_angle += clamp01(buffers.sky_view[index]) * solid_angle_weight;
-        reduction.field_burn_solid_angle += clamp01(buffers.sky_burn[index]) * solid_angle_weight;
-        reduction.field_load_solid_angle += clamp01(buffers.sky_load[index]) * solid_angle_weight;
-        reduction.field_material_load_solid_angle +=
-            clamp01(buffers.sky_material_load[index]) * solid_angle_weight;
-        reduction.field_incoming_aerosol_load_solid_angle +=
-            clamp01(buffers.sky_incoming_aerosol_load[index]) * solid_angle_weight;
-        reduction.high_view_solid_angle +=
-            clamp01(buffers.layer_view[HIGH][index]) * solid_angle_weight;
-        reduction.mid_view_solid_angle +=
-            clamp01(buffers.layer_view[MID][index]) * solid_angle_weight;
-        reduction.low_view_solid_angle +=
-            clamp01(buffers.layer_view[LOW][index]) * solid_angle_weight;
-        reduction.high_burn_solid_angle +=
-            clamp01(buffers.layer_burn[HIGH][index]) * solid_angle_weight;
-        reduction.mid_burn_solid_angle +=
-            clamp01(buffers.layer_burn[MID][index]) * solid_angle_weight;
-        reduction.low_burn_solid_angle +=
-            clamp01(buffers.layer_burn[LOW][index]) * solid_angle_weight;
-        reduction.incoming_blocked_solid_angle +=
-            clamp01(buffers.incoming_blocked[index]) * solid_angle_weight;
-
-        let visible_weight = buffers.sky_view[index].max(0.0) * solid_angle_weight;
-        reduction.weighted_visible += visible_weight;
-        reduction.observer_aerosol_optical_depth_weighted_sum +=
-            buffers.observer_aerosol_optical_depth[index].max(0.0) * solid_angle_weight;
-        reduction.observer_aerosol_transmission_weighted_sum +=
-            buffers.observer_aerosol_transmission[index].max(0.0) * solid_angle_weight;
-        reduction.target_deck_connected_weighted_sum +=
-            buffers.target_deck_connected[index].max(0.0) * solid_angle_weight;
-        reduction.target_deck_attenuated_weighted_sum +=
-            buffers.target_deck_attenuated[index].max(0.0) * solid_angle_weight;
-        reduction.target_deep_risk_weighted_sum +=
-            buffers.target_deep_risk[index].max(0.0) * solid_angle_weight;
-        reduction.cloud_optical_depth_weighted_sum +=
-            buffers.cloud_optical_depth[index].max(0.0) * solid_angle_weight;
-        reduction.peak_blocking_weighted_sum +=
-            buffers.peak_blocking[index].max(0.0) * solid_angle_weight;
-        reduction.clear_gap_count_weighted_sum +=
-            buffers.clear_gap_count[index].max(0.0) * solid_angle_weight;
+        accumulate_angular_cell(buffers, &mut reduction, index);
     }
     reduction
 }
@@ -4087,6 +4098,97 @@ mod phase_progress_tests {
         assert!(events
             .windows(2)
             .all(|pair| pair[0].permille < pair[1].permille));
+    }
+
+    #[test]
+    fn sparse_angular_reduction_matches_dense_scan_bitwise() {
+        use super::{
+            accumulate_angular_cell, reduce_angular_fields, AngularReduction, SkyBuffers, HIGH,
+            LOW, MID, VIEW_ANGULAR_CELLS,
+        };
+        let mut buffers = SkyBuffers::new();
+        // Populate in scrambled order so sorting in the sparse branch is exercised.
+        let indices = [
+            5912usize, 12, 3400, 7, 1999, 6479, 88, 401, 2100, 1234, 55, 900,
+        ];
+        for (step, &idx) in indices.iter().enumerate() {
+            let v = (step as f32 + 1.0) * 0.07;
+            buffers.mark_angular_cell_touched(idx);
+            buffers.ledger_view[idx] = v;
+            buffers.ledger_target_eligible[idx] = v * 0.9;
+            buffers.ledger_geometry_reachable[idx] = v * 0.8;
+            buffers.ledger_external_path_transmission[idx] = v * 0.7;
+            buffers.unoccluded_burn_upper[idx] = v * 0.6;
+            buffers.sky_view[idx] = v * 0.5;
+            buffers.sky_burn[idx] = v * 0.4;
+            buffers.sky_load[idx] = v * 0.3;
+            buffers.sky_material_load[idx] = v * 0.25;
+            buffers.sky_incoming_aerosol_load[idx] = v * 0.2;
+            buffers.layer_view[HIGH][idx] = v * 0.3;
+            buffers.layer_view[MID][idx] = v * 0.2;
+            buffers.layer_view[LOW][idx] = v * 0.1;
+            buffers.layer_burn[HIGH][idx] = v * 0.15;
+            buffers.layer_burn[MID][idx] = v * 0.1;
+            buffers.layer_burn[LOW][idx] = v * 0.05;
+            buffers.incoming_blocked[idx] = v * 0.12;
+            buffers.observer_aerosol_optical_depth[idx] = v * 0.4;
+            buffers.observer_aerosol_transmission[idx] = v * 0.85;
+            buffers.target_deck_connected[idx] = v * 0.6;
+            buffers.target_deck_attenuated[idx] = v * 0.35;
+            buffers.target_deep_risk[idx] = v * 0.18;
+            buffers.cloud_optical_depth[idx] = v * 0.9;
+            buffers.peak_blocking[idx] = v * 0.45;
+            buffers.clear_gap_count[idx] = step as f32;
+        }
+        // Compute dense reference before calling reduce_angular_fields.
+        let mut dense = AngularReduction::default();
+        let generation = buffers.angular_generation;
+        for index in 0..VIEW_ANGULAR_CELLS {
+            if buffers.angular_cell_generation[index] == generation {
+                accumulate_angular_cell(&buffers, &mut dense, index);
+            }
+        }
+        let sparse = reduce_angular_fields(&mut buffers);
+        assert_eq!(
+            sparse.candidate_solid_angle.to_bits(),
+            dense.candidate_solid_angle.to_bits()
+        );
+        assert_eq!(
+            sparse.field_view_solid_angle.to_bits(),
+            dense.field_view_solid_angle.to_bits()
+        );
+        assert_eq!(
+            sparse.field_burn_solid_angle.to_bits(),
+            dense.field_burn_solid_angle.to_bits()
+        );
+        assert_eq!(
+            sparse.field_load_solid_angle.to_bits(),
+            dense.field_load_solid_angle.to_bits()
+        );
+        assert_eq!(
+            sparse.high_view_solid_angle.to_bits(),
+            dense.high_view_solid_angle.to_bits()
+        );
+        assert_eq!(
+            sparse.mid_burn_solid_angle.to_bits(),
+            dense.mid_burn_solid_angle.to_bits()
+        );
+        assert_eq!(
+            sparse.low_burn_solid_angle.to_bits(),
+            dense.low_burn_solid_angle.to_bits()
+        );
+        assert_eq!(
+            sparse.weighted_visible.to_bits(),
+            dense.weighted_visible.to_bits()
+        );
+        assert_eq!(
+            sparse.cloud_optical_depth_weighted_sum.to_bits(),
+            dense.cloud_optical_depth_weighted_sum.to_bits()
+        );
+        assert_eq!(
+            sparse.clear_gap_count_weighted_sum.to_bits(),
+            dense.clear_gap_count_weighted_sum.to_bits()
+        );
     }
 }
 
@@ -4481,7 +4583,6 @@ impl Batch<'_> {
         let total_nodes = self.cell_count.checked_mul(nodes_per_cell)?;
         let sample_aerosol_empty = aerosol_empty || !cache_aerosol;
         let bytes_per_node = std::mem::size_of::<[SharedCloudLayerSample; 3]>()
-            + std::mem::size_of::<[SharedCloudLayerSample; 3]>()
             + if sample_aerosol_empty {
                 0
             } else {

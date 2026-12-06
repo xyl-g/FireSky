@@ -103,7 +103,10 @@ fn cached_motion(
     min_overlap: f64,
     min_correlation: f64,
 ) -> Option<Value> {
-    let mut cache = MOTION_CACHE.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = MOTION_CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let position = cache.iter().position(|entry| {
         entry.previous == *previous
             && entry.latest == *latest
@@ -125,7 +128,10 @@ fn remember_motion(
     min_correlation: f64,
     result: &Value,
 ) {
-    let mut cache = MOTION_CACHE.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = MOTION_CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.retain(|entry| {
         entry.previous != previous
             || entry.latest != latest
