@@ -1922,7 +1922,7 @@ impl Runtime {
         check(cancel)?;
         let manifest =
             assessment::frames_to_files_cancellable_detailed(&path, &output, cancel, &|update| {
-                let event = format_regional_progress_event(update, 20, 65, "光线追踪评估");
+                let event = format_regional_progress_event(update, 20, 65, "光线追踪评估", false);
                 let _ = progress(event);
             })?;
         check(cancel)?;
@@ -2089,7 +2089,7 @@ impl Runtime {
             &output,
             cancel,
             &|update| {
-                let event = format_regional_progress_event(update, 85, 10, "城市排行评估");
+                let event = format_regional_progress_event(update, 85, 10, "城市排行评估", true);
                 let _ = progress(event);
             },
         )?;
@@ -2159,9 +2159,17 @@ fn format_regional_progress_event(
     base_percent: u128,
     span_percent: u128,
     raytrace_label: &str,
+    subtask_prefix: bool,
 ) -> Value {
     use crate::native::BatchProgressPhase;
     use assessment::AssessmentProgress;
+    let stage_label = |label: String| {
+        if subtask_prefix {
+            format!("{raytrace_label} · {label}")
+        } else {
+            label
+        }
+    };
     // Weight regional progress by real compute cost: decode 15%, aerosol 8%,
     // anchor alignment 4%, shared caches 16%, observer ray-tracing 57%.
     let (percent, message, completed, total) = match update {
@@ -2170,7 +2178,7 @@ fn format_regional_progress_event(
                 + (span_percent * 15 * completed as u128) / (100 * total.max(1) as u128);
             (
                 pct,
-                format!("解码模型帧 · {completed}/{total}"),
+                stage_label(format!("解码模型帧 · {completed}/{total}")),
                 Some(completed),
                 Some(total),
             )
@@ -2181,14 +2189,14 @@ fn format_regional_progress_event(
                 + (span_percent * 8 * completed as u128) / (100 * total.max(1) as u128);
             (
                 pct,
-                format!("装配气溶胶廓线 · {completed}/{total}"),
+                stage_label(format!("装配气溶胶廓线 · {completed}/{total}")),
                 Some(completed),
                 Some(total),
             )
         }
         AssessmentProgress::AlignAnchors => (
             base_percent + span_percent * 25 / 100,
-            "对齐观测点锚点".to_string(),
+            stage_label("对齐观测点锚点".to_string()),
             None,
             None,
         ),
@@ -2201,21 +2209,36 @@ fn format_regional_progress_event(
                 let pct = base_percent
                     + span_percent * 27 / 100
                     + (span_percent * 16 * cache_frac) / (100 * 280);
-                (pct, "预计算光追路径缓存".to_string(), None, None)
+                (
+                    pct,
+                    stage_label("预计算光追路径缓存".to_string()),
+                    None,
+                    None,
+                )
             }
             BatchProgressPhase::SharedMotion => {
                 let cache_frac = batch.permille.saturating_sub(1600).min(280);
                 let pct = base_percent
                     + span_percent * 27 / 100
                     + (span_percent * 16 * cache_frac) / (100 * 280);
-                (pct, "预计算云层运动缓存".to_string(), None, None)
+                (
+                    pct,
+                    stage_label("预计算云层运动缓存".to_string()),
+                    None,
+                    None,
+                )
             }
             BatchProgressPhase::SharedPathSamples | BatchProgressPhase::SharedPathSampleSets => {
                 let cache_frac = batch.permille.saturating_sub(1600).min(280);
                 let pct = base_percent
                     + span_percent * 27 / 100
                     + (span_percent * 16 * cache_frac) / (100 * 280);
-                (pct, "预计算路径采样缓存".to_string(), None, None)
+                (
+                    pct,
+                    stage_label("预计算路径采样缓存".to_string()),
+                    None,
+                    None,
+                )
             }
             BatchProgressPhase::Raytrace => {
                 let total = batch.total.max(1);
