@@ -19,14 +19,24 @@ final class FireSkyMobileUITests: XCTestCase {
         app.launchArguments = ["-UITestMockMode", "-appLanguage", "zh"]
         app.launch()
         let later = app.buttons["稍后"]
-        if later.waitForExistence(timeout: 10) { later.tap() }
-        app.tabBars.buttons["设置"].tap()
+        if later.waitForExistence(timeout: 10) {
+            later.tap()
+            assertDisappears(later, timeout: 5, message: "CAMS 提醒弹窗未关闭")
+        }
+        let settingsTab = app.tabBars.buttons.element(boundBy: 3)
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 10), "未找到设置标签页")
+        settingsTab.tap()
         let appearance = app.segmentedControls["appearance-picker"]
         XCTAssertTrue(appearance.waitForExistence(timeout: 10))
         for title in ["浅色", "深色", "跟随系统"] {
             let option = appearance.buttons[title]
+            XCTAssertTrue(option.waitForExistence(timeout: 5), "未找到外观选项：\(title)")
             option.tap()
-            XCTAssertTrue(option.isSelected)
+            let selected = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "isSelected == true"),
+                object: option
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed, "切换外观未生效：\(title)")
             let attachment = XCTAttachment(screenshot: app.screenshot())
             attachment.name = "appearance-\(title)"
             attachment.lifetime = .keepAlways
