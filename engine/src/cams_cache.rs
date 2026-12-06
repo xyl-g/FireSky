@@ -72,7 +72,10 @@ fn probe(
         modified,
     };
     {
-        let mut cache = PROBES.get_or_init(Mutex::default).lock().unwrap();
+        let mut cache = PROBES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(position) = cache.iter().position(|(old, _)| old == &key) {
             let row = cache.remove(position).unwrap();
             let result = row.1;
@@ -130,7 +133,10 @@ fn probe(
     }
     // Retain only validation/area metadata, never the decoded optical tensors.
     // A failure is memoized too, under the same file-version key as Python.
-    let mut cache = PROBES.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = PROBES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.retain(|(old, _)| old.path != key.path);
     cache.push_back((key, result));
     while cache.len() > 256 {
@@ -141,12 +147,49 @@ fn probe(
 
 type ArcKey = (PathBuf, u64, SystemTime, [u64; 4]);
 static ARC_CHECKS: OnceLock<Mutex<VecDeque<(ArcKey, bool)>>> = OnceLock::new();
+type LonRunsKey = (PathBuf, u64, SystemTime);
+static LON_RUNS_CACHE: OnceLock<Mutex<VecDeque<(LonRunsKey, Option<Vec<(f64, f64)>>)>>> =
+    OnceLock::new();
 
 /// Contiguous longitude runs of a GRIB file's first message, normalized to
 /// [-180, 180). A wrapped (antimeridian) grid yields two runs; an ordinary
 /// grid yields one. Spacing is detected from the smallest positive gap so
 /// the single wrap seam never merges the two sides.
 pub(crate) fn longitude_runs(path: &Path) -> Option<Vec<(f64, f64)>> {
+    let before = fs::metadata(path).ok()?;
+    let (path_key, modified) = (fs::canonicalize(path).ok()?, before.modified().ok()?);
+    let cache_key: LonRunsKey = (path_key, before.len(), modified);
+    {
+        let mut cache = LON_RUNS_CACHE
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(position) = cache.iter().position(|(old, _)| old == &cache_key) {
+            let row = cache.remove(position).unwrap();
+            let result = row.1.clone();
+            cache.push_back(row);
+            return result;
+        }
+    }
+    let computed = compute_longitude_runs(path);
+    let Ok(after) = fs::symlink_metadata(path) else {
+        return computed;
+    };
+    if after.is_file() && after.len() == before.len() && after.modified().ok() == Some(modified) {
+        let mut cache = LON_RUNS_CACHE
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(old, _)| old.0 != cache_key.0);
+        cache.push_back((cache_key, computed.clone()));
+        while cache.len() > 256 {
+            cache.pop_front();
+        }
+    }
+    computed
+}
+
+fn compute_longitude_runs(path: &Path) -> Option<Vec<(f64, f64)>> {
     let longitudes: Vec<f64> = if crate::geos_fp::is_fsopt_file(path) {
         let (_, _, lons) = crate::geos_fp::read_header(path).ok()?;
         lons
@@ -224,7 +267,10 @@ pub(crate) fn arc_covers(path: &Path, bounds: [f64; 4]) -> bool {
         bounds.map(|v| v.to_bits()),
     );
     {
-        let mut cache = ARC_CHECKS.get_or_init(|| Mutex::default()).lock().unwrap();
+        let mut cache = ARC_CHECKS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(position) = cache.iter().position(|(old, _)| old == &key) {
             let row = cache.remove(position).unwrap();
             let result = row.1;
@@ -244,7 +290,10 @@ pub(crate) fn arc_covers(path: &Path, bounds: [f64; 4]) -> bool {
     if !after.is_file() || after.len() != before.len() || after.modified().ok() != Some(modified) {
         return false;
     }
-    let mut cache = ARC_CHECKS.get_or_init(|| Mutex::default()).lock().unwrap();
+    let mut cache = ARC_CHECKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.retain(|(old, _)| old.0 != key.0);
     cache.push_back((key, result));
     while cache.len() > 256 {
