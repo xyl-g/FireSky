@@ -3,6 +3,14 @@ import MapKit
 
 enum RegionalPalette {
     static let steps = 51
+    private static let stops: [(t: Double, r: Double, g: Double, b: Double)] = [
+        (0, 253, 230, 220),
+        (0.2, 251, 176, 122),
+        (0.45, 245, 124, 102),
+        (0.7, 237, 91, 130),
+        (1, 201, 60, 145),
+    ]
+
     static func color(_ index: Int) -> NSColor {
         fill(Double(index) / Double(steps - 1) * 2.5).color
     }
@@ -10,18 +18,26 @@ enum RegionalPalette {
     // Matches cloud-render.ts burnColor and BurnOutlookMap.svelte fillForScore.
     static func fill(_ quality: Double) -> RegionalFill {
         let t = min(1, max(0, quality / 2.5))
-        let stops: [(Double, [Double])] = [
-            (0, [253, 230, 220]), (0.2, [251, 176, 122]), (0.45, [245, 124, 102]),
-            (0.7, [237, 91, 130]), (1, [201, 60, 145]),
-        ]
-        for index in 1..<stops.count where t <= stops[index].0 {
-            let (leftAt, left) = stops[index - 1], (rightAt, right) = stops[index]
-            let f = (t - leftAt) / (rightAt - leftAt)
-            let rgb = zip(left, right).map { Int(($0 + ($1 - $0) * f).rounded()) }
-            let alpha = t <= 0.001 ? 12 : Int((42 + 190 * sqrt(t)).rounded())
-            return RegionalFill(red: rgb[0], green: rgb[1], blue: rgb[2], alpha: alpha)
+        let index: Int
+        if t <= 0.2 {
+            index = 1
+        } else if t <= 0.45 {
+            index = 2
+        } else if t <= 0.7 {
+            index = 3
+        } else if t <= 1.0 {
+            index = 4
+        } else {
+            return RegionalFill(red: 201, green: 60, blue: 145, alpha: 232)
         }
-        return RegionalFill(red: 201, green: 60, blue: 145, alpha: 232)
+        let left = stops[index - 1]
+        let right = stops[index]
+        let f = (t - left.t) / (right.t - left.t)
+        let red = Int((left.r + (right.r - left.r) * f).rounded())
+        let green = Int((left.g + (right.g - left.g) * f).rounded())
+        let blue = Int((left.b + (right.b - left.b) * f).rounded())
+        let alpha = t <= 0.001 ? 12 : Int((42 + 190 * sqrt(t)).rounded())
+        return RegionalFill(red: red, green: green, blue: blue, alpha: alpha)
     }
 }
 
@@ -260,18 +276,22 @@ struct RegionalMapLayers: @unchecked Sendable {
                 let c1 = max(0, min(cols - 1, c0 + 1))
                 let tx = max(0, min(1, cFloat - Double(c0)))
 
-                let samples: [(Double, Double)] = [
-                    (grid[r0 * cols + c0], (1 - tx) * (1 - ty)),
-                    (grid[r0 * cols + c1], tx * (1 - ty)),
-                    (grid[r1 * cols + c0], (1 - tx) * ty),
-                    (grid[r1 * cols + c1], tx * ty),
-                ]
+                let oneMinusTx = 1 - tx
+                let oneMinusTy = 1 - ty
                 var sum = 0.0
                 var weight = 0.0
-                for (value, w) in samples where !value.isNaN && w > 0 {
-                    sum += value * w
-                    weight += w
-                }
+                let v00 = grid[r0 * cols + c0]
+                let w00 = oneMinusTx * oneMinusTy
+                if !v00.isNaN && w00 > 0 { sum += v00 * w00; weight += w00 }
+                let v01 = grid[r0 * cols + c1]
+                let w01 = tx * oneMinusTy
+                if !v01.isNaN && w01 > 0 { sum += v01 * w01; weight += w01 }
+                let v10 = grid[r1 * cols + c0]
+                let w10 = oneMinusTx * ty
+                if !v10.isNaN && w10 > 0 { sum += v10 * w10; weight += w10 }
+                let v11 = grid[r1 * cols + c1]
+                let w11 = tx * ty
+                if !v11.isNaN && w11 > 0 { sum += v11 * w11; weight += w11 }
                 guard weight > 0 else { continue }
                 let fill = RegionalPalette.fill(sum / weight)
                 let idx = (py * width + px) * 4

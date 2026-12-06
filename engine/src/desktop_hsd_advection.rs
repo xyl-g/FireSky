@@ -202,52 +202,75 @@ fn materialize_frame(header: FrameHeader) -> Result<Frame, String> {
     })
 }
 
+#[inline]
+fn bilinear_sample_4(v00: f32, v01: f32, v10: f32, v11: f32, wx: f64, wy: f64) -> Option<f32> {
+    let one_minus_wy = 1.0 - wy;
+    let one_minus_wx = 1.0 - wx;
+    let w00 = one_minus_wy * one_minus_wx;
+    let w01 = one_minus_wy * wx;
+    let w10 = wy * one_minus_wx;
+    let w11 = wy * wx;
+    if (w00 > 0.0 && !v00.is_finite())
+        || (w01 > 0.0 && !v01.is_finite())
+        || (w10 > 0.0 && !v10.is_finite())
+        || (w11 > 0.0 && !v11.is_finite())
+    {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    if w00 > 0.0 {
+        sum += f64::from(v00) * w00;
+    }
+    if w01 > 0.0 {
+        sum += f64::from(v01) * w01;
+    }
+    if w10 > 0.0 {
+        sum += f64::from(v10) * w10;
+    }
+    if w11 > 0.0 {
+        sum += f64::from(v11) * w11;
+    }
+    Some(sum as f32)
+}
+
 fn shifted(values: &[f32], shape: [usize; 2], dx: f64, dy: f64) -> Vec<f32> {
     let [height, width] = shape;
     let mut result = vec![f32::NAN; values.len()];
+    let dx_f32 = dx as f32;
+    let dy_f32 = dy as f32;
+    let max_x = (width - 1) as f64;
+    let max_y = (height - 1) as f64;
     for y in 0..height {
+        // Match NumPy's float32 coordinate grid: the scalar motion is
+        // cast during subtraction before bilinear weights are widened.
+        let source_y = f64::from(y as f32 - dy_f32);
+        if !source_y.is_finite() || source_y < 0.0 || source_y > max_y {
+            continue;
+        }
+        let y0 = source_y.floor() as usize;
+        let y1 = (y0 + 1).min(height - 1);
+        let wy = source_y - y0 as f64;
+        let row0 = y0 * width;
+        let row1 = y1 * width;
+        let dst_row = y * width;
         for x in 0..width {
-            // Match NumPy's float32 coordinate grid: the scalar motion is
-            // cast during subtraction before bilinear weights are widened.
-            let source_x = f64::from(x as f32 - dx as f32);
-            let source_y = f64::from(y as f32 - dy as f32);
-            let x0 = source_x.floor() as isize;
-            let y0 = source_y.floor() as isize;
-            if !source_x.is_finite()
-                || !source_y.is_finite()
-                || source_x < 0.0
-                || source_x > (width - 1) as f64
-                || source_y < 0.0
-                || source_y > (height - 1) as f64
-            {
+            let source_x = f64::from(x as f32 - dx_f32);
+            if !source_x.is_finite() || source_x < 0.0 || source_x > max_x {
                 continue;
             }
-            let x1 = (x0 + 1).min(width as isize - 1);
-            let y1 = (y0 + 1).min(height as isize - 1);
-            let index = |row: isize, column: isize| row as usize * width + column as usize;
-            let v00 = values[index(y0, x0)];
-            let v01 = values[index(y0, x1)];
-            let v10 = values[index(y1, x0)];
-            let v11 = values[index(y1, x1)];
+            let x0 = source_x.floor() as usize;
+            let x1 = (x0 + 1).min(width - 1);
             let wx = source_x - x0 as f64;
-            let wy = source_y - y0 as f64;
-            let samples = [
-                (v00, (1.0 - wy) * (1.0 - wx)),
-                (v01, (1.0 - wy) * wx),
-                (v10, wy * (1.0 - wx)),
-                (v11, wy * wx),
-            ];
-            if samples
-                .iter()
-                .any(|(value, weight)| *weight > 0.0 && !value.is_finite())
-            {
-                continue;
+            if let Some(sampled) = bilinear_sample_4(
+                values[row0 + x0],
+                values[row0 + x1],
+                values[row1 + x0],
+                values[row1 + x1],
+                wx,
+                wy,
+            ) {
+                result[dst_row + x] = sampled;
             }
-            result[y * width + x] = samples
-                .iter()
-                .filter(|(_, w)| *w > 0.0)
-                .map(|(value, weight)| f64::from(*value) * weight)
-                .sum::<f64>() as f32;
         }
     }
     result
@@ -313,24 +336,36 @@ fn field_displacements(
     let [grid_y, grid_x] = field.grid;
     let mut disp_x = Vec::with_capacity(height * width);
     let mut disp_y = Vec::with_capacity(height * width);
+    let col_interp: Vec<(usize, usize, f64, f64)> = (0..width)
+        .map(|x| {
+            let gx = ((x as f64 + 0.5) * grid_x as f64 / width as f64 - 0.5)
+                .clamp(0.0, (grid_x - 1) as f64);
+            let x0 = gx.floor() as usize;
+            let x1 = (x0 + 1).min(grid_x - 1);
+            let wx = gx - x0 as f64;
+            (x0, x1, wx, 1.0 - wx)
+        })
+        .collect();
     for y in 0..height {
         let gy = ((y as f64 + 0.5) * grid_y as f64 / height as f64 - 0.5)
             .clamp(0.0, (grid_y - 1) as f64);
         let y0 = gy.floor() as usize;
         let y1 = (y0 + 1).min(grid_y - 1);
         let wy = gy - y0 as f64;
-        for x in 0..width {
-            let gx = ((x as f64 + 0.5) * grid_x as f64 / width as f64 - 0.5)
-                .clamp(0.0, (grid_x - 1) as f64);
-            let x0 = gx.floor() as usize;
-            let x1 = (x0 + 1).min(grid_x - 1);
-            let wx = gx - x0 as f64;
-            let index = |row: usize, column: usize| row * grid_x + column;
+        let one_minus_wy = 1.0 - wy;
+        let row0 = y0 * grid_x;
+        let row1 = y1 * grid_x;
+        for &(x0, x1, wx, one_minus_wx) in &col_interp {
+            let w00 = one_minus_wy * one_minus_wx;
+            let w01 = one_minus_wy * wx;
+            let w10 = wy * one_minus_wx;
+            let w11 = wy * wx;
+            let i00 = row0 + x0;
+            let i01 = row0 + x1;
+            let i10 = row1 + x0;
+            let i11 = row1 + x1;
             let interp = |values: &[f64]| {
-                (1.0 - wy) * (1.0 - wx) * values[index(y0, x0)]
-                    + (1.0 - wy) * wx * values[index(y0, x1)]
-                    + wy * (1.0 - wx) * values[index(y1, x0)]
-                    + wy * wx * values[index(y1, x1)]
+                w00 * values[i00] + w01 * values[i01] + w10 * values[i10] + w11 * values[i11]
             };
             let confidence = interp(&field.confidence).clamp(0.0, 1.0);
             let vx = confidence * interp(&field.dx_px_per_hour) + (1.0 - confidence) * global_dx;
@@ -350,47 +385,42 @@ fn shifted_by_displacements(
 ) -> Vec<f32> {
     let [height, width] = shape;
     let mut result = vec![f32::NAN; values.len()];
+    let max_x = (width - 1) as f64;
+    let max_y = (height - 1) as f64;
     for y in 0..height {
+        let dst_row = y * width;
+        let y_f32 = y as f32;
         for x in 0..width {
-            let source_x = f64::from(x as f32 - disp_x[y * width + x] as f32);
-            let source_y = f64::from(y as f32 - disp_y[y * width + x] as f32);
-            let x0 = source_x.floor() as isize;
-            let y0 = source_y.floor() as isize;
+            let idx = dst_row + x;
+            let source_x = f64::from(x as f32 - disp_x[idx] as f32);
+            let source_y = f64::from(y_f32 - disp_y[idx] as f32);
             if !source_x.is_finite()
                 || !source_y.is_finite()
                 || source_x < 0.0
-                || source_x > (width - 1) as f64
+                || source_x > max_x
                 || source_y < 0.0
-                || source_y > (height - 1) as f64
+                || source_y > max_y
             {
                 continue;
             }
-            let x1 = (x0 + 1).min(width as isize - 1);
-            let y1 = (y0 + 1).min(height as isize - 1);
-            let index = |row: isize, column: isize| row as usize * width + column as usize;
-            let v00 = values[index(y0, x0)];
-            let v01 = values[index(y0, x1)];
-            let v10 = values[index(y1, x0)];
-            let v11 = values[index(y1, x1)];
+            let x0 = source_x.floor() as usize;
+            let y0 = source_y.floor() as usize;
+            let x1 = (x0 + 1).min(width - 1);
+            let y1 = (y0 + 1).min(height - 1);
+            let row0 = y0 * width;
+            let row1 = y1 * width;
             let wx = source_x - x0 as f64;
             let wy = source_y - y0 as f64;
-            let samples = [
-                (v00, (1.0 - wy) * (1.0 - wx)),
-                (v01, (1.0 - wy) * wx),
-                (v10, wy * (1.0 - wx)),
-                (v11, wy * wx),
-            ];
-            if samples
-                .iter()
-                .any(|(value, weight)| *weight > 0.0 && !value.is_finite())
-            {
-                continue;
+            if let Some(sampled) = bilinear_sample_4(
+                values[row0 + x0],
+                values[row0 + x1],
+                values[row1 + x0],
+                values[row1 + x1],
+                wx,
+                wy,
+            ) {
+                result[idx] = sampled;
             }
-            result[y * width + x] = samples
-                .iter()
-                .filter(|(_, w)| *w > 0.0)
-                .map(|(value, weight)| f64::from(*value) * weight)
-                .sum::<f64>() as f32;
         }
     }
     result

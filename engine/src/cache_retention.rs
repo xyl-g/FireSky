@@ -557,15 +557,21 @@ fn satellite_scan(path: &Path) -> Option<DateTime<Utc>> {
 fn satellite(root: &Path, days: f64, now: DateTime<Utc>) -> Result<ResultSummary, String> {
     let cutoff = now - Duration::milliseconds((days * 86_400_000.0).round() as i64);
     let mut summary = ResultSummary::default();
-    for subdir in ["raw", "compact"] {
-        let root = root.join(subdir);
-        if !root.is_dir() {
-            continue;
-        }
-        for path in walk(&root)? {
-            if subdir == "raw" {
+    let raw_root = root.join("raw");
+    if raw_root.is_dir() {
+        for entry in fs::read_dir(&raw_root).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
                 continue;
             }
+            if satellite_scan(&entry.path()).is_some_and(|scan| scan < cutoff) {
+                remove_tree(&entry.path(), &mut summary);
+            }
+        }
+    }
+    let compact_root = root.join("compact");
+    if compact_root.is_dir() {
+        for path in walk(&compact_root)? {
             let lower = path
                 .file_name()
                 .and_then(|v| v.to_str())
@@ -576,17 +582,6 @@ fn satellite(root: &Path, days: f64, now: DateTime<Utc>) -> Result<ResultSummary
             }
             if satellite_scan(&path).is_some_and(|scan| scan < cutoff) {
                 remove_file(&path, &mut summary);
-            }
-        }
-        if subdir == "raw" {
-            for entry in fs::read_dir(&root).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                    continue;
-                }
-                if satellite_scan(&entry.path()).is_some_and(|scan| scan < cutoff) {
-                    remove_tree(&entry.path(), &mut summary);
-                }
             }
         }
     }

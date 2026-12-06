@@ -211,17 +211,25 @@ final class EngineClient: ObservableObject {
         let output = stdout.fileHandleForReading
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var buffer = Data()
+            var readOffset = buffer.startIndex
             while true {
                 let chunk = output.availableData
                 if chunk.isEmpty { break }
                 buffer.append(chunk)
-                while let newline = buffer.firstIndex(of: 10) {
-                    let line = Data(buffer[..<newline])
-                    buffer.removeSubrange(...newline)
+                while let newline = buffer[readOffset...].firstIndex(of: 10) {
+                    let line = Data(buffer[readOffset..<newline])
+                    readOffset = buffer.index(after: newline)
                     Task { @MainActor in
                         guard self?.process === child else { return }
                         self?.receive(line)
                     }
+                }
+                if readOffset == buffer.endIndex {
+                    buffer.removeAll(keepingCapacity: buffer.count <= 256 * 1024)
+                    readOffset = buffer.startIndex
+                } else if buffer.distance(from: buffer.startIndex, to: readOffset) > 64 * 1024 {
+                    buffer.removeSubrange(..<readOffset)
+                    readOffset = buffer.startIndex
                 }
             }
         }

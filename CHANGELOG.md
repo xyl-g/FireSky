@@ -8,6 +8,15 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.6.9 (2026-12-06)
+
+- **macOS 原生更新器、本地服务与管道稳定性加固**：修复 `Updater.installArchive` 中 `defer` LIFO 顺序反转导致临时挂载点无法卸载清理的问题及取消更新检查误报失败的问题；消除 `LocalServerController.start` 重复并发终止旧进程的竞态，并为健康检查超时补充 `SIGKILL` 兜底；将 `EngineClient` JSONL 管道接收改为游标扫描批量回收。
+  **macOS updater, local HTTP server & pipe hardening**: fixes reversed LIFO `defer` order in `Updater.installArchive` (preventing stale mountpoints) and cancellation handling in `checkForUpdates`; removes duplicate concurrent termination of prior server processes in `LocalServerController.start` and adds `SIGKILL` fallback on startup timeout; replaces per-line `Data` shifting in `EngineClient` stdout reading with cursor-based batch reclamation.
+- **macOS 区域平滑热力图与卫星解码/平流无损性能优化**：常量化 `RegionalPalette` 色阶并展开 `RegionalMapLayers.buildSmoothOverlay` 双线性累加，消除每帧约 730 万次临时堆分配；为 `hsd_raw` 增加红外辐射定标 `u16` 懒加载 LUT 与静止轨道投影行列三角函数预计算；在 `desktop_hsd_advection` 中将行不变量外提并展开双线性四邻域热循环（所有输出与像素逐比特一致）。
+  **Lossless macOS heatmap & satellite HSD decode/advection optimizations**: hoists `RegionalPalette` stops and unrolls `buildSmoothOverlay` bilinear accumulation to eliminate ~7.3M per-frame heap allocations; adds a lazy `u16` IR calibration LUT and separable row/col projection trig precomputation in `hsd_raw`; hoists row invariants and unrolls 4-corner bilinear loops in `desktop_hsd_advection` (bit-for-bit identical outputs).
+- **引擎缓存清理与 HTTP 锁毒化一致性修复**：消除 `cache_retention::satellite` 对 `raw` 目录的冗余全树遍历，并统一 `http/desktop.rs` 任务启动失败分支的互斥锁毒化恢复。
+  **Cache retention & HTTP mutex consistency**: skips redundant recursive walking of `himawari-hsd/raw` during retention and unifies poisoned-mutex recovery in `http/desktop.rs`.
+
 ## v2.6.8 (2026-12-06)
 
 - **消除区域城市排行重复计算与无效产物构建**：`regional()` 与 `city_ranking()` 通过 `SharedRegionalCache` 共享零拷贝映射气溶胶剖面（`Arc<Mapped>`）及已写入的 `profiles_XXX/` 清单；`ranking_only` 模式跳过丢弃的 `frames` 组装与 `cross_section_source.json` 写出，结果评分与置信度按位一致。

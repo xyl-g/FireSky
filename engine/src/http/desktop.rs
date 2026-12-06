@@ -427,7 +427,7 @@ async fn start(
             app.desktop_jobs
                 .jobs
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&request.request_id);
             return Err(ApiError(
                 StatusCode::INTERNAL_SERVER_ERROR,
