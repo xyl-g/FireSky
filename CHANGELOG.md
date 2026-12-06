@@ -10,10 +10,10 @@ Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
 ## v2.6.7 (2026-12-06)
 
-- **区域光追性能优化**：在全天空 360° 评估中增加无损几何地平线前置剪枝（跳过近缘云顶仰角 `<= 0°` 的不可见远距云层太阳/回程光追，角天空诊断按位一致）并将反霞（`|Δazimuth| > 90°`）追踪半径限定在 400 km 内，显著降低区域预测耗时与内存带宽压力。
-  **Regional ray-tracing performance**: adds lossless geometric horizon pre-culling (skipping sub-horizon cloud layers whose near-edge top elevation is `<= 0°`, verified bitwise-identical on angular sky fields) and caps anti-solar (`|Δazimuth| > 90°`) tracing at 400 km, substantially speeding up regional forecasts.
-- **区域预测实时进度透明化**：引擎批量评估按 0.5% 粒度回报子阶段与实时观测点计数（`completed/total`），重平衡区域预测进度权重（光追阶段占 `48%–85%`），并在 macOS 区域页进度条旁补齐实时百分比与进度文案。
-  **Live regional forecast progress**: reports structured sub-phases and live observer counts (`completed/total`) at 0.5% granularity, rebalances regional progress weights (`48%–85%` for ray-tracing), and surfaces live percentage readouts in the macOS Regional view.
+- **区域光追性能与内存优化**：在全天空 360° 评估中增加无损几何地平线前置剪枝（跳过近缘云顶仰角 `<= 0°` 的不可见远距云层太阳/回程光追，角天空诊断按位一致）并将反霞（`|Δazimuth| > 92.5°`）追踪半径限定在 400 km 内（保留 2.5° 边界余量防裁切前向半球）；将 21 组角网格缓冲区的清零与归约改为按触及索引稀疏执行（按位等价），共享太阳路径节点改为原地直接构造（预计算峰值临时内存下降约 70%）并接入取消响应。
+  **Regional ray-tracing performance and memory**: adds lossless geometric horizon pre-culling (skipping sub-horizon cloud layers whose near-edge top elevation is `<= 0°`, verified bitwise-identical on angular sky fields), caps anti-solar (`|Δazimuth| > 92.5°`) tracing at 400 km with a 2.5° terminator margin, switches the 21 angular sky buffers to sparse generation-tracked reset and reduction (bitwise identical), and builds shared solar-path nodes directly in place (~70% lower peak temporary memory) with cooperative cancellation.
+- **区域预测实时进度透明化**：引擎批量评估采用非阻塞进度锁按 0.5% 粒度回报子阶段与实时观测点计数（`completed/total`），重平衡区域预测进度权重（光追阶段占 `48%–85%`），为城市排行子阶段增加专属前缀文案，并在 macOS 区域页进度条旁补齐实时百分比与进度状态展示。
+  **Live regional forecast progress**: reports structured sub-phases and live observer counts (`completed/total`) at 0.5% granularity with non-blocking progress locking, rebalances regional progress weights (`48%–85%` for ray-tracing), prefixes city-ranking subtask messages, and surfaces live percentage readouts alongside status text in the macOS Regional view.
 
 ## v2.6.6 (2026-12-06)
 
