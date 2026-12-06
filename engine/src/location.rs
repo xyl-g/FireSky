@@ -1094,33 +1094,59 @@ impl Config {
                     if regular(&target).unwrap_or(true) {
                         existing.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        let outcome = match self.fetch_tile_bytes(name, timeout, None) {
-                            Ok(compressed) => self
-                                .publish_tile(name, &compressed, None)
-                                .map_err(|message| (false, message)),
-                            Err((tile_absent, message)) => Err((tile_absent, message)),
-                        };
-                        match outcome {
-                            Ok((bytes, _)) => {
-                                downloaded.fetch_add(1, Ordering::Relaxed);
-                                received.fetch_add(bytes, Ordering::Relaxed);
-                                // Free-disk guardrail: stop early instead of
-                                // filling the volume; finished tiles persist.
-                                if downloaded.load(Ordering::Relaxed) % 32 == 0 {
-                                    let available = fs2::available_space(&self.srtm_cache_dir).ok();
-                                    if available.is_some_and(|space| space < 2_000_000_000) {
-                                        disk_stopped.store(true, Ordering::Release);
-                                    }
-                                }
-                            }
-                            Err((tile_absent, _)) if tile_absent => {
-                                absent.fetch_add(1, Ordering::Relaxed);
+                        let lock_result = Lock::acquire_checked(
+                            &target.with_extension("hgt.lock"),
+                            self.lock_timeout_seconds,
+                            || self.check_cancelled(),
+                        );
+                        let _lock = match lock_result {
+                            Ok(guard) => guard,
+                            Err(_) if self.check_cancelled().is_err() => {
+                                cancelled.store(true, Ordering::Release);
+                                return;
                             }
                             Err(_) => {
                                 failed.fetch_add(1, Ordering::Relaxed);
                                 if let Ok(mut list) = failed_tiles.lock() {
                                     if list.len() < 500 {
                                         list.push(name.clone());
+                                    }
+                                }
+                                continue;
+                            }
+                        };
+                        if regular(&target).unwrap_or(true) {
+                            existing.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            let outcome = match self.fetch_tile_bytes(name, timeout, None) {
+                                Ok(compressed) => self
+                                    .publish_tile(name, &compressed, None)
+                                    .map_err(|message| (false, message)),
+                                Err((tile_absent, message)) => Err((tile_absent, message)),
+                            };
+                            match outcome {
+                                Ok((bytes, _)) => {
+                                    downloaded.fetch_add(1, Ordering::Relaxed);
+                                    received.fetch_add(bytes, Ordering::Relaxed);
+                                    // Free-disk guardrail: stop early instead of
+                                    // filling the volume; finished tiles persist.
+                                    if downloaded.load(Ordering::Relaxed) % 32 == 0 {
+                                        let available =
+                                            fs2::available_space(&self.srtm_cache_dir).ok();
+                                        if available.is_some_and(|space| space < 2_000_000_000) {
+                                            disk_stopped.store(true, Ordering::Release);
+                                        }
+                                    }
+                                }
+                                Err((tile_absent, _)) if tile_absent => {
+                                    absent.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(_) => {
+                                    failed.fetch_add(1, Ordering::Relaxed);
+                                    if let Ok(mut list) = failed_tiles.lock() {
+                                        if list.len() < 500 {
+                                            list.push(name.clone());
+                                        }
                                     }
                                 }
                             }
@@ -1443,7 +1469,7 @@ pub fn execute(mut params: Params) -> Result<Value, String> {
     static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
     let memo = MEMO.get_or_init(|| Mutex::new(VecDeque::new()));
     if memoized && !params.force_refresh {
-        let mut entries = memo.lock().map_err(|_| "location memo lock poisoned")?;
+        let mut entries = memo.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = entries.iter().position(|(k, _)| k == &key) {
             let entry = entries.remove(i).unwrap();
             let value = entry.1.clone();
@@ -1497,7 +1523,7 @@ pub fn execute(mut params: Params) -> Result<Value, String> {
         Operation::Timezones => unreachable!(),
     };
     if memoized {
-        let mut entries = memo.lock().map_err(|_| "location memo lock poisoned")?;
+        let mut entries = memo.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|(k, _)| k != &key);
         entries.push_back((key, result.clone()));
         while entries.len() > 512 {

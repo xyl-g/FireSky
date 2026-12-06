@@ -1,6 +1,6 @@
 //! Strict EC public/basic and separate offline hybrid-level input contracts.
 
-use crate::grib::{EcCodes, Message};
+use crate::grib::{EcCodes, Message, RegularLlSignature};
 use crate::native::gfs::{FieldKey, GfsGrid};
 use crate::tensor_bundle::{BundleWriter, SourceIdentity};
 use chrono::{DateTime, Duration, SecondsFormat, TimeZone, Utc};
@@ -76,22 +76,26 @@ fn allocate_cover_across_levels(
     levels: &[i32],
     rh_values: &[f32],
     fallback_level: Option<i32>,
-) -> Vec<f32> {
+    out: &mut [f32],
+) {
+    debug_assert!(levels.len() <= LEVELS.len() && out.len() == levels.len());
+    out.fill(0.0);
     if !cover_percent.is_finite() || cover_percent <= 0.0 || levels.is_empty() {
-        return vec![0.0; levels.len()];
+        return;
     }
     let cover = cover_percent.clamp(0.0, 100.0);
-    let supports: Vec<f32> = levels
-        .iter()
-        .zip(rh_values)
-        .map(|(&pressure, &rh)| basic_proxy_rh_support(rh, pressure))
-        .collect();
-    let max_support = supports.iter().copied().fold(0.0_f32, f32::max);
+    let mut supports = [0.0_f32; LEVELS.len()];
+    let mut max_support = 0.0_f32;
+    for (slot, (&pressure, &rh)) in supports.iter_mut().zip(levels.iter().zip(rh_values)) {
+        let support = basic_proxy_rh_support(rh, pressure);
+        *slot = support;
+        max_support = max_support.max(support);
+    }
     if max_support > 0.0 {
-        return supports
-            .into_iter()
-            .map(|support| (cover * (support / max_support)).clamp(0.0, 100.0))
-            .collect();
+        for (dst, &support) in out.iter_mut().zip(&supports[..levels.len()]) {
+            *dst = (cover * (support / max_support)).clamp(0.0, 100.0);
+        }
+        return;
     }
     let mut best_index = 0;
     let mut best_norm = -2.0_f32;
@@ -115,9 +119,7 @@ fn allocate_cover_across_levels(
             best_pressure = pressure;
         }
     }
-    let mut allocated = vec![0.0; levels.len()];
-    allocated[best_index] = cover;
-    allocated
+    out[best_index] = cover;
 }
 
 /// Allocate EC cloud cover vertically using RH gating and layer isolation.
@@ -134,15 +136,29 @@ fn basic_proxy_column_cloud_fractions(
 ) -> [f32; LEVELS.len()] {
     let mut out = [0.0_f32; LEVELS.len()];
     if let Some([hcc, mcc, lcc]) = layer_covers {
-        let high = allocate_cover_across_levels(hcc, &LEVELS[0..4], &rh_by_level[0..4], Some(300));
-        let mid = allocate_cover_across_levels(mcc, &LEVELS[4..7], &rh_by_level[4..7], Some(600));
-        let low = allocate_cover_across_levels(lcc, &LEVELS[7..9], &rh_by_level[7..9], Some(925));
-        out[0..4].copy_from_slice(&high);
-        out[4..7].copy_from_slice(&mid);
-        out[7..9].copy_from_slice(&low);
+        allocate_cover_across_levels(
+            hcc,
+            &LEVELS[0..4],
+            &rh_by_level[0..4],
+            Some(300),
+            &mut out[0..4],
+        );
+        allocate_cover_across_levels(
+            mcc,
+            &LEVELS[4..7],
+            &rh_by_level[4..7],
+            Some(600),
+            &mut out[4..7],
+        );
+        allocate_cover_across_levels(
+            lcc,
+            &LEVELS[7..9],
+            &rh_by_level[7..9],
+            Some(925),
+            &mut out[7..9],
+        );
     } else {
-        let allocated = allocate_cover_across_levels(tcc_percent, &LEVELS, rh_by_level, Some(925));
-        out.copy_from_slice(&allocated);
+        allocate_cover_across_levels(tcc_percent, &LEVELS, rh_by_level, Some(925), &mut out);
     }
     out
 }
@@ -741,6 +757,7 @@ fn decode(
     let mut seen = BTreeSet::new();
     let mut declared_shape = None;
     let mut hybrid_pv: Option<Vec<f64>> = None;
+    let mut cached_sig: Option<RegularLlSignature> = None;
     codes.visit_file(path, options.max_messages, |message| {
         let Some(meta) = metadata(message, &catalog)? else {
             return Ok(());
@@ -806,43 +823,51 @@ fn decode(
         {
             return Err("EC invalid grid shape or decoded point limit exceeded".into());
         }
-        let latitudes: Vec<f32> = message
-            .array(b"latitudes\0", count)?
-            .into_iter()
-            .map(|v| v as f32)
-            .collect();
-        let longitudes: Vec<f32> = message
-            .array(b"longitudes\0", count)?
-            .into_iter()
-            .map(|v| v as f32)
-            .collect();
-        if native_latitudes.is_empty() {
-            validate_coordinates(&latitudes, &longitudes, meta.shape)?;
-            indices = (0..count)
-                .filter(|&i| {
-                    bbox.is_none_or(|[west, east, north, south]| {
-                        let lon = normalise_longitude(longitudes[i]);
-                        latitudes[i] >= south
-                            && latitudes[i] <= north
-                            && crate::native::gfs::longitude_in_bounds(
-                                lon.into(),
-                                west.into(),
-                                east.into(),
-                            )
-                    })
-                })
+        let msg_sig = message.regular_ll_signature(count)?;
+        let reuse_coords = !native_latitudes.is_empty()
+            && shape == meta.shape
+            && cached_sig.is_some()
+            && msg_sig == cached_sig;
+        if !reuse_coords {
+            let latitudes: Vec<f32> = message
+                .array(b"latitudes\0", count)?
+                .into_iter()
+                .map(|v| v as f32)
                 .collect();
-            if indices.is_empty() {
-                return Err("EC native grid has no cells inside bbox".into());
+            let longitudes: Vec<f32> = message
+                .array(b"longitudes\0", count)?
+                .into_iter()
+                .map(|v| v as f32)
+                .collect();
+            if native_latitudes.is_empty() {
+                validate_coordinates(&latitudes, &longitudes, meta.shape)?;
+                indices = (0..count)
+                    .filter(|&i| {
+                        bbox.is_none_or(|[west, east, north, south]| {
+                            let lon = normalise_longitude(longitudes[i]);
+                            latitudes[i] >= south
+                                && latitudes[i] <= north
+                                && crate::native::gfs::longitude_in_bounds(
+                                    lon.into(),
+                                    west.into(),
+                                    east.into(),
+                                )
+                        })
+                    })
+                    .collect();
+                if indices.is_empty() {
+                    return Err("EC native grid has no cells inside bbox".into());
+                }
+                native_latitudes = latitudes;
+                native_longitudes = longitudes;
+                shape = meta.shape;
+                cached_sig = msg_sig;
+            } else if shape != meta.shape
+                || latitudes != native_latitudes
+                || longitudes != native_longitudes
+            {
+                return Err("EC messages do not share one native coordinate grid".into());
             }
-            native_latitudes = latitudes;
-            native_longitudes = longitudes;
-            shape = meta.shape;
-        } else if shape != meta.shape
-            || latitudes != native_latitudes
-            || longitudes != native_longitudes
-        {
-            return Err("EC messages do not share one native coordinate grid".into());
         }
         retained += indices.len();
         if retained > MAX_RETAINED_VALUES {

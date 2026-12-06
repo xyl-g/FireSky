@@ -992,54 +992,94 @@ fn history_event_value(record: &Value, event: &Value) -> Value {
 }
 
 async fn history_events(app: App, id: String, after: u64) -> Result<Response, ApiError> {
-    let stream = futures_util::stream::unfold(
-        (app, id, after, false),
-        |(app, id, cursor, done)| async move {
-            if done {
-                return None;
-            }
-            loop {
-                let runtime = app.runtime.clone();
-                let lookup_id = id.clone();
-                let fetched = tokio::task::spawn_blocking(move || {
-                    runtime.task_history_events(&lookup_id, cursor)
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|res| res);
-                let page = match fetched {
-                    Ok(value) => value,
-                    Err(error) => {
-                        let event = Event::default().event("failed").data(
-                            json!({"event":"failed","stage":"failed","percent":100,
-                            "message":error})
-                            .to_string(),
-                        );
-                        return Some((Ok::<_, Infallible>(event), (app, id, cursor, true)));
-                    }
+    use std::collections::VecDeque;
+    struct HistoryStreamState {
+        app: App,
+        id: String,
+        cursor: u64,
+        done: bool,
+        pending: VecDeque<(Value, Value)>,
+    }
+    let initial = HistoryStreamState {
+        app,
+        id,
+        cursor: after,
+        done: false,
+        pending: VecDeque::new(),
+    };
+    let stream = futures_util::stream::unfold(initial, |mut state| async move {
+        if state.done {
+            return None;
+        }
+        loop {
+            if let Some((page_meta, event)) = state.pending.pop_front() {
+                let next = match event["seq"].as_u64() {
+                    Some(seq) if seq <= state.cursor => continue,
+                    Some(seq) => seq,
+                    None => state.cursor.saturating_add(1),
                 };
-                if let Some(event) = page["events"].as_array().and_then(|events| events.first()) {
-                    let next = event["seq"].as_u64().unwrap_or(cursor);
-                    let value = history_event_value(&page, event);
-                    let terminal = matches!(
-                        value["event"].as_str(),
-                        Some("done" | "failed" | "cancelled" | "interrupted")
-                    );
-                    let event = Event::default()
-                        .event(value["event"].as_str().unwrap_or("progress"))
-                        .data(value.to_string());
-                    return Some((Ok::<_, Infallible>(event), (app, id, next, terminal)));
-                }
-                if let Some(value) = history_terminal_event(&page) {
-                    let event = Event::default()
-                        .event(value["event"].as_str().unwrap_or("failed"))
-                        .data(value.to_string());
-                    return Some((Ok::<_, Infallible>(event), (app, id, cursor, true)));
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                state.cursor = next;
+                let value = history_event_value(&page_meta, &event);
+                let terminal = matches!(
+                    value["event"].as_str(),
+                    Some("done" | "failed" | "cancelled" | "interrupted")
+                );
+                state.done = terminal;
+                let sse = Event::default()
+                    .event(value["event"].as_str().unwrap_or("progress"))
+                    .data(value.to_string());
+                return Some((Ok::<_, Infallible>(sse), state));
             }
-        },
-    );
+            let runtime = state.app.runtime.clone();
+            let lookup_id = state.id.clone();
+            let cursor = state.cursor;
+            let fetched = tokio::task::spawn_blocking(move || {
+                runtime.task_history_events(&lookup_id, cursor)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|res| res);
+            let page = match fetched {
+                Ok(value) => value,
+                Err(error) => {
+                    let event = Event::default().event("failed").data(
+                        json!({"event":"failed","stage":"failed","percent":100,
+                        "message":error})
+                        .to_string(),
+                    );
+                    state.done = true;
+                    return Some((Ok::<_, Infallible>(event), state));
+                }
+            };
+            let mut queued = 0usize;
+            if let Some(events) = page["events"].as_array() {
+                if !events.is_empty() {
+                    let page_meta = json!({
+                        "status": page["status"],
+                        "result_ref": page["result_ref"],
+                    });
+                    for event in events {
+                        if event["seq"].as_u64().is_some_and(|seq| seq <= state.cursor) {
+                            continue;
+                        }
+                        state.pending.push_back((page_meta.clone(), event.clone()));
+                        queued += 1;
+                    }
+                }
+            }
+            if queued > 0 {
+                continue;
+            }
+            if let Some(value) = history_terminal_event(&page) {
+                let event = Event::default()
+                    .event(value["event"].as_str().unwrap_or("failed"))
+                    .data(value.to_string());
+                state.done = true;
+                return Some((Ok::<_, Infallible>(event), state));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::default().interval(Duration::from_secs(15)))
         .into_response())

@@ -717,6 +717,8 @@ impl EcCodes {
         let mut grid: Option<GfsGrid> = None;
         let mut total_points = 0usize;
         let mut cycle = None;
+        let mut cached_sig: Option<RegularLlSignature> = None;
+        let mut cached_indices: Option<Vec<usize>> = None;
         self.visit_file(path, max_messages, |message| {
             let name = message.string(b"shortName\0")?;
             let level_type = message.string(b"typeOfLevel\0")?;
@@ -771,6 +773,26 @@ impl EcCodes {
                 return Err("GFS messages use different cycles or forecast steps".into());
             }
             cycle = Some(current_cycle);
+            let msg_sig = message.regular_ll_signature(count)?;
+            if let (Some(grid_ref), Some(expected_sig), Some(cur_sig)) =
+                (grid.as_mut(), cached_sig, msg_sig)
+            {
+                if expected_sig == cur_sig {
+                    if let Some(indices) = cached_indices.as_deref() {
+                        let kept = indices.len();
+                        total_points = total_points
+                            .checked_add(kept)
+                            .ok_or("GFS point count overflow")?;
+                        if kept > max_points || total_points > GFS_RETAINED_DECODE_POINT_BUDGET {
+                            return Err("GFS decoded point limit exceeded".into());
+                        }
+                        let values = message.values(count)?;
+                        let selected: Vec<f32> = indices.iter().map(|&i| values[i]).collect();
+                        return grid_ref.insert((level_type, level, name), selected);
+                    }
+                    return grid_ref.insert((level_type, level, name), message.values(count)?);
+                }
+            }
             let (latitudes, longitudes) = gfs::coordinates(
                 &message.array(b"latitudes\0", count)?,
                 &message.array(b"longitudes\0", count)?,
@@ -807,19 +829,31 @@ impl EcCodes {
                     .into_iter()
                     .map(|lon| if lon > 180.0 { lon - 360.0 } else { lon })
                     .collect();
+                let is_first = grid.is_none();
                 let grid =
                     grid.get_or_insert_with(|| GfsGrid::new(latitudes.clone(), longitudes.clone()));
                 if grid.latitudes != latitudes || grid.longitudes != longitudes {
                     return Err("GFS messages use different coordinate layouts".into());
                 }
                 let values = message.values(count)?;
-                return grid.insert((level_type, level, name), sel(&values));
+                let selected = sel(&values);
+                if is_first {
+                    cached_sig = msg_sig;
+                    if cached_sig.is_some() {
+                        cached_indices = Some(indices);
+                    }
+                }
+                return grid.insert((level_type, level, name), selected);
             }
+            let is_first = grid.is_none();
             let grid =
                 grid.get_or_insert_with(|| GfsGrid::new(latitudes.clone(), longitudes.clone()));
             // Same point count does not prove that fields share a grid.
             if grid.latitudes != latitudes || grid.longitudes != longitudes {
                 return Err("GFS messages use different coordinate layouts".into());
+            }
+            if is_first {
+                cached_sig = msg_sig;
             }
             grid.insert((level_type, level, name), message.values(count)?)
         })?;
@@ -946,6 +980,26 @@ impl Drop for FileStream {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegularLlSignature {
+    count: usize,
+    edition: i64,
+    ni: i64,
+    nj: i64,
+    lat_first: i64,
+    lon_first: i64,
+    lat_last: i64,
+    lon_last: i64,
+    i_inc: i64,
+    j_inc: i64,
+    scanning_mode: i64,
+    resolution_flags: i64,
+    template_number: Option<i64>,
+    shape_of_earth: Option<i64>,
+    basic_angle: Option<i64>,
+    subdivisions: Option<i64>,
+}
+
 pub(crate) struct Message<'a> {
     codes: &'a EcCodes,
     handle: *mut c_void,
@@ -1013,6 +1067,70 @@ impl Message<'_> {
         self.codes.check(error, &String::from_utf8_lossy(key))?;
         #[allow(clippy::unnecessary_cast)]
         Ok(Some(value as i64))
+    }
+
+    /// Exact GRIB Section-3 grid-definition signature for `regular_ll` messages.
+    /// When two messages share an identical signature (and point count), ecCodes
+    /// deterministically produces bit-identical `latitudes`/`longitudes` arrays,
+    /// so callers can skip redundant C-side coordinate synthesis.
+    pub(crate) fn regular_ll_signature(
+        &self,
+        count: usize,
+    ) -> Result<Option<RegularLlSignature>, String> {
+        if self.string(b"gridType\0")? != "regular_ll" {
+            return Ok(None);
+        }
+        let Some(edition) = self.optional_long(b"editionNumber\0")? else {
+            return Ok(None);
+        };
+        let Some(ni) = self.optional_long(b"Ni\0")? else {
+            return Ok(None);
+        };
+        let Some(nj) = self.optional_long(b"Nj\0")? else {
+            return Ok(None);
+        };
+        let Some(lat_first) = self.optional_long(b"latitudeOfFirstGridPoint\0")? else {
+            return Ok(None);
+        };
+        let Some(lon_first) = self.optional_long(b"longitudeOfFirstGridPoint\0")? else {
+            return Ok(None);
+        };
+        let Some(lat_last) = self.optional_long(b"latitudeOfLastGridPoint\0")? else {
+            return Ok(None);
+        };
+        let Some(lon_last) = self.optional_long(b"longitudeOfLastGridPoint\0")? else {
+            return Ok(None);
+        };
+        let Some(i_inc) = self.optional_long(b"iDirectionIncrement\0")? else {
+            return Ok(None);
+        };
+        let Some(j_inc) = self.optional_long(b"jDirectionIncrement\0")? else {
+            return Ok(None);
+        };
+        let Some(scanning_mode) = self.optional_long(b"scanningMode\0")? else {
+            return Ok(None);
+        };
+        let Some(resolution_flags) = self.optional_long(b"resolutionAndComponentFlags\0")? else {
+            return Ok(None);
+        };
+        Ok(Some(RegularLlSignature {
+            count,
+            edition,
+            ni,
+            nj,
+            lat_first,
+            lon_first,
+            lat_last,
+            lon_last,
+            i_inc,
+            j_inc,
+            scanning_mode,
+            resolution_flags,
+            template_number: self.optional_long(b"gridDefinitionTemplateNumber\0")?,
+            shape_of_earth: self.optional_long(b"shapeOfTheEarth\0")?,
+            basic_angle: self.optional_long(b"basicAngleOfTheInitialProductionDomain\0")?,
+            subdivisions: self.optional_long(b"subdivisionsOfBasicAngle\0")?,
+        }))
     }
 
     pub(crate) fn size(&self, key: &[u8]) -> Result<usize, String> {
