@@ -253,6 +253,9 @@ class RemoteHttpTransport(
                     }
                     throw EngineError(mapHttpError(code, errBody, method, token))
                 }
+                if (code == 401 || code == 403) {
+                    throw EngineError(mapHttpError(code, errBody, method, token))
+                }
                 // 404 / 405 / 其他非 2xx：回退至轮询端点
                 return SseOutcome(terminal = false, lastSeq = lastSeq)
             }
@@ -394,7 +397,6 @@ class RemoteHttpTransport(
         return when (val status = snapshot.optString("status")) {
             "", "running" -> false to lastSeq
             "done" -> {
-                releaseJobQuietly(base, token, id, currentInstance)
                 val resultObj = snapshot.optJSONObject("result") ?: JSONObject()
                 emitFrame(
                     JSONObject()
@@ -402,10 +404,10 @@ class RemoteHttpTransport(
                         .put("type", "result")
                         .put("result", resultObj),
                 )
+                scheduleReleaseJobQuietly(base, token, id, currentInstance)
                 true to lastSeq
             }
             "failed", "cancelled" -> {
-                releaseJobQuietly(base, token, id, currentInstance)
                 val rawError = snapshot.optJSONObject("error")
                 val rawMessage = rawError?.optString("message").orEmpty().ifEmpty {
                     if (status == "cancelled") "desktop operation cancelled" else "操作失败"
@@ -419,11 +421,12 @@ class RemoteHttpTransport(
                         .put("type", "error")
                         .put("error", safeError),
                 )
+                scheduleReleaseJobQuietly(base, token, id, currentInstance)
                 true to lastSeq
             }
             else -> {
-                releaseJobQuietly(base, token, id, currentInstance)
                 emitErrorFrame(id, "远程任务返回未知状态：$status")
+                scheduleReleaseJobQuietly(base, token, id, currentInstance)
                 true to lastSeq
             }
         }
@@ -482,7 +485,12 @@ class RemoteHttpTransport(
 
     private fun ensureInstanceId(base: String, token: String): String {
         instanceId?.let { return it }
-        return refreshInstanceId(base, token)
+        synchronized(statusLock) {
+            instanceId?.let { return it }
+            val status = fetchStatus(base, token, connectTimeoutMs, readTimeoutMs)
+            instanceId = status.instanceId
+            return status.instanceId
+        }
     }
 
     private fun refreshInstanceId(base: String, token: String): String = synchronized(statusLock) {
@@ -504,6 +512,15 @@ class RemoteHttpTransport(
                 connectTimeoutMs = connectTimeoutMs,
                 readTimeoutMs = readTimeoutMs,
             )
+        }
+    }
+
+    private fun scheduleReleaseJobQuietly(base: String, token: String, id: String, currentInstance: String) {
+        val exec = executor ?: return
+        runCatching {
+            exec.execute {
+                releaseJobQuietly(base, token, id, currentInstance)
+            }
         }
     }
 

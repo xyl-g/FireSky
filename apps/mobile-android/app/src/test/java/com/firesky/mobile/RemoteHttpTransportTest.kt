@@ -165,6 +165,7 @@ class RemoteHttpTransportTest {
         val authHeaders = CopyOnWriteArrayList<String?>()
         val originHeaders = CopyOnWriteArrayList<String?>()
         val pollCount = AtomicInteger(0)
+        val releaseLatch = CountDownLatch(1)
         var capturedRequestId = ""
 
         withServer({ exchange ->
@@ -225,6 +226,7 @@ class RemoteHttpTransportTest {
                 exchange.requestMethod == "POST" && exchange.requestURI.path == "/api/v1/firesky/desktop/jobs/$capturedRequestId/release" -> {
                     val req = JSONObject(exchange.readBody())
                     assertEquals("inst-1", req.getString("instance_id"))
+                    releaseLatch.countDown()
                     exchange.replyJson(200, JSONObject().put("released", true))
                 }
                 else -> exchange.replyJson(404, JSONObject())
@@ -251,6 +253,7 @@ class RemoteHttpTransportTest {
                 assertEquals(2, progressEvents.size)
                 assertEquals(42.0, progressEvents[0].optDouble("percent"), 1e-6)
                 assertEquals(100.0, progressEvents[1].optDouble("percent"), 1e-6)
+                assertTrue("应异步触发 /release", releaseLatch.await(3, TimeUnit.SECONDS))
 
                 assertTrue(requests.any { it == "GET /api/v1/firesky/desktop/status" })
                 assertTrue(requests.any { it == "POST /api/v1/firesky/desktop/jobs" })
@@ -545,6 +548,7 @@ class RemoteHttpTransportTest {
         val pollHits = AtomicInteger(0)
         val sseHits = AtomicInteger(0)
         val releaseHits = AtomicInteger(0)
+        val releaseLatch = CountDownLatch(1)
         val acceptHeaders = CopyOnWriteArrayList<String?>()
         var capturedRequestId = ""
 
@@ -606,6 +610,7 @@ class RemoteHttpTransportTest {
                 }
                 exchange.requestMethod == "POST" && exchange.requestURI.path == "/api/v1/firesky/desktop/jobs/$capturedRequestId/release" -> {
                     releaseHits.incrementAndGet()
+                    releaseLatch.countDown()
                     exchange.replyJson(200, JSONObject().put("released", true))
                 }
                 else -> exchange.replyJson(404, JSONObject())
@@ -626,6 +631,7 @@ class RemoteHttpTransportTest {
                 assertEquals(2.3, result.optDouble("score"), 1e-6)
                 assertEquals(1, sseHits.get())
                 assertEquals("SSE 成功时不应回退轮询", 0, pollHits.get())
+                assertTrue("应异步触发 /release", releaseLatch.await(3, TimeUnit.SECONDS))
                 assertEquals(1, releaseHits.get())
                 assertEquals(listOf("text/event-stream"), acceptHeaders)
                 assertEquals(3, progressEvents.size)
@@ -787,6 +793,83 @@ class RemoteHttpTransportTest {
                 assertEquals("相同 progress_seq 不应重复触发回调", 1, progressEvents.size)
             } finally {
                 client.stop()
+            }
+        }
+    }
+
+    @Test
+    fun concurrentColdConnectFetchesStatusOnlyOnce() {
+        val statusCalls = AtomicInteger(0)
+        withServer({ exchange ->
+            val path = exchange.requestURI.path
+            when {
+                exchange.requestMethod == "GET" && path == "/api/v1/firesky/desktop/status" -> {
+                    statusCalls.incrementAndGet()
+                    Thread.sleep(60)
+                    exchange.replyJson(
+                        200,
+                        JSONObject()
+                            .put("instance_id", "inst-once")
+                            .put("running", true)
+                            .put("workspace", "/Users/mac/FireSky")
+                            .put("protocol", 1)
+                            .put("engine", "firesky-rust"),
+                    )
+                }
+                exchange.requestMethod == "POST" && path == "/api/v1/firesky/desktop/jobs" -> {
+                    val req = JSONObject(exchange.readBody())
+                    val reqId = req.getString("request_id")
+                    exchange.replyJson(
+                        202,
+                        JSONObject()
+                            .put("request_id", reqId)
+                            .put("instance_id", "inst-once")
+                            .put("status", "running"),
+                    )
+                }
+                exchange.requestMethod == "GET" && path.endsWith("/events") -> {
+                    val reqId = path.removePrefix("/api/v1/firesky/desktop/jobs/").removeSuffix("/events")
+                    exchange.replySse(
+                        listOf(
+                            JSONObject()
+                                .put("request_id", reqId)
+                                .put("instance_id", "inst-once")
+                                .put("status", "done")
+                                .put("progress_seq", 0)
+                                .put("result", JSONObject().put("ok", true)),
+                        ),
+                        delayBetweenMs = 0L,
+                    )
+                }
+                exchange.requestMethod == "POST" && path.endsWith("/release") -> {
+                    exchange.replyJson(200, JSONObject().put("released", true))
+                }
+                else -> exchange.replyJson(404, JSONObject())
+            }
+        }) { baseUrl ->
+            val transport = RemoteHttpTransport(baseUrl, "tok", pollDelayProvider = { 5L })
+            val doneLatch = CountDownLatch(3)
+            transport.onFrame = FrameListener { raw ->
+                val obj = JSONObject(raw)
+                if (obj.optString("type") == "result") {
+                    doneLatch.countDown()
+                }
+            }
+            transport.start(JSONObject())
+            try {
+                for (i in 1..3) {
+                    transport.send(
+                        JSONObject()
+                            .put("id", "cold-req-$i")
+                            .put("method", "hello")
+                            .put("params", JSONObject())
+                            .toString(),
+                    )
+                }
+                assertTrue("3 个并发冷启动请求应全部完成", doneLatch.await(10, TimeUnit.SECONDS))
+                assertEquals("冷连接并发 RPC 应复用首次 /desktop/status", 1, statusCalls.get())
+            } finally {
+                transport.stop()
             }
         }
     }
