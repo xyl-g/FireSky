@@ -417,16 +417,22 @@ impl<'a> Ads<'a> {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "cannot initialize ADS API HTTP client")?;
-        let assets = make()
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 || safe_url(attempt.url().as_str()).is_err() {
-                    attempt.stop()
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .build()
-            .map_err(|_| "cannot initialize ADS asset HTTP client")?;
+        static ADS_ASSET_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+        let assets = if let Some(client) = ADS_ASSET_CLIENT.get() {
+            client.clone()
+        } else {
+            let built = make()
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 10 || safe_url(attempt.url().as_str()).is_err() {
+                        attempt.stop()
+                    } else {
+                        attempt.follow()
+                    }
+                }))
+                .build()
+                .map_err(|_| "cannot initialize ADS asset HTTP client")?;
+            ADS_ASSET_CLIENT.get_or_init(|| built).clone()
+        };
         let base = Url::parse(&format!(
             "{}/retrieve/v1/",
             url.as_str().trim_end_matches('/')
