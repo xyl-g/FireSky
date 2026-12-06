@@ -3982,22 +3982,29 @@ impl<'a> PhaseProgress<'a> {
             .saturating_add(amount)
             .min(total);
         let step = ((completed as u128 * self.steps as u128) / total as u128) as usize;
-        self.emit(step, completed, total);
+        self.emit(step, completed, total, false);
     }
 
     fn finish(&self) {
         let total = self.total.load(AtomicOrdering::Relaxed);
-        self.emit(self.steps, total, total);
+        self.emit(self.steps, total, total, true);
     }
 
-    fn emit(&self, step: usize, completed: usize, total: usize) {
+    fn emit(&self, step: usize, completed: usize, total: usize, blocking: bool) {
         if step <= self.reported_step.load(AtomicOrdering::Relaxed) {
             return;
         }
-        let _guard = self
-            .callback_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = if blocking {
+            self.callback_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        } else {
+            match self.callback_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
+        };
         let previous = self.reported_step.load(AtomicOrdering::Relaxed);
         if step > previous {
             self.reported_step.store(step, AtomicOrdering::Relaxed);
@@ -11029,9 +11036,12 @@ impl Batch<'_> {
                 // (反霞) clouds are traced, with anti-solar tracing capped at
                 // ANTI_SOLAR_MAX_RADIUS_KM where far back-sky clouds sit near
                 // or below the horizon and carry 0.35 azimuth weight.
+                // Keep a 2.5 deg margin past +-90 deg so cells straddling the
+                // solar/anti-solar terminator never clip their forward-hemisphere
+                // footprint (atan(15 km / 400 km) ~= 2.15 deg).
                 if !observer_cell_sample
                     && distance > ANTI_SOLAR_MAX_RADIUS_KM
-                    && signed_angular_difference(geometry.bearing_deg, solar_azimuth).abs() > 90.0
+                    && signed_angular_difference(geometry.bearing_deg, solar_azimuth).abs() > 92.5
                 {
                     continue;
                 }
@@ -11073,7 +11083,6 @@ impl Batch<'_> {
                 } else {
                     -f32::INFINITY
                 };
-                buffers.begin_observer_geometry_path(geometry_index);
                 let sampled_layers = if observer_cell_sample {
                     self.cloud_horizontal_weights(target_lat, target_lon)
                         .map(|horizontal| {
@@ -11118,6 +11127,9 @@ impl Batch<'_> {
                             LOCAL_UPPER_SUPPORT,
                         );
                         cloud.amount = cloud.amount.max(clamp01(finite(local_upper_support)));
+                    }
+                    if observer_cell_sample && cloud.amount > 0.0 {
+                        any_layer_above_horizon = true;
                     }
                     if cloud.amount < 0.001 || cloud.top_m <= obs_elevation_m {
                         layers[layer] = cloud;

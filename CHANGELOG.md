@@ -8,6 +8,13 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.6.7 (2026-12-06)
+
+- **区域光追性能优化**：在全天空 360° 评估中增加无损几何地平线前置剪枝（跳过近缘云顶仰角 `<= 0°` 的不可见远距云层太阳/回程光追，角天空诊断按位一致）并将反霞（`|Δazimuth| > 90°`）追踪半径限定在 400 km 内，显著降低区域预测耗时与内存带宽压力。
+  **Regional ray-tracing performance**: adds lossless geometric horizon pre-culling (skipping sub-horizon cloud layers whose near-edge top elevation is `<= 0°`, verified bitwise-identical on angular sky fields) and caps anti-solar (`|Δazimuth| > 90°`) tracing at 400 km, substantially speeding up regional forecasts.
+- **区域预测实时进度透明化**：引擎批量评估按 0.5% 粒度回报子阶段与实时观测点计数（`completed/total`），重平衡区域预测进度权重（光追阶段占 `48%–85%`），并在 macOS 区域页进度条旁补齐实时百分比与进度文案。
+  **Live regional forecast progress**: reports structured sub-phases and live observer counts (`completed/total`) at 0.5% granularity, rebalances regional progress weights (`48%–85%` for ray-tracing), and surfaces live percentage readouts in the macOS Regional view.
+
 ## v2.6.6 (2026-12-06)
 
 - **预测与缓存可靠性**：修复取消与任务完成之间的竞态、GFS 跨日界线拼接重复网格、缓存清理与下载锁竞争；优化区域批处理进度回报与云合成器惰性重置，并补充对应回归测试。

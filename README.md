@@ -7,9 +7,9 @@ A burning-sunset prediction stack: **native Rust prediction engine and HTTP serv
 
 > English documentation: [README.en.md](README.en.md)
 
-> v2.6.6 汇总预测引擎、缓存生命周期、任务取消、跨端传输与更新流程的审查修复，详见 [CHANGELOG.md](CHANGELOG.md)。
+> v2.6.7 优化全天空区域光线追踪性能（无损地平线前置剪枝与反霞半径上限）并升级区域预测实时进度展示，详见 [CHANGELOG.md](CHANGELOG.md)。
 >
-> 当前版本 **v2.6.6**（见[下载安装](#下载安装releases)）：macOS DMG（双架构）、
+> 当前版本 **v2.6.7**（见[下载安装](#下载安装releases)）：macOS DMG（双架构）、
 > Windows zip + 安装器（x64/ARM64）、Android 通用 APK 与 iOS 未签名 IPA
 > 全部随 CI `v*` tag 自动直发 Release（移动端亦支持 `mobile-v*` 独立热修）。v2.3.0 完成全栈稳定性与边界缺陷专项修复（引擎取消/锁安全/Windows 原子写/GEOS-FP 与 EC 镜像缓存复用/同步源实时生效，及桌面/移动端历史与交互修复）；v2.2.0 以 macOS/iOS 为桌面与移动基准，完成 Windows/Android 原生 UI 对齐，并扩展大气剖面诊断展示；v2.1.1 修复区域预测
 > （GEOS-FP）预检与准备时间窗对齐、准备阶段周期升级与核验保留，并启用 GitHub Actions Android
@@ -88,7 +88,7 @@ A burning-sunset prediction stack: **native Rust prediction engine and HTTP serv
 ## 下载安装（Releases）
 
 正式版统一从 [GitHub Releases](https://github.com/xyl-g/FireSky/releases) 下载
-（当前 **v2.6.6**）。下载后先校验完整性（`SHA256SUMS.txt` 为裸文件名格式，
+（当前 **v2.6.7**）。下载后先校验完整性（`SHA256SUMS.txt` 为裸文件名格式，
 与各资产放在同一目录执行）：
 
 ```bash
