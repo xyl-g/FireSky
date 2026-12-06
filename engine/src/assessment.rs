@@ -1657,7 +1657,7 @@ fn run_input(
     let span = step_stop - step_start;
     cancelled(cancel)?;
     progress(1600);
-    crate::native::assess_batch_with_cancel(
+    crate::native::assess_batch_with_cancel_progress(
         grid.as_slice().as_flattened(),
         aerosol.as_slice().as_flattened(),
         11,
@@ -1678,6 +1678,7 @@ fn run_input(
         // AtomicBool::load only needs a shared borrow, so the batch can
         // observe the desktop cancel flag without taking ownership.
         &crate::native::BatchCancel::from_ref(cancel),
+        progress,
     )
     .map_err(|e| match e {
         crate::native::NationalAssessmentError::Cancelled => "assessment cancelled".to_string(),

@@ -84,6 +84,8 @@ struct AngularCell {
 pub(super) struct CloudCompositor {
     cells: Vec<AngularCell>,
     scratch: Vec<Region>,
+    generation: u32,
+    cell_generations: Vec<u32>,
 }
 
 impl CloudCompositor {
@@ -91,14 +93,16 @@ impl CloudCompositor {
         Self {
             cells: (0..cell_count).map(|_| AngularCell::default()).collect(),
             scratch: Vec::new(),
+            generation: 1,
+            cell_generations: vec![0; cell_count],
         }
     }
 
     pub fn reset(&mut self) {
-        for cell in &mut self.cells {
-            cell.uniform = CloudState::default();
-            cell.regions.clear();
-            cell.minimum_coverage = [0.0; 3];
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.cell_generations.fill(0);
+            self.generation = 1;
         }
         self.scratch.clear();
     }
@@ -111,6 +115,13 @@ impl CloudCompositor {
         coverage: f32,
     ) -> f32 {
         let coverage = coverage.clamp(0.0, 1.0);
+        if self.cell_generations[index] != self.generation {
+            let cell = &mut self.cells[index];
+            cell.uniform = CloudState::default();
+            cell.regions.clear();
+            cell.minimum_coverage = [0.0; 3];
+            self.cell_generations[index] = self.generation;
+        }
         let cell = &mut self.cells[index];
         if coverage <= cell.minimum_coverage[layer] + 1e-6 {
             return 0.0;
@@ -266,6 +277,16 @@ mod tests {
         assert_eq!(compositor.composite(0, half, 0, 0.8), 0.0);
         assert!((compositor.composite(0, AngularRect::UNIT, 0, 1.0) - 0.6).abs() < 1e-6);
         compositor.reset();
+        assert!((compositor.composite(0, AngularRect::UNIT, 0, 0.8) - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lazy_reset_clears_a_stale_cell_when_it_is_reused_later() {
+        let mut compositor = CloudCompositor::new(2);
+        assert!((compositor.composite(0, AngularRect::UNIT, 0, 0.8) - 0.8).abs() < 1e-6);
+
+        compositor.reset();
+        assert!((compositor.composite(1, AngularRect::UNIT, 2, 0.3) - 0.3).abs() < 1e-6);
         assert!((compositor.composite(0, AngularRect::UNIT, 0, 0.8) - 0.8).abs() < 1e-6);
     }
 

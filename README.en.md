@@ -7,9 +7,9 @@ native desktop clients**. The physics follows the methodology of the
 
 > 中文文档：[README.md](README.md)
 
-> v2.6.7 consolidates reviewed fixes across forecast execution, cache lifecycle, task cancellation, cross-platform transport, and update flows. See [CHANGELOG.md](CHANGELOG.md).
+> v2.6.6 consolidates reviewed fixes across forecast execution, cache lifecycle, task cancellation, cross-platform transport, and update flows. See [CHANGELOG.md](CHANGELOG.md).
 >
-> Current release **v2.6.7** (see [Download & install](#download--install-releases)):
+> Current release **v2.6.6** (see [Download & install](#download--install-releases)):
 > macOS DMGs (dual arch), Windows zip + installer (x64/ARM64), universal Android
 > APK, and unsigned sideloadable iOS `.ipa` are all built and attached to GitHub
 > Releases automatically on `v*` tags (with independent `mobile-v*` mobile releases).
@@ -105,7 +105,7 @@ native desktop clients**. The physics follows the methodology of the
 
 Official builds are published on
 [GitHub Releases](https://github.com/xyl-g/FireSky/releases) (current:
-**v2.6.7**). Verify integrity after downloading (`SHA256SUMS.txt` uses bare
+**v2.6.6**). Verify integrity after downloading (`SHA256SUMS.txt` uses bare
 file names; run it in the directory holding the assets):
 
 ```bash

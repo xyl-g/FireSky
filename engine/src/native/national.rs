@@ -8,8 +8,8 @@
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 #[path = "cloud_compositor.rs"]
 mod cloud_compositor;
@@ -3904,8 +3904,104 @@ struct Batch<'a> {
     observer_geometry_templates: Option<ObserverGeometryTemplates>,
 }
 
+struct PhaseProgress<'a> {
+    callback: &'a (dyn Fn(u128) + Sync),
+    start: u128,
+    span: u128,
+    total: AtomicUsize,
+    completed: AtomicUsize,
+    reported: AtomicUsize,
+    callback_lock: Mutex<()>,
+}
+
+impl<'a> PhaseProgress<'a> {
+    fn new(callback: &'a (dyn Fn(u128) + Sync), start: u128, span: u128, total: usize) -> Self {
+        Self {
+            callback,
+            start,
+            span,
+            total: AtomicUsize::new(total.max(1)),
+            completed: AtomicUsize::new(0),
+            reported: AtomicUsize::new(0),
+            callback_lock: Mutex::new(()),
+        }
+    }
+
+    fn set_total(&self, total: usize) {
+        self.total.store(total.max(1), AtomicOrdering::Relaxed);
+    }
+
+    fn tick(&self) {
+        self.tick_by(1);
+    }
+
+    fn tick_by(&self, amount: usize) {
+        let total = self.total.load(AtomicOrdering::Relaxed);
+        let completed = self
+            .completed
+            .fetch_add(amount, AtomicOrdering::Relaxed)
+            .saturating_add(amount)
+            .min(total);
+        let target = ((completed as u128 * self.span) / total as u128) as usize;
+        self.emit(target);
+    }
+
+    fn finish(&self) {
+        self.emit(self.span as usize);
+    }
+
+    fn emit(&self, target: usize) {
+        if target <= self.reported.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        let _guard = self
+            .callback_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = self.reported.load(AtomicOrdering::Relaxed);
+        if target > previous {
+            self.reported.store(target, AtomicOrdering::Relaxed);
+            (self.callback)(self.start + target as u128);
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase_progress_tests {
+    use super::PhaseProgress;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn concurrent_ticks_emit_monotonic_bounded_progress() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let callback = move |value| captured.lock().unwrap().push(value);
+        let progress = PhaseProgress::new(&callback, 1600, 40, 4096);
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let progress = &progress;
+                scope.spawn(move || {
+                    for _ in 0..1024 {
+                        progress.tick();
+                    }
+                });
+            }
+        });
+        progress.finish();
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.last(), Some(&1640));
+        assert!(events.iter().all(|value| (1600..=1640).contains(value)));
+        assert!(events.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+}
+
 impl Batch<'_> {
-    fn build_shared_solar_path_nodes(&self) -> Option<Arc<SharedSolarPathNodes>> {
+    fn build_shared_solar_path_nodes_with_progress(
+        &self,
+        progress: Option<&PhaseProgress<'_>>,
+    ) -> Option<Arc<SharedSolarPathNodes>> {
         if std::env::var_os("FIRESKY_NATIVE_DISABLE_SHARED_SOLAR_PATH_CACHE").is_some()
             || self.observers.len() / OBSERVER_FIELDS < 128
             || self.cell_count < 128
@@ -4004,6 +4100,11 @@ impl Batch<'_> {
                         horizontal: self.horizontal_weights(lat, lon),
                     };
                 }
+                if (cell + 1) % 1024 == 0 {
+                    if let Some(progress) = progress {
+                        progress.tick_by(1024);
+                    }
+                }
             });
         let nodes = nodes
             .into_iter()
@@ -4026,11 +4127,12 @@ impl Batch<'_> {
         }))
     }
 
-    fn build_shared_solar_path_nodes_for_bearing(
+    fn build_shared_solar_path_nodes_for_bearing_with_progress(
         &self,
         bearing_bits: u32,
         nodes_per_cell: usize,
         distance_table: &[(f32, PathDistanceTrig)],
+        progress: Option<&PhaseProgress<'_>>,
     ) -> SharedSolarPathNodes {
         let total_nodes = self.cell_count * nodes_per_cell;
         let bearing_deg = f32::from_bits(bearing_bits);
@@ -4084,6 +4186,11 @@ impl Batch<'_> {
                         horizontal: self.horizontal_weights(lat, lon),
                     };
                 }
+                if (cell + 1) % 1024 == 0 {
+                    if let Some(progress) = progress {
+                        progress.tick_by(1024);
+                    }
+                }
             });
         let nodes = nodes
             .into_iter()
@@ -4107,6 +4214,13 @@ impl Batch<'_> {
     }
 
     fn build_shared_solar_path_node_sets(&self) -> Option<Arc<SharedSolarPathNodeSets>> {
+        self.build_shared_solar_path_node_sets_with_progress(None)
+    }
+
+    fn build_shared_solar_path_node_sets_with_progress(
+        &self,
+        progress: Option<&PhaseProgress<'_>>,
+    ) -> Option<Arc<SharedSolarPathNodeSets>> {
         const MAX_BEARINGS: usize = 128;
         const DEFAULT_MAX_BYTES: usize = 1536 * 1024 * 1024;
 
@@ -4178,16 +4292,20 @@ impl Batch<'_> {
         }
         ranked_bearings.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked_bearings.truncate(max_cached_bearings);
+        if let Some(progress) = progress {
+            progress.set_total(ranked_bearings.len().saturating_mul(self.cell_count));
+        }
 
         let distance_table =
             shared_solar_path_distance_table(step_km, max_trace_km, nodes_per_cell);
         let paths: Vec<SharedSolarPathNodes> = ranked_bearings
             .into_par_iter()
             .map(|(bearing_bits, _)| {
-                self.build_shared_solar_path_nodes_for_bearing(
+                self.build_shared_solar_path_nodes_for_bearing_with_progress(
                     bearing_bits,
                     nodes_per_cell,
                     &distance_table,
+                    progress,
                 )
             })
             .collect();
@@ -4202,13 +4320,14 @@ impl Batch<'_> {
         }))
     }
 
-    fn build_shared_solar_path_samples(
+    fn build_shared_solar_path_samples_with_progress(
         &self,
         shared_nodes: Option<&Arc<SharedSolarPathNodes>>,
         shared_motion: Option<&Arc<SharedMotionCache>>,
         shared_terrain: Option<&Arc<SharedTerrainCache>>,
         aerosol_empty: bool,
         cancel: &BatchCancel,
+        progress: Option<&PhaseProgress<'_>>,
     ) -> Option<Arc<SharedSolarPathSamples>> {
         let observer_count = self.observers.len() / OBSERVER_FIELDS;
         let min_observers = std::env::var("FIRESKY_NATIVE_SHARED_SOLAR_PATH_SAMPLE_MIN_OBSERVERS")
@@ -4229,13 +4348,24 @@ impl Batch<'_> {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(8 * 1024 * 1024 * 1024);
-        let samples = self.build_shared_solar_path_samples_for_nodes(
+        if let Some(progress) = progress {
+            let operations_per_cell = if aerosol_empty { 1 } else { 3 };
+            progress.set_total(
+                motion
+                    .keys
+                    .len()
+                    .saturating_mul(self.cell_count)
+                    .saturating_mul(operations_per_cell),
+            );
+        }
+        let samples = self.build_shared_solar_path_samples_for_nodes_with_progress(
             nodes,
             motion,
             shared_terrain,
             aerosol_empty,
             max_bytes,
             cancel,
+            progress,
         )?;
         Some(Arc::new(samples))
     }
@@ -4247,6 +4377,25 @@ impl Batch<'_> {
         shared_terrain: Option<&Arc<SharedTerrainCache>>,
         aerosol_empty: bool,
         cancel: &BatchCancel,
+    ) -> Option<Arc<SharedSolarPathSampleSets>> {
+        self.build_shared_solar_path_sample_sets_with_progress(
+            shared_node_sets,
+            shared_motion,
+            shared_terrain,
+            aerosol_empty,
+            cancel,
+            None,
+        )
+    }
+
+    fn build_shared_solar_path_sample_sets_with_progress(
+        &self,
+        shared_node_sets: Option<&Arc<SharedSolarPathNodeSets>>,
+        shared_motion: Option<&Arc<SharedMotionCache>>,
+        shared_terrain: Option<&Arc<SharedTerrainCache>>,
+        aerosol_empty: bool,
+        cancel: &BatchCancel,
+        progress: Option<&PhaseProgress<'_>>,
     ) -> Option<Arc<SharedSolarPathSampleSets>> {
         let observer_count = self.observers.len() / OBSERVER_FIELDS;
         let min_observers =
@@ -4313,6 +4462,15 @@ impl Batch<'_> {
         if max_paths == 0 {
             return None;
         }
+        if let Some(progress) = progress {
+            let operations_per_cell = if sample_aerosol_empty { 1 } else { 3 };
+            progress.set_total(
+                max_paths
+                    .saturating_mul(key_count)
+                    .saturating_mul(self.cell_count)
+                    .saturating_mul(operations_per_cell),
+            );
+        }
 
         // Build one bearing at a time. Each bearing uses Rayon internally for
         // its keys and path nodes, while sequential bearing construction keeps
@@ -4324,14 +4482,17 @@ impl Batch<'_> {
             if cancel.is_cancelled() {
                 return None;
             }
-            paths.push(self.build_shared_solar_path_samples_for_nodes(
-                nodes,
-                motion,
-                shared_terrain,
-                sample_aerosol_empty,
-                max_bytes,
-                cancel,
-            )?);
+            paths.push(
+                self.build_shared_solar_path_samples_for_nodes_with_progress(
+                    nodes,
+                    motion,
+                    shared_terrain,
+                    sample_aerosol_empty,
+                    max_bytes,
+                    cancel,
+                    progress,
+                )?,
+            );
         }
         let bearing_indices = paths
             .iter()
@@ -4344,7 +4505,7 @@ impl Batch<'_> {
         }))
     }
 
-    fn build_shared_solar_path_samples_for_nodes(
+    fn build_shared_solar_path_samples_for_nodes_with_progress(
         &self,
         nodes: &SharedSolarPathNodes,
         motion: &SharedMotionCache,
@@ -4352,6 +4513,7 @@ impl Batch<'_> {
         aerosol_empty: bool,
         max_bytes: usize,
         cancel: &BatchCancel,
+        progress: Option<&PhaseProgress<'_>>,
     ) -> Option<SharedSolarPathSamples> {
         if !aerosol_empty && shared_terrain.is_none() {
             return None;
@@ -4394,7 +4556,16 @@ impl Batch<'_> {
                 let aerosol_columns = (!aerosol_empty).then(|| {
                     (0..self.cell_count)
                         .into_par_iter()
-                        .map(|cell| self.temporal_aerosol_column(key.left, key.right, weight, cell))
+                        .map(|cell| {
+                            let column =
+                                self.temporal_aerosol_column(key.left, key.right, weight, cell);
+                            if (cell + 1) % 1024 == 0 {
+                                if let Some(progress) = progress {
+                                    progress.tick_by(1024);
+                                }
+                            }
+                            column
+                        })
                         .collect::<Vec<_>>()
                 });
                 let terrain = shared_terrain;
@@ -4414,6 +4585,11 @@ impl Batch<'_> {
                                 .layers_for_horizontal(key_index, self.cell_count, &node.horizontal)
                                 .unwrap_or_default();
                             *value = layers.map(SharedCloudLayerSample::from_cloud);
+                        }
+                        if (cell + 1) % 1024 == 0 {
+                            if let Some(progress) = progress {
+                                progress.tick_by(1024);
+                            }
                         }
                     });
                 if let (Some(paths), Some(columns), Some(terrain)) =
@@ -4452,6 +4628,11 @@ impl Batch<'_> {
                                     support,
                                     valid,
                                 };
+                            }
+                            if (cell + 1) % 1024 == 0 {
+                                if let Some(progress) = progress {
+                                    progress.tick_by(1024);
+                                }
                             }
                         });
                 }
@@ -4587,6 +4768,14 @@ impl Batch<'_> {
     }
 
     fn build_shared_motion_cache(&self, cancel: &BatchCancel) -> Option<Arc<SharedMotionCache>> {
+        self.build_shared_motion_cache_with_progress(cancel, None)
+    }
+
+    fn build_shared_motion_cache_with_progress(
+        &self,
+        cancel: &BatchCancel,
+        progress: Option<&PhaseProgress<'_>>,
+    ) -> Option<Arc<SharedMotionCache>> {
         if std::env::var_os("FIRESKY_NATIVE_DISABLE_SHARED_MOTION_CACHE").is_some()
             || self.observers.len() / OBSERVER_FIELDS < 32
             || self.cell_count < 128
@@ -4658,6 +4847,9 @@ impl Batch<'_> {
         if estimated_dense_bytes > MAX_SHARED_MOTION_CACHE_BYTES {
             return None;
         }
+        if let Some(progress) = progress {
+            progress.set_total(keys.len().saturating_mul(self.cell_count));
+        }
 
         // Fill disjoint key slots in the final dense table directly. The
         // former Option-valued intermediate doubled this multi-GiB structure
@@ -4699,6 +4891,11 @@ impl Batch<'_> {
                         );
                         *cell_layers = layers;
                         *cell_scalars = scalars;
+                        if (cell + 1) % 1024 == 0 {
+                            if let Some(progress) = progress {
+                                progress.tick_by(1024);
+                            }
+                        }
                     });
                 if aborted_cells.load(AtomicOrdering::Relaxed) || cancel.is_cancelled() {
                     aborted.store(true, AtomicOrdering::Relaxed);
@@ -10893,6 +11090,12 @@ impl Batch<'_> {
                     };
                     target_deep_risks[layer] = clamp01(finite(target_deep_risk));
                 }
+                if layers.iter().all(|cloud| cloud.amount == 0.0) {
+                    if observer_cell_sample {
+                        local_layers = layers;
+                    }
+                    continue;
+                }
                 let active_solar_layers = std::array::from_fn(|layer| {
                     let cloud = layers[layer];
                     cloud.amount >= 0.001
@@ -11844,6 +12047,52 @@ pub fn assess_batch_with_cancel(
         radius_km,
         output,
         cancel,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn assess_batch_with_cancel_progress(
+    grid: &[f32],
+    aerosol_profiles: &[f32],
+    aerosol_level_count: usize,
+    time_count: usize,
+    cell_count: usize,
+    observers: &[f32],
+    observer_count: usize,
+    samples: &[f32],
+    sample_count: usize,
+    step_count: usize,
+    rows: usize,
+    cols: usize,
+    lat0: f32,
+    lon0: f32,
+    spacing: f32,
+    radius_km: f32,
+    output: &mut [f32],
+    cancel: &BatchCancel,
+    progress: &(dyn Fn(u128) + Sync),
+) -> Result<(), NationalAssessmentError> {
+    assess_batch_internal(
+        grid,
+        aerosol_profiles,
+        aerosol_level_count,
+        time_count,
+        cell_count,
+        observers,
+        observer_count,
+        samples,
+        sample_count,
+        step_count,
+        rows,
+        cols,
+        lat0,
+        lon0,
+        spacing,
+        radius_km,
+        output,
+        cancel,
+        Some(progress),
     )
 }
 
@@ -11867,6 +12116,7 @@ fn assess_batch_internal(
     radius_km: f32,
     output: &mut [f32],
     cancel: &BatchCancel,
+    progress: Option<&(dyn Fn(u128) + Sync)>,
 ) -> Result<(), NationalAssessmentError> {
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
@@ -11950,53 +12200,96 @@ fn assess_batch_internal(
         *started = std::time::Instant::now();
     };
     let mut phase_start = phase_timer;
-    let shared_solar_path_nodes = batch.build_shared_solar_path_nodes();
+    let shared_nodes_progress =
+        progress.map(|callback| PhaseProgress::new(callback, 1600, 40, cell_count));
+    let shared_solar_path_nodes =
+        batch.build_shared_solar_path_nodes_with_progress(shared_nodes_progress.as_ref());
     phase_log("shared_solar_path_nodes", &mut phase_start);
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
     }
+    if let Some(progress) = &shared_nodes_progress {
+        progress.finish();
+    }
 
-    let shared_solar_path_node_sets = batch.build_shared_solar_path_node_sets();
+    let node_sets_progress =
+        progress.map(|callback| PhaseProgress::new(callback, 1640, 40, cell_count));
+    let shared_solar_path_node_sets =
+        batch.build_shared_solar_path_node_sets_with_progress(node_sets_progress.as_ref());
     phase_log("shared_solar_path_node_sets", &mut phase_start);
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
     }
+    if let Some(progress) = &node_sets_progress {
+        progress.finish();
+    }
+
+    let wind_progress = progress.map(|callback| PhaseProgress::new(callback, 1680, 40, 1));
     let shared_winds = batch.build_shared_wind_cache();
     phase_log("shared_winds", &mut phase_start);
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
     }
-    let shared_motion = batch.build_shared_motion_cache(cancel);
+    if let Some(progress) = &wind_progress {
+        progress.finish();
+    }
+
+    let motion_progress =
+        progress.map(|callback| PhaseProgress::new(callback, 1720, 40, cell_count));
+    let shared_motion =
+        batch.build_shared_motion_cache_with_progress(cancel, motion_progress.as_ref());
     phase_log("shared_motion", &mut phase_start);
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
     }
+    if let Some(progress) = &motion_progress {
+        progress.finish();
+    }
+
+    let terrain_progress = progress.map(|callback| PhaseProgress::new(callback, 1760, 40, 1));
     let shared_terrain = batch.build_shared_terrain_cache();
     phase_log("shared_terrain", &mut phase_start);
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
     }
-    let shared_solar_path_samples = batch.build_shared_solar_path_samples(
+    if let Some(progress) = &terrain_progress {
+        progress.finish();
+    }
+
+    let solar_samples_progress =
+        progress.map(|callback| PhaseProgress::new(callback, 1800, 40, cell_count));
+    let shared_solar_path_samples = batch.build_shared_solar_path_samples_with_progress(
         shared_solar_path_nodes.as_ref(),
         shared_motion.as_ref(),
         shared_terrain.as_ref(),
         aerosol_empty,
         cancel,
+        solar_samples_progress.as_ref(),
     );
     phase_log("shared_solar_path_samples", &mut phase_start);
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
     }
-    let shared_solar_path_sample_sets = batch.build_shared_solar_path_sample_sets(
+    if let Some(progress) = &solar_samples_progress {
+        progress.finish();
+    }
+
+    let sample_sets_progress =
+        progress.map(|callback| PhaseProgress::new(callback, 1840, 40, cell_count));
+    let shared_solar_path_sample_sets = batch.build_shared_solar_path_sample_sets_with_progress(
         shared_solar_path_node_sets.as_ref(),
         shared_motion.as_ref(),
         shared_terrain.as_ref(),
         aerosol_empty,
         cancel,
+        sample_sets_progress.as_ref(),
     );
     phase_log("shared_solar_path_sample_sets", &mut phase_start);
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
+    }
+    if let Some(progress) = &sample_sets_progress {
+        progress.finish();
     }
     let solar_ray_diagnostics = std::env::var_os("FIRESKY_NATIVE_DIAG_SOLAR_RAY_BUNDLES")
         .map(|_| Arc::new(SolarRayDiagnostics::new()));
@@ -12021,6 +12314,9 @@ fn assess_batch_internal(
     let observer_output_stride = step_count * OUTPUT_FIELDS;
     output.fill(0.0);
     let cancelled_during_work = AtomicBool::new(false);
+    let observer_work_progress =
+        progress.map(|callback| PhaseProgress::new(callback, 1880, 120, observer_count));
+    let observer_progress = observer_work_progress.as_ref();
     output
         .par_chunks_mut(step_count * OUTPUT_FIELDS)
         .with_min_len(observer_parallel_min_len)
@@ -12046,6 +12342,9 @@ fn assess_batch_internal(
                     return;
                 }
                 if observer_work_canonical[observer_index] != observer_index {
+                    if let Some(progress) = observer_progress {
+                        progress.tick();
+                    }
                     return;
                 }
                 buffers.aerosol_empty = aerosol_empty;
@@ -12087,12 +12386,18 @@ fn assess_batch_internal(
                     previous_sample_valid = true;
                     step_index += 1;
                 }
+                if let Some(progress) = observer_progress {
+                    progress.tick();
+                }
             },
         );
     if cancelled_during_work.load(AtomicOrdering::Relaxed) || cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
     }
     phase_log("observer_work", &mut phase_start);
+    if let Some(progress) = &observer_work_progress {
+        progress.finish();
+    }
     for (observer_index, &canonical_index) in observer_work_canonical.iter().enumerate() {
         if canonical_index == observer_index {
             continue;
