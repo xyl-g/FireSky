@@ -103,15 +103,22 @@ impl Drop for JobReservation {
     }
 }
 
+struct SseBroadcast {
+    event: &'static str,
+    progress_seq: u64,
+    data: String,
+}
+
 struct Job {
     status: &'static str,
     cancel: Arc<AtomicBool>,
+    finalizing: bool,
     completed: Option<Instant>,
     progress_seq: u64,
     progress: Option<Value>,
     result: Option<Value>,
     error: Option<Value>,
-    events: broadcast::Sender<Value>,
+    events: broadcast::Sender<Arc<SseBroadcast>>,
 }
 
 impl Job {
@@ -120,6 +127,7 @@ impl Job {
         Self {
             status: "running",
             cancel,
+            finalizing: false,
             completed: None,
             progress_seq: 0,
             progress: None,
@@ -193,7 +201,7 @@ impl Registry {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut jobs);
         let job = jobs.get_mut(request_id).ok_or_else(missing_job)?;
-        let requested = job.completed.is_none();
+        let requested = job.completed.is_none() && !job.finalizing;
         if requested {
             job.cancel.store(true, Ordering::Release);
         }
@@ -226,14 +234,21 @@ impl Registry {
         if job.completed.is_none() {
             job.progress_seq = job.progress_seq.saturating_add(1);
             job.progress = Some(progress);
-            let _ = job.events.send(json!({
-                "event": "progress",
-                "request_id": request_id,
-                "instance_id": self.instance_id,
-                "status": "running",
-                "progress_seq": job.progress_seq,
-                "progress": job.progress,
-            }));
+            if job.events.receiver_count() > 0 {
+                let payload = json!({
+                    "event": "progress",
+                    "request_id": request_id,
+                    "instance_id": self.instance_id,
+                    "status": "running",
+                    "progress_seq": job.progress_seq,
+                    "progress": job.progress,
+                });
+                let _ = job.events.send(Arc::new(SseBroadcast {
+                    event: "progress",
+                    progress_seq: job.progress_seq,
+                    data: payload.to_string(),
+                }));
+            }
         }
         Ok(())
     }
@@ -244,14 +259,25 @@ impl Registry {
         mut outcome: Result<Value, String>,
         task: Option<crate::task_history::Task>,
     ) {
+        // Snapshot the cancellation decision under a brief lock and mark the
+        // job finalizing so `task.finish()` (snapshot JSON + SHA-256 + fsync)
+        // runs outside the global jobs mutex without racing `mark_cancel`.
+        let cancelled = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(job) = jobs.get_mut(request_id) else {
+                return;
+            };
+            job.finalizing = true;
+            job.cancel.load(Ordering::Acquire)
+        };
+        if let Some(task) = task {
+            if let Err(error) = task.finish(&outcome, cancelled) {
+                outcome = Err(format!("task history commit failed: {error}"));
+            }
+        }
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = jobs.get_mut(request_id) {
-            let cancelled = job.cancel.load(Ordering::Acquire);
-            if let Some(task) = task {
-                if let Err(error) = task.finish(&outcome, cancelled) {
-                    outcome = Err(format!("task history commit failed: {error}"));
-                }
-            }
+            job.finalizing = false;
             if cancelled {
                 job.status = "cancelled";
                 job.error = Some(json!({
@@ -270,9 +296,15 @@ impl Registry {
                 }
             }
             job.completed = Some(Instant::now());
-            let mut payload = snapshot_value(request_id, &self.instance_id, job);
-            payload["event"] = json!(job.status);
-            let _ = job.events.send(payload);
+            if job.events.receiver_count() > 0 {
+                let mut payload = snapshot_value(request_id, &self.instance_id, job);
+                payload["event"] = json!(job.status);
+                let _ = job.events.send(Arc::new(SseBroadcast {
+                    event: job.status,
+                    progress_seq: job.progress_seq,
+                    data: payload.to_string(),
+                }));
+            }
         }
     }
 }
@@ -542,7 +574,7 @@ enum EventStreamState {
     Live {
         app: App,
         request_id: String,
-        rx: broadcast::Receiver<Value>,
+        rx: broadcast::Receiver<Arc<SseBroadcast>>,
         last_sent_seq: u64,
         pending_initial: Option<Value>,
     },
@@ -625,15 +657,13 @@ async fn events(
                 loop {
                     match rx.recv().await {
                         Ok(msg) => {
-                            let event_name = msg["event"].as_str().unwrap_or("progress");
-                            if event_name == "progress" {
-                                let seq = msg["progress_seq"].as_u64().unwrap_or(0);
-                                if seq <= last_sent_seq {
+                            if msg.event == "progress" {
+                                if msg.progress_seq <= last_sent_seq {
                                     continue;
                                 }
-                                last_sent_seq = seq;
+                                last_sent_seq = msg.progress_seq;
                                 let event =
-                                    Event::default().event("progress").data(msg.to_string());
+                                    Event::default().event("progress").data(msg.data.as_str());
                                 return Some((
                                     Ok::<_, Infallible>(event),
                                     EventStreamState::Live {
@@ -645,7 +675,7 @@ async fn events(
                                     },
                                 ));
                             }
-                            let event = Event::default().event(event_name).data(msg.to_string());
+                            let event = Event::default().event(msg.event).data(msg.data.as_str());
                             return Some((Ok::<_, Infallible>(event), EventStreamState::Closed));
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {

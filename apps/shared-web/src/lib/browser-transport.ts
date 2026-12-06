@@ -184,7 +184,8 @@ export class BrowserTransport {
       if (line.length === 0) return flushFrame();
       if (line.startsWith(":")) return null;
       if (line.startsWith("data:")) {
-        const piece = line.slice(5).trimStart();
+        const rest = line.slice(5);
+        const piece = rest.startsWith(" ") ? rest.slice(1) : rest;
         frameLen += piece.length + 1;
         if (frameLen > MAX_SSE_BUFFER_CHARS) return "overflow";
         dataLines.push(piece);
@@ -321,8 +322,12 @@ export class BrowserTransport {
     if (!METHODS.has(method)) throw fail("invalid_request", "此操作不通过浏览器远程接口提供。");
     let connection: Connection;
     const started = (async () => {
-      const status = await this.status();
-      connection = { instance: this.instance!, generation: status.generation };
+      if (this.current.running && this.instance !== null) {
+        connection = { instance: this.instance, generation: this.generation };
+      } else {
+        const status = await this.status();
+        connection = { instance: this.instance!, generation: status.generation };
+      }
       this.assertConnection(connection);
       const ack = await this.json("/jobs", { request_id: requestId, instance_id: connection.instance, method, params });
       this.assertConnection(connection);
