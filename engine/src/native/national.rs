@@ -1002,13 +1002,6 @@ impl SharedCloudLayerSample {
 }
 
 impl SharedHorizontalPathNode {
-    fn from_node(node: HorizontalPathNode) -> Self {
-        Self {
-            cell: node.cell.map_or(u32::MAX, |cell| cell as u32),
-            horizontal: node.horizontal.map(|(cell, weight)| (cell as u32, weight)),
-        }
-    }
-
     fn to_node(self) -> HorizontalPathNode {
         HorizontalPathNode {
             distance_km: 0.0,
@@ -2741,6 +2734,9 @@ struct SkyBuffers {
     cloud_optical_depth: Vec<f32>,
     peak_blocking: Vec<f32>,
     clear_gap_count: Vec<f32>,
+    angular_generation: u32,
+    angular_cell_generation: Vec<u32>,
+    touched_angular_cells: Vec<u16>,
 }
 
 impl SkyBuffers {
@@ -2868,6 +2864,9 @@ impl SkyBuffers {
             cloud_optical_depth: vec![0.0; VIEW_ANGULAR_CELLS],
             peak_blocking: vec![0.0; VIEW_ANGULAR_CELLS],
             clear_gap_count: vec![0.0; VIEW_ANGULAR_CELLS],
+            angular_generation: 1,
+            angular_cell_generation: vec![0; VIEW_ANGULAR_CELLS],
+            touched_angular_cells: Vec::with_capacity(VIEW_ANGULAR_CELLS / 4),
         }
     }
 
@@ -2893,6 +2892,14 @@ impl SkyBuffers {
         buffers
     }
 
+    #[inline(always)]
+    fn mark_angular_cell_touched(&mut self, index: usize) {
+        if self.angular_cell_generation[index] != self.angular_generation {
+            self.angular_cell_generation[index] = self.angular_generation;
+            self.touched_angular_cells.push(index as u16);
+        }
+    }
+
     fn reset(&mut self, audit_enabled: bool) {
         self.audit_enabled = audit_enabled;
         self.begin_horizontal_path_cache();
@@ -2900,33 +2907,41 @@ impl SkyBuffers {
         self.projections.clear();
         self.ledger_projections.clear();
         self.pending_solar_cells.clear();
-        self.sky_view.fill(0.0);
-        self.sky_burn.fill(0.0);
-        self.sky_load.fill(0.0);
-        self.sky_material_load.fill(0.0);
-        self.sky_incoming_aerosol_load.fill(0.0);
-        self.observer_aerosol_optical_depth.fill(0.0);
-        self.observer_aerosol_transmission.fill(0.0);
         self.cloud_compositor.reset();
-        for layer in &mut self.layer_view {
-            layer.fill(0.0);
-        }
-        for layer in &mut self.layer_burn {
-            layer.fill(0.0);
-        }
         self.ledger_cloud_compositor.reset();
-        self.ledger_view.fill(0.0);
-        self.ledger_target_eligible.fill(0.0);
-        self.ledger_geometry_reachable.fill(0.0);
-        self.ledger_external_path_transmission.fill(0.0);
-        self.unoccluded_burn_upper.fill(0.0);
-        self.incoming_blocked.fill(0.0);
-        self.target_deck_connected.fill(0.0);
-        self.target_deck_attenuated.fill(0.0);
-        self.target_deep_risk.fill(0.0);
-        self.cloud_optical_depth.fill(0.0);
-        self.peak_blocking.fill(0.0);
-        self.clear_gap_count.fill(0.0);
+        for index in self.touched_angular_cells.drain(..) {
+            let idx = index as usize;
+            self.sky_view[idx] = 0.0;
+            self.sky_burn[idx] = 0.0;
+            self.sky_load[idx] = 0.0;
+            self.sky_material_load[idx] = 0.0;
+            self.sky_incoming_aerosol_load[idx] = 0.0;
+            self.observer_aerosol_optical_depth[idx] = 0.0;
+            self.observer_aerosol_transmission[idx] = 0.0;
+            self.layer_view[0][idx] = 0.0;
+            self.layer_view[1][idx] = 0.0;
+            self.layer_view[2][idx] = 0.0;
+            self.layer_burn[0][idx] = 0.0;
+            self.layer_burn[1][idx] = 0.0;
+            self.layer_burn[2][idx] = 0.0;
+            self.ledger_view[idx] = 0.0;
+            self.ledger_target_eligible[idx] = 0.0;
+            self.ledger_geometry_reachable[idx] = 0.0;
+            self.ledger_external_path_transmission[idx] = 0.0;
+            self.unoccluded_burn_upper[idx] = 0.0;
+            self.incoming_blocked[idx] = 0.0;
+            self.target_deck_connected[idx] = 0.0;
+            self.target_deck_attenuated[idx] = 0.0;
+            self.target_deep_risk[idx] = 0.0;
+            self.cloud_optical_depth[idx] = 0.0;
+            self.peak_blocking[idx] = 0.0;
+            self.clear_gap_count[idx] = 0.0;
+        }
+        self.angular_generation = self.angular_generation.wrapping_add(1);
+        if self.angular_generation == 0 {
+            self.angular_cell_generation.fill(0);
+            self.angular_generation = 1;
+        }
     }
 
     fn begin_observer_cache(&mut self) {
@@ -3725,7 +3740,14 @@ struct AngularReduction {
 
 fn reduce_angular_fields(buffers: &SkyBuffers) -> AngularReduction {
     let mut reduction = AngularReduction::default();
+    if buffers.touched_angular_cells.is_empty() {
+        return reduction;
+    }
+    let generation = buffers.angular_generation;
     for index in 0..VIEW_ANGULAR_CELLS {
+        if buffers.angular_cell_generation[index] != generation {
+            continue;
+        }
         let azimuth_bin = index / VIEW_ELEVATION_BINS;
         let elevation_bin = index % VIEW_ELEVATION_BINS;
         let solid_angle_weight =
@@ -4065,6 +4087,7 @@ mod phase_progress_tests {
 impl Batch<'_> {
     fn build_shared_solar_path_nodes_with_progress(
         &self,
+        cancel: &BatchCancel,
         progress: Option<&PhaseProgress<'_>>,
     ) -> Option<Arc<SharedSolarPathNodes>> {
         if std::env::var_os("FIRESKY_NATIVE_DISABLE_SHARED_SOLAR_PATH_CACHE").is_some()
@@ -4097,7 +4120,6 @@ impl Batch<'_> {
             bearing_bits = Some(bits);
         }
         let bearing_bits = bearing_bits?;
-        let bearing_deg = f32::from_bits(bearing_bits);
         let step_km = (self.spacing.abs() * 111.0).clamp(8.0, 35.0);
         let max_trace_km = 1000.0f32.min(self.radius_km + 400.0);
         let nodes_per_cell = (max_trace_km / step_km).ceil() as usize + 1;
@@ -4115,81 +4137,14 @@ impl Batch<'_> {
             return None;
         }
 
-        let bearing_rad = bearing_deg.to_radians();
-        let (bearing_sin, bearing_cos) = bearing_rad.sin_cos();
-        let default_node = HorizontalPathNode {
-            distance_km: 0.0,
-            sample_tangent: 0.0,
-            cell: None,
-            horizontal: [(0, 0.0); 4],
-        };
-        let mut nodes = vec![default_node; total_nodes];
-        nodes
-            .par_chunks_mut(nodes_per_cell)
-            .enumerate()
-            .for_each(|(cell, output)| {
-                let row = cell / self.cols;
-                let col = cell % self.cols;
-                let origin_lat = self.lat0 + row as f32 * self.spacing;
-                let origin_lon = self.lon0 + col as f32 * self.spacing;
-                let origin = DestinationPathOrigin::from_lat_lon(origin_lat, origin_lon);
-                let geometry = DestinationPathGeometry::from_origin_with_bearing_trig(
-                    origin,
-                    bearing_sin,
-                    bearing_cos,
-                );
-                for (index, node) in output.iter_mut().enumerate() {
-                    let (distance_km, distance_trig) = distance_table[index];
-                    let (lat, lon) = if distance_km == 0.0 {
-                        (origin_lat, origin_lon)
-                    } else {
-                        geometry.target_point_with_trig(distance_trig.sin, distance_trig.cos)
-                    };
-                    let resolved_cell = if index == 0 {
-                        Some(cell)
-                    } else {
-                        cell_for_point(
-                            lat,
-                            lon,
-                            self.lat0,
-                            self.lon0,
-                            self.spacing,
-                            self.rows,
-                            self.cols,
-                        )
-                    };
-                    *node = HorizontalPathNode {
-                        distance_km,
-                        sample_tangent: distance_trig.tangent,
-                        cell: resolved_cell,
-                        horizontal: self.horizontal_weights(lat, lon),
-                    };
-                }
-                if (cell + 1) % 1024 == 0 {
-                    if let Some(progress) = progress {
-                        progress.tick_by(1024);
-                    }
-                }
-            });
-        let nodes = nodes
-            .into_iter()
-            .map(SharedHorizontalPathNode::from_node)
-            .collect();
-        let distances_km = distance_table
-            .iter()
-            .map(|(distance_km, _)| *distance_km)
-            .collect();
-        let sample_tangents = distance_table
-            .iter()
-            .map(|(_, distance_trig)| distance_trig.tangent)
-            .collect();
-        Some(Arc::new(SharedSolarPathNodes {
+        let nodes = self.build_shared_solar_path_nodes_for_bearing_with_progress(
             bearing_bits,
             nodes_per_cell,
-            distances_km,
-            sample_tangents,
-            nodes,
-        }))
+            &distance_table,
+            cancel,
+            progress,
+        )?;
+        Some(Arc::new(nodes))
     }
 
     fn build_shared_solar_path_nodes_for_bearing_with_progress(
@@ -4197,23 +4152,30 @@ impl Batch<'_> {
         bearing_bits: u32,
         nodes_per_cell: usize,
         distance_table: &[(f32, PathDistanceTrig)],
+        cancel: &BatchCancel,
         progress: Option<&PhaseProgress<'_>>,
-    ) -> SharedSolarPathNodes {
+    ) -> Option<SharedSolarPathNodes> {
+        if cancel.is_cancelled() {
+            return None;
+        }
         let total_nodes = self.cell_count * nodes_per_cell;
         let bearing_deg = f32::from_bits(bearing_bits);
         let bearing_rad = bearing_deg.to_radians();
         let (bearing_sin, bearing_cos) = bearing_rad.sin_cos();
-        let default_node = HorizontalPathNode {
-            distance_km: 0.0,
-            sample_tangent: 0.0,
-            cell: None,
+        let default_node = SharedHorizontalPathNode {
+            cell: u32::MAX,
             horizontal: [(0, 0.0); 4],
         };
+        let aborted = AtomicBool::new(false);
         let mut nodes = vec![default_node; total_nodes];
         nodes
             .par_chunks_mut(nodes_per_cell)
             .enumerate()
             .for_each(|(cell, output)| {
+                if aborted.load(AtomicOrdering::Relaxed) || cancel.is_cancelled() {
+                    aborted.store(true, AtomicOrdering::Relaxed);
+                    return;
+                }
                 let row = cell / self.cols;
                 let col = cell % self.cols;
                 let origin_lat = self.lat0 + row as f32 * self.spacing;
@@ -4244,11 +4206,10 @@ impl Batch<'_> {
                             self.cols,
                         )
                     };
-                    *node = HorizontalPathNode {
-                        distance_km,
-                        sample_tangent: distance_trig.tangent,
-                        cell: resolved_cell,
-                        horizontal: self.horizontal_weights(lat, lon),
+                    let horizontal = self.horizontal_weights(lat, lon);
+                    *node = SharedHorizontalPathNode {
+                        cell: resolved_cell.map_or(u32::MAX, |c| c as u32),
+                        horizontal: horizontal.map(|(c, w)| (c as u32, w)),
                     };
                 }
                 if (cell + 1) % 1024 == 0 {
@@ -4257,10 +4218,9 @@ impl Batch<'_> {
                     }
                 }
             });
-        let nodes = nodes
-            .into_iter()
-            .map(SharedHorizontalPathNode::from_node)
-            .collect();
+        if aborted.load(AtomicOrdering::Relaxed) || cancel.is_cancelled() {
+            return None;
+        }
         let distances_km = distance_table
             .iter()
             .map(|(distance_km, _)| *distance_km)
@@ -4269,21 +4229,22 @@ impl Batch<'_> {
             .iter()
             .map(|(_, distance_trig)| distance_trig.tangent)
             .collect();
-        SharedSolarPathNodes {
+        Some(SharedSolarPathNodes {
             bearing_bits,
             nodes_per_cell,
             distances_km,
             sample_tangents,
             nodes,
-        }
+        })
     }
 
     fn build_shared_solar_path_node_sets(&self) -> Option<Arc<SharedSolarPathNodeSets>> {
-        self.build_shared_solar_path_node_sets_with_progress(None)
+        self.build_shared_solar_path_node_sets_with_progress(&BatchCancel::default(), None)
     }
 
     fn build_shared_solar_path_node_sets_with_progress(
         &self,
+        cancel: &BatchCancel,
         progress: Option<&PhaseProgress<'_>>,
     ) -> Option<Arc<SharedSolarPathNodeSets>> {
         const MAX_BEARINGS: usize = 128;
@@ -4363,17 +4324,19 @@ impl Batch<'_> {
 
         let distance_table =
             shared_solar_path_distance_table(step_km, max_trace_km, nodes_per_cell);
-        let paths: Vec<SharedSolarPathNodes> = ranked_bearings
+        let paths: Option<Vec<SharedSolarPathNodes>> = ranked_bearings
             .into_par_iter()
             .map(|(bearing_bits, _)| {
                 self.build_shared_solar_path_nodes_for_bearing_with_progress(
                     bearing_bits,
                     nodes_per_cell,
                     &distance_table,
+                    cancel,
                     progress,
                 )
             })
             .collect();
+        let paths = paths?;
         let bearing_indices = paths
             .iter()
             .enumerate()
@@ -11377,6 +11340,7 @@ impl Batch<'_> {
                                 record.candidate_overlap_solid_angle +=
                                     ledger_visible * angular_weight;
                             }
+                            buffers.mark_angular_cell_touched(index);
                             buffers.ledger_view[index] += ledger_visible;
                         }
                         if !observer_visible {
@@ -11392,6 +11356,7 @@ impl Batch<'_> {
                         }
                         let candidate = coverage * rect.area();
                         let unoccluded_burn = candidate * clamp01(cloud.burnable_fraction);
+                        buffers.mark_angular_cell_touched(index);
                         buffers.unoccluded_burn_upper[index] =
                             (buffers.unoccluded_burn_upper[index] + unoccluded_burn).min(1.0);
                         let visible = if share_view_compositor {
@@ -11480,6 +11445,7 @@ impl Batch<'_> {
                             record.candidate_overlap_solid_angle += visible * angular_weight;
                         }
                         if visible > 0.0 {
+                            buffers.mark_angular_cell_touched(index);
                             buffers.ledger_view[index] += visible;
                         }
                     },
@@ -11530,6 +11496,7 @@ impl Batch<'_> {
                         }
                         let candidate = coverage * rect.area();
                         let unoccluded_burn = candidate * clamp01(cloud.burnable_fraction);
+                        buffers.mark_angular_cell_touched(index);
                         buffers.unoccluded_burn_upper[index] =
                             (buffers.unoccluded_burn_upper[index] + unoccluded_burn).min(1.0);
                         let visible =
@@ -12369,7 +12336,7 @@ fn assess_batch_internal(
         )
     });
     let shared_solar_path_nodes =
-        batch.build_shared_solar_path_nodes_with_progress(shared_nodes_progress.as_ref());
+        batch.build_shared_solar_path_nodes_with_progress(cancel, shared_nodes_progress.as_ref());
     phase_log("shared_solar_path_nodes", &mut phase_start);
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
@@ -12388,7 +12355,7 @@ fn assess_batch_internal(
         )
     });
     let shared_solar_path_node_sets =
-        batch.build_shared_solar_path_node_sets_with_progress(node_sets_progress.as_ref());
+        batch.build_shared_solar_path_node_sets_with_progress(cancel, node_sets_progress.as_ref());
     phase_log("shared_solar_path_node_sets", &mut phase_start);
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
