@@ -467,10 +467,16 @@ public sealed class Updater
             var content = $"""
                 @echo off
                 chcp 65001 >nul
-                rem FireSky 自替换：等待旧进程退出 → 旧目录改名备份 → 跨盘安全拷贝新版本 → 校验成功后再清备份并重启
+                rem FireSky 自替换：等待旧进程退出（最多 60s）→ 旧目录改名备份 → 跨盘安全拷贝新版本 → 校验成功后再清备份与安装包并重启
+                set /a tries=0
                 :wait
-                tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul
-                if not errorlevel 1 (timeout /t 1 /nobreak >nul & goto wait)
+                tasklist /FI "PID eq {pid}" /FO CSV /NH 2>nul | find ",\"{pid}\"," >nul
+                if not errorlevel 1 (
+                    set /a tries+=1
+                    if %tries% GEQ 60 goto abort
+                    timeout /t 1 /nobreak >nul
+                    goto wait
+                )
                 if exist "{appDirectory}" (
                     move /y "{appDirectory}" "{backup}" >nul
                     if errorlevel 1 goto abort
@@ -480,6 +486,7 @@ public sealed class Updater
                 if not exist "{Path.Combine(appDirectory, "FireSky.exe")}" goto rollback
                 if exist "{backup}" rd /s /q "{backup}"
                 if exist "{stage}" rd /s /q "{stage}"
+                if exist "{archive}" del /f /q "{archive}"
                 start "" "{Path.Combine(appDirectory, "FireSky.exe")}"
                 del "%~f0"
                 exit /b 0
@@ -490,6 +497,7 @@ public sealed class Updater
                 )
                 :abort
                 if exist "{stage}" rd /s /q "{stage}"
+                if exist "{archive}" del /f /q "{archive}"
                 start "" "{Path.Combine(appDirectory, "FireSky.exe")}"
                 del "%~f0"
                 exit /b 1

@@ -14,7 +14,7 @@ use std::time::SystemTime;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Instant,
 };
 
@@ -134,38 +134,46 @@ fn download_gfs(
     // reads observe cancellation; the scoped poller stops when downloads end.
     crate::cancel_scope::with_shared_cancel(cancel, |shared| {
         let client = gfs_client(input, context, shared)?;
-        requested
-            .iter()
-            .map(|&hour| {
+        crate::desktop_sync::download_pool(
+            requested,
+            cancel,
+            &|done, total, bytes| {
+                phase_event(
+                    tracker.and_then(|t| t.progress),
+                    tracker.map(|t| t.stage_start).unwrap_or(8),
+                    tracker.map(|t| t.stage_span).unwrap_or(47),
+                    done as usize,
+                    total as usize,
+                    "gfs",
+                    bytes,
+                    tracker.map(|t| t.started).unwrap_or_else(Instant::now),
+                )
+            },
+            |&hour| {
                 check(cancel)?;
                 let rows = client.resolve_parts(cycle, hour, Some(bbox), false, true)?;
                 if rows.is_empty() {
                     return Err(format!("GFS f{hour:03} did not resolve to a cache file"));
                 }
-                let mut parts = Vec::new();
+                let mut parts = Vec::with_capacity(rows.len());
                 let mut bytes = 0_u64;
                 for row in rows {
                     let path = row["path"]
                         .as_str()
                         .ok_or("GFS resolve response has no path")?;
                     // v1.9.7：仅真实下载计入吞吐（缓存命中 0）。
-                    if row["status"].as_str() == Some("downloaded") {
-                        bytes += std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-                    }
+                    let part_bytes = if row["status"].as_str() == Some("downloaded") {
+                        std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    bytes += part_bytes;
                     parts.push(json!({
                         "forecast_hour": hour,
                         "path": path,
                         "status": row["status"].as_str().unwrap_or("resolved"),
-                        "bytes": if row["status"].as_str() == Some("downloaded") {
-                            json!(std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
-                        } else {
-                            json!(0)
-                        },
+                        "bytes": part_bytes,
                     }));
-                }
-                if let Some(tracker) = tracker {
-                    tracker.bytes.fetch_add(bytes, Ordering::AcqRel);
-                    tracker.tick()?;
                 }
                 // Wrapped bboxes resolve to two longitude segments; the first
                 // part keeps the legacy single-path row shape.
@@ -173,9 +181,9 @@ fn download_gfs(
                 if !parts.is_empty() {
                     primary["parts"] = json!(parts);
                 }
-                Ok(primary)
-            })
-            .collect::<Result<Vec<Value>, String>>()
+                Ok((primary, bytes))
+            },
+        )
     })
 }
 
@@ -547,32 +555,12 @@ fn phase_event(
     }))
 }
 
-/// 逐文件事件包（GFS/EC 共用）：闭包持有 done/bytes 计数。
+/// 逐文件事件包（GFS/EC 共用）。
 struct PhaseTracker<'a> {
     progress: Option<&'a (dyn Fn(Value) -> Result<(), String> + Sync)>,
     stage_start: usize,
     stage_span: usize,
-    total: usize,
-    done: AtomicUsize,
-    bytes: AtomicU64,
-    model: String,
     started: Instant,
-}
-
-impl PhaseTracker<'_> {
-    fn tick(&self) -> Result<(), String> {
-        let done = self.done.fetch_add(1, Ordering::AcqRel) + 1;
-        phase_event(
-            self.progress,
-            self.stage_start,
-            self.stage_span,
-            done,
-            self.total,
-            &self.model,
-            self.bytes.load(Ordering::Acquire),
-            self.started,
-        )
-    }
 }
 
 fn check(cancel: &AtomicBool) -> Result<(), String> {
@@ -641,66 +629,135 @@ pub fn execute_cancellable(
     let model = context["common"]["model_source"]
         .as_str()
         .ok_or("desktop context model source is missing")?;
-    let model_result = match model {
-        "gfs" => {
-            let tracker = PhaseTracker {
-                progress,
-                stage_start: 8,
-                stage_span: 27,
-                total: requested.len(),
-                done: AtomicUsize::new(0),
-                bytes: AtomicU64::new(0),
-                model: "gfs".into(),
-                started: Instant::now(),
-            };
-            json!({
-                "source": "gfs",
-                "files": download_gfs(&input, &context, cycle, &requested, cancel, Some(&tracker))?,
-            })
-        }
-        "ec" => {
-            let tracker = PhaseTracker {
-                progress,
-                stage_start: 35,
-                stage_span: 20,
-                total: requested.len(),
-                done: AtomicUsize::new(0),
-                bytes: AtomicU64::new(0),
-                model: "ec".into(),
-                started: Instant::now(),
-            };
-            json!({
-                "source": "ecmwf",
-                "resolution": download_ec(&input, cycle, &requested, cancel, Some(&tracker))?,
-            })
-        }
-        _ => return Err("desktop context model source is invalid".into()),
-    };
-    // CAMS 段（55→90）：ADS 排队或 GEOS-FP 直下。
+    if !matches!(model, "gfs" | "ec") {
+        return Err("desktop context model source is invalid".into());
+    }
     let aerosol_source =
         crate::cams_cache::AerosolSource::parse(input.payload["aerosol_source"].as_str())?;
     let is_geos_fp = aerosol_source == crate::cams_cache::AerosolSource::GeosFp;
-    if let Some(progress) = progress {
-        progress(json!({
-            "stage": "prepare",
-            "percent": 55,
-            "source": aerosol_source.as_str(),
-            "message": if is_geos_fp {
-                "正在准备 NASA GEOS-FP 气溶胶数据（HTTPS 分段下载）"
+    // Run model (GFS/EC) and aerosol (CAMS/GEOS-FP) downloads concurrently:
+    // they hit independent upstreams and cache dirs, so ADS queuing or GEOS-FP
+    // HTTPS transfers overlap with GFS/EC downloads. A failure in either branch
+    // signals the scoped shared cancel flag to abort the sibling promptly.
+    let (model_result, cams_result) = crate::cancel_scope::with_shared_cancel(cancel, |shared| {
+        let model_pct = AtomicUsize::new(0);
+        let cams_pct = AtomicUsize::new(0);
+        let combined_percent = || -> usize {
+            let m = model_pct.load(Ordering::Acquire).min(100);
+            let c = cams_pct.load(Ordering::Acquire).min(100);
+            (8 + (m * 47 + c * 35) / 100).min(90)
+        };
+        let model_progress = |mut event: Value| -> Result<(), String> {
+            if let Some(obj) = event.as_object_mut() {
+                if let Some(p) = obj.get("percent").and_then(Value::as_u64) {
+                    let normalized = ((p.saturating_sub(8)) * 100 / 47).min(100) as usize;
+                    model_pct.store(normalized, Ordering::Release);
+                }
+                obj.insert("percent".into(), json!(combined_percent()));
+            }
+            if let Some(cb) = progress {
+                cb(event)
             } else {
-                "正在准备 CAMS 全球大气数据（ADS 排队与整周期下载，耗时数分钟属正常）"
-            },
-        }))?;
-    }
-    let cams_result = download_cams(&input, &context, cancel, progress)?;
-    if let Some(progress) = progress {
-        progress(json!({
-            "stage": "prepare",
-            "percent": 90,
-            "source": aerosol_source.as_str(),
-            "message": if is_geos_fp { "GEOS-FP 数据就绪" } else { "CAMS 数据就绪" },
-        }))?;
-    }
+                Ok(())
+            }
+        };
+        let cams_progress = |mut event: Value| -> Result<(), String> {
+            if let Some(obj) = event.as_object_mut() {
+                if let Some(p) = obj.get("percent").and_then(Value::as_f64) {
+                    let normalized = p.round().clamp(0.0, 100.0) as usize;
+                    cams_pct.store(normalized, Ordering::Release);
+                }
+                obj.insert("percent".into(), json!(combined_percent()));
+            }
+            if let Some(cb) = progress {
+                cb(event)
+            } else {
+                Ok(())
+            }
+        };
+        let (model_res, cams_res) = std::thread::scope(|scope| {
+            let shared_flag = shared.as_ref();
+            let model_handle = scope.spawn(|| {
+                let res = match model {
+                    "gfs" => {
+                        let tracker = PhaseTracker {
+                            progress: Some(&model_progress),
+                            stage_start: 8,
+                            stage_span: 47,
+                            started: Instant::now(),
+                        };
+                        download_gfs(
+                            &input,
+                            &context,
+                            cycle,
+                            &requested,
+                            shared_flag,
+                            Some(&tracker),
+                        )
+                        .map(|files| json!({"source": "gfs", "files": files}))
+                    }
+                    _ => {
+                        let tracker = PhaseTracker {
+                            progress: Some(&model_progress),
+                            stage_start: 8,
+                            stage_span: 47,
+                            started: Instant::now(),
+                        };
+                        download_ec(&input, cycle, &requested, shared_flag, Some(&tracker))
+                            .map(|resolution| json!({"source": "ecmwf", "resolution": resolution}))
+                    }
+                };
+                if res.is_ok() {
+                    model_pct.store(100, Ordering::Release);
+                } else {
+                    shared_flag.store(true, Ordering::Release);
+                }
+                res
+            });
+            let cams_handle = scope.spawn(|| {
+                if let Some(cb) = progress {
+                    let _ = cb(json!({
+                        "stage": "prepare",
+                        "percent": combined_percent(),
+                        "source": aerosol_source.as_str(),
+                        "message": if is_geos_fp {
+                            "正在准备 NASA GEOS-FP 气溶胶数据（HTTPS 分段下载）"
+                        } else {
+                            "正在准备 CAMS 全球大气数据（ADS 排队与整周期下载，耗时数分钟属正常）"
+                        },
+                    }));
+                }
+                let res = download_cams(
+                    &input,
+                    &context,
+                    shared_flag,
+                    Some(&cams_progress),
+                );
+                if res.is_ok() {
+                    cams_pct.store(100, Ordering::Release);
+                    if let Some(cb) = progress {
+                        let _ = cb(json!({
+                            "stage": "prepare",
+                            "percent": combined_percent(),
+                            "source": aerosol_source.as_str(),
+                            "message": if is_geos_fp { "GEOS-FP 数据就绪" } else { "CAMS 数据就绪" },
+                        }));
+                    }
+                } else {
+                    shared_flag.store(true, Ordering::Release);
+                }
+                res
+            });
+            let m = model_handle
+                .join()
+                .unwrap_or_else(|_| Err("model preparation worker panicked".into()));
+            let c = cams_handle
+                .join()
+                .unwrap_or_else(|_| Err("aerosol preparation worker panicked".into()));
+            (m, c)
+        });
+        Ok((model_res?, cams_res?))
+    })?;
     check(cancel)?;
     Ok(json!({
         "contract": "rust-desktop-prepare-v1",

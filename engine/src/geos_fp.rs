@@ -1438,7 +1438,7 @@ fn fetch_step_to_fsopt(
     area_key: &str,
     step: &ChosenStep,
     cancel: &AtomicBool,
-    on_bytes: &impl Fn(usize) -> Result<(), String>,
+    on_bytes: &(impl Fn(usize) -> Result<(), String> + Sync),
 ) -> Result<(PathBuf, bool), String> {
     let path = target_path(root, area_key, step.axes.cycle, step.lead_hours);
     if let Ok(m) = fs::symlink_metadata(&path) {
