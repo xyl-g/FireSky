@@ -1403,7 +1403,7 @@ fn path_clearance_weight(
         observer_elevation_m,
     );
     let candidate_distance = candidate.distance_km();
-    let mut penalties: Vec<f64> = Vec::new();
+    let mut legacy_risk = 0.0f64;
     for position in index.query(
         &[(candidate.bearing_deg(), 12.0)],
         20.0,
@@ -1432,7 +1432,7 @@ fn path_clearance_weight(
             if apparent_elevation >= candidate_apparent_elevation_deg - 0.25 {
                 let distance_factor =
                     clamp(1.0 - feature.distance_km() / candidate_distance.max(1.0));
-                penalties.push(opacity * (0.55 + 0.45 * distance_factor));
+                legacy_risk = legacy_risk.max(opacity * (0.55 + 0.45 * distance_factor));
             }
         } else if feature.distance_km() <= candidate_distance + 220.0
             && feature.height_m() <= candidate.height_m() + 1200.0
@@ -1443,10 +1443,9 @@ fn path_clearance_weight(
             } else {
                 0.55
             };
-            penalties.push(0.65 * opacity * distance_factor * layer_factor);
+            legacy_risk = legacy_risk.max(0.65 * opacity * distance_factor * layer_factor);
         }
     }
-    let legacy_risk = penalties.iter().copied().fold(0.0f64, f64::max);
     let sightline_risk = observer_sightline_blocking_risk(
         features,
         index,
@@ -1475,7 +1474,7 @@ fn observer_sightline_blocking_risk(
     observer_elevation_m: f64,
 ) -> f64 {
     let target = &features[target_position];
-    let mut penalties: Vec<f64> = Vec::new();
+    let mut max_penalty = 0.0f64;
     for position in index.query(
         &[(target.bearing_deg(), 14.0)],
         15.0,
@@ -1512,9 +1511,9 @@ fn observer_sightline_blocking_risk(
             continue;
         }
         let distance_factor = clamp(1.0 - feature.distance_km() / target.distance_km().max(1.0));
-        penalties.push(opacity * intersection * (0.55 + 0.45 * distance_factor));
+        max_penalty = max_penalty.max(opacity * intersection * (0.55 + 0.45 * distance_factor));
     }
-    penalties.iter().copied().fold(0.0f64, f64::max)
+    max_penalty
 }
 
 /// `solar_inflow_blocking_risk` (scoring.py:1789-1838).
@@ -1530,7 +1529,7 @@ fn solar_inflow_blocking_risk(
     _observer_elevation_m: f64,
 ) -> f64 {
     let target = &features[target_position];
-    let mut penalties: Vec<f64> = Vec::new();
+    let mut max_penalty = 0.0f64;
     for position in index.query(
         &[(target.bearing_deg(), 16.0), (solar_azimuth_deg, 18.0)],
         target.distance_km() + 8.0,
@@ -1581,7 +1580,7 @@ fn solar_inflow_blocking_risk(
                     / solar_tolerance.max(1.0),
             );
         let far_factor = if gap_km <= 360.0 { 1.0 } else { 0.72 };
-        penalties.push(
+        max_penalty = max_penalty.max(
             opacity
                 * intersection
                 * clamp(raw_alignment)
@@ -1589,7 +1588,7 @@ fn solar_inflow_blocking_risk(
                 * far_factor,
         );
     }
-    penalties.iter().copied().fold(0.0f64, f64::max)
+    max_penalty
 }
 
 /// `path_aod_components` (scoring.py:949-987) with `binned_path_aod`.
@@ -1721,14 +1720,33 @@ fn column_sub_ray_blocking_depth(
 /// Discriminate solid overcast blocking the far sunward horizon from a clear
 /// far-horizon sunward gap beneath elevated high/mid clouds at negative solar
 /// elevation.
-fn assess_horizon_illumination_discrimination(
+fn prefilter_sunward_horizon_columns<'a>(
+    columns: &'a [(ColumnKey, CloudColumnOutput)],
+    solar_azimuth_deg: f64,
+) -> Vec<(&'a CloudColumnOutput, f64)> {
+    columns
+        .iter()
+        .filter_map(|(_, column)| {
+            if column.distance_km > MAX_SOLAR_INFLOW_BLOCKER_DISTANCE_KM {
+                return None;
+            }
+            let az_delta = angular_difference_deg(column.bearing_deg, solar_azimuth_deg);
+            if az_delta > 22.0 {
+                return None;
+            }
+            let align_weight = clamp(1.0 - az_delta / 24.0);
+            (align_weight > 0.0).then_some((column, align_weight))
+        })
+        .collect()
+}
+
+fn assess_horizon_illumination_discrimination_from_corridor(
     features: &[Feature<'_>],
-    columns: &[(ColumnKey, CloudColumnOutput)],
+    sunward_columns: &[(&CloudColumnOutput, f64)],
     candidate_distance_km: f64,
     candidate_cloud_base_m: f64,
     required_height_m: f64,
     solar_elevation_deg: f64,
-    solar_azimuth_deg: f64,
 ) -> HorizonIlluminationDiscrimination {
     if solar_elevation_deg >= 0.0 {
         return HorizonIlluminationDiscrimination {
@@ -1740,18 +1758,8 @@ fn assess_horizon_illumination_discrimination(
     let mut weighted_block_sum = 0.0f64;
     let mut weighted_overcast_sum = 0.0f64;
     let mut peak_block = 0.0f64;
-    for (_, column) in columns {
-        if column.distance_km <= candidate_distance_km + 8.0
-            || column.distance_km > MAX_SOLAR_INFLOW_BLOCKER_DISTANCE_KM
-        {
-            continue;
-        }
-        let az_delta = angular_difference_deg(column.bearing_deg, solar_azimuth_deg);
-        if az_delta > 22.0 {
-            continue;
-        }
-        let align_weight = clamp(1.0 - az_delta / 24.0);
-        if align_weight <= 0.0 {
+    for &(column, align_weight) in sunward_columns {
+        if column.distance_km <= candidate_distance_km + 8.0 {
             continue;
         }
         let ray_height_m = solar_ray_height_at_distance_m(
@@ -1788,6 +1796,32 @@ fn assess_horizon_illumination_discrimination(
         horizon_gap_score,
         overcast_shadow_factor,
     }
+}
+
+fn assess_horizon_illumination_discrimination(
+    features: &[Feature<'_>],
+    columns: &[(ColumnKey, CloudColumnOutput)],
+    candidate_distance_km: f64,
+    candidate_cloud_base_m: f64,
+    required_height_m: f64,
+    solar_elevation_deg: f64,
+    solar_azimuth_deg: f64,
+) -> HorizonIlluminationDiscrimination {
+    if solar_elevation_deg >= 0.0 {
+        return HorizonIlluminationDiscrimination {
+            horizon_gap_score: 1.0,
+            overcast_shadow_factor: 1.0,
+        };
+    }
+    let sunward = prefilter_sunward_horizon_columns(columns, solar_azimuth_deg);
+    assess_horizon_illumination_discrimination_from_corridor(
+        features,
+        &sunward,
+        candidate_distance_km,
+        candidate_cloud_base_m,
+        required_height_m,
+        solar_elevation_deg,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1909,6 +1943,11 @@ fn assess_candidates(
             path_variability,
         });
     }
+    let sunward_horizon_columns = if solar_elevation_deg < 0.0 && !aerosol_inputs.is_empty() {
+        prefilter_sunward_horizon_columns(columns, solar_azimuth_deg)
+    } else {
+        Vec::new()
+    };
     // The aerosol batch is the same implementation the Python path calls via
     // firesky_aerosol_transmission_batch, so its outputs match bit-for-bit.
     for (row_index, values) in aerosol_inputs.iter().enumerate() {
@@ -1928,14 +1967,13 @@ fn assess_candidates(
         let aerosol_sensitivity = clamp(spread);
         let clearance_weight = eligible_row.clearance_weight;
         let cloud_base_m = candidate_cloud_base(feature);
-        let horizon_disc = assess_horizon_illumination_discrimination(
+        let horizon_disc = assess_horizon_illumination_discrimination_from_corridor(
             features,
-            columns,
+            &sunward_horizon_columns,
             feature.distance_km(),
             cloud_base_m,
             required_height,
             solar_elevation_deg,
-            solar_azimuth_deg,
         );
         let raw_illumination_score = clamp((cloud_base_m - required_height + 700.0) / 2600.0);
         let illumination_score = if solar_elevation_deg < 0.0 {
@@ -3345,7 +3383,7 @@ fn boundary_path_clearance(
     let boundary = &features[boundary_position];
     let target_elevation =
         apparent_cloud_elevation_deg(boundary.distance_km(), cloud_base_m, observer_elevation_m);
-    let mut penalties: Vec<f64> = Vec::new();
+    let mut legacy_risk = 0.0f64;
     for position in index.query(
         &[(boundary.bearing_deg(), 16.0)],
         15.0,
@@ -3380,9 +3418,8 @@ fn boundary_path_clearance(
         } else {
             0.55
         };
-        penalties.push(opacity * layer_factor * (0.55 + 0.45 * distance_factor));
+        legacy_risk = legacy_risk.max(opacity * layer_factor * (0.55 + 0.45 * distance_factor));
     }
-    let legacy_risk = penalties.iter().copied().fold(0.0f64, f64::max);
     let sightline_risk = observer_sightline_blocking_risk(
         features,
         index,
@@ -3484,7 +3521,7 @@ fn boundary_clear_slot_score(
     solar_azimuth_deg: f64,
 ) -> f64 {
     let boundary = &features[boundary_position];
-    let mut penalties: Vec<f64> = Vec::new();
+    let mut max_penalty = 0.0f64;
     for position in index.query(
         &[(boundary.bearing_deg(), 18.0), (solar_azimuth_deg, 22.0)],
         15.0,
@@ -3516,12 +3553,10 @@ fn boundary_clear_slot_score(
         } else {
             0.72
         };
-        penalties.push(opacity * lower_layer_factor * (0.55 + 0.45 * distance_factor));
+        max_penalty =
+            max_penalty.max(opacity * lower_layer_factor * (0.55 + 0.45 * distance_factor));
     }
-    if penalties.is_empty() {
-        return 1.0;
-    }
-    clamp(1.0 - penalties.iter().copied().fold(0.0f64, f64::max))
+    clamp(1.0 - max_penalty)
 }
 
 /// `boundary_thickness_score` (scoring.py:2153-2176) with the column branch.
@@ -4195,71 +4230,148 @@ fn cloud_hole_clear_slot_score(column: &CloudColumnOutput) -> f64 {
     clamp((0.56 - column_path_presence(column)) / 0.56)
 }
 
+const CLOUD_HOLE_BEARING_BINS: usize = 180;
+
+struct ColumnBearingIndex {
+    bins: Vec<Vec<usize>>,
+    distances: Vec<Vec<f64>>,
+}
+
+impl ColumnBearingIndex {
+    fn build(column_values: &[&CloudColumnOutput]) -> Self {
+        let bin_count = CLOUD_HOLE_BEARING_BINS as i64;
+        let mut bins: Vec<Vec<usize>> = vec![Vec::new(); CLOUD_HOLE_BEARING_BINS];
+        for (idx, col) in column_values.iter().enumerate() {
+            let key = bearing_key(col.bearing_deg, bin_count, BEARING_BIN_DEG) as usize;
+            bins[key].push(idx);
+        }
+        let mut distances: Vec<Vec<f64>> = Vec::with_capacity(CLOUD_HOLE_BEARING_BINS);
+        for bin in &mut bins {
+            bin.sort_by(|&a, &b| {
+                column_values[a]
+                    .distance_km
+                    .partial_cmp(&column_values[b].distance_km)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            distances.push(
+                bin.iter()
+                    .map(|&idx| column_values[idx].distance_km)
+                    .collect(),
+            );
+        }
+        Self { bins, distances }
+    }
+
+    fn for_each_in_windows(
+        &self,
+        windows: &[(f64, f64)],
+        min_distance_km: f64,
+        max_distance_km: f64,
+        mut visit: impl FnMut(usize),
+    ) {
+        if max_distance_km < min_distance_km {
+            return;
+        }
+        let bin_count = CLOUD_HOLE_BEARING_BINS as i64;
+        let half_bin = BEARING_BIN_DEG * 0.5;
+        let mut active = [false; CLOUD_HOLE_BEARING_BINS];
+        for &(bearing, tolerance) in windows {
+            let base_key = bearing_key(bearing, bin_count, BEARING_BIN_DEG);
+            let radius = (((tolerance + half_bin) / BEARING_BIN_DEG).ceil() as i64) + 1;
+            for offset in -radius..=radius {
+                let key = (base_key + offset).rem_euclid(bin_count);
+                let center = (key as f64 + 0.5) * BEARING_BIN_DEG;
+                if angular_difference_deg(center, bearing) <= tolerance + half_bin {
+                    active[key as usize] = true;
+                }
+            }
+        }
+        for (key, &enabled) in active.iter().enumerate() {
+            if !enabled || self.bins[key].is_empty() {
+                continue;
+            }
+            let bin_dists = &self.distances[key];
+            let start = lower_bound(bin_dists, min_distance_km);
+            let end = upper_bound(bin_dists, max_distance_km);
+            for &idx in &self.bins[key][start..end] {
+                visit(idx);
+            }
+        }
+    }
+}
+
 fn cloud_hole_edge_contrast_score(
     column_values: &[&CloudColumnOutput],
+    col_index: &ColumnBearingIndex,
     hole: &CloudColumnOutput,
 ) -> f64 {
     let hole_presence = column_path_presence(hole);
-    let mut neighbor_presence: Vec<f64> = Vec::new();
-    for column in column_values {
-        if std::ptr::eq(*column, hole) {
-            continue;
-        }
-        let az_delta = angular_difference_deg(column.bearing_deg, hole.bearing_deg);
-        let distance_delta = (column.distance_km - hole.distance_km).abs();
-        if az_delta <= 34.0 && (20.0..=95.0).contains(&distance_delta) {
-            neighbor_presence.push(column_path_presence(column));
-        } else if (8.0..=36.0).contains(&az_delta) && distance_delta <= 80.0 {
-            neighbor_presence.push(column_path_presence(column));
-        }
-    }
-    if neighbor_presence.is_empty() {
+    let mut cloudy_neighbor = f64::NEG_INFINITY;
+    let mut has_neighbor = false;
+    col_index.for_each_in_windows(
+        &[(hole.bearing_deg, 36.0)],
+        (hole.distance_km - 95.0).max(0.0),
+        hole.distance_km + 95.0,
+        |idx| {
+            let column = column_values[idx];
+            if std::ptr::eq(column, hole) {
+                return;
+            }
+            let az_delta = angular_difference_deg(column.bearing_deg, hole.bearing_deg);
+            let distance_delta = (column.distance_km - hole.distance_km).abs();
+            if (az_delta <= 34.0 && (20.0..=95.0).contains(&distance_delta))
+                || ((8.0..=36.0).contains(&az_delta) && distance_delta <= 80.0)
+            {
+                cloudy_neighbor = cloudy_neighbor.max(column_path_presence(column));
+                has_neighbor = true;
+            }
+        },
+    );
+    if !has_neighbor {
         return 0.0;
     }
-    let cloudy_neighbor = neighbor_presence
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
     clamp((cloudy_neighbor - hole_presence) / 0.62)
 }
 
 fn cloud_hole_path_clearance(
     column_values: &[&CloudColumnOutput],
+    col_index: &ColumnBearingIndex,
     hole: &CloudColumnOutput,
     target: &CloudColumnOutput,
 ) -> f64 {
-    let mut penalties: Vec<f64> = Vec::new();
-    for column in column_values {
-        if std::ptr::eq(*column, hole) || std::ptr::eq(*column, target) {
-            continue;
-        }
-        if column.distance_km <= hole.distance_km + 8.0
-            || column.distance_km >= target.distance_km - 8.0
-        {
-            continue;
-        }
-        if angular_difference_deg(column.bearing_deg, target.bearing_deg) > 18.0 {
-            continue;
-        }
-        let blocker = clamp(
-            column
-                .low_presence
-                .max(0.82 * column.mid_presence)
-                .max(0.45 * column.deep_cloud_risk),
-        );
-        if blocker <= 0.0 {
-            continue;
-        }
-        let distance_factor = clamp(
-            1.0 - (column.distance_km - hole.distance_km)
-                / (target.distance_km - hole.distance_km).max(1.0),
-        );
-        penalties.push(blocker * (0.55 + 0.45 * distance_factor));
-    }
-    if penalties.is_empty() {
-        return 1.0;
-    }
-    clamp(1.0 - penalties.iter().copied().fold(0.0f64, f64::max))
+    let mut max_penalty = 0.0f64;
+    let span = (target.distance_km - hole.distance_km).max(1.0);
+    col_index.for_each_in_windows(
+        &[(target.bearing_deg, 18.0)],
+        hole.distance_km + 8.0,
+        target.distance_km - 8.0,
+        |idx| {
+            let column = column_values[idx];
+            if std::ptr::eq(column, hole) || std::ptr::eq(column, target) {
+                return;
+            }
+            if column.distance_km <= hole.distance_km + 8.0
+                || column.distance_km >= target.distance_km - 8.0
+            {
+                return;
+            }
+            if angular_difference_deg(column.bearing_deg, target.bearing_deg) > 18.0 {
+                return;
+            }
+            let blocker = clamp(
+                column
+                    .low_presence
+                    .max(0.82 * column.mid_presence)
+                    .max(0.45 * column.deep_cloud_risk),
+            );
+            if blocker <= 0.0 {
+                return;
+            }
+            let distance_factor = clamp(1.0 - (column.distance_km - hole.distance_km) / span);
+            max_penalty = max_penalty.max(blocker * (0.55 + 0.45 * distance_factor));
+        },
+    );
+    clamp(1.0 - max_penalty)
 }
 
 fn cloud_hole_blocking_risk(column: &CloudColumnOutput) -> f64 {
@@ -4280,39 +4392,43 @@ fn cloud_hole_blocking_risk(column: &CloudColumnOutput) -> f64 {
 
 fn cloud_hole_rear_blocking_risk(
     column_values: &[&CloudColumnOutput],
+    col_index: &ColumnBearingIndex,
     hole: &CloudColumnOutput,
     target: &CloudColumnOutput,
 ) -> f64 {
-    let mut risks: Vec<f64> = Vec::new();
-    for column in column_values {
-        if std::ptr::eq(*column, hole) || std::ptr::eq(*column, target) {
-            continue;
-        }
-        if column.distance_km <= hole.distance_km + 8.0
-            || column.distance_km >= target.distance_km - 8.0
-        {
-            continue;
-        }
-        if angular_difference_deg(column.bearing_deg, target.bearing_deg) > 18.0
-            && angular_difference_deg(column.bearing_deg, hole.bearing_deg) > 18.0
-        {
-            continue;
-        }
-        let risk = cloud_hole_blocking_risk(column);
-        if risk <= 0.0 {
-            continue;
-        }
-        let distance_factor = clamp(
-            1.0 - (column.distance_km - hole.distance_km)
-                / (target.distance_km - hole.distance_km).max(1.0),
-        );
-        risks.push(risk * (0.62 + 0.38 * distance_factor));
-    }
     let target_self_risk = clamp(
         0.55 * target.deep_cloud_risk + 0.35 * target.thickness_risk + 0.28 * target.low_presence,
     );
-    risks.push(target_self_risk);
-    risks.iter().copied().fold(0.0f64, f64::max)
+    let mut max_risk = target_self_risk;
+    let span = (target.distance_km - hole.distance_km).max(1.0);
+    col_index.for_each_in_windows(
+        &[(target.bearing_deg, 18.0), (hole.bearing_deg, 18.0)],
+        hole.distance_km + 8.0,
+        target.distance_km - 8.0,
+        |idx| {
+            let column = column_values[idx];
+            if std::ptr::eq(column, hole) || std::ptr::eq(column, target) {
+                return;
+            }
+            if column.distance_km <= hole.distance_km + 8.0
+                || column.distance_km >= target.distance_km - 8.0
+            {
+                return;
+            }
+            if angular_difference_deg(column.bearing_deg, target.bearing_deg) > 18.0
+                && angular_difference_deg(column.bearing_deg, hole.bearing_deg) > 18.0
+            {
+                return;
+            }
+            let risk = cloud_hole_blocking_risk(column);
+            if risk <= 0.0 {
+                return;
+            }
+            let distance_factor = clamp(1.0 - (column.distance_km - hole.distance_km) / span);
+            max_risk = max_risk.max(risk * (0.62 + 0.38 * distance_factor));
+        },
+    );
+    max_risk
 }
 
 fn cloud_hole_rear_target_score(
@@ -4348,15 +4464,18 @@ fn cloud_hole_lightpath_signals(
     solar_elevation_deg: f64,
     solar_azimuth_deg: f64,
 ) -> Vec<CloudHoleSignalOutput> {
-    let column_refs: Vec<&CloudColumnOutput> = columns.iter().map(|(_, column)| column).collect();
-    let column_values: Vec<&CloudColumnOutput> = column_refs
+    let column_values: Vec<&CloudColumnOutput> = columns
         .iter()
-        .copied()
+        .map(|(_, column)| column)
         .filter(|column| {
             column.distance_km <= MAX_CANDIDATE_DISTANCE_KM
                 && angular_difference_deg(column.bearing_deg, solar_azimuth_deg) <= 75.0
         })
         .collect();
+    if column_values.is_empty() {
+        return Vec::new();
+    }
+    let col_index = ColumnBearingIndex::build(&column_values);
     let mut signals: Vec<CloudHoleSignalOutput> = Vec::new();
     for hole in &column_values {
         if hole.distance_km < 25.0 || hole.distance_km > 260.0 {
@@ -4380,7 +4499,7 @@ fn cloud_hole_lightpath_signals(
         if clear_slot < 0.45 {
             continue;
         }
-        let edge_contrast = cloud_hole_edge_contrast_score(&column_values, hole);
+        let edge_contrast = cloud_hole_edge_contrast_score(&column_values, &col_index, hole);
         if edge_contrast < 0.35 {
             continue;
         }
@@ -4392,48 +4511,60 @@ fn cloud_hole_lightpath_signals(
             clearance: f64,
             rear_blocking: f64,
         }
-        let mut rear_targets: Vec<RearTarget> = Vec::new();
-        for (column_index, target) in column_values.iter().enumerate() {
-            if target.distance_km <= hole.distance_km + 35.0
-                || target.distance_km > MAX_CANDIDATE_DISTANCE_KM
-            {
-                continue;
-            }
-            let target_delta = angular_difference_deg(target.bearing_deg, solar_azimuth_deg);
-            let hole_target_delta = angular_difference_deg(target.bearing_deg, hole.bearing_deg);
-            if target_delta > 38.0 || hole_target_delta > 24.0 {
-                continue;
-            }
-            let target_score =
-                cloud_hole_rear_target_score(target, solar_elevation_deg, target_delta);
-            if target_score < 0.22 {
-                continue;
-            }
-            let alignment =
-                clamp(1.0 - hole_target_delta / 24.0) * clamp(1.0 - target_delta / 44.0);
-            let clearance = cloud_hole_path_clearance(&column_values, hole, target);
-            let rear_blocking = cloud_hole_rear_blocking_risk(&column_values, hole, target);
-            if rear_blocking > 0.72 {
-                continue;
-            }
-            rear_targets.push(RearTarget {
-                rank: target_score * alignment * clearance * (1.0 - 0.62 * rear_blocking),
-                position: column_index,
-                target_score,
-                alignment,
-                clearance,
-                rear_blocking,
-            });
-        }
-        if rear_targets.is_empty() {
+        let mut best_rear: Option<RearTarget> = None;
+        col_index.for_each_in_windows(
+            &[(hole.bearing_deg, 24.0)],
+            hole.distance_km + 35.0,
+            MAX_CANDIDATE_DISTANCE_KM,
+            |column_index| {
+                let target = column_values[column_index];
+                if target.distance_km <= hole.distance_km + 35.0
+                    || target.distance_km > MAX_CANDIDATE_DISTANCE_KM
+                {
+                    return;
+                }
+                let target_delta = angular_difference_deg(target.bearing_deg, solar_azimuth_deg);
+                let hole_target_delta =
+                    angular_difference_deg(target.bearing_deg, hole.bearing_deg);
+                if target_delta > 38.0 || hole_target_delta > 24.0 {
+                    return;
+                }
+                let target_score =
+                    cloud_hole_rear_target_score(target, solar_elevation_deg, target_delta);
+                if target_score < 0.22 {
+                    return;
+                }
+                let alignment =
+                    clamp(1.0 - hole_target_delta / 24.0) * clamp(1.0 - target_delta / 44.0);
+                let clearance = cloud_hole_path_clearance(&column_values, &col_index, hole, target);
+                let rear_blocking =
+                    cloud_hole_rear_blocking_risk(&column_values, &col_index, hole, target);
+                if rear_blocking > 0.72 {
+                    return;
+                }
+                let rank = target_score * alignment * clearance * (1.0 - 0.62 * rear_blocking);
+                let better = match &best_rear {
+                    None => true,
+                    Some(current) => {
+                        rank > current.rank
+                            || (rank == current.rank && column_index < current.position)
+                    }
+                };
+                if better {
+                    best_rear = Some(RearTarget {
+                        rank,
+                        position: column_index,
+                        target_score,
+                        alignment,
+                        clearance,
+                        rear_blocking,
+                    });
+                }
+            },
+        );
+        let Some(rear) = best_rear else {
             continue;
-        }
-        rear_targets.sort_by(|a, b| {
-            b.rank
-                .partial_cmp(&a.rank)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let rear = &rear_targets[0];
+        };
         let target = column_values[rear.position];
         let distance_gap_score = clamp((target.distance_km - hole.distance_km - 30.0) / 130.0)
             * clamp(1.0 - (target.distance_km - hole.distance_km - 260.0) / 260.0);

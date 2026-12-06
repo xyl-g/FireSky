@@ -111,6 +111,7 @@ class RemoteHttpTransport(
     override fun cancel(requestId: String) {
         if (!running || requestId.isEmpty()) return
         cancelledIds.add(requestId)
+        runCatching { activeConnections.remove(requestId)?.disconnect() }
         val currentInstance = instanceId ?: return
         val exec = executor ?: return
         runCatching {
@@ -137,8 +138,16 @@ class RemoteHttpTransport(
         val token = bearerToken
         try {
             if (!running) return
+            if (cancelledIds.contains(id)) {
+                emitCancelledFrame(id)
+                return
+            }
             var currentInstance = ensureInstanceId(base, token)
             if (!running) return
+            if (cancelledIds.contains(id)) {
+                emitCancelledFrame(id)
+                return
+            }
 
             val submitBody = JSONObject()
                 .put("request_id", id)
@@ -518,6 +527,15 @@ class RemoteHttpTransport(
                 .put("id", id)
                 .put("type", "error")
                 .put("error", JSONObject().put("code", "remote_error").put("message", message)),
+        )
+    }
+
+    private fun emitCancelledFrame(id: String) {
+        emitFrame(
+            JSONObject()
+                .put("id", id)
+                .put("type", "error")
+                .put("error", JSONObject().put("code", "cancelled").put("message", "desktop operation cancelled")),
         )
     }
 

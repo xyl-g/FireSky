@@ -222,6 +222,7 @@ final class RemoteHttpTransport: EngineTransport {
 
     func cancel(requestID: String) {
         cancelledIDs.insert(requestID)
+        inFlightTasks.removeValue(forKey: requestID)?.cancel()
         guard started else { return }
         let currentInstance = instanceID
         Task { @MainActor [weak self] in
@@ -300,6 +301,9 @@ final class RemoteHttpTransport: EngineTransport {
                 )
             }
         } catch is CancellationError {
+            if started && cancelledIDs.contains(id) {
+                emitCancelled(id: id)
+            }
             return
         } catch let error as EngineError {
             guard started else { return }

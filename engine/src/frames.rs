@@ -149,6 +149,7 @@ pub fn execute(params: DebugInput) -> Result<Value, String> {
         include_point_core: params.include_point_core,
         point_spacing_deg: params.point_spacing_deg,
         compact_results: false,
+        skip_frames: false,
     })?;
     serde_json::to_value(payload).map_err(|e| e.to_string())
 }
@@ -225,6 +226,9 @@ pub(crate) struct Input<'a> {
     /// and web consumers read, plus the frame columns the web timeline decodes.
     /// Full per-point diagnostics remain the point-core contract.
     pub compact_results: bool,
+    /// Ranking-only product: keep `results` identical while skipping the
+    /// quantized base64 map `frames` array when the caller only reads `results`.
+    pub skip_frames: bool,
 }
 
 /// Stream results one observer at a time; do not retain N JSON component maps.
@@ -370,6 +374,7 @@ impl<'a> Payload<'a> {
                 .is_some_and(|p| p.len() != n * 20 || p.iter().flatten().any(|v| !v.is_finite()))
             || input.include_point_core && n != 1
             || input.compact_results && input.include_point_core
+            || input.skip_frames && input.include_point_core
             || input
                 .values
                 .iter()
@@ -434,7 +439,11 @@ impl<'a> Payload<'a> {
             single: None,
             started,
         };
-        payload.frames = payload.compact_frames()?;
+        payload.frames = if payload.input.skip_frames {
+            json!({"version": 103, "skipped": true, "point_count": n, "frames": []})
+        } else {
+            payload.compact_frames()?
+        };
         if payload.input.include_point_core {
             payload.single = Some(payload.point(0)?);
         }
@@ -1447,6 +1456,7 @@ mod tests {
                 include_point_core: false,
                 point_spacing_deg: Some(0.25),
                 compact_results: compact,
+                skip_frames: false,
             })
             .unwrap()
         };
@@ -1559,6 +1569,7 @@ mod tests {
                 include_point_core: false,
                 point_spacing_deg: Some(0.25),
                 compact_results: compact,
+                skip_frames: false,
             })
             .unwrap()
         };
@@ -1624,6 +1635,7 @@ mod tests {
                 include_point_core: false,
                 point_spacing_deg: Some(0.25),
                 compact_results: compact,
+                skip_frames: false,
             })
             .unwrap()
         };
@@ -1676,6 +1688,7 @@ mod tests {
                 include_point_core: false,
                 point_spacing_deg: Some(0.25),
                 compact_results: false,
+                skip_frames: false,
             })
             .unwrap();
             payload.point(0).unwrap().0["confidence_score"]
@@ -1803,6 +1816,7 @@ mod tests {
                 include_point_core: false,
                 point_spacing_deg: None,
                 compact_results: false,
+                skip_frames: false,
             })
             .unwrap();
             let mut writer = std::io::BufWriter::with_capacity(
@@ -1845,5 +1859,47 @@ mod tests {
             marks.len() * std::mem::size_of::<quality::InstantMark>(),
             n * 20 * 19 * 8
         );
+    }
+
+    #[test]
+    fn skip_frames_preserves_compact_results_and_omits_frame_columns() {
+        let n = 3;
+        let (points, times, values, samples, columns, scores, marks, extras, sources) =
+            fixture_input(n);
+        let qualities = vec!["cams".to_owned(); n];
+        let profiles = vec![[1.0, 1e-6, 4e-6, 0.2, 3.0, 1000.0, 0.6875]; n * 20];
+        let make = |skip_frames: bool| {
+            Payload::prepare(Input {
+                points: &points,
+                times: &times,
+                values: &values,
+                samples: &samples,
+                columns: &columns,
+                profiles: Some(&profiles),
+                scores: &scores,
+                marks: &marks,
+                extras: &extras,
+                aerosol_sources: &sources,
+                aerosol_qualities: &qualities,
+                rows: 1,
+                cols: 2,
+                origin: [0.0, 100.0],
+                spacing: 1.0,
+                date: "2026-11-09",
+                cycle: time_contract::parse_utc("2026-11-09T00:00:00Z").unwrap(),
+                rising: false,
+                ec: false,
+                include_point_core: false,
+                point_spacing_deg: Some(0.25),
+                compact_results: true,
+                skip_frames,
+            })
+            .unwrap()
+        };
+        let with_frames = serde_json::to_value(make(false)).unwrap();
+        let skipped = serde_json::to_value(make(true)).unwrap();
+        assert_eq!(with_frames["results"], skipped["results"]);
+        assert_eq!(skipped["frames"]["skipped"], json!(true));
+        assert_eq!(skipped["frames"]["frames"], json!([]));
     }
 }

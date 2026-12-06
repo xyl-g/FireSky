@@ -1609,7 +1609,12 @@ where
     std::thread::scope(|scope| {
         for _ in 0..SYNC_DOWNLOAD_WORKERS.min(items.len()) {
             scope.spawn(|| loop {
-                if cancel.load(Ordering::Acquire) || first_error.lock().unwrap().is_some() {
+                if cancel.load(Ordering::Acquire)
+                    || first_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some()
+                {
                     return;
                 }
                 let index = cursor.fetch_add(1, Ordering::AcqRel);
@@ -1618,7 +1623,7 @@ where
                 }
                 match fetch(&items[index]) {
                     Ok((row, item_bytes)) => {
-                        rows.lock().unwrap()[index] = Some(row);
+                        rows.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(row);
                         let total_bytes =
                             bytes.fetch_add(item_bytes, Ordering::AcqRel) + item_bytes;
                         let finished = done.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1627,13 +1632,16 @@ where
                         }
                     }
                     Err(error) => {
-                        let _ = first_error.lock().unwrap().replace(error);
+                        let _ = first_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .replace(error);
                     }
                 }
             });
         }
     });
-    if let Some(error) = first_error.lock().unwrap().take() {
+    if let Some(error) = first_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
         return Err(error);
     }
     check(cancel)?;
@@ -1701,7 +1709,7 @@ where
         );
         let _ = brackets
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get_or_insert(value["brackets"].clone());
         let hour_bytes = value["downloaded_bytes"].as_u64().unwrap_or(0);
         let files = value["files"].take();
@@ -1721,7 +1729,11 @@ where
         "lead_horizon_hours": horizon,
         "ecmwf_source": source,
         "forecast_hours": hours,
-        "brackets": brackets.lock().unwrap().clone().unwrap_or(Value::Null),
+        "brackets": brackets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or(Value::Null),
         "files": files,
         "index_requests": index_requests.load(Ordering::Acquire),
         "range_requests": range_requests.load(Ordering::Acquire),

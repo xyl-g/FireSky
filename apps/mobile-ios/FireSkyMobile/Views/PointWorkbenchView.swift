@@ -202,7 +202,13 @@ struct PointWorkbenchView: View {
             }
             if store.busy {
                 VStack(spacing: 6) {
-                    ProgressView(value: store.percent, total: 100)
+                    HStack(spacing: 8) {
+                        ProgressView(value: min(max(store.percent, 0), 100), total: 100)
+                        Text("\(min(max(Int(store.percent.rounded()), 0), 100))%")
+                            .font(.caption2.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
                     HStack {
                         Text(store.status).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                         Spacer()

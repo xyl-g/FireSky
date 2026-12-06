@@ -132,7 +132,13 @@ struct PreflightView: View {
                 if store.checking {
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 4) {
-                            ProgressView(value: store.percent, total: 100)
+                            HStack(spacing: 8) {
+                                ProgressView(value: min(max(store.percent, 0), 100), total: 100)
+                                Text("\(min(max(Int(store.percent.rounded()), 0), 100))%")
+                                    .font(.caption.weight(.medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
                             Text(store.status).font(.caption).foregroundStyle(.secondary)
                         }
                         Button {

@@ -8,6 +8,49 @@ pub const MAX_LEVELS: usize = 256;
 const ACTIVE: f32 = 0.005;
 const CONNECTION_AMOUNT: f32 = 0.10;
 const CONNECTION_METERS: f32 = 900.0;
+const STACK_LEVELS: usize = 16;
+
+#[derive(Clone)]
+enum SmallBuf<T: Copy, const N: usize> {
+    Inline { buf: [T; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> SmallBuf<T, N> {
+    #[inline]
+    fn from_len(len: usize, default: T) -> Self {
+        if len <= N {
+            Self::Inline {
+                buf: [default; N],
+                len,
+            }
+        } else {
+            Self::Heap(vec![default; len])
+        }
+    }
+}
+
+impl<T: Copy, const N: usize> std::ops::Deref for SmallBuf<T, N> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl<T: Copy, const N: usize> std::ops::DerefMut for SmallBuf<T, N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}
 
 fn clean(value: f32) -> f32 {
     if value.is_nan() {
@@ -30,10 +73,10 @@ fn minimum(a: f32, b: f32) -> f32 {
 }
 
 struct DeepStructure {
-    amount: Vec<f32>,
-    structure: Vec<f32>,
-    resolved: Vec<[bool; 3]>,
-    active: Vec<[bool; 3]>,
+    amount: SmallBuf<f32, STACK_LEVELS>,
+    structure: SmallBuf<f32, STACK_LEVELS>,
+    resolved: SmallBuf<[bool; 3], STACK_LEVELS>,
+    active: SmallBuf<[bool; 3], STACK_LEVELS>,
     amounts: [f32; 3],
     strengths: [f32; 3],
     base_mid: f32,
@@ -58,11 +101,15 @@ fn deep_structure(
     aggregate: Option<f32>,
     masks: Option<&[[bool; 3]]>,
 ) -> DeepStructure {
-    let amount: Vec<f32> = amounts.iter().map(|&v| unit(v)).collect();
+    let n = levels.len();
+    let mut amount = SmallBuf::<f32, STACK_LEVELS>::from_len(n, 0.0);
+    for (dst, &v) in amount.iter_mut().zip(amounts) {
+        *dst = unit(v);
+    }
     let max_at = |predicate: &dyn Fn(f32) -> bool| {
         levels
             .iter()
-            .zip(&amount)
+            .zip(amount.iter())
             .filter(|(level, _)| predicate(**level))
             .map(|(_, &v)| v)
             .fold(0.0_f32, f32::max)
@@ -73,7 +120,7 @@ fn deep_structure(
     let pair = if levels.contains(&250.0) && levels.contains(&300.0) {
         levels
             .iter()
-            .zip(&amount)
+            .zip(amount.iter())
             .filter(|(p, _)| **p == 250.0 || **p == 300.0)
             .map(|(_, &v)| v)
             .fold(1.0_f32, f32::min)
@@ -81,24 +128,23 @@ fn deep_structure(
         0.0
     };
     let continuous = boundary >= 0.60 && (middle < 0.40 || pair >= 0.80);
-    let resolved: Vec<[bool; 3]> = levels
-        .iter()
-        .map(|&p| {
-            let adaptive = p == 400.0 && upper >= 0.30 && !continuous;
-            [
-                p <= 400.0 && !adaptive,
-                (p > 400.0 && p <= 700.0) || adaptive,
-                p > 700.0,
-            ]
-        })
-        .collect();
-    let active = masks.unwrap_or(&resolved).to_vec();
+    let mut resolved = SmallBuf::<[bool; 3], STACK_LEVELS>::from_len(n, [false; 3]);
+    for (dst, &p) in resolved.iter_mut().zip(levels) {
+        let adaptive = p == 400.0 && upper >= 0.30 && !continuous;
+        *dst = [
+            p <= 400.0 && !adaptive,
+            (p > 400.0 && p <= 700.0) || adaptive,
+            p > 700.0,
+        ];
+    }
+    let mut active = SmallBuf::<[bool; 3], STACK_LEVELS>::from_len(n, [false; 3]);
+    active.copy_from_slice(masks.unwrap_or(&resolved));
     let amounts = family_max(&amount, &active);
     let peak = amount.iter().copied().fold(0.0_f32, f32::max);
-    let normalized: Vec<f32> = amount
-        .iter()
-        .map(|&v| if peak > ACTIVE { v / peak } else { 0.0 })
-        .collect();
+    let mut normalized = SmallBuf::<f32, STACK_LEVELS>::from_len(n, 0.0);
+    for (dst, &v) in normalized.iter_mut().zip(amount.iter()) {
+        *dst = if peak > ACTIVE { v / peak } else { 0.0 };
+    }
     let support = normalized.iter().filter(|&&v| v >= 0.20).count();
     let normalize = amounts[0] > ACTIVE && (amounts[0] - peak).abs() <= 1e-6 && support <= 2;
     let structure = if normalize {
@@ -109,7 +155,7 @@ fn deep_structure(
     let strengths = family_max(&structure, &active);
     let base_mid = levels
         .iter()
-        .zip(&structure)
+        .zip(structure.iter())
         .filter(|(p, _)| **p > 400.0 && **p <= 700.0)
         .map(|(_, &v)| v)
         .fold(0.0_f32, f32::max);
@@ -184,7 +230,11 @@ pub fn classify(
     {
         return Err("cloud profile dimensions or pressure levels are invalid".into());
     }
-    let amounts: Vec<f32> = rows.iter().map(|row| row[0]).collect();
+    let n = levels.len();
+    let mut amounts = SmallBuf::<f32, STACK_LEVELS>::from_len(n, 0.0);
+    for (dst, row) in amounts.iter_mut().zip(rows) {
+        *dst = row[0];
+    }
     let state = deep_structure(&amounts, levels, aggregate, masks);
     let mut lowest = f32::INFINITY;
     let mut highest = f32::NEG_INFINITY;
@@ -251,27 +301,20 @@ pub fn classify(
     output[5] = code as f32;
     output[6] = material(state.strengths, deep, thickness, lift);
     if derive_layers {
+        let mut isolated_rows =
+            SmallBuf::<[f32; INPUT_FIELDS], STACK_LEVELS>::from_len(n, [0.0; INPUT_FIELDS]);
+        let mut isolated_masks = SmallBuf::<[bool; 3], STACK_LEVELS>::from_len(n, [false; 3]);
         for family in 0..3 {
-            let isolated_rows: Vec<_> = rows
-                .iter()
-                .enumerate()
-                .map(|(i, row)| {
-                    if state.resolved[i][family] {
-                        [state.amount[i], row[1], row[2], row[3], row[4], row[5]]
-                    } else {
-                        [0.0, row[1], 0.0, 0.0, 0.0, 0.0]
-                    }
-                })
-                .collect();
-            let isolated_masks: Vec<_> = state
-                .resolved
-                .iter()
-                .map(|mask| {
-                    let mut result = [false; 3];
-                    result[family] = mask[family];
-                    result
-                })
-                .collect();
+            for (i, row) in rows.iter().enumerate() {
+                isolated_rows[i] = if state.resolved[i][family] {
+                    [state.amount[i], row[1], row[2], row[3], row[4], row[5]]
+                } else {
+                    [0.0, row[1], 0.0, 0.0, 0.0, 0.0]
+                };
+                let mut mask = [false; 3];
+                mask[family] = state.resolved[i][family];
+                isolated_masks[i] = mask;
+            }
             let isolated = classify(&isolated_rows, levels, None, Some(&isolated_masks), false)?;
             if isolated[family] > ACTIVE {
                 output[7 + family] = isolated[6];
@@ -297,29 +340,31 @@ pub(crate) fn body_risks(
     members: &[[bool; 3]],
     families: [[f32; 3]; 3],
 ) -> [f32; 3] {
+    let n = levels.len();
     let mut output = [0.0; 3];
+    let mut body = SmallBuf::<bool, STACK_LEVELS>::from_len(n, false);
+    let mut amount = SmallBuf::<f32, STACK_LEVELS>::from_len(n, 0.0);
+    let mut masks = SmallBuf::<[bool; 3], STACK_LEVELS>::from_len(n, [false; 3]);
     for family in 0..3 {
-        let mut body: Vec<bool> = members.iter().map(|mask| mask[family]).collect();
+        for (dst, mask) in body.iter_mut().zip(members) {
+            *dst = mask[family];
+        }
         let mut high_mid_connected = false;
         for adjacent in 0..3 {
             if family.abs_diff(adjacent) != 1 || !connected(families[family], families[adjacent]) {
                 continue;
             }
             high_mid_connected |= family < 2 && adjacent < 2;
-            for (body, mask) in body.iter_mut().zip(members) {
-                *body |= mask[adjacent];
+            for (b, mask) in body.iter_mut().zip(members) {
+                *b |= mask[adjacent];
             }
         }
-        let amount: Vec<_> = amounts
-            .iter()
-            .zip(&body)
-            .map(|(&v, &keep)| if keep { unit(v) } else { 0.0 })
-            .collect();
-        let masks: Vec<_> = members
-            .iter()
-            .zip(&body)
-            .map(|(mask, &keep)| mask.map(|v| v && keep))
-            .collect();
+        for ((dst, &v), &keep) in amount.iter_mut().zip(amounts).zip(body.iter()) {
+            *dst = if keep { unit(v) } else { 0.0 };
+        }
+        for ((dst, mask), &keep) in masks.iter_mut().zip(members).zip(body.iter()) {
+            *dst = mask.map(|v| v && keep);
+        }
         output[family] = deep_structure(
             &amount,
             levels,

@@ -92,6 +92,7 @@ fn decoded_prior_grid_parts(
     hour: u32,
     bbox: [f64; 4],
     codes: &crate::grib::EcCodes,
+    decoder: &str,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
     if paths.is_empty() {
@@ -101,7 +102,6 @@ fn decoded_prior_grid_parts(
         .iter()
         .map(|path| crate::tensor_bundle::source_identity(path))
         .collect::<Result<Vec<_>, _>>()?;
-    let decoder = codes.cache_identity()?;
     let identity = if sources.len() == 1 {
         json!({"source": sources[0], "decoder": decoder,
             "cycle":time_contract::iso(cycle),"hour":hour,"bbox":bbox,"version":3})
@@ -238,6 +238,7 @@ fn decoded_prior_grid(
     codes: &crate::grib::EcCodes,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
+    let decoder = codes.cache_identity()?;
     decoded_prior_grid_parts(
         &[path.to_path_buf()],
         root,
@@ -245,6 +246,7 @@ fn decoded_prior_grid(
         hour,
         bbox,
         codes,
+        &decoder,
         cancel,
     )
 }
@@ -643,6 +645,7 @@ fn ordinary_payload(
             shared,
         )?;
         let codes = crate::grib::EcCodes::load()?;
+        let decoder_identity = codes.cache_identity()?;
         let mut grids = BTreeMap::<u32, PathBuf>::new();
         let mut encode_frame = |frame: &Value| -> Result<Value, String> {
             check_cancel(cancel)?;
@@ -678,6 +681,7 @@ fn ordinary_payload(
                     hour,
                     bbox,
                     &codes,
+                    &decoder_identity,
                     cancel,
                 )
                 .map_err(|e| format!("native nowcast GFS f{hour:03} decoding: {e}"))?;

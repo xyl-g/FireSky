@@ -27,6 +27,7 @@
  * Rust：CallVoidMethod 后 ExceptionCheck → Describe + Clear。
  */
 #include <jni.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,7 +45,8 @@ static jmethodID g_string_get_bytes = NULL;   /* String.getBytes(Charset)[B */
 static jmethodID g_string_init_bytes = NULL;  /* String.<init>([B,Charset)V */
 static jobject g_utf8_charset = NULL;         /* StandardCharsets.UTF_8 */
 
-/* fsmStart 建立的回调引用；fsmStop 先 fsm_stop() 再释放。 */
+/* fsmStart 建立的回调引用；由 g_lifecycle_lock 串行保护，fsmStop 先 fsm_stop() 再释放。 */
+static pthread_mutex_t g_lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
 static jobject g_callback = NULL;
 static jobject g_userdata = NULL;
 static jmethodID g_on_frame = NULL;
@@ -160,27 +162,49 @@ Java_com_firesky_mobile_engine_JniTransport_fsmStart(JNIEnv *env, jobject self,
                                                      jobject userdata) {
     (void)self;
     if (callback == NULL) return -1;
+    pthread_mutex_lock(&g_lifecycle_lock);
+    if (g_callback != NULL) {
+        /* 已处于运行态：不得覆写或释放正在使用的回调 GlobalRef。 */
+        pthread_mutex_unlock(&g_lifecycle_lock);
+        return -1;
+    }
     char *workspace_c = jstring_to_cstr(env, workspace);
+    if (workspace_c == NULL || (*env)->ExceptionCheck(env)) {
+        free(workspace_c);
+        pthread_mutex_unlock(&g_lifecycle_lock);
+        return -1;
+    }
     char *definitions_c = jstring_to_cstr(env, definitions);
+    if ((definitions != NULL && definitions_c == NULL) || (*env)->ExceptionCheck(env)) {
+        free(workspace_c);
+        free(definitions_c);
+        pthread_mutex_unlock(&g_lifecycle_lock);
+        return -1;
+    }
     char *cache_c = jstring_to_cstr(env, cache);
-    if (workspace_c == NULL) {
+    if ((cache != NULL && cache_c == NULL) || (*env)->ExceptionCheck(env)) {
+        free(workspace_c);
         free(definitions_c);
         free(cache_c);
+        pthread_mutex_unlock(&g_lifecycle_lock);
         return -1;
     }
     jobject callback_ref = (*env)->NewGlobalRef(env, callback);
     jobject userdata_ref = userdata != NULL ? (*env)->NewGlobalRef(env, userdata) : NULL;
     jclass callback_class = (*env)->GetObjectClass(env, callback);
-    jmethodID on_frame = (*env)->GetMethodID(
-        env, callback_class, "onFrame", "(Ljava/lang/String;Ljava/lang/Object;)V");
-    (*env)->DeleteLocalRef(env, callback_class);
+    jmethodID on_frame = callback_class != NULL
+        ? (*env)->GetMethodID(
+              env, callback_class, "onFrame", "(Ljava/lang/String;Ljava/lang/Object;)V")
+        : NULL;
+    if (callback_class != NULL) (*env)->DeleteLocalRef(env, callback_class);
     if (callback_ref == NULL || on_frame == NULL ||
-        (userdata != NULL && userdata_ref == NULL)) {
+        (userdata != NULL && userdata_ref == NULL) || (*env)->ExceptionCheck(env)) {
         if (callback_ref != NULL) (*env)->DeleteGlobalRef(env, callback_ref);
         if (userdata_ref != NULL) (*env)->DeleteGlobalRef(env, userdata_ref);
         free(workspace_c);
         free(definitions_c);
         free(cache_c);
+        pthread_mutex_unlock(&g_lifecycle_lock);
         return -1;
     }
     g_callback = callback_ref;
@@ -214,6 +238,7 @@ Java_com_firesky_mobile_engine_JniTransport_fsmStart(JNIEnv *env, jobject self,
         g_userdata = NULL;
         g_on_frame = NULL;
     }
+    pthread_mutex_unlock(&g_lifecycle_lock);
     return status;
 }
 
@@ -241,6 +266,7 @@ Java_com_firesky_mobile_engine_JniTransport_fsmCancel(JNIEnv *env, jobject self,
 JNIEXPORT jint JNICALL
 Java_com_firesky_mobile_engine_JniTransport_fsmStop(JNIEnv *env, jobject self) {
     (void)self;
+    pthread_mutex_lock(&g_lifecycle_lock);
     /* 先 fsm_stop：等待工作线程收尾，返回后不会再有 frame_cb。 */
     int status = fsm_stop();
     if (g_callback != NULL) {
@@ -252,6 +278,7 @@ Java_com_firesky_mobile_engine_JniTransport_fsmStop(JNIEnv *env, jobject self) {
         g_userdata = NULL;
     }
     g_on_frame = NULL;
+    pthread_mutex_unlock(&g_lifecycle_lock);
     return status;
 }
 

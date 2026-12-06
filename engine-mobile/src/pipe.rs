@@ -56,21 +56,29 @@ impl PipeWriter {
         if bytes.is_empty() {
             return Ok(());
         }
+        let mut chunks = self
+            .shared
+            .chunks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(Error::new(ErrorKind::BrokenPipe, "service input closed"));
         }
-        self.shared
-            .chunks
-            .lock()
-            .unwrap()
-            .push_back(bytes.to_vec());
+        chunks.push_back(bytes.to_vec());
+        drop(chunks);
         self.shared.signal.notify_one();
         Ok(())
     }
 
     /// Close the input side; a blocked reader observes EOF (desktop stdin EOF).
     pub fn close(&self) {
+        let _chunks = self
+            .shared
+            .chunks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.shared.closed.store(true, Ordering::Release);
+        drop(_chunks);
         self.shared.signal.notify_all();
     }
 }
@@ -98,7 +106,11 @@ impl BufRead for PipeReader {
         if self.position == self.staging.len() {
             self.staging.clear();
             self.position = 0;
-            let mut chunks = self.shared.chunks.lock().unwrap();
+            let mut chunks = self
+                .shared
+                .chunks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             loop {
                 match chunks.pop_front() {
                     Some(chunk) => {
@@ -106,7 +118,13 @@ impl BufRead for PipeReader {
                         break;
                     }
                     None if self.shared.closed.load(Ordering::Acquire) => break,
-                    None => chunks = self.shared.signal.wait(chunks).unwrap(),
+                    None => {
+                        chunks = self
+                            .shared
+                            .signal
+                            .wait(chunks)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
                 }
             }
         }

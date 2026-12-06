@@ -1,6 +1,6 @@
 //! Strict compact CAMS optical GRIB input and standalone model-grid sidecars.
 
-use crate::grib::{EcCodes, Message};
+use crate::grib::{EcCodes, Message, RegularLlSignature};
 use crate::native::cams::{self, Grid, Mapped, LEVELS};
 use crate::tensor_bundle::{source_identity, BundleWriter, CoordinateGrid, SourceIdentity};
 use chrono::{DateTime, Datelike, SecondsFormat, TimeZone, Timelike, Utc};
@@ -166,6 +166,7 @@ pub fn decode(codes: &EcCodes, path: &Path) -> Result<Optics, String> {
     }
     let mut lats = None;
     let mut lons = None;
+    let mut cached_sig: Option<RegularLlSignature> = None;
     let mut aod = None;
     let mut profiles: [Option<Vec<f64>>; 11] = std::array::from_fn(|_| None);
     let mut time = None;
@@ -204,23 +205,33 @@ pub fn decode(codes: &EcCodes, path: &Path) -> Result<Optics, String> {
         if count == 0 || count > cams::MAX_SOURCE_CELLS {
             return Err("CAMS cell limit exceeded".into());
         }
-        let lat = message.array(b"latitudes\0", count)?;
-        let lon = message.array(b"longitudes\0", count)?;
+        let msg_sig = message.regular_ll_signature(count)?;
+        let reuse_coords = lats.is_some() && cached_sig.is_some() && msg_sig == cached_sig;
         let values = message.values_f64(count)?;
-        if lat
-            .iter()
-            .chain(&lon)
-            .chain(&values)
-            .any(|v| !v.is_finite())
-        {
-            return Err("CAMS input contains missing or nonfinite coordinates/values".into());
-        }
-        if lats.as_ref().is_some_and(|v| v != &lat) || lons.as_ref().is_some_and(|v| v != &lon) {
-            return Err("CAMS messages use different native grids".into());
-        }
-        if lats.is_none() {
-            lats = Some(lat);
-            lons = Some(lon);
+        if reuse_coords {
+            if values.iter().any(|v| !v.is_finite()) {
+                return Err("CAMS input contains missing or nonfinite coordinates/values".into());
+            }
+        } else {
+            let lat = message.array(b"latitudes\0", count)?;
+            let lon = message.array(b"longitudes\0", count)?;
+            if lat
+                .iter()
+                .chain(&lon)
+                .chain(&values)
+                .any(|v| !v.is_finite())
+            {
+                return Err("CAMS input contains missing or nonfinite coordinates/values".into());
+            }
+            if lats.as_ref().is_some_and(|v| v != &lat) || lons.as_ref().is_some_and(|v| v != &lon)
+            {
+                return Err("CAMS messages use different native grids".into());
+            }
+            if lats.is_none() {
+                lats = Some(lat);
+                lons = Some(lon);
+                cached_sig = msg_sig;
+            }
         }
         if values
             .iter()

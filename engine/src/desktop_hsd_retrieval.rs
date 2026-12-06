@@ -309,7 +309,10 @@ pub(crate) fn bundle_version(path: &Path) -> Result<BundleVersion, String> {
 }
 
 fn cached_frame(version: &BundleVersion) -> Option<FrameContract> {
-    let mut cache = FRAME_CACHE.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = FRAME_CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let position = cache.iter().position(|entry| entry.version == *version)?;
     let entry = cache.remove(position)?;
     let contract = entry.contract.clone();
@@ -318,7 +321,10 @@ fn cached_frame(version: &BundleVersion) -> Option<FrameContract> {
 }
 
 fn remember_frame(version: BundleVersion, contract: FrameContract) {
-    let mut cache = FRAME_CACHE.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = FRAME_CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.retain(|entry| entry.version != version);
     cache.push_back(CachedFrame { version, contract });
     while cache.len() > MAX_FRAME_CACHE {

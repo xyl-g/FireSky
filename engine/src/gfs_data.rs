@@ -459,7 +459,10 @@ fn remember_index(index: Arc<Index>, signature: (u64, i128)) {
     if signature.0 > MAX_INDEX_BYTES {
         return;
     }
-    let mut cache = INDEX_CACHE.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = INDEX_CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.retain(|old| old.index.cache_root != index.cache_root);
     cache.push_back(CachedIndex { signature, index });
     // Bound retained roots and serialized index bytes, not an RSS guarantee.
@@ -581,7 +584,10 @@ fn read_index(root: &Path, path: &Path, validate_dirs: bool) -> Option<Arc<Index
     let root_key = fs::canonicalize(root).ok()?;
     let before = signature(&regular(path)?);
     let cached = {
-        let mut cache = INDEX_CACHE.get_or_init(Mutex::default).lock().unwrap();
+        let mut cache = INDEX_CACHE
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         cache
             .iter()
             .position(|old| old.index.cache_root == root_key && old.signature == before)

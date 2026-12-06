@@ -227,9 +227,59 @@ impl RawGrid {
     }
 }
 
+const MAX_LEVELS: usize = gfs::PRESSURE_LEVELS.len();
+
+struct LevelContext {
+    pressure: [f32; MAX_LEVELS],
+    log_levels: [f64; MAX_LEVELS],
+    depth: [f32; MAX_LEVELS],
+}
+
+impl LevelContext {
+    fn new(levels: &[i32]) -> Self {
+        let mut pressure = [0.0_f32; MAX_LEVELS];
+        let mut log_levels = [0.0_f64; MAX_LEVELS];
+        let mut depth = [0.0_f32; MAX_LEVELS];
+        for (i, &p) in levels.iter().enumerate() {
+            pressure[i] = p as f32;
+            log_levels[i] = f64::from(p).ln();
+            depth[i] = DEPTH[gfs::PRESSURE_LEVELS
+                .iter()
+                .position(|&level| level == p)
+                .unwrap()];
+        }
+        Self {
+            pressure,
+            log_levels,
+            depth,
+        }
+    }
+}
+
+#[cfg(test)]
 fn boundary_height(
     pressure: f32,
     levels: &[i32],
+    rows: &[[f32; RAW_FIELDS]],
+    sanitized: bool,
+) -> f32 {
+    let mut log_levels = [0.0_f64; MAX_LEVELS];
+    for (dst, &p) in log_levels.iter_mut().zip(levels) {
+        *dst = f64::from(p).ln();
+    }
+    boundary_height_with_logs(
+        pressure,
+        levels,
+        &log_levels[..levels.len()],
+        rows,
+        sanitized,
+    )
+}
+
+fn boundary_height_with_logs(
+    pressure: f32,
+    levels: &[i32],
+    log_levels: &[f64],
     rows: &[[f32; RAW_FIELDS]],
     sanitized: bool,
 ) -> f32 {
@@ -245,8 +295,8 @@ fn boundary_height(
     let first = f64::from(levels[0]);
     let last = f64::from(*levels.last().unwrap());
     let log_target = target.clamp(first * 0.02, last * 2.0).ln();
-    let upper = levels
-        .partition_point(|&p| f64::from(p).ln() <= log_target)
+    let upper = log_levels
+        .partition_point(|&lp| lp <= log_target)
         .clamp(1, levels.len() - 1);
     let lower = upper - 1;
     let height = |i: usize| {
@@ -269,8 +319,7 @@ fn boundary_height(
         height(levels.len() - 1)
             - 287.05 * temperature(upper) / 9.80665 * (target.max(1e-6) / last).ln()
     } else {
-        let ratio = (log_target - f64::from(levels[lower]).ln())
-            / (f64::from(levels[upper]).ln() - f64::from(levels[lower]).ln());
+        let ratio = (log_target - log_levels[lower]) / (log_levels[upper] - log_levels[lower]);
         height(lower) + ratio * (height(upper) - height(lower))
     };
     result as f32
@@ -278,13 +327,16 @@ fn boundary_height(
 
 fn boundaries(
     levels: &[i32],
+    log_levels: &[f64],
     rows: &[[f32; RAW_FIELDS]],
     extra: &[f32; EXTRA_FIELDS],
     sanitized: bool,
 ) -> [[f32; 2]; 3] {
     std::array::from_fn(|family| {
-        let base = boundary_height(extra[9 + family * 2], levels, rows, sanitized);
-        let top = boundary_height(extra[10 + family * 2], levels, rows, sanitized);
+        let base =
+            boundary_height_with_logs(extra[9 + family * 2], levels, log_levels, rows, sanitized);
+        let top =
+            boundary_height_with_logs(extra[10 + family * 2], levels, log_levels, rows, sanitized);
         if base.is_finite() && top.is_finite() && top > base {
             let base = max(base, clean(extra[0]));
             [base, max(top, base)]
@@ -390,8 +442,11 @@ fn resolve_fractions(
     extra: &[f32; EXTRA_FIELDS],
     semantics: [u8; 3],
     bounds: [[f32; 2]; 3],
-) -> Vec<f32> {
-    let mut result: Vec<_> = rows.iter().map(|row| row[0]).collect();
+) -> [f32; MAX_LEVELS] {
+    let mut result = [f32::NAN; MAX_LEVELS];
+    for (dst, row) in result.iter_mut().zip(rows) {
+        *dst = row[0];
+    }
     for family in 0..3 {
         let aggregate = extra[3 + family];
         let [base, top] = bounds[family];
@@ -404,16 +459,18 @@ fn resolve_fractions(
         {
             continue;
         }
-        let members: Vec<_> = levels
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &p)| {
-                (base_family(p) == family
-                    && rows[i][4].is_finite()
-                    && rows[i][4] > clean(extra[0]) + 25.0)
-                    .then_some(i)
-            })
-            .collect();
+        let mut members = [0usize; MAX_LEVELS];
+        let mut member_len = 0usize;
+        for (i, &p) in levels.iter().enumerate() {
+            if base_family(p) == family
+                && rows[i][4].is_finite()
+                && rows[i][4] > clean(extra[0]) + 25.0
+            {
+                members[member_len] = i;
+                member_len += 1;
+            }
+        }
+        let members = &members[..member_len];
         let inside = members
             .iter()
             .any(|&i| rows[i][4] >= base - 150.0 && rows[i][4] <= top + 150.0);
@@ -484,12 +541,15 @@ fn aggregate_risk(
     (middle_fraction * missing * depth * precipitation).clamp(0.0, 1.0)
 }
 
+#[derive(Clone, Copy, Default)]
 struct Deck {
-    members: Vec<usize>,
+    start: usize,
+    end: usize,
     amount: f32,
     peak: f32,
 }
 
+#[cfg(test)]
 fn derive_cell(
     levels: &[i32],
     raw: &[[f32; RAW_FIELDS]],
@@ -498,19 +558,47 @@ fn derive_cell(
     sparse: f32,
     raw_sparse: f32,
 ) -> Result<([f32; COLUMN_FIELDS], Vec<[f32; PROFILE_FIELDS]>), String> {
-    let surface = clean(extra[0]);
-    let bounds = boundaries(levels, raw, extra, false);
-    let column_bounds = boundaries(levels, raw, extra, true);
-    let resolved = resolve_fractions(levels, raw, extra, semantics, bounds);
+    let ctx = LevelContext::new(levels);
+    let mut profiles = vec![[0.0; PROFILE_FIELDS]; levels.len()];
+    let column = derive_cell_into(
+        levels,
+        &ctx,
+        raw,
+        extra,
+        semantics,
+        sparse,
+        raw_sparse,
+        &mut profiles,
+    )?;
+    Ok((column, profiles))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_cell_into(
+    levels: &[i32],
+    ctx: &LevelContext,
+    raw: &[[f32; RAW_FIELDS]],
+    extra: &[f32; EXTRA_FIELDS],
+    semantics: [u8; 3],
+    sparse: f32,
+    raw_sparse: f32,
+    output_profile: &mut [[f32; PROFILE_FIELDS]],
+) -> Result<[f32; COLUMN_FIELDS], String> {
     let n = levels.len();
-    let mut profiles = Vec::with_capacity(n);
-    let mut amount = vec![0.0; n];
-    let mut presence = vec![0.0; n];
-    let mut opacity = vec![0.0; n];
-    let heights: Vec<_> = raw.iter().map(|row| clean(row[4])).collect();
-    let mut fractions = vec![f32::NAN; n];
-    let mut above = vec![false; n];
+    let log_levels = &ctx.log_levels[..n];
+    let surface = clean(extra[0]);
+    let bounds = boundaries(levels, log_levels, raw, extra, false);
+    let column_bounds = boundaries(levels, log_levels, raw, extra, true);
+    let resolved_buf = resolve_fractions(levels, raw, extra, semantics, bounds);
+    let resolved = &resolved_buf[..n];
+    let mut amount = [0.0_f32; MAX_LEVELS];
+    let mut presence = [0.0_f32; MAX_LEVELS];
+    let mut opacity = [0.0_f32; MAX_LEVELS];
+    let mut heights = [0.0_f32; MAX_LEVELS];
+    let mut fractions = [f32::NAN; MAX_LEVELS];
+    let mut above = [false; MAX_LEVELS];
     for (i, (&level, row)) in levels.iter().zip(raw).enumerate() {
+        heights[i] = clean(row[4]);
         let profile_above = row[4].is_finite() && row[4] > surface + 25.0;
         let effective = if level == 300 && sparse > 0.0 {
             clean(resolved[i]).max(sparse)
@@ -525,9 +613,9 @@ fn derive_cell(
             effective
         };
         let profile_presence = cloud::optics(row[1], profile_fraction, row[2], row[3])[0];
-        profiles.push([
+        output_profile[i] = [
             clean(row[1]),
-            clean(row[4]),
+            heights[i],
             row[5],
             row[6],
             row[7],
@@ -540,7 +628,7 @@ fn derive_cell(
             if profile_above { row[2] } else { 0.0 },
             if profile_above { row[3] } else { 0.0 },
             if profile_above { profile_presence } else { 0.0 },
-            level as f32,
+            ctx.pressure[i],
             extra[4],
             extra[5],
             bounds[0][0],
@@ -550,7 +638,7 @@ fn derive_cell(
             bounds[2][0],
             bounds[2][1],
             surface,
-        ]);
+        ];
         let fallback_family = match level {
             300 => Some(0),
             500 => Some(1),
@@ -587,10 +675,11 @@ fn derive_cell(
             presence[i]
         };
     }
+    let amount_slice = &amount[..n];
     let support_max = |predicate: &dyn Fn(i32) -> bool| {
         levels
             .iter()
-            .zip(&amount)
+            .zip(amount_slice)
             .filter(|(p, _)| predicate(**p))
             .map(|(_, &v)| v)
             .fold(0.0_f32, f32::max)
@@ -601,7 +690,7 @@ fn derive_cell(
     let pair = if levels.contains(&250) && levels.contains(&300) {
         levels
             .iter()
-            .zip(&amount)
+            .zip(amount_slice)
             .filter(|(p, _)| **p == 250 || **p == 300)
             .map(|(_, &v)| v)
             .fold(1.0_f32, f32::min)
@@ -609,19 +698,18 @@ fn derive_cell(
         0.0
     };
     let continuous = boundary >= 0.60 && (middle_support < 0.40 || pair >= 0.80);
-    let families: Vec<_> = levels
-        .iter()
-        .map(|&p| {
-            if p == 400 && upper_support >= 0.30 && !continuous {
-                1
-            } else {
-                base_family(p)
-            }
-        })
-        .collect();
-    let mut family_decks: [Vec<Deck>; 3] = std::array::from_fn(|_| Vec::new());
+    let mut families = [0usize; MAX_LEVELS];
+    for (dst, &p) in families[..n].iter_mut().zip(levels) {
+        *dst = if p == 400 && upper_support >= 0.30 && !continuous {
+            1
+        } else {
+            base_family(p)
+        };
+    }
+    let mut family_decks = [[Deck::default(); MAX_LEVELS]; 3];
+    let mut family_deck_counts = [0usize; 3];
     let mut family_amount = [0.0_f32; 3];
-    let mut deck_amount = vec![0.0; n];
+    let mut deck_amount = [0.0_f32; MAX_LEVELS];
     let mut local_upper = 0.0_f32;
     for family in 0..3 {
         let mut i = 0;
@@ -634,21 +722,25 @@ fn derive_cell(
             while i < n && families[i] == family && amount[i].is_finite() && amount[i] > 0.005 {
                 i += 1;
             }
-            let members: Vec<_> = (start..i).collect();
-            let peak = members.iter().map(|&j| amount[j]).fold(0.0_f32, f32::max);
+            let end = i;
+            let peak = (start..end).map(|j| amount[j]).fold(0.0_f32, f32::max);
             let mut deck = peak;
             if family == 0 {
-                let backed = sparse > 0.0 && members.iter().any(|&j| levels[j] == 300);
+                let backed = sparse > 0.0 && (start..end).any(|j| levels[j] == 300);
                 // Fraction-only providers cannot supply the condensate evidence
                 // used to discount isolated pressure-level cloud detections.
-                let fraction_only = members.iter().all(|&j| {
+                let fraction_only = (start..end).all(|j| {
                     fractions[j].is_finite() && !raw[j][2].is_finite() && !raw[j][3].is_finite()
                 });
-                let supported: Vec<_> = members
-                    .iter()
-                    .copied()
-                    .filter(|&j| amount[j] >= (0.20 * peak).max(0.005))
-                    .collect();
+                let mut supported_buf = [0usize; MAX_LEVELS];
+                let mut supported_len = 0usize;
+                for j in start..end {
+                    if amount[j] >= (0.20 * peak).max(0.005) {
+                        supported_buf[supported_len] = j;
+                        supported_len += 1;
+                    }
+                }
+                let supported = &supported_buf[..supported_len];
                 let effective_rh = supported
                     .iter()
                     .map(|&j| {
@@ -702,34 +794,35 @@ fn derive_cell(
                     0.0
                 });
             }
-            for &j in &members {
+            for j in start..end {
                 deck_amount[j] = deck;
             }
             family_amount[family] =
                 (1.0 - (1.0 - family_amount[family]) * (1.0 - deck)).clamp(0.0, 1.0);
-            family_decks[family].push(Deck {
-                members,
+            let slot = family_deck_counts[family];
+            family_decks[family][slot] = Deck {
+                start,
+                end,
                 amount: deck,
                 peak,
-            });
+            };
+            family_deck_counts[family] = slot + 1;
         }
     }
     if sparse > 0.0 {
         family_amount[0] = family_amount[0].max(sparse / 100.0);
     }
     local_upper = local_upper.max(raw_sparse / 100.0);
-    let mut geometry = vec![[false; 3]; n];
+    let mut geometry = [[false; 3]; MAX_LEVELS];
     let mut family_opacity = [0.0_f32; 3];
     for family in 0..3 {
-        let dominant = family_decks[family]
-            .iter()
-            .map(|d| d.amount)
-            .fold(0.0_f32, f32::max);
-        for deck in &family_decks[family] {
+        let decks = &family_decks[family][..family_deck_counts[family]];
+        let dominant = decks.iter().map(|d| d.amount).fold(0.0_f32, f32::max);
+        for deck in decks {
             let significant = close(deck.amount, dominant)
                 || (deck.amount >= 0.10 && deck.amount >= 0.20 * dominant);
             let mut deck_opacity = 0.0_f32;
-            for &j in &deck.members {
+            for j in deck.start..deck.end {
                 let member = significant
                     && (close(amount[j], deck.peak)
                         || (amount[j] >= 0.10 && amount[j] >= 0.20 * deck.peak));
@@ -744,8 +837,8 @@ fn derive_cell(
     }
     let mut winds = [[0.0_f32; 2]; 3];
     for (family, wind) in winds.iter_mut().enumerate() {
-        let mut cloud_weights = vec![0.0_f64; n];
-        let mut fallback_weights = vec![0.0_f64; n];
+        let mut cloud_weights = [0.0_f64; MAX_LEVELS];
+        let mut fallback_weights = [0.0_f64; MAX_LEVELS];
         for j in 0..n {
             if above[j] && families[j] == family && raw[j][7].is_finite() && raw[j][8].is_finite() {
                 if amount[j].is_finite() && amount[j] > 0.0 {
@@ -755,11 +848,11 @@ fn derive_cell(
                 fallback_weights[j] = f64::from(if fallback > 0.0 { fallback } else { 1.0 });
             }
         }
-        let cloud_sum: f64 = cloud_weights.iter().sum();
+        let cloud_sum: f64 = cloud_weights[..n].iter().sum();
         let weights = if cloud_sum > 0.0 {
-            &cloud_weights
+            &cloud_weights[..n]
         } else {
-            &fallback_weights
+            &fallback_weights[..n]
         };
         let denominator: f64 = weights.iter().sum();
         if denominator > 0.0 {
@@ -773,36 +866,30 @@ fn derive_cell(
             }
         }
     }
-    let bases: Vec<_> = levels
-        .iter()
-        .enumerate()
-        .map(|(j, &p)| {
-            let base = if j + 1 < n {
-                if raw[j + 1][4].is_finite() {
-                    0.5 * (heights[j] + max(heights[j + 1], surface))
-                } else {
-                    let next_pressure = levels[j + 1] as f32;
-                    let temperature = if raw[j][5].is_finite() && raw[j][5] > 0.0 {
-                        raw[j][5]
-                    } else {
-                        250.0
-                    };
-                    heights[j]
-                        - 0.5 * (287.05 * temperature / 9.80665) * (next_pressure / p as f32).ln()
-                }
+    let mut bases = [0.0_f32; MAX_LEVELS];
+    for (j, &p) in levels.iter().enumerate() {
+        let base = if j + 1 < n {
+            if raw[j + 1][4].is_finite() {
+                0.5 * (heights[j] + max(heights[j + 1], surface))
             } else {
+                let next_pressure = ctx.pressure[j + 1];
+                let temperature = if raw[j][5].is_finite() && raw[j][5] > 0.0 {
+                    raw[j][5]
+                } else {
+                    250.0
+                };
                 heights[j]
-                    - DEPTH[gfs::PRESSURE_LEVELS
-                        .iter()
-                        .position(|&level| level == p)
-                        .unwrap()]
-            };
-            max(base, surface)
-        })
-        .collect();
+                    - 0.5 * (287.05 * temperature / 9.80665) * (next_pressure / p as f32).ln()
+            }
+        } else {
+            heights[j] - ctx.depth[j]
+        };
+        bases[j] = max(base, surface);
+    }
+    let geometry_slice = &geometry[..n];
     let mut family_bounds = [[0.0_f32; 2]; 3];
     for family in 0..3 {
-        if !geometry.iter().any(|m| m[family]) {
+        if !geometry_slice.iter().any(|m| m[family]) {
             continue;
         }
         let mut base = f32::INFINITY;
@@ -830,32 +917,28 @@ fn derive_cell(
     }
     // Freeze the same family geometry in profiles and scoring columns. Profile
     // consumers must not reinterpret model boundaries as pressure-cell edges.
-    for profile in &mut profiles {
+    for profile in output_profile.iter_mut() {
         for family in 0..3 {
             profile[17 + family * 2..19 + family * 2].copy_from_slice(&family_bounds[family]);
         }
     }
-    let aggregate = aggregate_risk(&amount, levels, extra, column_bounds);
-    let classifier_rows: Vec<_> = raw
-        .iter()
-        .enumerate()
-        .map(|(j, row)| {
-            [
-                amount[j],
-                heights[j],
-                row[2],
-                row[3],
-                row[6],
-                f32::from(
-                    (fractions[j].is_finite() || row[2].is_finite() || row[3].is_finite())
-                        && above[j],
-                ),
-            ]
-        })
-        .collect();
-    let pressure: Vec<_> = levels.iter().map(|&p| p as f32).collect();
+    let aggregate = aggregate_risk(amount_slice, levels, extra, column_bounds);
+    let mut classifier_rows = [[0.0_f32; cloud_structure::INPUT_FIELDS]; MAX_LEVELS];
+    for (j, row) in raw.iter().enumerate() {
+        classifier_rows[j] = [
+            amount[j],
+            heights[j],
+            row[2],
+            row[3],
+            row[6],
+            f32::from(
+                (fractions[j].is_finite() || row[2].is_finite() || row[3].is_finite()) && above[j],
+            ),
+        ];
+    }
+    let pressure = &ctx.pressure[..n];
     let classification =
-        cloud_structure::classify(&classifier_rows, &pressure, Some(aggregate), None, true)?;
+        cloud_structure::classify(&classifier_rows[..n], pressure, Some(aggregate), None, true)?;
     let family_geometry = std::array::from_fn(|family| {
         [
             family_amount[family],
@@ -863,8 +946,13 @@ fn derive_cell(
             family_bounds[family][1],
         ]
     });
-    let body =
-        cloud_structure::body_risks(&amount, &pressure, aggregate, &geometry, family_geometry);
+    let body = cloud_structure::body_risks(
+        amount_slice,
+        pressure,
+        aggregate,
+        geometry_slice,
+        family_geometry,
+    );
     let deep = classification[3];
     let connected_column = cloud_structure::connected(family_geometry[0], family_geometry[1])
         && cloud_structure::connected(family_geometry[1], family_geometry[2]);
@@ -895,7 +983,7 @@ fn derive_cell(
             suitability = value;
         }
     }
-    let output = [
+    Ok([
         family_amount[0],
         family_amount[1],
         family_amount[2],
@@ -904,7 +992,7 @@ fn derive_cell(
         bases[selected],
         heights[selected],
         deck_amount[selected],
-        levels[selected] as f32,
+        ctx.pressure[selected],
         body[0],
         body[1],
         body[2],
@@ -932,8 +1020,7 @@ fn derive_cell(
         winds[1][1],
         winds[2][0],
         winds[2][1],
-    ];
-    Ok((output, profiles))
+    ])
 }
 
 pub fn derive(raw: &RawGrid) -> Result<DerivedGrid, String> {
@@ -961,6 +1048,7 @@ pub fn derive_with_parallelism(raw: &RawGrid, parallel: bool) -> Result<DerivedG
     {
         return Err("invalid raw cloud grid layout, semantics or pressure levels".into());
     }
+    let level_ctx = LevelContext::new(&raw.levels);
     let raw_sparse: Vec<_> = raw
         .extras
         .iter()
@@ -984,16 +1072,16 @@ pub fn derive_with_parallelism(raw: &RawGrid, parallel: bool) -> Result<DerivedG
                       output: &mut [f32; COLUMN_FIELDS],
                       output_profile: &mut [[f32; PROFILE_FIELDS]]|
      -> Result<(), String> {
-        let (column, profile) = derive_cell(
+        *output = derive_cell_into(
             &raw.levels,
+            &level_ctx,
             &raw.rows[cell * levels..(cell + 1) * levels],
             &raw.extras[cell],
             raw.semantics,
             sparse[cell],
             raw_sparse[cell],
+            output_profile,
         )?;
-        *output = column;
-        output_profile.copy_from_slice(&profile);
         Ok(())
     };
     if parallel && cells >= 1024 {

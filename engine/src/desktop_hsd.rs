@@ -161,7 +161,10 @@ fn cached_frame(
     reference: DateTime<Utc>,
     max_age: Duration,
 ) -> Option<Option<Value>> {
-    let mut cache = VALIDATED_FRAMES.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = VALIDATED_FRAMES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let position = cache.iter().position(|frame| frame.version == *version)?;
     let frame = cache.remove(position)?;
     let matches_request = (frame.target_lat - point.0).abs() <= 1e-4
@@ -179,7 +182,10 @@ fn cached_frame(
 }
 
 fn remember_frame(frame: CachedFrame) {
-    let mut cache = VALIDATED_FRAMES.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = VALIDATED_FRAMES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.retain(|old| old.version.path != frame.version.path);
     cache.push_back(frame);
     while cache.len() > 256 {
@@ -203,7 +209,10 @@ fn cached_payload(
     reference: DateTime<Utc>,
     max_age: Duration,
 ) -> Option<Option<FramePayload>> {
-    let mut cache = DECODED_FRAMES.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = DECODED_FRAMES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let position = cache.iter().position(|payload| {
         payload.frame.version == *version
             && (payload.frame.target_lat - point.0).abs() <= 1e-4
@@ -222,7 +231,10 @@ fn remember_payload(payload: FramePayload) {
     if bytes > MAX_DECODED_BYTES {
         return;
     }
-    let mut cache = DECODED_FRAMES.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = DECODED_FRAMES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.retain(|old| old.frame.version.path != payload.frame.version.path);
     cache.push_back(payload);
     while cache.iter().map(decoded_bytes).sum::<usize>() > MAX_DECODED_BYTES {

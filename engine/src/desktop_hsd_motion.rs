@@ -23,7 +23,7 @@ use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -103,7 +103,10 @@ fn cached_motion(
     min_overlap: f64,
     min_correlation: f64,
 ) -> Option<Value> {
-    let mut cache = MOTION_CACHE.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = MOTION_CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let position = cache.iter().position(|entry| {
         entry.previous == *previous
             && entry.latest == *latest
@@ -125,7 +128,10 @@ fn remember_motion(
     min_correlation: f64,
     result: &Value,
 ) {
-    let mut cache = MOTION_CACHE.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = MOTION_CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.retain(|entry| {
         entry.previous != previous
             || entry.latest != latest
@@ -187,23 +193,24 @@ fn frame(path: &Path) -> Result<Frame, String> {
     })
 }
 
-fn fft2(
+fn fft2_with_scratch(
     values: &mut [Complex<f64>],
     height: usize,
     width: usize,
     row_fft: &Arc<dyn rustfft::Fft<f64>>,
     column_fft: &Arc<dyn rustfft::Fft<f64>>,
     inverse: bool,
+    column: &mut Vec<Complex<f64>>,
 ) {
     for row in values.chunks_exact_mut(width) {
         row_fft.process(row);
     }
-    let mut column = vec![Complex::new(0.0, 0.0); height];
+    column.resize(height, Complex::new(0.0, 0.0));
     for x in 0..width {
         for y in 0..height {
             column[y] = values[y * width + x];
         }
-        column_fft.process(&mut column);
+        column_fft.process(column);
         for y in 0..height {
             values[y * width + x] = column[y];
         }
@@ -214,6 +221,26 @@ fn fft2(
             *value *= scale;
         }
     }
+}
+
+fn fft2(
+    values: &mut [Complex<f64>],
+    height: usize,
+    width: usize,
+    row_fft: &Arc<dyn rustfft::Fft<f64>>,
+    column_fft: &Arc<dyn rustfft::Fft<f64>>,
+    inverse: bool,
+) {
+    let mut column = Vec::with_capacity(height);
+    fft2_with_scratch(
+        values,
+        height,
+        width,
+        row_fft,
+        column_fft,
+        inverse,
+        &mut column,
+    );
 }
 
 fn subpixel_offset(
@@ -245,9 +272,16 @@ fn subpixel_offset(
     (offset_x, offset_y)
 }
 
-fn shifted_bilinear(values: &[f64], shape: [usize; 2], shift_x: f64, shift_y: f64) -> Vec<f64> {
+fn shifted_bilinear_into(
+    values: &[f64],
+    shape: [usize; 2],
+    shift_x: f64,
+    shift_y: f64,
+    result: &mut Vec<f64>,
+) {
     let [height, width] = shape;
-    let mut result = Vec::with_capacity(values.len());
+    result.clear();
+    result.reserve(values.len().saturating_sub(result.capacity()));
     for y in 0..height {
         let source_y = y as f64 - shift_y;
         let y0 = source_y.floor();
@@ -268,6 +302,11 @@ fn shifted_bilinear(values: &[f64], shape: [usize; 2], shift_x: f64, shift_y: f6
             );
         }
     }
+}
+
+fn shifted_bilinear(values: &[f64], shape: [usize; 2], shift_x: f64, shift_y: f64) -> Vec<f64> {
+    let mut result = Vec::with_capacity(values.len());
+    shifted_bilinear_into(values, shape, shift_x, shift_y, &mut result);
     result
 }
 
@@ -649,6 +688,60 @@ fn sample_frame_bilinear(
 /// no longer has to locate a large peak away from zero. Returns `None` when
 /// the block is too flat, the residual exceeds the block's motion bound, or
 /// the match correlation is below the gate.
+struct BlockFftPlans {
+    row_forward: Arc<dyn rustfft::Fft<f64>>,
+    column_forward: Arc<dyn rustfft::Fft<f64>>,
+    row_inverse: Arc<dyn rustfft::Fft<f64>>,
+    column_inverse: Arc<dyn rustfft::Fft<f64>>,
+    hann_y: Vec<f64>,
+    hann_x: Vec<f64>,
+}
+
+struct BlockFftScratch {
+    planner: FftPlanner<f64>,
+    plans: HashMap<(usize, usize), BlockFftPlans>,
+    finite: Vec<bool>,
+    previous_work: Vec<f64>,
+    latest_work: Vec<f64>,
+    aligned_fft: Vec<Complex<f64>>,
+    latest_fft: Vec<Complex<f64>>,
+    correlation_map: Vec<Complex<f64>>,
+    shifted: Vec<f64>,
+    column: Vec<Complex<f64>>,
+}
+
+impl BlockFftScratch {
+    fn new() -> Self {
+        Self {
+            planner: FftPlanner::new(),
+            plans: HashMap::new(),
+            finite: Vec::new(),
+            previous_work: Vec::new(),
+            latest_work: Vec::new(),
+            aligned_fft: Vec::new(),
+            latest_fft: Vec::new(),
+            correlation_map: Vec::new(),
+            shifted: Vec::new(),
+            column: Vec::new(),
+        }
+    }
+
+    fn plans_for(&mut self, height: usize, width: usize) -> &BlockFftPlans {
+        let planner = &mut self.planner;
+        self.plans
+            .entry((height, width))
+            .or_insert_with(|| BlockFftPlans {
+                row_forward: planner.plan_fft_forward(width),
+                column_forward: planner.plan_fft_forward(height),
+                row_inverse: planner.plan_fft_inverse(width),
+                column_inverse: planner.plan_fft_inverse(height),
+                hann_y: (0..height).map(|y| hann_weight(y, height)).collect(),
+                hann_x: (0..width).map(|x| hann_weight(x, width)).collect(),
+            })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn block_shift(
     previous: &[f64],
     latest: &[f64],
@@ -657,87 +750,105 @@ fn block_shift(
     min_correlation: f64,
     global_shift_x: f64,
     global_shift_y: f64,
+    scratch: &mut BlockFftScratch,
 ) -> Option<(f64, f64, f64)> {
     let cells = height * width;
-    let finite: Vec<bool> = previous
-        .iter()
-        .zip(latest)
-        .map(|(left, right)| left.is_finite() && right.is_finite())
-        .collect();
-    let finite_count = finite.iter().filter(|value| **value).count();
+    scratch.finite.clear();
+    scratch.finite.extend(
+        previous
+            .iter()
+            .zip(latest)
+            .map(|(left, right)| left.is_finite() && right.is_finite()),
+    );
+    let finite_count = scratch.finite.iter().filter(|value| **value).count();
     if finite_count * 10 < cells * 8 {
         return None;
     }
     let mean: f64 = previous
         .iter()
         .zip(latest)
-        .zip(&finite)
+        .zip(&scratch.finite)
         .filter_map(|((left, right), valid)| valid.then_some(left + right))
         .sum::<f64>()
         / (2 * finite_count) as f64;
-    let mut previous_work = Vec::with_capacity(cells);
-    let mut latest_work = Vec::with_capacity(cells);
-    for ((left, right), valid) in previous.iter().zip(latest).zip(&finite) {
-        previous_work.push(if *valid { *left } else { mean });
-        latest_work.push(if *valid { *right } else { mean });
+    scratch.previous_work.clear();
+    scratch.latest_work.clear();
+    for ((left, right), valid) in previous.iter().zip(latest).zip(&scratch.finite) {
+        scratch
+            .previous_work
+            .push(if *valid { *left } else { mean });
+        scratch.latest_work.push(if *valid { *right } else { mean });
     }
-    let previous_mean = previous_work.iter().sum::<f64>() / cells as f64;
-    let latest_mean = latest_work.iter().sum::<f64>() / cells as f64;
-    for (left, right) in previous_work.iter_mut().zip(&mut latest_work) {
+    let previous_mean = scratch.previous_work.iter().sum::<f64>() / cells as f64;
+    let latest_mean = scratch.latest_work.iter().sum::<f64>() / cells as f64;
+    for (left, right) in scratch
+        .previous_work
+        .iter_mut()
+        .zip(&mut scratch.latest_work)
+    {
         *left -= previous_mean;
         *right -= latest_mean;
     }
-    let previous_std = (previous_work.iter().map(|v| v * v).sum::<f64>() / cells as f64).sqrt();
-    let latest_std = (latest_work.iter().map(|v| v * v).sum::<f64>() / cells as f64).sqrt();
+    let previous_std =
+        (scratch.previous_work.iter().map(|v| v * v).sum::<f64>() / cells as f64).sqrt();
+    let latest_std = (scratch.latest_work.iter().map(|v| v * v).sum::<f64>() / cells as f64).sqrt();
     if previous_std < 1e-4 || latest_std < 1e-4 {
         return None;
     }
-    let mut planner = FftPlanner::<f64>::new();
-    let row_forward = planner.plan_fft_forward(width);
-    let column_forward = planner.plan_fft_forward(height);
-    let row_inverse = planner.plan_fft_inverse(width);
-    let column_inverse = planner.plan_fft_inverse(height);
-    let mut aligned_fft = Vec::with_capacity(cells);
-    let mut latest_fft = Vec::with_capacity(cells);
+    let _ = scratch.plans_for(height, width);
+    let plans = &scratch.plans[&(height, width)];
+    scratch.aligned_fft.clear();
+    scratch.latest_fft.clear();
     for y in 0..height {
-        let wy = hann_weight(y, height);
+        let wy = plans.hann_y[y];
+        let row_off = y * width;
         for x in 0..width {
-            let window = wy * hann_weight(x, width);
-            aligned_fft.push(Complex::new(previous_work[y * width + x] * window, 0.0));
-            latest_fft.push(Complex::new(latest_work[y * width + x] * window, 0.0));
+            let window = wy * plans.hann_x[x];
+            scratch.aligned_fft.push(Complex::new(
+                scratch.previous_work[row_off + x] * window,
+                0.0,
+            ));
+            scratch
+                .latest_fft
+                .push(Complex::new(scratch.latest_work[row_off + x] * window, 0.0));
         }
     }
-    fft2(
-        &mut aligned_fft,
+    fft2_with_scratch(
+        &mut scratch.aligned_fft,
         height,
         width,
-        &row_forward,
-        &column_forward,
+        &plans.row_forward,
+        &plans.column_forward,
         false,
+        &mut scratch.column,
     );
-    fft2(
-        &mut latest_fft,
+    fft2_with_scratch(
+        &mut scratch.latest_fft,
         height,
         width,
-        &row_forward,
-        &column_forward,
+        &plans.row_forward,
+        &plans.column_forward,
         false,
+        &mut scratch.column,
     );
-    let mut correlation_map = Vec::with_capacity(cells);
-    for (latest_value, aligned_value) in latest_fft.iter().zip(&aligned_fft) {
-        correlation_map.push(*latest_value * aligned_value.conj());
+    scratch.correlation_map.clear();
+    for (latest_value, aligned_value) in scratch.latest_fft.iter().zip(&scratch.aligned_fft) {
+        scratch
+            .correlation_map
+            .push(*latest_value * aligned_value.conj());
     }
-    fft2(
-        &mut correlation_map,
+    fft2_with_scratch(
+        &mut scratch.correlation_map,
         height,
         width,
-        &row_inverse,
-        &column_inverse,
+        &plans.row_inverse,
+        &plans.column_inverse,
         true,
+        &mut scratch.column,
     );
     let mut peak_index = 0usize;
     let mut peak_value = f64::NEG_INFINITY;
-    for (index, value) in correlation_map.iter().enumerate() {
+    for (index, value) in scratch.correlation_map.iter().enumerate() {
         let magnitude = value.re;
         if magnitude > peak_value {
             peak_value = magnitude;
@@ -746,7 +857,8 @@ fn block_shift(
     }
     let peak_y = peak_index / width;
     let peak_x = peak_index % width;
-    let (offset_x, offset_y) = subpixel_offset(&correlation_map, width, height, peak_y, peak_x);
+    let (offset_x, offset_y) =
+        subpixel_offset(&scratch.correlation_map, width, height, peak_y, peak_x);
     let mut residual_x = peak_x as f64 + offset_x;
     let mut residual_y = peak_y as f64 + offset_y;
     if residual_x > width as f64 / 2.0 {
@@ -759,24 +871,37 @@ fn block_shift(
     if residual_x.abs() > max_shift || residual_y.abs() > max_shift {
         return None;
     }
-    let shifted = shifted_bilinear(&previous_work, [height, width], residual_x, residual_y);
+    shifted_bilinear_into(
+        &scratch.previous_work,
+        [height, width],
+        residual_x,
+        residual_y,
+        &mut scratch.shifted,
+    );
     let selected_count = finite_count as f64;
-    let previous_mean = shifted
+    let previous_mean = scratch
+        .shifted
         .iter()
-        .zip(&finite)
+        .zip(&scratch.finite)
         .filter_map(|(value, valid)| valid.then_some(*value))
         .sum::<f64>()
         / selected_count;
-    let latest_mean = latest_work
+    let latest_mean = scratch
+        .latest_work
         .iter()
-        .zip(&finite)
+        .zip(&scratch.finite)
         .filter_map(|(value, valid)| valid.then_some(*value))
         .sum::<f64>()
         / selected_count;
     let mut covariance = 0.0;
     let mut previous_variance = 0.0;
     let mut latest_variance = 0.0;
-    for ((left, right), valid) in shifted.iter().zip(&latest_work).zip(&finite) {
+    for ((left, right), valid) in scratch
+        .shifted
+        .iter()
+        .zip(&scratch.latest_work)
+        .zip(&scratch.finite)
+    {
         if *valid {
             let left = *left - previous_mean;
             let right = *right - latest_mean;
@@ -961,6 +1086,9 @@ fn estimate_block_field(
     let mut raw_dy = Vec::with_capacity(cells);
     let mut raw_conf = Vec::with_capacity(cells);
     let mut valid = Vec::with_capacity(cells);
+    let mut fft_scratch = BlockFftScratch::new();
+    let mut previous_block = Vec::new();
+    let mut latest_block = Vec::new();
     for by in 0..grid_y {
         let row0 = by * height / grid_y;
         let row1 = (by + 1) * height / grid_y;
@@ -976,8 +1104,6 @@ fn estimate_block_field(
             let mut sum_recency_corr = 0.0;
             let mut anchor_block: Option<(f64, f64)> = None;
             if block_height >= FIELD_MIN_BLOCK && block_width >= FIELD_MIN_BLOCK {
-                let mut previous_block = Vec::with_capacity(block_height * block_width);
-                let mut latest_block = Vec::with_capacity(block_height * block_width);
                 for &pair_idx in &active_pairs {
                     let prev_frame = &frames[pair_idx];
                     let next_frame = &frames[pair_idx + 1];
@@ -1010,6 +1136,7 @@ fn estimate_block_field(
                         min_correlation,
                         global_shift_x,
                         global_shift_y,
+                        &mut fft_scratch,
                     ) {
                         let vx = shift_x / hours;
                         let vy = shift_y / hours;
