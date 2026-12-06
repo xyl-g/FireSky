@@ -129,21 +129,30 @@ fn layer_bounds(profile: &[[f32; 24]], row: usize, terrain_m: f64) -> Option<(f6
     );
     let cloud_family = profile_family(profile, row);
     if let Some((base, ceiling)) = family_bounds(profile, cloud_family, terrain_m) {
-        let cloudy_heights: Vec<_> = profile
-            .iter()
-            .enumerate()
-            .filter(|(index, p)| {
-                profile_family(profile, *index) == cloud_family
-                    && crate::native::cloud::effective_profile(p)[0] >= MIN_PATH_CLOUD_AMOUNT
-                    && p[1].is_finite()
-                    && f64::from(p[1]) > terrain_m
-            })
-            .map(|(_, p)| f64::from(p[1]))
-            .collect();
-        if !cloudy_heights.iter().any(|&height| height < center) {
+        let mut has_cloudy_below = false;
+        let mut has_cloudy_above = false;
+        for (index, p) in profile.iter().enumerate() {
+            if !p[1].is_finite() {
+                continue;
+            }
+            let height = f64::from(p[1]);
+            if height <= terrain_m {
+                continue;
+            }
+            if profile_family(profile, index) == cloud_family
+                && crate::native::cloud::effective_profile(p)[0] >= MIN_PATH_CLOUD_AMOUNT
+            {
+                if height < center {
+                    has_cloudy_below = true;
+                } else if height > center {
+                    has_cloudy_above = true;
+                }
+            }
+        }
+        if !has_cloudy_below {
             bottom = base;
         }
-        if !cloudy_heights.iter().any(|&height| height > center) {
+        if !has_cloudy_above {
             top = ceiling;
         }
         bottom = bottom.max(base);
@@ -878,6 +887,18 @@ fn numpy_sum(values: &[f32]) -> f32 {
     values[end..].iter().fold(sum, |s, &v| s + v)
 }
 fn mean(profile: &[[f32; 24]], field: usize) -> f64 {
+    if profile.len() <= 32 {
+        let mut buf = [0.0_f32; 32];
+        let mut len = 0;
+        for p in profile {
+            let v = p[field];
+            if v.is_finite() {
+                buf[len] = v;
+                len += 1;
+            }
+        }
+        return f64::from(numpy_sum(&buf[..len]) / len as f32);
+    }
     let values: Vec<_> = profile
         .iter()
         .map(|p| p[field])
@@ -1039,25 +1060,21 @@ fn assemble(
             if cloudy.is_empty() {
                 continue;
             }
-            let mut base = cloudy
-                .iter()
+            let (base, top) = if let Some((aggregate_base, aggregate_top)) =
+                family_bounds(profile, (base_field - 17) / 2, terrain[distance_index])
+            {
+                (aggregate_base, aggregate_top)
+            } else {
                 // A lone cloudy pressure level still represents a layer. Use
                 // its pressure-cell edges instead of collapsing base and top
                 // to the same height (which also hides it in native UIs).
-                .filter_map(|&i| layer_bounds(profile, i, terrain[distance_index]))
-                .map(|(bottom, _)| bottom)
-                .fold(f64::INFINITY, f64::min);
-            let mut top = cloudy
-                .iter()
-                .filter_map(|&i| layer_bounds(profile, i, terrain[distance_index]))
-                .map(|(_, upper)| upper)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if let Some((aggregate_base, aggregate_top)) =
-                family_bounds(profile, (base_field - 17) / 2, terrain[distance_index])
-            {
-                base = aggregate_base;
-                top = aggregate_top;
-            }
+                cloudy
+                    .iter()
+                    .filter_map(|&i| layer_bounds(profile, i, terrain[distance_index]))
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (b, t)| {
+                        (lo.min(b), hi.max(t))
+                    })
+            };
             if !base.is_finite() || !top.is_finite() || top <= base {
                 continue;
             }
