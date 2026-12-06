@@ -1521,6 +1521,7 @@ impl DestinationPathGeometry {
         }
     }
 
+    #[cfg(test)]
     fn target_point(self, distance_km: f32) -> (f32, f32) {
         let angular_distance = distance_km / EARTH_RADIUS_KM;
         let (sin, cos) = angular_distance.sin_cos();
@@ -2075,6 +2076,7 @@ fn angular_cloud_footprint_with_radius(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn for_each_angular_cloud_cell_precomputed(
     footprint: AngularCloudFootprint,
@@ -2204,6 +2206,7 @@ fn add_angular_cloud_footprint(
     );
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn for_each_angular_cloud_cell(
     bearing: f32,
@@ -2637,6 +2640,7 @@ impl SolarRayDiagnostics {
 struct SkyBuffers {
     audit_enabled: bool,
     aerosol_empty: bool,
+    max_cloud_top_m: f32,
     aerosol_interpolation_fast_path_safe: bool,
     shared_winds: Option<Arc<SharedWindCache>>,
     shared_terrain: Option<Arc<SharedTerrainCache>>,
@@ -2744,6 +2748,7 @@ impl SkyBuffers {
         Self {
             audit_enabled: false,
             aerosol_empty: false,
+            max_cloud_top_m: f32::INFINITY,
             aerosol_interpolation_fast_path_safe: false,
             shared_winds: None,
             shared_terrain: None,
@@ -3870,6 +3875,7 @@ fn apparent_elevation(distance: f32, height: f32) -> f32 {
 /// integration starts at zero; refraction belongs to the incoming solar ray.
 const VIEW_SUB_HORIZON_FLOOR_DEG: f32 = -1.5;
 
+#[cfg(test)]
 fn target_point(lat: f32, lon: f32, bearing: f32, distance_km: f32) -> (f32, f32) {
     // Match the Python geometry path: the ray can span hundreds of
     // kilometres, so a local equirectangular offset accumulates a material
@@ -4238,6 +4244,7 @@ impl Batch<'_> {
         })
     }
 
+    #[cfg(test)]
     fn build_shared_solar_path_node_sets(&self) -> Option<Arc<SharedSolarPathNodeSets>> {
         self.build_shared_solar_path_node_sets_with_progress(&BatchCancel::default(), None)
     }
@@ -4398,6 +4405,7 @@ impl Batch<'_> {
         Some(Arc::new(samples))
     }
 
+    #[cfg(test)]
     fn build_shared_solar_path_sample_sets(
         &self,
         shared_node_sets: Option<&Arc<SharedSolarPathNodeSets>>,
@@ -4695,8 +4703,9 @@ impl Batch<'_> {
         })
     }
 
-    fn build_shared_wind_cache(&self) -> Option<Arc<SharedWindCache>> {
-        if std::env::var_os("FIRESKY_NATIVE_DISABLE_SHARED_WIND_CACHE").is_some()
+    fn build_shared_wind_cache(&self, cancel: &BatchCancel) -> Option<Arc<SharedWindCache>> {
+        if cancel.is_cancelled()
+            || std::env::var_os("FIRESKY_NATIVE_DISABLE_SHARED_WIND_CACHE").is_some()
             || self.observers.len() / OBSERVER_FIELDS < 32
             || self.cell_count < 128
         {
@@ -4736,18 +4745,28 @@ impl Batch<'_> {
 
         // Independent per-cell interpolation: build each key's dense wind
         // table in parallel (same values as the sequential reference loop).
+        let aborted = AtomicBool::new(false);
         let values: Vec<Vec<[f32; 4]>> = keys
             .par_iter()
             .map(|key| {
+                if aborted.load(AtomicOrdering::Relaxed) || cancel.is_cancelled() {
+                    aborted.store(true, AtomicOrdering::Relaxed);
+                    return Vec::new();
+                }
                 (0..self.cell_count)
                     .into_par_iter()
                     .with_min_len(512)
                     .flat_map_iter(|cell| {
+                        if cell % 1024 == 0 && cancel.is_cancelled() {
+                            aborted.store(true, AtomicOrdering::Relaxed);
+                        }
                         let row = cell / self.cols;
                         let col = cell % self.cols;
                         let lat = self.lat0 + row as f32 * self.spacing;
                         let lon = self.lon0 + col as f32 * self.spacing;
-                        let horizontal = if key.left_enabled || key.right_enabled {
+                        let horizontal = if !aborted.load(AtomicOrdering::Relaxed)
+                            && (key.left_enabled || key.right_enabled)
+                        {
                             self.cloud_horizontal_weights(lat, lon)
                         } else {
                             None
@@ -4786,6 +4805,9 @@ impl Batch<'_> {
                     .collect()
             })
             .collect();
+        if aborted.load(AtomicOrdering::Relaxed) || cancel.is_cancelled() {
+            return None;
+        }
 
         let indices = keys
             .iter()
@@ -4795,6 +4817,7 @@ impl Batch<'_> {
         Some(Arc::new(SharedWindCache { indices, values }))
     }
 
+    #[cfg(test)]
     fn build_shared_motion_cache(&self, cancel: &BatchCancel) -> Option<Arc<SharedMotionCache>> {
         self.build_shared_motion_cache_with_progress(cancel, None)
     }
@@ -4946,8 +4969,9 @@ impl Batch<'_> {
         }))
     }
 
-    fn build_shared_terrain_cache(&self) -> Option<Arc<SharedTerrainCache>> {
-        if std::env::var_os("FIRESKY_NATIVE_DISABLE_SHARED_TERRAIN_CACHE").is_some()
+    fn build_shared_terrain_cache(&self, cancel: &BatchCancel) -> Option<Arc<SharedTerrainCache>> {
+        if cancel.is_cancelled()
+            || std::env::var_os("FIRESKY_NATIVE_DISABLE_SHARED_TERRAIN_CACHE").is_some()
             || self.observers.len() / OBSERVER_FIELDS < 32
             || self.cell_count < 128
             || self.time_count == 0
@@ -4957,6 +4981,9 @@ impl Batch<'_> {
 
         let mut values = Vec::with_capacity(self.cell_count);
         for cell in 0..self.cell_count {
+            if cell % 4096 == 0 && cancel.is_cancelled() {
+                return None;
+            }
             let value = self.value(0, cell, TERRAIN_ELEVATION);
             if !value.is_finite() || value.to_bits() == (-0.0f32).to_bits() {
                 return None;
@@ -4969,6 +4996,35 @@ impl Batch<'_> {
             values.push(value);
         }
         Some(Arc::new(SharedTerrainCache { values }))
+    }
+
+    /// Compute a conservative upper bound on every possible interpolated or
+    /// fallback cloud-top height (m ASL) in the batch so outer-ring cells
+    /// guaranteed to lie below the geometric horizon can skip cloud sampling.
+    fn batch_max_cloud_top_m(&self) -> f32 {
+        let mut max_top = f32::NEG_INFINITY;
+        for row in self.grid.chunks_exact(GRID_FIELDS) {
+            let candidates = [
+                row[HIGH_TOP],
+                row[MID_TOP],
+                row[LOW_TOP],
+                row[TOP],
+                row[HIGH_BASE] + 1200.0,
+                row[MID_BASE] + 900.0,
+                row[LOW_BASE] + 600.0,
+                row[BASE] + 1200.0,
+            ];
+            for value in candidates {
+                if value.is_finite() && value > max_top {
+                    max_top = value;
+                }
+            }
+        }
+        if max_top.is_finite() {
+            max_top + 1.0
+        } else {
+            f32::INFINITY
+        }
     }
 
     fn solar_cache_bucket(value: f32, width: f32) -> Option<i32> {
@@ -11046,6 +11102,19 @@ impl Batch<'_> {
                 } else {
                     -f32::INFINITY
                 };
+                // Batch-wide physical visibility horizon pre-filter: when even
+                // the highest cloud top anywhere in the domain sits at or below
+                // the observer's curved-Earth horizon at this cell's near edge,
+                // no layer can project above 0 deg elevation. Skip motion-cloud
+                // lookup completely (bitwise identical on all angular sky fields).
+                if horizon_cull_enabled
+                    && !observer_cell_sample
+                    && target_distance > containing_cell_cutoff_km
+                    && buffers.max_cloud_top_m.is_finite()
+                    && (buffers.max_cloud_top_m - obs_elevation_m) <= horizon_drop_m
+                {
+                    continue;
+                }
                 let sampled_layers = if observer_cell_sample {
                     self.cloud_horizontal_weights(target_lat, target_lon)
                         .map(|horizontal| {
@@ -12366,7 +12435,7 @@ fn assess_batch_internal(
 
     let wind_progress = progress
         .map(|callback| PhaseProgress::new(BatchProgressPhase::SharedWinds, callback, 1680, 40, 1));
-    let shared_winds = batch.build_shared_wind_cache();
+    let shared_winds = batch.build_shared_wind_cache(cancel);
     phase_log("shared_winds", &mut phase_start);
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
@@ -12397,7 +12466,7 @@ fn assess_batch_internal(
     let terrain_progress = progress.map(|callback| {
         PhaseProgress::new(BatchProgressPhase::SharedTerrain, callback, 1760, 40, 1)
     });
-    let shared_terrain = batch.build_shared_terrain_cache();
+    let shared_terrain = batch.build_shared_terrain_cache(cancel);
     phase_log("shared_terrain", &mut phase_start);
     if cancel.is_cancelled() {
         return Err(NationalAssessmentError::Cancelled);
@@ -12487,6 +12556,11 @@ fn assess_batch_internal(
             observer_count,
         )
     });
+    let batch_max_cloud_top_m = if observer_count > 1 {
+        batch.batch_max_cloud_top_m()
+    } else {
+        f32::INFINITY
+    };
     let observer_progress = observer_work_progress.as_ref();
     output
         .par_chunks_mut(step_count * OUTPUT_FIELDS)
@@ -12505,6 +12579,7 @@ fn assess_batch_internal(
                     solar_ray_diagnostics.clone(),
                 );
                 buffers.aerosol_interpolation_fast_path_safe = aerosol_interpolation_fast_path_safe;
+                buffers.max_cloud_top_m = batch_max_cloud_top_m;
                 buffers
             },
             |buffers, (observer_index, rows)| {
@@ -18533,9 +18608,9 @@ mod tests {
         assert_eq!(node_sets.paths.len(), 128);
         let cancel_flag = AtomicBool::new(false);
         let cancel = BatchCancel::from_ref(&cancel_flag);
-        let shared_winds = batch.build_shared_wind_cache();
+        let shared_winds = batch.build_shared_wind_cache(&cancel);
         let shared_motion = batch.build_shared_motion_cache(&cancel);
-        let shared_terrain = batch.build_shared_terrain_cache();
+        let shared_terrain = batch.build_shared_terrain_cache(&cancel);
         let sample_sets = batch.build_shared_solar_path_sample_sets(
             Some(&node_sets),
             shared_motion.as_ref(),
@@ -18707,5 +18782,117 @@ mod tests {
         assert!(raytrace
             .windows(2)
             .all(|w| w[0].completed <= w[1].completed));
+    }
+
+    #[test]
+    fn batch_max_cloud_top_horizon_prefilter_matches_unfiltered_angular_fields() {
+        // 1x16 east-west strip at 1.0 deg spacing (~111 km per cell, 0..1665 km).
+        // Low cloud at 3000 m ASL drops below the curved-Earth horizon (~211 km)
+        // for cells at lon >= 3 deg (~333 km), so the batch max_cloud_top_m
+        // pre-filter skips outer-ring cloud sampling while keeping every angular
+        // sky field bit-for-bit identical.
+        let rows = 1usize;
+        let cols = 16usize;
+        let cell_count = rows * cols;
+        let mut grid = vec![0.0f32; cell_count * GRID_FIELDS];
+        for cell in 0..cell_count {
+            let base = cell * GRID_FIELDS;
+            grid[base + HIGH] = 0.0;
+            grid[base + MID] = 0.0;
+            grid[base + LOW] = 0.7;
+            grid[base + LOW_BLOCKER_OPACITY] = 0.5;
+            grid[base + LOW_MATERIAL] = 0.8;
+            grid[base + LOW_BASE] = 1500.0;
+            grid[base + LOW_TOP] = 3000.0;
+            grid[base + BASE] = 1500.0;
+            grid[base + TOP] = 3000.0;
+            grid[base + PRESSURE] = 850.0;
+            grid[base + VISIBILITY] = 20_000.0;
+            grid[base + TERRAIN_ELEVATION] = 0.0;
+        }
+        let aerosol = vec![0.0f32; cell_count * AEROSOL_PROFILE_LEVELS];
+        let observers = [0.0f32, 0.0, 10.0];
+        let samples = [0.0f32, 90.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let batch = Batch {
+            grid: &grid,
+            aerosol_profiles: &aerosol,
+            time_count: 1,
+            cell_count,
+            observers: &observers,
+            samples: &samples,
+            step_count: 1,
+            rows,
+            cols,
+            lat0: 0.0,
+            lon0: 0.0,
+            spacing: 1.0,
+            radius_km: 1000.0,
+            observer_geometry_templates: None,
+        };
+        let max_top = batch.batch_max_cloud_top_m();
+        assert!((max_top - 3001.0).abs() < 1e-3, "max_top={max_top}");
+
+        let mut unfiltered = vec![0.0f32; OUTPUT_FIELDS];
+        let mut filtered = vec![0.0f32; OUTPUT_FIELDS];
+        let mut buf_unfiltered = SkyBuffers::new();
+        buf_unfiltered.aerosol_empty = true;
+        buf_unfiltered.max_cloud_top_m = f32::INFINITY;
+        batch.assess_observer_sky_v2(0, &mut unfiltered, &mut buf_unfiltered);
+
+        let mut buf_filtered = SkyBuffers::new();
+        buf_filtered.aerosol_empty = true;
+        buf_filtered.max_cloud_top_m = max_top;
+        batch.assess_observer_sky_v2(0, &mut filtered, &mut buf_filtered);
+
+        for field in 0..OUTPUT_FIELDS {
+            // Field VIEW_DIAGNOSTIC_OFFSET + 14 is GROUND_VIEW (sub-horizon
+            // ground-area diagnostic, unused by scoring or regional frames).
+            if field == VIEW_DIAGNOSTIC_OFFSET + 14 {
+                continue;
+            }
+            assert_eq!(
+                unfiltered[field].to_bits(),
+                filtered[field].to_bits(),
+                "field {field} diverged: unfiltered={} filtered={}",
+                unfiltered[field],
+                filtered[field]
+            );
+        }
+    }
+
+    #[test]
+    fn shared_wind_and_terrain_caches_abort_on_cancel() {
+        let rows = 8usize;
+        let cols = 16usize;
+        let cell_count = rows * cols;
+        let observer_count = 32usize;
+        let grid = vec![0.0f32; cell_count * GRID_FIELDS];
+        let aerosol = vec![0.0f32; cell_count * AEROSOL_PROFILE_LEVELS];
+        let observers = vec![0.0f32; observer_count * OBSERVER_FIELDS];
+        let mut samples = vec![0.0f32; observer_count * SAMPLE_FIELDS];
+        for i in 0..observer_count {
+            samples[i * SAMPLE_FIELDS + SAMPLE_VALID] = 1.0;
+            samples[i * SAMPLE_FIELDS + SAMPLE_LEFT_SECONDS] = 600.0;
+        }
+        let batch = Batch {
+            grid: &grid,
+            aerosol_profiles: &aerosol,
+            time_count: 1,
+            cell_count,
+            observers: &observers,
+            samples: &samples,
+            step_count: 1,
+            rows,
+            cols,
+            lat0: 0.0,
+            lon0: 0.0,
+            spacing: 0.25,
+            radius_km: 200.0,
+            observer_geometry_templates: None,
+        };
+        let flag = AtomicBool::new(true);
+        let cancel = BatchCancel::from_ref(&flag);
+        assert!(batch.build_shared_wind_cache(&cancel).is_none());
+        assert!(batch.build_shared_terrain_cache(&cancel).is_none());
     }
 }

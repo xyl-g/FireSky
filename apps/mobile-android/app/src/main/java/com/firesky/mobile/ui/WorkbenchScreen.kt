@@ -1282,12 +1282,25 @@ private fun RunButton(store: WorkbenchStore, state: WorkbenchState) {
 
 @Composable
 private fun ProgressRow(store: WorkbenchStore, state: WorkbenchState) {
+    val percentLabel = "${state.percent.toInt().coerceIn(0, 100)}%"
     WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 8.dp) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            LinearProgressIndicator(
-                progress = { (state.percent / 100).toFloat() },
-                modifier = Modifier.fillMaxWidth().clip(CircleShape),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                LinearProgressIndicator(
+                    progress = { (state.percent / 100).toFloat().coerceIn(0f, 1f) },
+                    modifier = Modifier.weight(1f).clip(CircleShape),
+                )
+                Text(
+                    percentLabel,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     state.status,
@@ -1522,10 +1535,23 @@ fun PreflightSheet(store: WorkbenchStore, state: WorkbenchState) {
             Column {
                 when {
                     state.checking -> {
-                        LinearProgressIndicator(
-                            progress = { (state.percent / 100).toFloat() },
-                            modifier = Modifier.fillMaxWidth().clip(CircleShape),
-                        )
+                        val percentLabel = "${state.percent.toInt().coerceIn(0, 100)}%"
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            LinearProgressIndicator(
+                                progress = { (state.percent / 100).toFloat().coerceIn(0f, 1f) },
+                                modifier = Modifier.weight(1f).clip(CircleShape),
+                            )
+                            Text(
+                                percentLabel,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
+                            )
+                        }
                         Text(
                             state.status,
                             fontSize = 11.sp,

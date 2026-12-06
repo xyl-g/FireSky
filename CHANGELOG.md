@@ -8,6 +8,15 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.6.8 (2026-12-06)
+
+- **消除区域城市排行重复计算与无效产物构建**：`regional()` 与 `city_ranking()` 通过 `SharedRegionalCache` 共享零拷贝映射气溶胶剖面（`Arc<Mapped>`）及已写入的 `profiles_XXX/` 清单；`ranking_only` 模式跳过丢弃的 `frames` 组装与 `cross_section_source.json` 写出，结果评分与置信度按位一致。
+  **Eliminate redundant `city_ranking` work**: shares zero-copy mapped aerosol profiles (`Arc<Mapped>`) and written `profiles_XXX/` manifests from `regional()` into `city_ranking()` via `SharedRegionalCache`, and skips building discarded `frames` and `cross_section_source.json` in `ranking_only` mode while keeping scores and confidence bit-for-bit identical.
+- **批量光追物理地平线前置过滤与协作取消**：多点批量评估预扫保守的批量最大云顶高度 `batch_max_cloud_top_m`，在查询云层平流缓存前跳过超过地球曲率物理可见地平线的远环格点（角天空输出按位一致，单点 `GROUND_VIEW` 保持不变）；为 `build_shared_wind_cache` / `build_shared_terrain_cache` 接入 `BatchCancel` 协作取消，并为 `OpticalCatalog::preload_parallel` 补齐实时预加载进度回调。
+  **Batch physical-horizon pre-filter & cooperative cancellation**: pre-scans a conservative batch-wide `max_cloud_top_m` in multi-observer batch assessments to skip outer-ring cells beyond the curved-Earth horizon before querying motion cloud layers (bitwise identical on angular sky fields, single-point `GROUND_VIEW` unchanged); wires `BatchCancel` into `build_shared_wind_cache` and `build_shared_terrain_cache` and emits live preload progress from `OpticalCatalog::preload_parallel`.
+- **Android / iOS 实时百分比进度对齐与引擎编译警告清零**：Android（`WorkbenchScreen.kt`）与 iOS（`PointWorkbenchView.swift` / `PreflightView.swift`）在进度条旁补齐等宽数字 `0–100%` 实时百分比读数；将 `firesky-engine` 仅测试辅助函数收敛至 `#[cfg(test)]`，清零全部 5 条 `dead_code` 警告并补充单元测试。
+  **Mobile live `%` progress parity & zero engine warnings**: adds clamped `0–100%` tabular-digit readouts beside progress bars on Android and iOS, gates test-only helpers in `firesky-engine` with `#[cfg(test)]` to reach zero compiler warnings, and adds unit test coverage.
+
 ## v2.6.7 (2026-12-06)
 
 - **区域光追性能与内存优化**：在全天空 360° 评估中增加无损几何地平线前置剪枝（跳过近缘云顶仰角 `<= 0°` 的不可见远距云层太阳/回程光追，角天空诊断按位一致）并将反霞（`|Δazimuth| > 92.5°`）追踪半径限定在 400 km 内（保留 2.5° 边界余量防裁切前向半球）；将 21 组角网格缓冲区的清零与归约改为按触及索引稀疏执行（按位等价），共享太阳路径节点改为原地直接构造（预计算峰值临时内存下降约 70%）并接入取消响应。

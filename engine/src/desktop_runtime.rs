@@ -1920,11 +1920,18 @@ impl Runtime {
         let output = dir.path().join("output");
         json_file(&path, &request)?;
         check(cancel)?;
-        let manifest =
-            assessment::frames_to_files_cancellable_detailed(&path, &output, cancel, &|update| {
+        let mut shared_cache = assessment::SharedRegionalCache::default();
+        let manifest = assessment::frames_to_files_cancellable_detailed_with_cache(
+            &path,
+            &output,
+            cancel,
+            assessment::RegionalRunOptions::default(),
+            Some(&mut shared_cache),
+            &|update| {
                 let event = format_regional_progress_event(update, 20, 65, "光线追踪评估", false);
                 let _ = progress(event);
-            })?;
+            },
+        )?;
         check(cancel)?;
         let files = tensor_bundle::verify_files(&manifest, "regional-frames-v1")?;
         if files.source != tensor_bundle::regular_identity(&path)?
@@ -1949,6 +1956,7 @@ impl Runtime {
             model_bbox,
             &coverage,
             dir.path(),
+            &mut shared_cache,
             cancel,
             progress,
         ) {
@@ -2027,6 +2035,7 @@ impl Runtime {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn city_ranking(
         &self,
         payload: &Value,
@@ -2035,6 +2044,7 @@ impl Runtime {
         model_bbox: [f64; 4],
         coverage: &[Value],
         dir: &Path,
+        shared_cache: &mut assessment::SharedRegionalCache,
         cancel: &AtomicBool,
         progress: &(dyn Fn(Value) -> Result<(), String> + Sync),
     ) -> Result<Value, String> {
@@ -2084,10 +2094,12 @@ impl Runtime {
         let request_path = dir.join(format!("city-ranking-{model}.json"));
         json_file(&request_path, &city_request)?;
         let output = dir.join(format!("city-ranking-{model}"));
-        let manifest = assessment::frames_to_files_cancellable_detailed(
+        let manifest = assessment::frames_to_files_cancellable_detailed_with_cache(
             &request_path,
             &output,
             cancel,
+            assessment::RegionalRunOptions { ranking_only: true },
+            Some(shared_cache),
             &|update| {
                 let event = format_regional_progress_event(update, 85, 10, "城市排行评估", true);
                 let _ = progress(event);

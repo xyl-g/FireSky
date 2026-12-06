@@ -12,9 +12,11 @@ use chrono::{DateTime, Duration, Timelike, Utc};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
@@ -613,12 +615,49 @@ impl<'a> SharedDecoder<'a> {
     }
 }
 
+/// Cross-pass in-memory cache shared between a regional grid forecast and its
+/// follow-up `city_ranking` pass on the same frozen domain/cycle. Reuses
+/// mapped aerosol profiles and written `profiles_XXX` manifests so the ranking
+/// pass avoids re-decoding CAMS/GEOS-FP files and re-writing gigabytes of
+/// profile tensors while staying bit-for-bit identical.
+#[derive(Default)]
+pub(crate) struct SharedRegionalCache {
+    grid_hash: Option<[u8; 32]>,
+    levels: Option<Vec<i32>>,
+    aerosol_source: Option<String>,
+    optical: BTreeMap<(DateTime<Utc>, Vec<PathBuf>), (Vec<SourceIdentity>, Arc<Mapped>)>,
+    profile_manifests: Vec<(PathBuf, SourceIdentity)>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RegionalRunOptions {
+    /// Ranking-only pass: skip writing `cross_section_source.json` and skip
+    /// building the discarded base64 map `frames` array while keeping
+    /// `forecast.json["results"]` bit-for-bit identical.
+    pub ranking_only: bool,
+}
+
+fn coordinate_grid_hash(latitudes: &[f32], longitudes: &[f32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((latitudes.len() as u64).to_le_bytes());
+    for &lat in latitudes {
+        hasher.update(lat.to_le_bytes());
+    }
+    hasher.update((longitudes.len() as u64).to_le_bytes());
+    for &lon in longitudes {
+        hasher.update(lon.to_le_bytes());
+    }
+    hasher.finalize().into()
+}
+
 struct OpticalCatalog {
     files: BTreeMap<DateTime<Utc>, Vec<PathBuf>>,
-    mapped: BTreeMap<DateTime<Utc>, Mapped>,
+    mapped: BTreeMap<DateTime<Utc>, Arc<Mapped>>,
+    mapped_identities: BTreeMap<DateTime<Utc>, Vec<SourceIdentity>>,
     aerosol_source: Option<String>,
 }
 impl OpticalCatalog {
+    #[allow(clippy::too_many_arguments)]
     fn preload_parallel(
         &mut self,
         times: &[DateTime<Utc>],
@@ -627,7 +666,14 @@ impl OpticalCatalog {
         lons: &[f64],
         sources: &mut Vec<Source>,
         cancel: &AtomicBool,
+        on_progress: &(dyn Fn(usize, usize) + Sync),
     ) -> Result<(), String> {
+        let total = times.len().max(1);
+        let mut completed = times
+            .iter()
+            .filter(|time| self.mapped.contains_key(time))
+            .count();
+        on_progress(completed, total);
         let missing: Vec<DateTime<Utc>> = times
             .iter()
             .copied()
@@ -670,7 +716,7 @@ impl OpticalCatalog {
                     for source in &loaded_sources {
                         source.revalidate()?;
                     }
-                    Ok((time, loaded_sources, mapped, optics.source))
+                    Ok((time, loaded_sources, Arc::new(mapped), optics.source))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             for (time, loaded_sources, mapped, opt_source) in loaded {
@@ -681,9 +727,16 @@ impl OpticalCatalog {
                 } else {
                     self.aerosol_source = Some(opt_source);
                 }
+                let identities: Vec<SourceIdentity> = loaded_sources
+                    .iter()
+                    .map(|source| source.identity.clone())
+                    .collect();
                 sources.extend(loaded_sources);
                 self.mapped.insert(time, mapped);
+                self.mapped_identities.insert(time, identities);
+                completed += 1;
             }
+            on_progress(completed.min(total), total);
         }
         Ok(())
     }
@@ -731,8 +784,13 @@ impl OpticalCatalog {
         } else {
             self.aerosol_source = Some(optics.source);
         }
+        let identities: Vec<SourceIdentity> = loaded_sources
+            .iter()
+            .map(|source| source.identity.clone())
+            .collect();
         sources.extend(loaded_sources);
-        self.mapped.insert(time, mapped);
+        self.mapped.insert(time, Arc::new(mapped));
+        self.mapped_identities.insert(time, identities);
         Ok(())
     }
 }
@@ -798,6 +856,24 @@ pub(crate) fn frames_to_files_cancellable_detailed(
     cancel: &AtomicBool,
     progress: &(dyn Fn(AssessmentProgress) + Sync),
 ) -> Result<PathBuf, String> {
+    frames_to_files_cancellable_detailed_with_cache(
+        path,
+        output,
+        cancel,
+        RegionalRunOptions::default(),
+        None,
+        progress,
+    )
+}
+
+pub(crate) fn frames_to_files_cancellable_detailed_with_cache(
+    path: &Path,
+    output: &Path,
+    cancel: &AtomicBool,
+    options: RegionalRunOptions,
+    shared_cache: Option<&mut SharedRegionalCache>,
+    progress: &(dyn Fn(AssessmentProgress) + Sync),
+) -> Result<PathBuf, String> {
     let started = Instant::now();
     let (input, source): (Input, _) = request_file::read(path, 64 * 1024 * 1024)?;
     run_input_detailed(
@@ -809,6 +885,8 @@ pub(crate) fn frames_to_files_cancellable_detailed(
         None,
         started,
         cancel,
+        options,
+        shared_cache,
         progress,
     )
 }
@@ -1084,6 +1162,8 @@ fn run_input(
         plan,
         started,
         cancel,
+        RegionalRunOptions::default(),
+        None,
         &|update| progress(update.permille()),
     )
 }
@@ -1098,6 +1178,8 @@ fn run_input_detailed(
     plan: Option<serde_json::Value>,
     started: Instant,
     cancel: &AtomicBool,
+    options: RegionalRunOptions,
+    mut shared_cache: Option<&mut SharedRegionalCache>,
     progress: &(dyn Fn(AssessmentProgress) + Sync),
 ) -> Result<PathBuf, String> {
     cancelled(cancel)?;
@@ -1187,6 +1269,7 @@ fn run_input_detailed(
     let mut catalog = OpticalCatalog {
         files: BTreeMap::new(),
         mapped: BTreeMap::new(),
+        mapped_identities: BTreeMap::new(),
         aerosol_source: None,
     };
     for file in &input.cams {
@@ -1231,6 +1314,9 @@ fn run_input_detailed(
     let mut grid = Vec::new();
     let mut profiles = Vec::new();
     let mut profile_sources = Vec::new();
+    let mut produced_profile_manifests: Vec<(PathBuf, SourceIdentity)> = Vec::new();
+    let mut grid_hash: Option<[u8; 32]> = None;
+    let mut reusing_profile_manifests = false;
     let mut boundary_semantics = "unknown".to_owned();
     let mut proxy_coverage = Vec::new();
     let mut decode_ms = 0.0;
@@ -1492,41 +1578,72 @@ fn run_input_detailed(
             let derived = data.derived;
             if index == 0 {
                 levels = derived.levels.clone();
+                let computed_hash = coordinate_grid_hash(&latitudes, &longitudes);
+                grid_hash = Some(computed_hash);
+                if options.ranking_only {
+                    if let Some(cache) = shared_cache.as_deref() {
+                        reusing_profile_manifests = cache.grid_hash == Some(computed_hash)
+                            && cache.levels.as_deref() == Some(levels.as_slice())
+                            && cache.profile_manifests.len() == total_frames;
+                    }
+                }
             } else if levels != derived.levels {
                 return Err("model frames do not share pressure levels".into());
             }
             if with_profile_bundles {
                 let phase = Instant::now();
-                let child = output.join(format!("profiles_{index:03}"));
-                let mut profile = BundleWriter::create(
-                    &child,
-                    "regional-profiles-v1",
-                    source.identity.clone(),
-                    json!({"frame_index":index,"hour":frame.hour,"pressure_levels":levels,"profile_fields":24}),
-                )?;
-                profile.f32(
-                    "profiles",
-                    &[latitudes.len() as u64, levels.len() as u64, 24],
-                    derived.profiles.iter().flatten().copied(),
-                )?;
-                source.revalidate()?;
-                for extra in &extra_sources {
-                    extra.revalidate()?;
+                if reusing_profile_manifests {
+                    let (cached_manifest, cached_identity) = &shared_cache
+                        .as_deref()
+                        .expect("reusing_profile_manifests requires shared_cache")
+                        .profile_manifests[index];
+                    source.revalidate()?;
+                    for extra in &extra_sources {
+                        extra.revalidate()?;
+                    }
+                    if with_profiles {
+                        profile_sources.push(ProfileTensor::open(
+                            cached_manifest,
+                            cached_identity.clone(),
+                            latitudes.len(),
+                            levels.len(),
+                        )?);
+                    }
+                } else {
+                    let child = output.join(format!("profiles_{index:03}"));
+                    let mut profile = BundleWriter::create(
+                        &child,
+                        "regional-profiles-v1",
+                        source.identity.clone(),
+                        json!({"frame_index":index,"hour":frame.hour,"pressure_levels":levels,"profile_fields":24}),
+                    )?;
+                    profile.f32(
+                        "profiles",
+                        &[latitudes.len() as u64, levels.len() as u64, 24],
+                        derived.profiles.iter().flatten().copied(),
+                    )?;
+                    source.revalidate()?;
+                    for extra in &extra_sources {
+                        extra.revalidate()?;
+                    }
+                    let manifest = profile.commit(&source.path)?;
+                    children.owned.push(child);
+                    let identity = source_identity(&manifest)?;
+                    if with_profiles {
+                        profile_sources.push(ProfileTensor::open(
+                            &manifest,
+                            identity.clone(),
+                            latitudes.len(),
+                            levels.len(),
+                        )?);
+                    }
+                    if shared_cache.is_some() {
+                        produced_profile_manifests.push((manifest, identity.clone()));
+                    }
+                    profiles.push(
+                        json!({"manifest":format!("profiles_{index:03}/manifest.json"),"identity":identity}),
+                    );
                 }
-                let manifest = profile.commit(&source.path)?;
-                children.owned.push(child);
-                let identity = source_identity(&manifest)?;
-                if with_profiles {
-                    profile_sources.push(ProfileTensor::open(
-                        &manifest,
-                        identity.clone(),
-                        latitudes.len(),
-                        levels.len(),
-                    )?);
-                }
-                profiles.push(
-                    json!({"manifest":format!("profiles_{index:03}/manifest.json"),"identity":identity}),
-                );
                 profile_write_ms += phase.elapsed().as_secs_f64() * 1000.0;
             }
             grid.extend(derived.columns);
@@ -1536,6 +1653,17 @@ fn run_input_detailed(
                 completed: index + 1,
                 total: total_frames,
             });
+        }
+    }
+    if let (Some(cache), Some(computed_hash)) = (shared_cache.as_deref_mut(), grid_hash) {
+        if !reusing_profile_manifests && !produced_profile_manifests.is_empty() {
+            if cache.grid_hash != Some(computed_hash) {
+                cache.optical.clear();
+                cache.aerosol_source = None;
+            }
+            cache.grid_hash = Some(computed_hash);
+            cache.levels = Some(levels.clone());
+            cache.profile_manifests = produced_profile_manifests;
         }
     }
     derived_cache
@@ -1632,10 +1760,48 @@ fn run_input_detailed(
             required_cams_times.push(right);
         }
     }
-    progress(AssessmentProgress::AerosolProfiles {
-        completed: 0,
-        total: input.frames.len().max(1),
-    });
+    if let (Some(cache), Some(computed_hash)) = (shared_cache.as_deref(), grid_hash) {
+        if cache.grid_hash == Some(computed_hash) {
+            for &time in &required_cams_times {
+                if catalog.mapped.contains_key(&time) {
+                    continue;
+                }
+                let Some(paths) = catalog.files.get(&time) else {
+                    continue;
+                };
+                let Some((cached_ids, cached_mapped)) = cache.optical.get(&(time, paths.clone()))
+                else {
+                    continue;
+                };
+                let mut captured = Vec::with_capacity(paths.len());
+                let mut matched = cached_ids.len() == paths.len();
+                if matched {
+                    for (index, path) in paths.iter().enumerate() {
+                        let source = Source::capture(path.clone(), format!("cams:{time}:{index}"))?;
+                        if source.identity != cached_ids[index] {
+                            matched = false;
+                            break;
+                        }
+                        captured.push(source);
+                    }
+                }
+                if matched {
+                    if let Some(cached_source) = &cache.aerosol_source {
+                        if let Some(existing) = &catalog.aerosol_source {
+                            if existing != cached_source {
+                                return Err("aerosol catalog mixed CAMS and GEOS-FP sources".into());
+                            }
+                        } else {
+                            catalog.aerosol_source = Some(cached_source.clone());
+                        }
+                    }
+                    sources.extend(captured);
+                    catalog.mapped.insert(time, Arc::clone(cached_mapped));
+                    catalog.mapped_identities.insert(time, cached_ids.clone());
+                }
+            }
+        }
+    }
     catalog.preload_parallel(
         &required_cams_times,
         &decoder,
@@ -1643,13 +1809,34 @@ fn run_input_detailed(
         &lons,
         &mut sources,
         cancel,
+        &|completed, total| {
+            progress(AssessmentProgress::AerosolProfiles { completed, total });
+        },
     )?;
+    if let (Some(cache), Some(computed_hash)) = (shared_cache.as_deref_mut(), grid_hash) {
+        if cache.grid_hash != Some(computed_hash) {
+            cache.optical.clear();
+            cache.profile_manifests.clear();
+            cache.levels = Some(levels.clone());
+            cache.grid_hash = Some(computed_hash);
+        }
+        if cache.aerosol_source.is_none() {
+            cache.aerosol_source = catalog.aerosol_source.clone();
+        }
+        for (&time, mapped) in &catalog.mapped {
+            if let (Some(paths), Some(identities)) = (
+                catalog.files.get(&time),
+                catalog.mapped_identities.get(&time),
+            ) {
+                cache
+                    .optical
+                    .entry((time, paths.clone()))
+                    .or_insert_with(|| (identities.clone(), Arc::clone(mapped)));
+            }
+        }
+    }
     for index in time_indices {
         cancelled(cancel)?;
-        progress(AssessmentProgress::AerosolProfiles {
-            completed: index,
-            total: input.frames.len().max(1),
-        });
         let target = cycle
             .checked_add_signed(Duration::hours(i64::from(input.frames[index].hour)))
             .ok_or("forecast time overflow")?;
@@ -1945,6 +2132,7 @@ fn run_input_detailed(
             include_point_core: input.include_point_core,
             point_spacing_deg: input.point_spacing_deg,
             compact_results: input.compact_results,
+            skip_frames: options.ranking_only,
         })?;
         frame_prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
         if with_point {
@@ -2030,7 +2218,7 @@ fn run_input_detailed(
     } else {
         None
     };
-    let cross_section = if with_profiles {
+    let cross_section = if with_profiles && !options.ranking_only {
         let source = json!({
             "contract":"rust-cross-section-source-v1",
             "model_source":if matches!(input.model, Model::EcmwfBasic) {"ec"} else {"gfs"},
