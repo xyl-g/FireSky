@@ -189,12 +189,14 @@ fn frame(path: &Path) -> Result<Frame, String> {
     bundle.revalidate()?;
     let values = rows.into_iter().map(|[value]| f64::from(value)).collect();
     let center_lat = metadata
-        .get("center_lat")
+        .get("target_lat")
+        .or_else(|| metadata.get("center_lat"))
         .or_else(|| metadata.get("observer_lat"))
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite());
     let center_lon = metadata
-        .get("center_lon")
+        .get("target_lon")
+        .or_else(|| metadata.get("center_lon"))
         .or_else(|| metadata.get("observer_lon"))
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite());
@@ -373,27 +375,43 @@ pub fn execute(params: Params) -> Result<Value, String> {
         .iter()
         .map(|path| manifest_version(path))
         .collect::<Result<Vec<_>, _>>()?;
-    if params.lookup_time_utc.is_none() {
-        if let Some(result) = cached_motion(
-            &previous_version,
-            &latest_version,
-            &earlier_versions,
-            params.min_overlap,
-            params.min_correlation,
-        ) {
-            return Ok(result);
-        }
-    }
-    let result = execute_uncached(&params)?;
-    if params.lookup_time_utc.is_none() {
+    let mut result = if let Some(cached) = cached_motion(
+        &previous_version,
+        &latest_version,
+        &earlier_versions,
+        params.min_overlap,
+        params.min_correlation,
+    ) {
+        cached
+    } else {
+        let computed = execute_uncached(&params)?;
         remember_motion(
             previous_version,
             latest_version,
             earlier_versions,
             params.min_overlap,
             params.min_correlation,
-            &result,
+            &computed,
         );
+        computed
+    };
+    if let Some(lookup_utc) = params.lookup_time_utc.as_deref() {
+        let lookup_time = time_contract::parse_utc(lookup_utc)?;
+        let latest_utc = result
+            .get("latest_time_utc")
+            .and_then(Value::as_str)
+            .ok_or("HSD motion result missing latest_time_utc")?;
+        let latest_time = time_contract::parse_utc(latest_utc)?;
+        let delta_us = lookup_time
+            .signed_duration_since(latest_time)
+            .num_microseconds()
+            .ok_or("HSD motion lookup age overflows")?;
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "age_minutes".into(),
+                json!((delta_us as f64 / 60_000_000.0).max(0.0)),
+            );
+        }
     }
     Ok(result)
 }
@@ -408,11 +426,48 @@ struct PairMotion {
     strong: bool,
 }
 
+/// Linear-time O(N) thermal cloud-mask threshold detection: when a frame spans
+/// both warm surface/coastline (`p90 >= 278 K`) and cold cloud tops
+/// (`p90 - p05 >= 15 K`), returns the sigmoid threshold so warm ground gradients
+/// are attenuated while clouds retain full weight.
+fn thermal_cloud_mask_threshold(previous: &[f64], latest: &[f64], finite: &[bool]) -> Option<f64> {
+    let mut sample_temps: Vec<f64> = previous
+        .iter()
+        .zip(latest)
+        .zip(finite)
+        .filter_map(|((l, r), valid)| valid.then_some(0.5 * (l + r)))
+        .collect();
+    let n = sample_temps.len();
+    if n < 20 {
+        return None;
+    }
+    let idx_p05 = n / 20;
+    let idx_p90 = (n * 9) / 10;
+    let (_, p05_ref, _) = sample_temps.select_nth_unstable_by(idx_p05, f64::total_cmp);
+    let p05 = *p05_ref;
+    let (_, p90_ref, _) = sample_temps.select_nth_unstable_by(idx_p90, f64::total_cmp);
+    let p90 = *p90_ref;
+    (p90 >= 278.0 && p90 - p05 >= 15.0).then(|| (p90 - 14.0).min(276.0))
+}
+
+#[inline]
+fn thermal_cloud_mask_weight(temp_k: f64, valid: bool, threshold: Option<f64>) -> f64 {
+    let Some(threshold) = threshold else {
+        return 1.0;
+    };
+    if !valid {
+        return 0.0;
+    }
+    let cold_signal = ((threshold - temp_k) / 3.0).clamp(-10.0, 10.0);
+    0.02 + 0.98 / (1.0 + (-cold_signal).exp())
+}
+
 fn pair_motion(
     previous: &Frame,
     latest: &Frame,
     min_overlap: f64,
     min_correlation: f64,
+    planner: &mut FftPlanner<f64>,
 ) -> Result<PairMotion, String> {
     if previous.shape != latest.shape {
         return Err("satellite motion frames must have matching 2-D grids".into());
@@ -479,43 +534,12 @@ fn pair_motion(
     }
 
     let [height, width] = previous.shape;
-    let mut planner = FftPlanner::<f64>::new();
     let row_forward = planner.plan_fft_forward(width);
     let column_forward = planner.plan_fft_forward(height);
     let row_inverse = planner.plan_fft_inverse(width);
     let column_inverse = planner.plan_fft_inverse(height);
-    // Soft thermal cloud-mask weighting for FFT cross-correlation: when the frame
-    // contains both warm surface/coastline (p90 >= 278 K) and cold cloud tops
-    // (p90 - p10 >= 15 K), attenuate stationary warm-ground gradients using each
-    // frame's own thermal mask (so the mask advects with the clouds instead of
-    // pinning the correlation peak halfway toward zero).
-    let cloud_mask_threshold = {
-        let mut sample_temps: Vec<f64> = previous
-            .values
-            .iter()
-            .zip(&latest.values)
-            .zip(&finite)
-            .filter_map(|((l, r), valid)| valid.then_some(0.5 * (l + r)))
-            .collect();
-        if sample_temps.len() >= 20 {
-            sample_temps.sort_by(|a, b| a.total_cmp(b));
-            let p05 = sample_temps[sample_temps.len() / 20];
-            let p90 = sample_temps[(sample_temps.len() * 9) / 10];
-            (p90 >= 278.0 && p90 - p05 >= 15.0).then(|| (p90 - 14.0).min(276.0))
-        } else {
-            None
-        }
-    };
-    let mask_for = |temp_k: f64, valid: bool| -> f64 {
-        let Some(threshold) = cloud_mask_threshold else {
-            return 1.0;
-        };
-        if !valid {
-            return 0.0;
-        }
-        let cold_signal = ((threshold - temp_k) / 3.0).clamp(-10.0, 10.0);
-        0.02 + 0.98 / (1.0 + (-cold_signal).exp())
-    };
+    let cloud_mask_threshold =
+        thermal_cloud_mask_threshold(&previous.values, &latest.values, &finite);
     let mut previous_fft = Vec::with_capacity(previous_work.len());
     let mut latest_fft = Vec::with_capacity(latest_work.len());
     for y in 0..height {
@@ -523,8 +547,10 @@ fn pair_motion(
         for x in 0..width {
             let idx = y * width + x;
             let hann = wy * hann_weight(x, width);
-            let prev_mask = mask_for(previous.values[idx], finite[idx]);
-            let latest_mask = mask_for(latest.values[idx], finite[idx]);
+            let prev_mask =
+                thermal_cloud_mask_weight(previous.values[idx], finite[idx], cloud_mask_threshold);
+            let latest_mask =
+                thermal_cloud_mask_weight(latest.values[idx], finite[idx], cloud_mask_threshold);
             previous_fft.push(Complex::new(previous_work[idx] * prev_mask * hann, 0.0));
             latest_fft.push(Complex::new(latest_work[idx] * latest_mask * hann, 0.0));
         }
@@ -864,20 +890,36 @@ fn block_shift(
     }
     let _ = scratch.plans_for(height, width);
     let plans = &scratch.plans[&(height, width)];
+    let block_mask_threshold = thermal_cloud_mask_threshold(previous, latest, &scratch.finite);
     scratch.aligned_fft.clear();
     scratch.latest_fft.clear();
     for y in 0..height {
         let wy = plans.hann_y[y];
         let row_off = y * width;
         for x in 0..width {
-            let window = wy * plans.hann_x[x];
+            let idx = row_off + x;
+            let hann = wy * plans.hann_x[x];
+            let prev_mask =
+                thermal_cloud_mask_weight(previous[idx], scratch.finite[idx], block_mask_threshold);
+            let latest_mask =
+                thermal_cloud_mask_weight(latest[idx], scratch.finite[idx], block_mask_threshold);
             scratch.aligned_fft.push(Complex::new(
-                scratch.previous_work[row_off + x] * window,
+                scratch.previous_work[idx] * prev_mask * hann,
                 0.0,
             ));
-            scratch
-                .latest_fft
-                .push(Complex::new(scratch.latest_work[row_off + x] * window, 0.0));
+            scratch.latest_fft.push(Complex::new(
+                scratch.latest_work[idx] * latest_mask * hann,
+                0.0,
+            ));
+        }
+    }
+    if block_mask_threshold.is_some() {
+        let n = scratch.aligned_fft.len() as f64;
+        let prev_dc = scratch.aligned_fft.iter().map(|c| c.re).sum::<f64>() / n;
+        let latest_dc = scratch.latest_fft.iter().map(|c| c.re).sum::<f64>() / n;
+        for (p, l) in scratch.aligned_fft.iter_mut().zip(&mut scratch.latest_fft) {
+            p.re -= prev_dc;
+            l.re -= latest_dc;
         }
     }
     fft2_with_scratch(
@@ -1361,6 +1403,7 @@ fn execute_uncached(params: &Params) -> Result<Value, String> {
             return Err("HSD motion frames must be ordered oldest to newest".into());
         }
     }
+    let mut planner = FftPlanner::<f64>::new();
     let mut pairs = Vec::with_capacity(frames.len() - 1);
     for window in frames.windows(2) {
         pairs.push(pair_motion(
@@ -1368,21 +1411,13 @@ fn execute_uncached(params: &Params) -> Result<Value, String> {
             &window[1],
             params.min_overlap,
             params.min_correlation,
+            &mut planner,
         )?);
     }
     let latest_pair = pairs.last().unwrap();
     let previous = &frames[frames.len() - 2];
     let latest = frames.last().unwrap();
-    let reported_age_minutes = if let Some(lookup_utc) = params.lookup_time_utc.as_deref() {
-        let lookup_time = time_contract::parse_utc(lookup_utc)?;
-        let delta_us = lookup_time
-            .signed_duration_since(latest.valid_time)
-            .num_microseconds()
-            .ok_or("HSD motion lookup age overflows")?;
-        (delta_us as f64 / 60_000_000.0).max(0.0)
-    } else {
-        latest_pair.age_minutes
-    };
+    let reported_age_minutes = latest_pair.age_minutes;
     if !latest_pair.strong {
         return Ok(unknown(
             previous,
@@ -2080,8 +2115,8 @@ mod tests {
                 source_identity(&source).unwrap(),
                 json!({
                     "valid_time_utc": valid_time_utc,
-                    "center_lat": 35.0,
-                    "center_lon": 120.0,
+                    "target_lat": 35.0,
+                    "target_lon": 120.0,
                 }),
             )
             .unwrap();
@@ -2101,8 +2136,8 @@ mod tests {
             shifted.into_iter().map(|v| v as f32).collect(),
         );
         let result = execute(Params {
-            previous_manifest: previous,
-            latest_manifest: latest,
+            previous_manifest: previous.clone(),
+            latest_manifest: latest.clone(),
             earlier_manifests: Vec::new(),
             min_overlap: DEFAULT_MIN_OVERLAP,
             min_correlation: DEFAULT_MIN_CORRELATION,
@@ -2111,6 +2146,17 @@ mod tests {
         .unwrap();
         assert_eq!(result["quality"], "strong");
         assert!((result["age_minutes"].as_f64().unwrap() - 15.0).abs() < 1e-6);
+        // Cache hit with a newer lookup_time_utc must still recompute age_minutes accurately.
+        let later = execute(Params {
+            previous_manifest: previous,
+            latest_manifest: latest,
+            earlier_manifests: Vec::new(),
+            min_overlap: DEFAULT_MIN_OVERLAP,
+            min_correlation: DEFAULT_MIN_CORRELATION,
+            lookup_time_utc: Some("2026-11-12T01:05:00+00:00".into()),
+        })
+        .unwrap();
+        assert!((later["age_minutes"].as_f64().unwrap() - 55.0).abs() < 1e-6);
         let scale = result["pixel_scale_km"].as_array().unwrap();
         let scale_x = scale[0].as_f64().unwrap();
         let scale_y = scale[1].as_f64().unwrap();
