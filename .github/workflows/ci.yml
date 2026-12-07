@@ -41,6 +41,14 @@ jobs:
               - 'apps/windows/**'
               - 'apps/shared/**'
               - 'apps/shared-web/**'
+              - 'apps/mobile-ios/project.yml'
+              - 'apps/mobile-ios/FireSkyMobile.xcodeproj/project.pbxproj'
+              - 'apps/mobile-android/app/build.gradle.kts'
+              - 'engine/Cargo.toml'
+              - 'engine/Cargo.lock'
+              - 'engine-mobile/Cargo.toml'
+              - 'engine-mobile/Cargo.lock'
+              - 'CHANGELOG.md'
               - 'scripts/**'
               - '.github/workflows/**'
               - '.github/actions/**'
@@ -113,6 +121,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends ripgrep
       - name: Verify immutable application resources
         run: python3 scripts/build_app_resources.py --root resources/app-data --check
+      - name: Verify release version & lockfile consistency
+        run: python3 scripts/check_release_versions.py
       - name: Verify Docker runtime contract
         run: bash scripts/test_docker_contract.sh
       - name: Verify Windows FFI adapter contract

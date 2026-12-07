@@ -7,7 +7,7 @@ A burning-sunset prediction stack: **native Rust prediction engine and HTTP serv
 
 > English documentation: [README.en.md](README.en.md)
 
-> v2.6.10 完成 Phase 5 全量物理模型升级（US76 球面 Snell 掠地折射、精确球面方位与 ECEF 目标局部太阳角、云微物理光学厚度与 EC/GFS 湿度基准统一、主光路 Ångström 550→630 nm 缩放、高海拔负仰角视界与远距去相关云合成、光谱臭氧 Chappuis 带与对数曝光自适应、方位雷达地影/地形裁剪及 Himawari HSD VZA/Planck 插值升级），详见 [CHANGELOG.md](CHANGELOG.md)。
+> v2.6.10 完成 Phase 5 全量物理模型升级（US76 球面 Snell 掠地折射、精确球面方位与 ECEF 目标局部太阳角、云微物理光学厚度与 EC/GFS 湿度基准统一、主光路 Ångström 550→630 nm 缩放、高海拔负仰角视界与远距去相关云合成、光谱臭氧 Chappuis 带与对数曝光自适应、方位雷达地影/地形裁剪及 Himawari HSD VZA/Planck 插值与热红外掩膜运动升级），落地五轮全国原生光追零近似优化（12-07 GFS 全国基准 `1061.88 s → 378.06 s`，提速 **2.81×**）、`FIRESKY_NATIVE_MEMORY_LIMIT` 统一分级内存预算（含默认关闭的实验性太阳光缓存 `FIRESKY_NATIVE_EXPERIMENTAL_SOLAR_LIGHT_CACHE`），并移除桌面缓存固定 `300 s` TTL（改为随剖面源失效），详见 [CHANGELOG.md](CHANGELOG.md)。
 >
 > 当前版本 **v2.6.10**（见[下载安装](#下载安装releases)）：macOS DMG（双架构）、
 > Windows zip + 安装器（x64/ARM64）、Android 通用 APK 与 iOS 未签名 IPA

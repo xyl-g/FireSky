@@ -532,7 +532,7 @@ Content-Type: application/json
 | 云幕结构 | `thin_cloud_ratio`、`thick_cloud_ratio`、`cloud_texture_score`、`cloud_uniformity_score`、`cloud_blanket_score` | 薄云 / 厚云、纹理、均匀性和铺满程度 |
 | 观赏方向 | `horizon_clearance_score`、`composition_score`、`geometric_path_blocking_risk`、`geometric_path_samples` | 地平线通透与光路遮挡诊断 |
 | 动态 | `trend_score`、`projection_hours`、`motion_dx_px_per_hour`、`motion_dy_px_per_hour`、`motion_correlation` | 云团趋势、外推时长与像素空间运动；不是米每秒风场 |
-| 运动证据 | `satellite_source_times_utc`、`satellite_motion_age_minutes`、`satellite_motion_quality`、`satellite_advection_horizon_hours` | 源扫描列表、运动年龄、质量与外推时距 |
+| 运动证据 | `satellite_source_times_utc`、`satellite_motion_age_minutes`、`satellite_motion_quality`、`satellite_advection_horizon_hours`、可选 `satellite_motion_speed_km_per_hour` / `satellite_motion_pixel_scale_km` | 源扫描列表、运动年龄、质量与外推时距；`strong` 质量下可附带运动 km/h 速率与卫星像元尺度 |
 | 光谱诊断 | `multispectral_valid_time_utc`、`spectral_b11_b13_index`、`spectral_b13_b15_index`、红外 / 可见近远云量、`channel_fusion_weight_visible` | 可为空；字段名存在不代表对应波段一定参与当前 HSD 主评分 |
 | 云相 / 云型 | `ice_cloud_probability`、`water_cloud_probability`、`thin_cirrus_probability`、`altocumulus_probability`、`altostratus_probability`、`cirrus_probability`、`cloud_type_label`、`cloud_type_confidence` | 卫星云相和云型代理诊断，部分路径为空 |
 | 雷达 | `radar_source`、`radar_valid_time_utc`、`radar_age_minutes`、`radar_coverage_ratio`、`radar_max_dbz` | 雷达来源、新鲜度、覆盖与最大反射率 |

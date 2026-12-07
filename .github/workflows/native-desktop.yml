@@ -52,6 +52,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends ripgrep
       - name: Verify immutable application resources
         run: python3 scripts/build_app_resources.py --root resources/app-data --check
+      - name: Verify release version & changelog consistency
+        run: |
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            python3 scripts/check_release_versions.py --tag "${GITHUB_REF_NAME}"
+          else
+            python3 scripts/check_release_versions.py
+          fi
       - name: Verify Docker runtime contract
         run: bash scripts/test_docker_contract.sh
       - name: Verify Windows FFI adapter contract
