@@ -1976,7 +1976,7 @@ impl Runtime {
         };
         drop(shared_cache);
         check(cancel)?;
-        let document = artifact(&output, &files.metadata["frame_payload"], "forecast.json")?;
+        let mut document = artifact(&output, &files.metadata["frame_payload"], "forecast.json")?;
         if document["point_core"] != Value::Null
             || document["results"].as_array().map(Vec::len) != Some(points.len())
             || !document["frames"]["precision"].is_object()
@@ -2014,10 +2014,20 @@ impl Runtime {
         } else {
             json!({"available":false,"reason":"This regional result has no frozen model profile source"})
         };
-        let mut point_results = document["results"]
-            .as_array()
-            .cloned()
+        let mut point_results = document
+            .get_mut("results")
+            .map(Value::take)
+            .and_then(|value| match value {
+                Value::Array(items) => Some(items),
+                _ => None,
+            })
             .ok_or("regional result points missing")?;
+        let frame_data = document
+            .get_mut("frames")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        let precision = frame_data.get("precision").cloned().unwrap_or(Value::Null);
+        drop(document);
         for (point, report) in points.iter().zip(&mut point_results) {
             if !report.is_object() {
                 return Err("regional point result is not an object".into());
@@ -2032,9 +2042,9 @@ impl Runtime {
             "coverage":coverage,"target_date":payload["target_date"],"phenomenon":payload["phenomenon"],
             "model_source":model,"forecast_mode":"model","compute_backend":"cpu",
             "compute_backend_requested":request["compute_backend_requested"],
-            "precision":document["frames"]["precision"],"cycle_time_utc":context["cycle"],
+            "precision":precision,"cycle_time_utc":context["cycle"],
             "point_count":points.len(),"success_count":points.len(),"error_count":0,
-            "points":point_results,"frame_data":document["frames"],"errors":[],
+            "points":point_results,"frame_data":frame_data,"errors":[],
             "city_ranking":city_ranking,
             "profile_source":profile_source,
             "timing":{"prefetch_seconds":prepared["elapsed_ms"].as_f64().unwrap_or(0.0)/1000.0,

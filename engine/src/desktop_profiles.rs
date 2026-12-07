@@ -82,14 +82,20 @@ fn root(workspace: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-fn write(path: &Path, value: &impl Serialize) -> Result<(), String> {
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|e| e.to_string())?;
-    serde_json::to_writer(&mut file, value).map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())
+}
+
+fn write(path: &Path, value: &Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    write_bytes(path, &bytes)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -310,6 +316,7 @@ fn observers_valid(observers: &[Observer]) -> Result<(), String> {
             MAX_OBSERVERS
         ));
     }
+    let mut last_valid_tz: Option<&str> = None;
     for point in observers {
         if !point.lat.is_finite()
             || !(-90.0..=90.0).contains(&point.lat)
@@ -318,9 +325,15 @@ fn observers_valid(observers: &[Observer]) -> Result<(), String> {
             || !point.elevation_m.is_finite()
             || !(-500.0..=9000.0).contains(&point.elevation_m)
             || point.timezone_name.len() > 128
-            || point.timezone_name.parse::<chrono_tz::Tz>().is_err()
         {
             return Err("invalid frozen profile observer".into());
+        }
+        let tz_name = point.timezone_name.as_str();
+        if last_valid_tz != Some(tz_name) {
+            if tz_name.parse::<chrono_tz::Tz>().is_err() {
+                return Err("invalid frozen profile observer".into());
+            }
+            last_valid_tz = Some(tz_name);
         }
         time_contract::parse_utc(&point.anchor_utc)?;
     }
@@ -505,10 +518,11 @@ fn retain(
             .into_owned(),
     };
     item.result_id = receipt_id(&item)?;
-    if serde_json::to_vec(&item).map_err(|e| e.to_string())?.len() as u64 > MAX_RECEIPT_BYTES {
+    let encoded = serde_json::to_vec(&item).map_err(|e| e.to_string())?;
+    if encoded.len() as u64 > MAX_RECEIPT_BYTES {
         return Err("profile receipt exceeds JSON bound".into());
     }
-    write(&pending.path().join("receipt.json"), &item)?;
+    write_bytes(&pending.path().join("receipt.json"), &encoded)?;
     let actual_bytes = tree_bytes(pending.path())?;
     if actual_bytes > MAX_SNAPSHOT_BYTES {
         return Err("profile snapshot including receipt exceeds storage bound".into());
