@@ -105,6 +105,7 @@ pub fn execute(params: DebugInput) -> Result<Value, String> {
                 apply_duration: true,
                 local_columns: true,
                 score_ceiling: false,
+                apply_blocker_cap: false,
                 radius_km: params.analysis_radius_km,
             },
             None,
@@ -113,7 +114,7 @@ pub fn execute(params: DebugInput) -> Result<Value, String> {
             let instant = scoring::score_instant(
                 &row,
                 row[17] >= 0.5 && row[6] >= scoring::SURFACE_WEATHER_VETO_THRESHOLD,
-                true,
+                false,
             );
             marks.push(quality::InstantMark {
                 index: if row[17] >= 0.5 { instant[0] } else { 0.0 },
@@ -266,6 +267,29 @@ fn finite_zero(v: f32) -> f32 {
         0.0
     }
 }
+
+fn phase_source(ec: bool) -> &'static str {
+    if ec {
+        "ec-selected-observer-column-condensate"
+    } else {
+        "gfs-selected-observer-column-condensate"
+    }
+}
+
+fn geometry_proxy_source(ec: bool, has_profiles: bool) -> &'static str {
+    if !has_profiles {
+        if ec {
+            "ec-layer-aggregate"
+        } else {
+            "gfs-layer-aggregate"
+        }
+    } else if ec {
+        "pressure-level-profile"
+    } else {
+        "gfs-pressure-profile-plus-average-boundary-envelope"
+    }
+}
+
 fn unit(v: f32) -> f32 {
     clean(v).clamp(0.0, 1.0)
 }
@@ -479,13 +503,7 @@ impl<'a> Payload<'a> {
         }
     }
     fn proxy_source(&self) -> &'static str {
-        if self.input.profiles.is_none() {
-            "gfs-layer-aggregate"
-        } else if self.input.ec {
-            "pressure-level-profile"
-        } else {
-            "gfs-pressure-profile-plus-average-boundary-envelope"
-        }
+        geometry_proxy_source(self.input.ec, self.input.profiles.is_some())
     }
     fn boundary(&self) -> &'static str {
         if !self.input.ec && self.input.profiles.is_some() {
@@ -591,7 +609,7 @@ impl<'a> Payload<'a> {
         scoring::score_instant(
             &row,
             row[17] >= 0.5 && row[6] >= scoring::SURFACE_WEATHER_VETO_THRESHOLD,
-            true,
+            false,
         )
     }
     fn selected_phase(&self, p: [f32; 7]) -> Value {
@@ -599,7 +617,7 @@ impl<'a> Payload<'a> {
             return unknown_phase("pressure-profile-unavailable");
         }
         let mut phase = characteristics::phase(Some(p[2] as f64), Some(p[1] as f64));
-        phase["source"] = json!("gfs-selected-observer-column-condensate");
+        phase["source"] = json!(phase_source(self.input.ec));
         phase
     }
     fn genus(
@@ -1030,15 +1048,16 @@ impl<'a> Payload<'a> {
             .as_object_mut()
             .ok_or("missing frame quality components")?;
         components.extend(optics(self.input.ec).as_object().unwrap().clone());
-        let threshold = components
+        let _threshold = components
             .get("event_active_cloud_threshold")
             .and_then(Value::as_f64)
-            .ok_or("missing event threshold")? as f32;
+            .ok_or("missing event threshold")?;
         components.insert(
             "physically_burnable_steps".into(),
             json!((0..20)
-                .filter(|&s| self.v(i, s)[0] >= 0.5
-                    && self.input.marks[i * 20 + s].coverage >= threshold)
+                .filter(
+                    |&s| self.v(i, s)[0] >= 0.5 && self.input.marks[i * 20 + s].physically_burnable
+                )
                 .count() as f64),
         );
         if self.input.ec {
@@ -1287,6 +1306,16 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn ec_cloud_phase_proxy_reports_ec_as_its_source() {
+        assert_eq!(phase_source(true), "ec-selected-observer-column-condensate");
+    }
+
+    #[test]
+    fn ec_layer_aggregate_proxy_does_not_claim_gfs_provenance() {
+        assert_eq!(geometry_proxy_source(true, false), "ec-layer-aggregate");
+    }
+
+    #[test]
     fn codecs_preserve_nonfinite_saturation_and_little_endian() {
         let values = [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -0.0, 0.5, 1.0];
         assert_eq!(
@@ -1388,6 +1417,7 @@ mod tests {
                 apply_duration: true,
                 local_columns: true,
                 score_ceiling: false,
+                apply_blocker_cap: false,
                 radius_km: 200.0,
             },
             None,
@@ -1397,7 +1427,7 @@ mod tests {
         let step_marks: Vec<_> = rows
             .iter()
             .map(|r| {
-                let instant = scoring::score_instant(r, true, true);
+                let instant = scoring::score_instant(r, true, false);
                 quality::InstantMark {
                     index: instant[0],
                     coverage: instant[6] as f32,
@@ -1762,6 +1792,7 @@ mod tests {
                 apply_duration: true,
                 local_columns: true,
                 score_ceiling: false,
+                apply_blocker_cap: false,
                 radius_km: 200.0,
             },
             None,
@@ -1771,7 +1802,7 @@ mod tests {
         let step_marks: Vec<_> = rows
             .iter()
             .map(|r| {
-                let instant = scoring::score_instant(r, true, true);
+                let instant = scoring::score_instant(r, true, false);
                 quality::InstantMark {
                     index: instant[0],
                     coverage: instant[6] as f32,

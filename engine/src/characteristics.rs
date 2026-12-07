@@ -19,7 +19,7 @@ impl Phase {
         }
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Step {
     #[serde(default)]
     valid_time_local: String,
@@ -118,17 +118,17 @@ fn clamp(v: f64) -> f64 {
 }
 
 pub fn phase(ice: Option<f64>, liquid: Option<f64>) -> Value {
-    let ice = ice.unwrap_or(0.0).max(0.0);
-    let liquid = liquid.unwrap_or(0.0).max(0.0);
+    let ice = ice.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
+    let liquid = liquid.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
     if ice + liquid <= 1e-10 {
         return json!({"label":"unknown","ice_fraction":null,"confidence":0.0});
     }
-    let fraction = ice / (ice + liquid);
+    let fraction = (ice / (ice + liquid)).clamp(0.0, 1.0);
     json!({"label":if fraction>=0.72 {"ice"} else if fraction<=0.28 {"water"} else {"mixed"},
         "ice_fraction":fraction,"confidence":clamp((fraction-0.5).abs()*1.7+0.25)})
 }
 fn scene(values: [f64; 5]) -> Value {
-    let values = values.map(clamp);
+    let values = values.map(|v| if v.is_finite() { clamp(v) } else { 0.0 });
     let names = [
         "local_deck",
         "distant_target",
@@ -375,11 +375,28 @@ fn color(
     deep: f64,
     phase: &str,
 ) -> Value {
-    let strength = clamp(strength);
-    let vividness = clamp(vividness);
-    let transmission = clamp(transmission);
-    let deep = clamp(deep);
-    let aod = aod.max(0.0);
+    let strength = if strength.is_finite() {
+        clamp(strength)
+    } else {
+        0.0
+    };
+    let vividness = if vividness.is_finite() {
+        clamp(vividness)
+    } else {
+        0.0
+    };
+    let transmission = if transmission.is_finite() {
+        clamp(transmission)
+    } else {
+        0.0
+    };
+    let deep = if deep.is_finite() { clamp(deep) } else { 0.0 };
+    let elevation = if elevation.is_finite() {
+        elevation
+    } else {
+        -90.0
+    };
+    let aod = if aod.is_finite() { aod.max(0.0) } else { 0.0 };
     let kind = if strength < 0.08 || transmission < 0.16 || deep > 0.66 {
         "muted_glow"
     } else if elevation > -1.6 && aod < 0.32 {
@@ -460,19 +477,34 @@ pub(crate) fn evolution(steps: &[Step], best: Option<i64>) -> Result<Value, Stri
         return Ok(json!({"trend":"unknown","target_score_change":0.0,
         "cloud_hole_closure_risk":0.0,"source":"model-time-interpolation"}));
     }
+    let times: Vec<_> = steps
+        .iter()
+        .map(|s| Stamp::parse(&s.valid_time_local))
+        .collect::<Result<_, _>>()?;
+    if times.iter().any(|t| t.aware != times[0].aware) {
+        return Err("cannot mix naive and timezone-aware timestamps".into());
+    }
+    let mut order: Vec<_> = (0..steps.len()).collect();
+    order.sort_by_key(|&i| times[i].time);
     let index = if let Some(i) = best {
-        i.clamp(0, steps.len() as i64 - 1) as usize
+        let original = i.clamp(0, steps.len() as i64 - 1) as usize;
+        order.iter().position(|&orig| orig == original).unwrap_or(0)
     } else {
-        let mut best = 0;
-        for i in 1..steps.len() {
-            if steps[i].quality() > steps[best].quality() {
-                best = i;
+        let mut best_pos = 0;
+        for pos in 1..order.len() {
+            let candidate = steps[order[pos]].quality();
+            let current = steps[order[best_pos]].quality();
+            if candidate.is_finite() && (!current.is_finite() || candidate > current) {
+                best_pos = pos;
             }
         }
-        best
+        best_pos
     };
-    let left = &steps[index.saturating_sub(2)];
-    let right = &steps[(index + 2).min(steps.len() - 1)];
+    let left_idx = order[index.saturating_sub(2)];
+    let best_idx = order[index];
+    let right_idx = order[(index + 2).min(order.len() - 1)];
+    let left = &steps[left_idx];
+    let right = &steps[right_idx];
     let change = right.target() - left.target();
     let trend = if change >= 0.14 {
         "forming"
@@ -485,18 +517,14 @@ pub(crate) fn evolution(steps: &[Step], best: Option<i64>) -> Result<Value, Stri
     } else {
         "steady"
     };
-    let closure = if steps[index].hole() > 0.12 {
-        clamp((steps[index].hole() - right.hole()) * 2.2)
+    let closure = if steps[best_idx].hole() > 0.12 {
+        clamp((steps[best_idx].hole() - right.hole()) * 2.2)
     } else {
         0.0
     };
-    let minutes = duration(
-        &Stamp::parse(&left.valid_time_local)?,
-        &Stamp::parse(&right.valid_time_local)?,
-    )?
-    .num_microseconds()
-    .ok_or("duration overflow")?
-    .unsigned_abs() as f64
+    let minutes = duration(&times[left_idx], &times[right_idx])?
+        .num_microseconds()
+        .ok_or("duration overflow")? as f64
         / 60_000_000.0;
     Ok(
         json!({"trend":trend,"target_score_change":change,"cloud_hole_closure_risk":closure,
@@ -542,13 +570,16 @@ pub(crate) fn window(steps: &[Step], threshold: f64, regime: &str) -> Result<Val
     let Some(best) = best else {
         return Ok(Value::Null);
     };
+    let effective_coverage = |i: usize| {
+        if steps[i].physically_burnable.unwrap_or(false) {
+            steps[i].burnable_cloud_coverage.unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    };
     let crossing = |a: usize, b: usize| -> Result<Stamp, String> {
         let (low, high, target) = if uses_quality {
-            (
-                steps[a].burnable_cloud_coverage.unwrap_or(0.0),
-                steps[b].burnable_cloud_coverage.unwrap_or(0.0),
-                0.003,
-            )
+            (effective_coverage(a), effective_coverage(b), 0.003)
         } else {
             (score(a), score(b), threshold)
         };
@@ -681,5 +712,45 @@ pub fn execute(operation: Operation) -> Result<Value, String> {
             }
             window(&steps, threshold, &regime)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_step(time: &str, target: f64, burn: f64, coverage: f64, burnable: bool) -> Step {
+        Step {
+            valid_time_local: time.into(),
+            burn_score: Some(burn),
+            instant_quality_index: Some(burn * 2.5),
+            physically_burnable: Some(burnable),
+            burnable_cloud_coverage: Some(coverage),
+            remote_sky_score: Some(target),
+            local_sky_score: None,
+            scene_scores: None,
+        }
+    }
+
+    #[test]
+    fn evolution_sorts_out_of_order_steps_before_computing_trend() {
+        let s0 = test_step("2026-12-07T17:00:00+08:00", 0.2, 0.2, 0.2, true);
+        let s1 = test_step("2026-12-07T17:05:00+08:00", 0.5, 0.6, 0.5, true);
+        let s2 = test_step("2026-12-07T17:10:00+08:00", 0.8, 0.4, 0.5, true);
+        let forward = evolution(&[s0.clone(), s1.clone(), s2.clone()], Some(1)).unwrap();
+        let reversed = evolution(&[s2, s1, s0], Some(1)).unwrap();
+        assert_eq!(forward["trend"], "forming");
+        assert_eq!(reversed, forward);
+    }
+
+    #[test]
+    fn window_crossing_zeroes_non_burnable_neighbor_coverage() {
+        let unburnable_fog = test_step("2026-12-07T17:00:00+08:00", 0.0, 0.0, 0.49, false);
+        let burnable = test_step("2026-12-07T17:10:00+08:00", 0.8, 0.5, 0.51, true);
+        let win = window(&[unburnable_fog, burnable], 0.35, "dusk").unwrap();
+        // Crossing between 0.0 (unburnable step) and 0.51 at target 0.003 must sit right
+        // after 17:00:00, not halfway at 17:05:00.
+        assert_eq!(win["start_time_local"], "2026-12-07T17:00:03.529412+08:00");
+        assert_eq!(win["end_time_local"], "2026-12-07T17:10:00+08:00");
     }
 }

@@ -77,13 +77,7 @@ impl SolarTerms {
     ) -> [f64; 2] {
         let latitude = latitude.clamp(-89.8, 89.8);
         let mut solar_time = utc_minutes + self.equation_of_time + 4.0 * longitude;
-        if regional {
-            solar_time = solar_time.rem_euclid(1440.0);
-        } else {
-            while solar_time > 1440.0 {
-                solar_time -= 1440.0;
-            }
-        }
+        solar_time = solar_time.rem_euclid(1440.0);
         let mut hour_angle = solar_time / 4.0 - 180.0;
         if hour_angle < -180.0 {
             hour_angle += 360.0;
@@ -190,10 +184,7 @@ fn transit(
             return Err("solar transit does not occur on this date at this location".into());
         }
         let angle = cosine.clamp(-1.0, 1.0).acos().to_degrees() * if rising { 1.0 } else { -1.0 };
-        let mut offset = (-longitude - angle) * 4.0 - terms.equation_of_time;
-        if offset < -720.0 {
-            offset += 1440.0;
-        }
+        let offset = (-longitude - angle) * 4.0 - terms.equation_of_time;
         minutes = 720.0 + offset;
         adjustment = minutes / 1440.0;
     }
@@ -302,5 +293,21 @@ mod tests {
     fn julian_and_polar_transit() {
         assert_eq!(julian_day(2000, 1, 1, 43200), 2451545.0);
         assert!(transit_minutes(julian_day(2026, 6, 21, 0), 89.0, 0.0, 0.0, 96.0, true).is_err());
+    }
+
+    #[test]
+    fn position_does_not_loop_on_infinite_utc_minutes() {
+        let terms = SolarTerms::at(julian_day(2026, 6, 21, 0));
+        let position = terms.position(0.0, 0.0, f64::INFINITY);
+        assert!(position[0].is_nan());
+    }
+
+    #[test]
+    fn transit_keeps_events_continuous_across_utc_midnight() {
+        let jd = julian_day(2026, 3, 20, 0);
+        let sunrise_east = transit_minutes(jd, 0.0, 179.0, 0.0, 90.266_666_7, true).unwrap();
+        let sunset_west = transit_minutes(jd, 0.0, -179.0, 0.0, 90.266_666_7, false).unwrap();
+        assert!((-720.0..0.0).contains(&sunrise_east));
+        assert!(sunset_west > 1440.0);
     }
 }

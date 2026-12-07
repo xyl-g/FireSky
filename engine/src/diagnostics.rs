@@ -93,6 +93,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
         apply_duration: params.apply_duration,
         local_columns: true,
         score_ceiling: false,
+        apply_blocker_cap: false,
         radius_km: params.radius_km,
     };
     core::score(&[], options, None)?;

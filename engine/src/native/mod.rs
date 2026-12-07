@@ -590,6 +590,7 @@ fn solar_inflow_aerosol_tau(
     solar_elevation_deg: f64,
     scale_height_m: f64,
     observer_elevation_m: f64,
+    sector_delta_deg: f64,
 ) -> f64 {
     if aod550 <= 0.0 {
         return 0.0;
@@ -611,11 +612,12 @@ fn solar_inflow_aerosol_tau(
     for index in 1..=steps {
         let distance =
             target_distance_km + (stop_distance - target_distance_km) * index as f64 / steps as f64;
-        let height = solar_ray_height(
+        let height = solar_ray_height_in_sector(
             target_distance_km,
             target_height_m,
             distance,
             solar_elevation_deg,
+            sector_delta_deg,
         );
         if height <= 0.0 {
             let fraction = previous_height / (previous_height - height).max(1.0);
@@ -640,10 +642,6 @@ fn solar_inflow_aerosol_tau(
         previous_alpha = alpha;
     }
     tau
-}
-
-fn aerosol_column_above_fraction(target_height_m: f64, observer_elevation_m: f64) -> f64 {
-    (-(target_height_m - observer_elevation_m).max(0.0) / 8500.0).exp()
 }
 
 fn grid_key(feature: &Feature) -> GridKey {
@@ -2293,30 +2291,35 @@ pub fn aerosol_transmission_samples_impl(
     solar_elevation_deg: f64,
     observer_elevation_m: f64,
 ) -> [f64; 3] {
+    aerosol_transmission_samples_in_sector_impl(
+        aod550,
+        observer_aod550,
+        inflow_aod550,
+        target_distance_km,
+        target_height_m,
+        apparent_elevation_deg,
+        solar_elevation_deg,
+        observer_elevation_m,
+        0.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn aerosol_transmission_samples_in_sector_impl(
+    aod550: f64,
+    observer_aod550: f64,
+    inflow_aod550: f64,
+    target_distance_km: f64,
+    target_height_m: f64,
+    apparent_elevation_deg: f64,
+    solar_elevation_deg: f64,
+    observer_elevation_m: f64,
+    sector_delta_deg: f64,
+) -> [f64; 3] {
     let mut output = [0.0; 3];
     let elevation_rad = apparent_elevation_deg.max(2.0).to_radians();
     let air_mass = (1.0 / elevation_rad.sin().max(0.08)).min(12.0);
     let legacy = clamp01(0.50 + 0.50 * (-0.45 * aod550 * air_mass).exp());
-
-    // Dynamic mixing: atmosphere column fractions
-    let above_fraction = aerosol_column_above_fraction(target_height_m, observer_elevation_m);
-    let below_fraction = 1.0 - above_fraction;
-    let obs_airmass = below_fraction / elevation_rad.sin().max(0.08);
-    let sol_rad = solar_elevation_deg.to_radians();
-    let inflow_airmass = if sol_rad > 0.0 {
-        let total_am = 1.0 / sol_rad.sin().max(0.05);
-        total_am * above_fraction
-    } else {
-        let depression_deg = (-solar_elevation_deg).min(20.0);
-        50.0 / (depression_deg + 2.0) * above_fraction
-    };
-    let total = obs_airmass + inflow_airmass;
-    let observer_weight = if total > 0.0 {
-        (obs_airmass / total).clamp(0.20, 0.60)
-    } else {
-        0.30
-    };
-    let inflow_weight = 1.0 - observer_weight;
 
     for (index, scale_height_m) in [500.0, 1800.0, 4000.0].iter().copied().enumerate() {
         let observer_tau = observer_aerosol_tau(
@@ -2333,8 +2336,11 @@ pub fn aerosol_transmission_samples_impl(
             solar_elevation_deg,
             scale_height_m,
             observer_elevation_m,
+            sector_delta_deg,
         );
-        let combined_tau = observer_weight * observer_tau + inflow_weight * inflow_tau;
+        // These are sequential legs of the same Sun-cloud-observer path, so
+        // their optical depths add before Beer-Lambert attenuation.
+        let combined_tau = observer_tau + inflow_tau;
         let transmission = (-0.45 * combined_tau.min(12.0)).exp();
         output[index] = (0.35 + 0.65 * transmission).clamp(0.0, legacy);
     }
@@ -2433,7 +2439,7 @@ mod aerosol_tests {
 
     #[test]
     fn far_target_incoming_aerosol_includes_more_than_twenty_kilometers() {
-        let actual = solar_inflow_aerosol_tau(0.25, 1000., 1000., -9., 1800., 0.);
+        let actual = solar_inflow_aerosol_tau(0.25, 1000., 1000., -9., 1800., 0., 0.);
         assert!(actual > 5.0, "incoming optical depth was {actual}");
     }
 
@@ -2484,7 +2490,7 @@ mod aerosol_tests {
     #[test]
     fn solar_inflow_touchdown_keeps_the_ground_extinction_endpoint() {
         let reference = fine_solar_inflow_tau(0.25, 40.0, 2000.0, -9.0, 1800.0);
-        let actual = solar_inflow_aerosol_tau(0.25, 40.0, 2000.0, -9.0, 1800.0, 0.0);
+        let actual = solar_inflow_aerosol_tau(0.25, 40.0, 2000.0, -9.0, 1800.0, 0.0, 0.0);
 
         assert!((actual / reference - 1.0).abs() <= 0.15);
     }
@@ -2521,10 +2527,30 @@ mod aerosol_tests {
     }
 
     #[test]
-    fn aerosol_column_above_fraction_is_bounded_at_the_station() {
-        assert_eq!(aerosol_column_above_fraction(-500.0, 0.0), 1.0);
-        assert_eq!(aerosol_column_above_fraction(3500.0, 4000.0), 1.0);
-        assert!(aerosol_column_above_fraction(10_000.0, 4000.0) < 1.0);
+    fn sequential_solar_and_observer_optical_depths_are_added() {
+        let values = (0.05, 0.05, 0.05, 60.0, 2500.0, 30.0, 20.0, 0.0);
+        let actual = aerosol_transmission_samples_impl(
+            values.0, values.1, values.2, values.3, values.4, values.5, values.6, values.7,
+        )[0];
+        let scale_height_m = 500.0;
+        let observer_tau =
+            observer_aerosol_tau(values.1, values.3, values.4, scale_height_m, values.7);
+        let inflow_tau = solar_inflow_aerosol_tau(
+            values.2,
+            values.3,
+            values.4,
+            values.6,
+            scale_height_m,
+            values.7,
+            0.0,
+        );
+        let apparent_elevation = values.5.max(2.0).to_radians();
+        let air_mass = (1.0 / apparent_elevation.sin().max(0.08)).min(12.0);
+        let legacy = clamp01(0.50 + 0.50 * (-0.45 * values.0 * air_mass).exp());
+        let expected = (0.35 + 0.65 * (-0.45 * (observer_tau + inflow_tau).min(12.0)).exp())
+            .clamp(0.0, legacy);
+
+        assert!((actual - expected).abs() < 1e-12);
     }
 }
 

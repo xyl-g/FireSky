@@ -134,9 +134,37 @@ fn classify_glow(r: u8, g: u8, b: u8, sun_elev_deg: f64) -> (&'static str, &'sta
     }
 }
 
+fn cloud_base_asl(
+    value: &Value,
+    fallback_terrain_asl_m: Option<f64>,
+    observer_elevation_asl_m: f64,
+) -> Option<f64> {
+    let terrain = value["dominant_burnable_target_terrain_asl_mean_m"]
+        .as_f64()
+        .filter(|height| height.is_finite())
+        .or(fallback_terrain_asl_m);
+    let ground_reference = terrain.unwrap_or(observer_elevation_asl_m);
+    let is_above_terrain = |base: f64| base.is_finite() && base > ground_reference;
+    if let Some(base) = value["dominant_burnable_cloud_base_asl_mean_m"]
+        .as_f64()
+        .filter(|base| is_above_terrain(*base))
+    {
+        return Some(base);
+    }
+    let agl = value["dominant_burnable_cloud_base_agl_mean_m"]
+        .as_f64()
+        .filter(|height| height.is_finite() && *height > 0.0)?;
+    let base = ground_reference + agl;
+    is_above_terrain(base).then_some(base)
+}
+
 /// Computes the physical sunset/sunrise chromaticity at the cloud base.
 pub(crate) fn compute_color(sun_elev_deg: f64, aod550: f64, cloud_base_km: f64) -> SpectralSample {
-    let aod = aod550.clamp(0.02, 2.5);
+    let aod = if aod550.is_finite() {
+        aod550.clamp(0.02, 2.5)
+    } else {
+        0.15
+    };
     let (m_ray, m_aer) = airmass(sun_elev_deg, cloud_base_km);
 
     let mut x_sum = 0.0_f64;
@@ -198,9 +226,10 @@ fn sky_gradient(peak: SpectralSample, sun_elev_deg: f64) -> Vec<String> {
     let mid_g = (f64::from(zenith_g) * 0.55 + f64::from(peak.g) * 0.45).round() as u8;
     let mid_b = (f64::from(zenith_b) * 0.55 + f64::from(peak.b) * 0.45).round() as u8;
 
-    let horizon_r = peak.r.saturating_add(16);
-    let horizon_g = ((f64::from(peak.g) * 0.85 + 24.0).min(255.0)).round() as u8;
-    let horizon_b = ((f64::from(peak.b) * 0.65 + 12.0).min(255.0)).round() as u8;
+    let light_scale = peak.luminance.clamp(0.0, 1.0).sqrt();
+    let horizon_r = peak.r.saturating_add((16.0 * light_scale).round() as u8);
+    let horizon_g = ((f64::from(peak.g) * 0.85 + 24.0 * light_scale).min(255.0)).round() as u8;
+    let horizon_b = ((f64::from(peak.b) * 0.65 + 12.0 * light_scale).min(255.0)).round() as u8;
 
     vec![
         format!("#{:02X}{:02X}{:02X}", zenith_r, zenith_g, zenith_b),
@@ -218,15 +247,15 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
     if steps.is_empty() {
         return;
     }
-    let cloud_base_km = result["dominant_burnable_cloud_base_asl_mean_m"]
+    let observer_elevation = result["observer_elevation_asl_m"]
         .as_f64()
-        .or_else(|| {
-            result["dominant_burnable_cloud_base_agl_mean_m"]
-                .as_f64()
-                .map(|height| height + result["observer_elevation_asl_m"].as_f64().unwrap_or(0.0))
-        })
-        .filter(|v| v.is_finite() && *v > 100.0)
-        .map(|m| m / 1000.0)
+        .filter(|height| height.is_finite())
+        .unwrap_or(0.0);
+    let target_terrain = result["dominant_burnable_target_terrain_asl_mean_m"]
+        .as_f64()
+        .filter(|height| height.is_finite());
+    let cloud_base_km = cloud_base_asl(result, target_terrain, observer_elevation)
+        .map(|height| height / 1000.0)
         .unwrap_or(5.0);
     let default_aod = result["aerosol"]["aod550"]
         .as_f64()
@@ -245,9 +274,7 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
             .filter(|v| v.is_finite())
             .unwrap_or(default_aod);
         let q = step["instant_quality_index"].as_f64().unwrap_or(0.0);
-        let step_base_km = step["dominant_burnable_cloud_base_asl_mean_m"]
-            .as_f64()
-            .filter(|height| height.is_finite() && *height > 100.0)
+        let step_base_km = cloud_base_asl(step, target_terrain, observer_elevation)
             .map_or(cloud_base_km, |height| height / 1000.0);
         // No target distance/bearing is available here. Never substitute an
         // invented horizon target for the observer's solar angle.
@@ -290,9 +317,7 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
         .as_f64()
         .filter(|v| v.is_finite())
         .unwrap_or(default_aod);
-    let peak_base_km = peak_step["dominant_burnable_cloud_base_asl_mean_m"]
-        .as_f64()
-        .filter(|height| height.is_finite() && *height > 100.0)
+    let peak_base_km = cloud_base_asl(peak_step, target_terrain, observer_elevation)
         .map_or(cloud_base_km, |height| height / 1000.0);
 
     let step_rows: Vec<Value> = step_colors
@@ -340,6 +365,40 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_cloud_base_above_target_terrain_is_not_replaced_by_five_kilometers() {
+        let mut payload = json!({
+            "observer_elevation_asl_m": 20.0,
+            "dominant_burnable_cloud_base_asl_mean_m": 50.0,
+            "dominant_burnable_target_terrain_asl_mean_m": 0.0,
+            "aerosol": {"aod550": 0.25},
+            "steps": [{
+                "solar_elevation_deg": -1.0,
+                "instant_quality_index": 1.0,
+                "dominant_burnable_cloud_base_asl_mean_m": 50.0,
+                "dominant_burnable_target_terrain_asl_mean_m": 0.0
+            }]
+        });
+        enrich_point_report(&mut payload);
+        assert_eq!(payload["spectral_color"]["cloud_base_km"], 0.05);
+    }
+
+    #[test]
+    fn agl_cloud_base_uses_target_terrain_when_converting_to_asl() {
+        let mut payload = json!({
+            "observer_elevation_asl_m": 900.0,
+            "dominant_burnable_cloud_base_agl_mean_m": 50.0,
+            "dominant_burnable_target_terrain_asl_mean_m": 400.0,
+            "aerosol": {"aod550": 0.25},
+            "steps": [{
+                "solar_elevation_deg": -1.0,
+                "instant_quality_index": 1.0
+            }]
+        });
+        enrich_point_report(&mut payload);
+        assert_eq!(payload["spectral_color"]["cloud_base_km"], 0.45);
+    }
 
     #[test]
     fn faint_hangzhou_ec_spectrum_is_not_an_observer_visibility_veto() {

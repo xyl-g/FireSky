@@ -108,8 +108,19 @@ impl GfsGrid {
         {
             return Err("invalid observer coordinates or radius_km (0..20000]".into());
         }
+        let angular_radius = radius_km / 6371.0;
         let lat_pad = radius_km / 111.0;
-        let lon_pad = radius_km / (111.0 * observer[0].to_radians().cos()).max(25.0);
+        let observer_lat_rad = observer[0].to_radians();
+        let longitude_is_global =
+            angular_radius + observer_lat_rad.abs() >= std::f64::consts::FRAC_PI_2;
+        let lon_pad = if longitude_is_global {
+            180.0
+        } else {
+            (angular_radius.sin() / observer_lat_rad.cos())
+                .clamp(-1.0, 1.0)
+                .asin()
+                .to_degrees()
+        };
         let normalize = |lon: f64| {
             let value = (lon + 180.0).rem_euclid(360.0) - 180.0;
             if value == -180.0 && lon > 0.0 {
@@ -132,11 +143,12 @@ impl GfsGrid {
                 // in float32, including points exactly on a bbox boundary.
                 (lat <= top as f32
                     && lat >= bottom as f32
-                    && if left <= right {
-                        lon >= left as f32 && lon <= right as f32
-                    } else {
-                        lon >= left as f32 || lon <= right as f32
-                    })
+                    && (longitude_is_global
+                        || if left <= right {
+                            lon >= left as f32 && lon <= right as f32
+                        } else {
+                            lon >= left as f32 || lon <= right as f32
+                        }))
                 .then_some(i)
             })
             .collect();
@@ -267,6 +279,30 @@ mod tests {
         }
         assert_eq!(grid.native_features([0.0, 180.0], 300.0).unwrap().len(), 2);
         assert!(grid.native_features([0.0, 0.0], 10.0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn near_global_radius_selects_all_longitudes_before_distance_filtering() {
+        let (latitudes, longitudes) = coordinates(&[0.0; 3], &[-170.0, 0.0, 170.0]).unwrap();
+        let mut grid = GfsGrid::new(latitudes, longitudes);
+        for name in ["gh", "r"] {
+            grid.insert(("isobaricInhPa".into(), 300, name.into()), vec![90.0; 3])
+                .unwrap();
+        }
+
+        assert_eq!(grid.native_features([0.0, 0.0], 20_000.0).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn polar_cap_uses_global_longitude_bounds_when_it_reaches_a_pole() {
+        let (latitudes, longitudes) = coordinates(&[80.0], &[179.0]).unwrap();
+        let mut grid = GfsGrid::new(latitudes, longitudes);
+        for name in ["gh", "r"] {
+            grid.insert(("isobaricInhPa".into(), 300, name.into()), vec![90.0])
+                .unwrap();
+        }
+
+        assert_eq!(grid.native_features([80.0, 0.0], 3_000.0).unwrap().len(), 1);
     }
 
     #[test]

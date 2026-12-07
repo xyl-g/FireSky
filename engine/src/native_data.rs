@@ -753,8 +753,8 @@ pub fn fetch(workspace: &Path, payload: &Value, cancel: &AtomicBool) -> Result<V
 }
 
 fn dir_has_active_cams_lock(dir: &Path) -> bool {
-    // CAMS serializes a whole run/area bundle with a hidden lock in the
-    // containing directory, rather than a lock beside each GRIB file.
+    // CAMS and GEOS-FP serialize run/area bundles with hidden locks in the
+    // containing directory, rather than a lock beside each cache file.
     fs::read_dir(dir)
         .ok()
         .into_iter()
@@ -765,7 +765,7 @@ fn dir_has_active_cams_lock(dir: &Path) -> bool {
             let Some(name) = name.to_str() else {
                 return false;
             };
-            name.starts_with(".cams-")
+            (name.starts_with(".cams-") || name.starts_with(".geosfp-"))
                 && name.ends_with(".lock")
                 && crate::cache_lock::Lock::acquire(&entry.path(), 0.0).is_err()
         })
@@ -1135,9 +1135,17 @@ mod tests {
         let lock_path = run_dir.join(".cams-0000-area.lock");
         let _held = crate::cache_lock::Lock::acquire(&lock_path, 1.0).unwrap();
 
+        let geos_dir = root.join("2026-12-05/06Z");
+        fs::create_dir_all(&geos_dir).unwrap();
+        let geos_file = geos_dir.join("geosfp-optics-v2-2026-12-05-0600-003-abcdef123456.fsopt");
+        fs::write(&geos_file, b"active geosfp cache").unwrap();
+        let geos_lock = geos_dir.join(".geosfp-0600-003-abcdef123456.lock");
+        let _geos_held = crate::cache_lock::Lock::acquire(&geos_lock, 1.0).unwrap();
+
         let result = prune(dir.path(), &json!({"max_age_days":0})).unwrap();
 
         assert!(cache_file.is_file());
+        assert!(geos_file.is_file());
         assert!(result["removed"].as_array().unwrap().is_empty());
     }
 

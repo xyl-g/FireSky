@@ -22,6 +22,8 @@ pub struct Params {
     local_columns: bool,
     #[serde(default)]
     score_ceiling: bool,
+    #[serde(default)]
+    apply_blocker_cap: bool,
     #[serde(default = "radius")]
     radius_km: f64,
     scalar_aod: Option<Vec<Vec<f64>>>,
@@ -40,6 +42,8 @@ pub struct NowcastParams {
     local_columns: bool,
     #[serde(default)]
     score_ceiling: bool,
+    #[serde(default = "yes")]
+    apply_blocker_cap: bool,
     #[serde(default = "radius")]
     radius_km: f64,
     #[serde(default)]
@@ -107,6 +111,7 @@ fn instant_values(
     rows: &[Row],
     mode: Mode,
     force_valid: bool,
+    blocker_cap: bool,
     score_ceiling: bool,
     surface_weather_gates: Option<&[f64]>,
 ) -> Vec<Vec<f64>> {
@@ -121,7 +126,7 @@ fn instant_values(
             quality::score_instant_with_surface_weather_gate(
                 row,
                 allowed,
-                true,
+                blocker_cap,
                 score_ceiling,
                 weather_gate,
             )
@@ -134,6 +139,7 @@ fn instant_ledger(
     rows: &[Row],
     mode: Mode,
     force_valid: bool,
+    blocker_cap: bool,
     score_ceiling: bool,
     surface_weather_gates: Option<&[f64]>,
 ) -> Vec<Value> {
@@ -141,6 +147,7 @@ fn instant_ledger(
         rows,
         mode,
         force_valid,
+        blocker_cap,
         score_ceiling,
         surface_weather_gates,
     )
@@ -204,6 +211,7 @@ pub fn execute_nowcast(params: NowcastParams) -> Result<Value, String> {
         apply_duration: params.apply_duration,
         local_columns: params.local_columns,
         score_ceiling: params.score_ceiling,
+        apply_blocker_cap: params.apply_blocker_cap,
         radius_km: params.radius_km,
     };
     let instant_options = Options {
@@ -262,6 +270,7 @@ pub fn execute_nowcast(params: NowcastParams) -> Result<Value, String> {
         &params.rows,
         options.mode,
         true,
+        options.apply_blocker_cap,
         options.score_ceiling,
         params.surface_weather_gates.as_deref(),
     );
@@ -295,6 +304,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
         apply_duration: params.apply_duration,
         local_columns: params.local_columns,
         score_ceiling: params.score_ceiling,
+        apply_blocker_cap: params.apply_blocker_cap,
         radius_km: params.radius_km,
     };
     quality::score(&[], options, None)?;
@@ -307,7 +317,14 @@ pub fn execute(params: Params) -> Result<Value, String> {
         let aod = params.scalar_aod.as_ref().map(|v| v[i].as_slice());
         let score = quality::score(rows, options, aod)?;
         events.push(render(&score, params.radius_km));
-        let instant = instant_ledger(rows, options.mode, false, options.score_ceiling, None);
+        let instant = instant_ledger(
+            rows,
+            options.mode,
+            false,
+            options.apply_blocker_cap,
+            options.score_ceiling,
+            None,
+        );
         instants.push(instant);
     }
     Ok(json!({"events":events,"instant":instants,"metadata":metadata(params.radius_km)}))
@@ -406,6 +423,7 @@ pub(crate) fn append_with_data(
         apply_duration: true,
         local_columns: true,
         score_ceiling: false,
+        apply_blocker_cap: false,
         radius_km: radius,
     };
     let started = std::time::Instant::now();
@@ -441,7 +459,7 @@ pub(crate) fn append_with_data(
             let instant = quality::score_instant(
                 &row,
                 row[17] >= 0.5 && row[6] >= quality::SURFACE_WEATHER_VETO_THRESHOLD,
-                true,
+                false,
             );
             if retain {
                 marks.push(InstantMark {
@@ -518,6 +536,7 @@ mod tests {
             apply_duration: false,
             local_columns: false,
             score_ceiling: false,
+            apply_blocker_cap: true,
             radius_km: 200.0,
             parallel_instants: false,
         })
@@ -542,6 +561,7 @@ mod tests {
             apply_duration: false,
             local_columns: false,
             score_ceiling: false,
+            apply_blocker_cap: true,
             radius_km: 200.0,
             parallel_instants: false,
         })
@@ -575,6 +595,7 @@ mod tests {
             apply_duration: false,
             local_columns: false,
             score_ceiling: false,
+            apply_blocker_cap: true,
             radius_km: 200.0,
             parallel_instants: false,
         })
@@ -593,6 +614,33 @@ mod tests {
                 - expected)
                 .abs()
                 < 1e-12
+        );
+    }
+
+    #[test]
+    fn nowcast_proxy_blocker_cap_applies_consistently_across_event_projection_and_instant() {
+        let row: Row = [
+            0.25, 0.25, 0.5, 0.5, 0.5, 1.0, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let out = execute_nowcast(NowcastParams {
+            rows: vec![row],
+            surface_weather_gates: Some(vec![1.0]),
+            apply_duration: false,
+            local_columns: false,
+            score_ceiling: false,
+            apply_blocker_cap: true,
+            radius_km: 200.0,
+            parallel_instants: false,
+        })
+        .unwrap();
+        assert_eq!(out["event"]["index"].as_f64(), Some(0.0));
+        assert_eq!(out["instant"][0][0].as_f64(), Some(0.0));
+        assert_eq!(out["instant"][0][5].as_f64(), Some(0.0));
+        assert_eq!(out["instant_event_projection"][0][0].as_f64(), Some(0.0));
+        assert_eq!(
+            out["event"]["components"]["quality_limiting_factor"],
+            "不可烧云挡光"
         );
     }
 }

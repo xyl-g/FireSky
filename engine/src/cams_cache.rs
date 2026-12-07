@@ -718,7 +718,7 @@ pub(crate) fn parse(path: &Path) -> Option<Selection> {
     {
         (AerosolSource::Cams, rest)
     } else if let Some(rest) = name
-        .strip_prefix("geosfp-optics-v1-")
+        .strip_prefix("geosfp-optics-v2-")
         .and_then(|s| s.strip_suffix(".fsopt"))
     {
         (AerosolSource::GeosFp, rest)
@@ -797,7 +797,7 @@ pub(crate) fn paths(root: &Path) -> Result<Vec<PathBuf>, String> {
                 let name = item.file_name();
                 let name_str = name.to_string_lossy();
                 if (name_str.starts_with("cams-optics-v2-") && name_str.ends_with(".grib"))
-                    || (name_str.starts_with("geosfp-optics-v1-") && name_str.ends_with(".fsopt"))
+                    || (name_str.starts_with("geosfp-optics-v2-") && name_str.ends_with(".fsopt"))
                 {
                     paths.push(item.path());
                     if paths.len() > 100_000 {
@@ -1276,11 +1276,11 @@ mod tests {
         let lons = [117.5, 122.5];
         let fsopt = root
             .join("2026-11-26/00Z")
-            .join(format!("geosfp-optics-v1-2026-11-26-0000-003-{key}.fsopt"));
+            .join(format!("geosfp-optics-v2-2026-11-26-0000-003-{key}.fsopt"));
         crate::geos_fp::write_fsopt(
             &fsopt,
             &crate::geos_fp::FsoptHeader {
-                contract: "firesky-optics-v1".into(),
+                contract: "firesky-optics-v2".into(),
                 source: "geos-fp".into(),
                 valid_time_utc: time_contract::iso(target),
                 run_time_utc: time_contract::iso(cycle),
@@ -1357,7 +1357,7 @@ mod tests {
         crate::geos_fp::write_fsopt(
             &west_path,
             &crate::geos_fp::FsoptHeader {
-                contract: "firesky-optics-v1".into(),
+                contract: "firesky-optics-v2".into(),
                 source: "geos-fp".into(),
                 valid_time_utc: time_contract::iso(target),
                 run_time_utc: time_contract::iso(cycle),
@@ -1376,7 +1376,7 @@ mod tests {
         crate::geos_fp::write_fsopt(
             &east_path,
             &crate::geos_fp::FsoptHeader {
-                contract: "firesky-optics-v1".into(),
+                contract: "firesky-optics-v2".into(),
                 source: "geos-fp".into(),
                 valid_time_utc: time_contract::iso(target),
                 run_time_utc: time_contract::iso(cycle),
@@ -1421,12 +1421,12 @@ mod tests {
         lons.push(180.0);
         let cells = lats.len() * lons.len();
         let fsopt = root.join("2026-11-26/00Z").join(format!(
-            "geosfp-optics-v1-2026-11-26-0000-003-{wide_key}.fsopt"
+            "geosfp-optics-v2-2026-11-26-0000-003-{wide_key}.fsopt"
         ));
         crate::geos_fp::write_fsopt(
             &fsopt,
             &crate::geos_fp::FsoptHeader {
-                contract: "firesky-optics-v1".into(),
+                contract: "firesky-optics-v2".into(),
                 source: "geos-fp".into(),
                 valid_time_utc: time_contract::iso(target),
                 run_time_utc: time_contract::iso(cycle),

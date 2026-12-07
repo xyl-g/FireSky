@@ -247,6 +247,11 @@ impl Request {
         Ok(())
     }
 }
+
+fn backend_provenance(request: &Request) -> Result<(&'static str, String), String> {
+    Ok(("cpu", request.compute_backend()?.to_owned()))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Params {
@@ -516,6 +521,7 @@ struct Validated {
 }
 fn validate(request: &Request, core: &Value) -> Result<Validated, String> {
     request.check()?;
+    request.compute_backend()?;
     let c = object(core, ROOT, "", "point core fields")?;
     equal_number(&c["version"], 8.0, "version")?;
     ensure(c["algorithm"] == frames::CORE_ALGORITHM, "algorithm")?;
@@ -842,12 +848,8 @@ fn validate(request: &Request, core: &Value) -> Result<Validated, String> {
         if valid {
             valid_count += 1;
             overall += burn_score;
-            if (number(&s["burnable_cloud_coverage"], "coverage")? as f32)
-                >= (number(&q["event_active_cloud_threshold"], "active threshold")? as f32)
-            {
-                active += 1;
-            }
             if burnable {
+                active += 1;
                 let key = (
                     instant as f32,
                     float32(&s["burnable_cloud_coverage"], "coverage")?,
@@ -967,6 +969,7 @@ pub(crate) fn aerosol_source_provenance(source: &str) -> Value {
 
 pub fn materialize(request: &Request, core: &Value) -> Result<Value, String> {
     let validated = validate(request, core)?;
+    let (compute_backend, compute_backend_requested) = backend_provenance(request)?;
     let elevation = number(&core["observer_elevation_asl_m"], "elevation")?;
     let mut steps = core["steps"].as_array().unwrap().clone();
     for row in &mut steps {
@@ -1113,8 +1116,8 @@ pub fn materialize(request: &Request, core: &Value) -> Result<Value, String> {
     }
     result["data_provenance"] = provenance;
     result["duration_status"] = json!("estimated");
-    result["compute_backend"] = json!("cpu");
-    result["compute_backend_requested"] = json!("auto");
+    result["compute_backend"] = json!(compute_backend);
+    result["compute_backend_requested"] = json!(compute_backend_requested);
     result["map_capability"] = json!({"available":false,"model_source":request.model_source,
         "reason":"单点结果不携带地图时间轴；请在形势图页面查看区域云场。"});
     Ok(result)
@@ -1124,6 +1127,27 @@ pub fn materialize(request: &Request, core: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn materialized_backend_provenance_preserves_explicit_cpu_request() {
+        let point = frames::Point {
+            name: "Observer".into(),
+            lat: 0.0,
+            lon: 0.0,
+            timezone_name: "UTC".into(),
+            elevation_m: 0.0,
+        };
+        let request = Request::stored(
+            &point,
+            "2026-12-07",
+            "dusk",
+            "gfs",
+            1000.0,
+            "2026-12-07T00:00:00Z".into(),
+        )
+        .with_compute_backend(Some("cpu"));
+        assert_eq!(backend_provenance(&request).unwrap(), ("cpu", "cpu".into()));
+    }
 
     #[test]
     fn aerosol_provenance_reports_the_selected_source() {

@@ -13,6 +13,7 @@ use std::ptr;
 type NewHandle = unsafe extern "C" fn(*mut c_void, *mut libc::FILE, *mut c_int) -> *mut c_void;
 type DeleteHandle = unsafe extern "C" fn(*mut c_void) -> c_int;
 type GetLong = unsafe extern "C" fn(*const c_void, *const c_char, *mut c_long) -> c_int;
+type GetDouble = unsafe extern "C" fn(*const c_void, *const c_char, *mut c_double) -> c_int;
 type GetSize = unsafe extern "C" fn(*const c_void, *const c_char, *mut usize) -> c_int;
 type GetString =
     unsafe extern "C" fn(*const c_void, *const c_char, *mut c_char, *mut usize) -> c_int;
@@ -34,6 +35,7 @@ extern "C" {
     ) -> *mut c_void;
     fn codes_handle_delete(handle: *mut c_void) -> c_int;
     fn codes_get_long(handle: *const c_void, key: *const c_char, value: *mut c_long) -> c_int;
+    fn codes_get_double(handle: *const c_void, key: *const c_char, value: *mut c_double) -> c_int;
     fn codes_get_size(handle: *const c_void, key: *const c_char, size: *mut usize) -> c_int;
     fn codes_get_length(handle: *const c_void, key: *const c_char, length: *mut usize) -> c_int;
     fn codes_get_string(
@@ -245,6 +247,7 @@ pub struct EcCodes {
     new_handle: NewHandle,
     delete_handle: DeleteHandle,
     get_long: GetLong,
+    get_double: GetDouble,
     get_size: GetSize,
     get_length: GetSize,
     get_string: GetString,
@@ -494,6 +497,7 @@ impl EcCodes {
                 new_handle: codes_grib_handle_new_from_file,
                 delete_handle: codes_handle_delete,
                 get_long: codes_get_long,
+                get_double: codes_get_double,
                 get_size: codes_get_size,
                 get_length: codes_get_length,
                 get_string: codes_get_string,
@@ -547,6 +551,7 @@ impl EcCodes {
             new_handle: symbol(&library, b"codes_grib_handle_new_from_file\0")?,
             delete_handle: symbol(&library, b"codes_handle_delete\0")?,
             get_long: symbol(&library, b"codes_get_long\0")?,
+            get_double: symbol(&library, b"codes_get_double\0")?,
             get_size: symbol(&library, b"codes_get_size\0")?,
             get_length: symbol(&library, b"codes_get_length\0")?,
             get_string: symbol(&library, b"codes_get_string\0")?,
@@ -742,29 +747,21 @@ impl EcCodes {
             } else if count > GFS_SUBSET_MESSAGE_POINT_LIMIT {
                 return Err("GFS decoded point limit exceeded".into());
             }
+            let step_seconds =
+                gfs_step_seconds(message.long(b"stepUnits\0")?, message.long(b"endStep\0")?)?;
             let current_cycle = (
                 message.long(b"dataDate\0")?,
                 message.long(b"dataTime\0")?,
-                message.long(b"endStep\0")?,
+                step_seconds,
             );
             if let Some((expected_cycle, hour)) = expected {
                 let date = i64::from(expected_cycle.year()) * 10000
                     + i64::from(expected_cycle.month()) * 100
                     + i64::from(expected_cycle.day());
                 let clock = i64::from(expected_cycle.hour()) * 100;
-                let seconds_per_unit = match message.long(b"stepUnits\0")? {
-                    0 => 60,
-                    1 => 3600,
-                    2 => 86400,
-                    10 => 10800,
-                    11 => 21600,
-                    12 => 43200,
-                    13 => 1,
-                    _ => return Err("unsupported GFS forecast-step unit".into()),
-                };
                 if current_cycle.0 != date
                     || current_cycle.1 != clock
-                    || current_cycle.2.checked_mul(seconds_per_unit) != Some(i64::from(hour) * 3600)
+                    || current_cycle.2 != i64::from(hour) * 3600
                 {
                     return Err("GFS actual cycle/step does not match the stored request".into());
                 }
@@ -1045,7 +1042,27 @@ impl Message<'_> {
                 }
             }
         }
+        if self
+            .optional_long(b"missingValueManagementUsed\0")?
+            .unwrap_or(0)
+            != 0
+        {
+            if let Some(missing) = self.optional_double(b"missingValue\0")? {
+                mask_sentinel_missing_values(&mut values, missing);
+            }
+        }
         Ok(values)
+    }
+
+    pub(crate) fn optional_double(&self, key: &[u8]) -> Result<Option<f64>, String> {
+        let mut value = 0.0;
+        let error =
+            unsafe { (self.codes.get_double)(self.handle, key.as_ptr().cast(), &mut value) };
+        if error == -10 {
+            return Ok(None);
+        }
+        self.codes.check(error, &String::from_utf8_lossy(key))?;
+        Ok(Some(value))
     }
 
     pub(crate) fn long(&self, key: &[u8]) -> Result<i64, String> {
@@ -1234,6 +1251,33 @@ pub struct GribField {
     pub longitudes: Option<Vec<f64>>,
 }
 
+fn gfs_step_seconds(step_units: i64, end_step: i64) -> Result<i64, String> {
+    let seconds_per_unit = match step_units {
+        0 => 60,
+        1 => 3600,
+        2 => 86400,
+        10 => 10800,
+        11 => 21600,
+        12 => 43200,
+        13 => 1,
+        _ => return Err("unsupported GFS forecast-step unit".into()),
+    };
+    end_step
+        .checked_mul(seconds_per_unit)
+        .ok_or_else(|| "GFS forecast step overflow".into())
+}
+
+fn mask_sentinel_missing_values(values: &mut [f64], missing: f64) {
+    if !missing.is_finite() {
+        return;
+    }
+    for value in values {
+        if *value == missing {
+            *value = f64::NAN;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1249,5 +1293,23 @@ mod tests {
         assert!(loaded_module_path(decoder.new_handle as *const c_void)
             .unwrap()
             .is_file());
+    }
+
+    #[test]
+    fn complex_packing_missing_sentinel_masks_values_without_bitmap() {
+        let mut values = vec![285.5, 9999.0, 290.0, 9999.0];
+        mask_sentinel_missing_values(&mut values, 9999.0);
+        assert_eq!(values[0], 285.5);
+        assert!(values[1].is_nan());
+        assert_eq!(values[2], 290.0);
+        assert!(values[3].is_nan());
+    }
+
+    #[test]
+    fn step_seconds_normalizes_mixed_step_units_to_seconds() {
+        assert_eq!(gfs_step_seconds(1, 3).unwrap(), 10_800);
+        assert_eq!(gfs_step_seconds(0, 180).unwrap(), 10_800);
+        assert_eq!(gfs_step_seconds(10, 1).unwrap(), 10_800);
+        assert!(gfs_step_seconds(99, 1).is_err());
     }
 }

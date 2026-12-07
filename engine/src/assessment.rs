@@ -27,7 +27,7 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Model {
     Gfs,
@@ -624,9 +624,65 @@ impl<'a> SharedDecoder<'a> {
 pub(crate) struct SharedRegionalCache {
     grid_hash: Option<[u8; 32]>,
     levels: Option<Vec<i32>>,
-    aerosol_source: Option<String>,
-    optical: BTreeMap<(DateTime<Utc>, Vec<PathBuf>), (Vec<SourceIdentity>, Arc<Mapped>)>,
-    profile_manifests: Vec<(PathBuf, SourceIdentity)>,
+    optical: BTreeMap<(DateTime<Utc>, Vec<PathBuf>), CachedOpticalProfile>,
+    profile_model: Option<Model>,
+    profile_cycle: Option<DateTime<Utc>>,
+    profile_hours: Vec<u32>,
+    profile_manifests: Vec<CachedProfileManifest>,
+}
+
+#[derive(Clone)]
+struct CachedOpticalProfile {
+    identities: Vec<SourceIdentity>,
+    mapped: Arc<Mapped>,
+    aerosol_source: String,
+}
+
+#[derive(Clone)]
+struct CachedProfileManifest {
+    hour: u32,
+    input_identities: Vec<SourceIdentity>,
+    manifest: PathBuf,
+    manifest_identity: SourceIdentity,
+}
+
+fn register_aerosol_source(slot: &mut Option<String>, source: &str) -> Result<(), String> {
+    if slot.as_deref().is_some_and(|existing| existing != source) {
+        return Err("aerosol catalog mixed CAMS and GEOS-FP sources".into());
+    }
+    slot.get_or_insert_with(|| source.to_owned());
+    Ok(())
+}
+
+fn profile_cache_header_matches(
+    cache: &SharedRegionalCache,
+    grid_hash: [u8; 32],
+    levels: &[i32],
+    model: Model,
+    cycle: DateTime<Utc>,
+    frame_hours: &[u32],
+) -> bool {
+    cache.grid_hash == Some(grid_hash)
+        && cache.levels.as_deref() == Some(levels)
+        && cache.profile_model == Some(model)
+        && cache.profile_cycle == Some(cycle)
+        && cache.profile_hours == frame_hours
+        && cache.profile_manifests.len() == frame_hours.len()
+}
+
+fn profile_manifest_matches(
+    cached: &CachedProfileManifest,
+    hour: u32,
+    input_identities: &[SourceIdentity],
+) -> bool {
+    cached.hour == hour && cached.input_identities == input_identities
+}
+
+fn restore_cached_optical_source(
+    catalog_source: &mut Option<String>,
+    cached: &CachedOpticalProfile,
+) -> Result<(), String> {
+    register_aerosol_source(catalog_source, &cached.aerosol_source)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -720,13 +776,7 @@ impl OpticalCatalog {
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             for (time, loaded_sources, mapped, opt_source) in loaded {
-                if let Some(existing) = &self.aerosol_source {
-                    if existing != &opt_source {
-                        return Err("aerosol catalog mixed CAMS and GEOS-FP sources".into());
-                    }
-                } else {
-                    self.aerosol_source = Some(opt_source);
-                }
+                register_aerosol_source(&mut self.aerosol_source, &opt_source)?;
                 let identities: Vec<SourceIdentity> = loaded_sources
                     .iter()
                     .map(|source| source.identity.clone())
@@ -777,13 +827,7 @@ impl OpticalCatalog {
         // Keep the original order stable so source provenance remains
         // deterministic for ordinary single-area catalogs and wrapped
         // two-area catalogs alike.
-        if let Some(existing) = &self.aerosol_source {
-            if existing != &optics.source {
-                return Err("aerosol catalog mixed CAMS and GEOS-FP sources".into());
-            }
-        } else {
-            self.aerosol_source = Some(optics.source);
-        }
+        register_aerosol_source(&mut self.aerosol_source, &optics.source)?;
         let identities: Vec<SourceIdentity> = loaded_sources
             .iter()
             .map(|source| source.identity.clone())
@@ -1303,7 +1347,8 @@ fn run_input_detailed(
             );
         }
     }
-    let hours: Vec<_> = input.frames.iter().map(|f| f64::from(f.hour)).collect();
+    let frame_hours: Vec<_> = input.frames.iter().map(|frame| frame.hour).collect();
+    let hours: Vec<_> = frame_hours.iter().map(|hour| f64::from(*hour)).collect();
     let mut sources = Vec::new();
     let codes = EcCodes::load()?;
     let mut geometry: Option<Geometry> = None;
@@ -1314,7 +1359,7 @@ fn run_input_detailed(
     let mut grid = Vec::new();
     let mut profiles = Vec::new();
     let mut profile_sources = Vec::new();
-    let mut produced_profile_manifests: Vec<(PathBuf, SourceIdentity)> = Vec::new();
+    let mut current_profile_manifests = Vec::with_capacity(input.frames.len());
     let mut grid_hash: Option<[u8; 32]> = None;
     let mut reusing_profile_manifests = false;
     let mut boundary_semantics = "unknown".to_owned();
@@ -1582,9 +1627,14 @@ fn run_input_detailed(
                 grid_hash = Some(computed_hash);
                 if options.ranking_only {
                     if let Some(cache) = shared_cache.as_deref() {
-                        reusing_profile_manifests = cache.grid_hash == Some(computed_hash)
-                            && cache.levels.as_deref() == Some(levels.as_slice())
-                            && cache.profile_manifests.len() == total_frames;
+                        reusing_profile_manifests = profile_cache_header_matches(
+                            cache,
+                            computed_hash,
+                            &levels,
+                            input.model,
+                            cycle,
+                            &frame_hours,
+                        );
                     }
                 }
             } else if levels != derived.levels {
@@ -1592,28 +1642,49 @@ fn run_input_detailed(
             }
             if with_profile_bundles {
                 let phase = Instant::now();
-                if reusing_profile_manifests {
-                    let (cached_manifest, cached_identity) = &shared_cache
-                        .as_deref()
-                        .expect("reusing_profile_manifests requires shared_cache")
-                        .profile_manifests[index];
+                let input_identities: Vec<_> = std::iter::once(source.identity.clone())
+                    .chain(extra_sources.iter().map(|extra| extra.identity.clone()))
+                    .collect();
+                let cached_profile = reusing_profile_manifests
+                    .then(|| {
+                        shared_cache
+                            .as_deref()
+                            .expect("reusing_profile_manifests requires shared_cache")
+                            .profile_manifests
+                            .get(index)
+                    })
+                    .flatten()
+                    .filter(|cached| {
+                        profile_manifest_matches(cached, frame.hour, &input_identities)
+                            && cached.manifest.is_file()
+                    });
+                if let Some(cached) = cached_profile {
                     source.revalidate()?;
                     for extra in &extra_sources {
                         extra.revalidate()?;
                     }
                     if with_profiles {
                         profile_sources.push(ProfileTensor::open(
-                            cached_manifest,
-                            cached_identity.clone(),
+                            &cached.manifest,
+                            cached.manifest_identity.clone(),
                             latitudes.len(),
                             levels.len(),
                         )?);
                     }
+                    let manifest_ref = cached
+                        .manifest
+                        .strip_prefix(output)
+                        .map(|rel| rel.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| cached.manifest.display().to_string());
+                    profiles.push(
+                        json!({"manifest": manifest_ref, "identity": cached.manifest_identity}),
+                    );
+                    current_profile_manifests.push(cached.clone());
                 } else {
                     let child = output.join(format!("profiles_{index:03}"));
                     let mut profile = BundleWriter::create(
                         &child,
-                        "regional-profiles-v1",
+                        "regional-profiles-v2",
                         source.identity.clone(),
                         json!({"frame_index":index,"hour":frame.hour,"pressure_levels":levels,"profile_fields":24}),
                     )?;
@@ -1621,6 +1692,11 @@ fn run_input_detailed(
                         "profiles",
                         &[latitudes.len() as u64, levels.len() as u64, 24],
                         derived.profiles.iter().flatten().copied(),
+                    )?;
+                    profile.f32(
+                        "families",
+                        &[latitudes.len() as u64, levels.len() as u64],
+                        derived.families.iter().map(|&f| f32::from(f)),
                     )?;
                     source.revalidate()?;
                     for extra in &extra_sources {
@@ -1638,7 +1714,12 @@ fn run_input_detailed(
                         )?);
                     }
                     if shared_cache.is_some() {
-                        produced_profile_manifests.push((manifest, identity.clone()));
+                        current_profile_manifests.push(CachedProfileManifest {
+                            hour: frame.hour,
+                            input_identities,
+                            manifest,
+                            manifest_identity: identity.clone(),
+                        });
                     }
                     profiles.push(
                         json!({"manifest":format!("profiles_{index:03}/manifest.json"),"identity":identity}),
@@ -1656,14 +1737,16 @@ fn run_input_detailed(
         }
     }
     if let (Some(cache), Some(computed_hash)) = (shared_cache.as_deref_mut(), grid_hash) {
-        if !reusing_profile_manifests && !produced_profile_manifests.is_empty() {
+        if current_profile_manifests.len() == total_frames {
             if cache.grid_hash != Some(computed_hash) {
                 cache.optical.clear();
-                cache.aerosol_source = None;
             }
             cache.grid_hash = Some(computed_hash);
             cache.levels = Some(levels.clone());
-            cache.profile_manifests = produced_profile_manifests;
+            cache.profile_model = Some(input.model);
+            cache.profile_cycle = Some(cycle);
+            cache.profile_hours = frame_hours.clone();
+            cache.profile_manifests = current_profile_manifests;
         }
     }
     derived_cache
@@ -1769,16 +1852,15 @@ fn run_input_detailed(
                 let Some(paths) = catalog.files.get(&time) else {
                     continue;
                 };
-                let Some((cached_ids, cached_mapped)) = cache.optical.get(&(time, paths.clone()))
-                else {
+                let Some(cached) = cache.optical.get(&(time, paths.clone())) else {
                     continue;
                 };
                 let mut captured = Vec::with_capacity(paths.len());
-                let mut matched = cached_ids.len() == paths.len();
+                let mut matched = cached.identities.len() == paths.len();
                 if matched {
                     for (index, path) in paths.iter().enumerate() {
                         let source = Source::capture(path.clone(), format!("cams:{time}:{index}"))?;
-                        if source.identity != cached_ids[index] {
+                        if source.identity != cached.identities[index] {
                             matched = false;
                             break;
                         }
@@ -1786,18 +1868,12 @@ fn run_input_detailed(
                     }
                 }
                 if matched {
-                    if let Some(cached_source) = &cache.aerosol_source {
-                        if let Some(existing) = &catalog.aerosol_source {
-                            if existing != cached_source {
-                                return Err("aerosol catalog mixed CAMS and GEOS-FP sources".into());
-                            }
-                        } else {
-                            catalog.aerosol_source = Some(cached_source.clone());
-                        }
-                    }
+                    restore_cached_optical_source(&mut catalog.aerosol_source, cached)?;
                     sources.extend(captured);
-                    catalog.mapped.insert(time, Arc::clone(cached_mapped));
-                    catalog.mapped_identities.insert(time, cached_ids.clone());
+                    catalog.mapped.insert(time, Arc::clone(&cached.mapped));
+                    catalog
+                        .mapped_identities
+                        .insert(time, cached.identities.clone());
                 }
             }
         }
@@ -1817,22 +1893,30 @@ fn run_input_detailed(
         if cache.grid_hash != Some(computed_hash) {
             cache.optical.clear();
             cache.profile_manifests.clear();
+            cache.profile_model = None;
+            cache.profile_cycle = None;
+            cache.profile_hours.clear();
             cache.levels = Some(levels.clone());
             cache.grid_hash = Some(computed_hash);
         }
-        if cache.aerosol_source.is_none() {
-            cache.aerosol_source = catalog.aerosol_source.clone();
-        }
-        for (&time, mapped) in &catalog.mapped {
-            if let (Some(paths), Some(identities)) = (
-                catalog.files.get(&time),
-                catalog.mapped_identities.get(&time),
-            ) {
-                cache
-                    .optical
-                    .entry((time, paths.clone()))
-                    .or_insert_with(|| (identities.clone(), Arc::clone(mapped)));
+        if let Some(aerosol_source) = &catalog.aerosol_source {
+            for (&time, mapped) in &catalog.mapped {
+                if let (Some(paths), Some(identities)) = (
+                    catalog.files.get(&time),
+                    catalog.mapped_identities.get(&time),
+                ) {
+                    cache.optical.insert(
+                        (time, paths.clone()),
+                        CachedOpticalProfile {
+                            identities: identities.clone(),
+                            mapped: Arc::clone(mapped),
+                            aerosol_source: aerosol_source.clone(),
+                        },
+                    );
+                }
             }
+        } else if !catalog.mapped.is_empty() {
+            return Err("cached aerosol profiles are missing source provenance".into());
         }
     }
     for index in time_indices {
@@ -2220,7 +2304,7 @@ fn run_input_detailed(
     };
     let cross_section = if with_profiles && !options.ranking_only {
         let source = json!({
-            "contract":"rust-cross-section-source-v1",
+            "contract":"rust-cross-section-source-v2",
             "model_source":if matches!(input.model, Model::EcmwfBasic) {"ec"} else {"gfs"},
             "terrain_source":if matches!(input.model, Model::EcmwfBasic) {
                 "EC IFS surface geopotential"
@@ -2232,7 +2316,7 @@ fn run_input_detailed(
         let identity = writer.json_artifact("cross_section_source", &source)?;
         Some(
             json!({"file":"cross_section_source.json","identity":identity,
-            "contract":"rust-cross-section-source-v1",
+            "contract":"rust-cross-section-source-v2",
             "layout":"verified-per-hour-cell-pressure-24",
             "combined_python_mmap":false}),
         )
@@ -2368,6 +2452,114 @@ fn run_input_detailed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source_identity(seed: &str) -> SourceIdentity {
+        SourceIdentity {
+            bytes: seed.len() as u64,
+            sha256: seed.into(),
+        }
+    }
+
+    #[test]
+    fn profile_cache_requires_same_model_cycle_and_frame_hours() {
+        let cycle = parse_utc("2026-12-07T00:00:00Z").unwrap();
+        let mut cache = SharedRegionalCache::default();
+        cache.grid_hash = Some([7; 32]);
+        cache.levels = Some(vec![1000, 850]);
+        cache.profile_model = Some(Model::Gfs);
+        cache.profile_cycle = Some(cycle);
+        cache.profile_hours = vec![0, 3];
+        cache.profile_manifests.push(CachedProfileManifest {
+            hour: 0,
+            input_identities: vec![source_identity("frame-0")],
+            manifest: PathBuf::from("profiles_000/manifest.json"),
+            manifest_identity: source_identity("manifest-0"),
+        });
+        cache.profile_manifests.push(CachedProfileManifest {
+            hour: 3,
+            input_identities: vec![source_identity("frame-3")],
+            manifest: PathBuf::from("profiles_001/manifest.json"),
+            manifest_identity: source_identity("manifest-1"),
+        });
+        assert!(profile_cache_header_matches(
+            &cache,
+            [7; 32],
+            &[1000, 850],
+            Model::Gfs,
+            cycle,
+            &[0, 3]
+        ));
+        assert!(!profile_cache_header_matches(
+            &cache,
+            [7; 32],
+            &[1000, 850],
+            Model::EcmwfBasic,
+            cycle,
+            &[0, 3]
+        ));
+        assert!(!profile_cache_header_matches(
+            &cache,
+            [7; 32],
+            &[1000, 850],
+            Model::Gfs,
+            cycle + Duration::hours(6),
+            &[0, 3]
+        ));
+        assert!(!profile_cache_header_matches(
+            &cache,
+            [7; 32],
+            &[1000, 850],
+            Model::Gfs,
+            cycle,
+            &[0, 6]
+        ));
+    }
+
+    #[test]
+    fn profile_cache_rejects_changed_source_contents_for_same_frame() {
+        let cached = CachedProfileManifest {
+            hour: 3,
+            input_identities: vec![source_identity("old-frame")],
+            manifest: PathBuf::from("profiles_001/manifest.json"),
+            manifest_identity: source_identity("manifest"),
+        };
+        assert!(profile_manifest_matches(
+            &cached,
+            3,
+            &[source_identity("old-frame")]
+        ));
+        assert!(!profile_manifest_matches(
+            &cached,
+            3,
+            &[source_identity("new-frame")]
+        ));
+        assert!(!profile_manifest_matches(
+            &cached,
+            6,
+            &[source_identity("old-frame")]
+        ));
+    }
+
+    #[test]
+    fn cached_optical_entries_restore_their_own_source_provenance() {
+        let cached = |source: &str| CachedOpticalProfile {
+            identities: Vec::new(),
+            mapped: Arc::new(Mapped {
+                aod: Vec::new(),
+                profiles: Vec::new(),
+                covered: Vec::new(),
+            }),
+            aerosol_source: source.into(),
+        };
+        let cams = cached("cams");
+        let geos_fp = cached("geos-fp");
+        let mut source = None;
+        restore_cached_optical_source(&mut source, &cams).unwrap();
+        assert_eq!(source.as_deref(), Some("cams"));
+        source = None;
+        restore_cached_optical_source(&mut source, &geos_fp).unwrap();
+        assert_eq!(source.as_deref(), Some("geos-fp"));
+    }
 
     #[test]
     fn compact_budget_mirrors_actual_writes_and_admits_east_asia() {

@@ -1074,14 +1074,14 @@ mod tests {
         let older_run = time_contract::parse_utc("2026-11-25T12:00:00Z").unwrap();
         let newer_run = time_contract::parse_utc("2026-11-26T00:00:00Z").unwrap();
         let older = cams_cache::Selection {
-            path: PathBuf::from("/tmp/geosfp-optics-v1-2026-11-25-1200-024-sibkey123456.fsopt"),
+            path: PathBuf::from("/tmp/geosfp-optics-v2-2026-11-25-1200-024-sibkey123456.fsopt"),
             valid_time: valid,
             run_time_utc: older_run,
             lead_hours: 24,
             source: cams_cache::AerosolSource::GeosFp,
         };
         let newer = cams_cache::Selection {
-            path: PathBuf::from("/tmp/geosfp-optics-v1-2026-11-26-0000-012-sibkey123456.fsopt"),
+            path: PathBuf::from("/tmp/geosfp-optics-v2-2026-11-26-0000-012-sibkey123456.fsopt"),
             valid_time: valid,
             run_time_utc: newer_run,
             lead_hours: 12,

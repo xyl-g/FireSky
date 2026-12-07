@@ -523,7 +523,7 @@ pub(crate) fn cycle_files(
     let cams = CAMS_KEY.get_or_init(||Regex::new(
         r"^cams-optics-v2-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.grib$").unwrap());
     let geos = GEOS_KEY.get_or_init(||Regex::new(
-        r"^geosfp-optics-v1-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.fsopt$").unwrap());
+        r"^geosfp-optics-v[12]-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.fsopt$").unwrap());
     let mut groups = BTreeMap::<String, Vec<PathBuf>>::new();
     for entry in files {
         let name = entry
@@ -570,7 +570,7 @@ fn aggregate(
     let cams = CAMS.get_or_init(||Regex::new(
         r"^cams-optics-v2-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.grib$").unwrap());
     let geos = GEOS.get_or_init(||Regex::new(
-        r"^geosfp-optics-v1-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.fsopt$").unwrap());
+        r"^geosfp-optics-v2-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.fsopt$").unwrap());
     for entry in files {
         check(cancel)?;
         let name = entry
@@ -782,11 +782,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cams = root.path().join("cams/2026-11-26/00Z");
         fs::create_dir_all(&cams).unwrap();
-        let fsopt = cams.join("geosfp-optics-v1-2026-11-26-0000-003-testarea.fsopt");
+        let fsopt = cams.join("geosfp-optics-v2-2026-11-26-0000-003-testarea.fsopt");
         crate::geos_fp::write_fsopt(
             &fsopt,
             &crate::geos_fp::FsoptHeader {
-                contract: "firesky-optics-v1".into(),
+                contract: "firesky-optics-v2".into(),
                 source: "geos-fp".into(),
                 valid_time_utc: "2026-11-26T03:00:00+00:00".into(),
                 run_time_utc: "2026-11-26T00:00:00+00:00".into(),
@@ -813,6 +813,45 @@ mod tests {
         let grouped =
             cycle_files("cams", &root.path().join("cams"), &AtomicBool::new(false)).unwrap();
         assert_eq!(grouped["2026-11-26 0000"], vec![fsopt]);
+    }
+
+    #[test]
+    fn aggregate_ignores_unreadable_geosfp_v1_so_area_bounds_stay_clean_for_v2() {
+        let root = tempfile::tempdir().unwrap();
+        let cams = root.path().join("cams/2026-11-26/00Z");
+        fs::create_dir_all(&cams).unwrap();
+        let old_v1 = cams.join("geosfp-optics-v1-2026-11-26-0000-000-deadbeefcafe.fsopt");
+        fs::write(&old_v1, b"legacy-v1-unreadable").unwrap();
+        let valid_v2 = cams.join("geosfp-optics-v2-2026-11-26-0000-003-deadbeefcafe.fsopt");
+        crate::geos_fp::write_fsopt(
+            &valid_v2,
+            &crate::geos_fp::FsoptHeader {
+                contract: "firesky-optics-v2".into(),
+                source: "geos-fp".into(),
+                valid_time_utc: "2026-11-26T03:00:00+00:00".into(),
+                run_time_utc: "2026-11-26T00:00:00+00:00".into(),
+                lead_hours: 3,
+                n_lat: 2,
+                n_lon: 2,
+                pressure_levels: crate::native::cams::LEVELS.to_vec(),
+                bounds: [32.0, 118.0, 28.0, 122.0],
+            },
+            &[28.0, 32.0],
+            &[118.0, 122.0],
+            &[0.2; 4],
+            &vec![1e-5; 4 * 11],
+        )
+        .unwrap();
+
+        let snapshot = scan(
+            Source::Cams,
+            &root.path().join("cams"),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(snapshot["total_file_count"], 2);
+        assert_eq!(snapshot["file_count"], 1);
+        assert!(snapshot["area_bounds"]["deadbeefcafe"].is_array());
     }
 
     #[cfg(unix)]

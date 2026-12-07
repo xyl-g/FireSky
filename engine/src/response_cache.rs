@@ -287,7 +287,7 @@ fn verify_bundle(
     }
     let (source, _) = json_file(&root.join("cross_section_source.json"))?;
     require(
-        source["contract"] == "rust-cross-section-source-v1"
+        source["contract"] == "rust-cross-section-source-v2"
             && source["model_source"] == "ec"
             && source["profile_bundles"] == metadata["profile_bundles"]
             && source["pressure_levels"] == metadata["pressure_levels"]
@@ -307,12 +307,13 @@ fn verify_bundle(
         )?;
         let child = verify_files(
             &root.join(&folder).join("manifest.json"),
-            "regional-profiles-v1",
+            "regional-profiles-v2",
         )?;
         require(
             identity(&descriptor["identity"])? == child.manifest
-                && child.shapes.len() == 1
+                && child.shapes.len() == 2
                 && child.shapes.get("profiles") == Some(&vec![cells, levels.len() as u64, 24])
+                && child.shapes.get("families") == Some(&vec![cells, levels.len() as u64])
                 && child.metadata["frame_index"] == i
                 && child.metadata["hour"] == hours[i]
                 && child.metadata["pressure_levels"] == metadata["pressure_levels"]

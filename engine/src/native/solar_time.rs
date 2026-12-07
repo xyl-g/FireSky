@@ -78,23 +78,64 @@ pub fn crossing(
         return Err("crossing requires finite elevation and search minutes in 0..1440".into());
     }
     let delta = Duration::microseconds((search * 60.0 * 1e6).round_ties_even() as i64);
-    let mut start = add(anchor, -delta)?;
-    let mut end = add(anchor, delta)?;
-    let lower = position(point, start)[0];
-    let upper = position(point, end)[0];
-    if target < lower.min(upper) || target > lower.max(upper) {
-        return Ok(None);
-    }
-    for _ in 0..42 {
-        let middle = add(start, half(end - start)?)?;
-        let value = position(point, middle)[0];
-        if (rising && value < target) || (!rising && value > target) {
-            start = middle;
-        } else {
-            end = middle;
+    let start = add(anchor, -delta)?;
+    let end = add(anchor, delta)?;
+    let mut left = start;
+    let mut left_residual = position(point, left)[0] - target;
+    let mut closest: Option<(i64, DateTime<Utc>)> = None;
+    let mut consider = |candidate: DateTime<Utc>| {
+        let distance_us = (candidate - anchor)
+            .num_microseconds()
+            .map(|d| d.abs())
+            .unwrap_or(i64::MAX);
+        if closest.is_none_or(|(best_dist, _)| distance_us < best_dist) {
+            closest = Some((distance_us, candidate));
         }
+    };
+    while left < end {
+        let right = (left + Duration::minutes(15)).min(end);
+        let right_residual = position(point, right)[0] - target;
+        let brackets = if rising {
+            left_residual <= 0.0 && right_residual >= 0.0
+        } else {
+            left_residual >= 0.0 && right_residual <= 0.0
+        };
+        if brackets {
+            let root = if left_residual == 0.0 {
+                let slope = if rising {
+                    position(point, add(left, Duration::seconds(30))?)[0] - target > 0.0
+                        || right_residual > 0.0
+                } else {
+                    position(point, add(left, Duration::seconds(30))?)[0] - target < 0.0
+                        || right_residual < 0.0
+                };
+                if !slope {
+                    left = right;
+                    left_residual = right_residual;
+                    continue;
+                }
+                left
+            } else if right_residual == 0.0 {
+                right
+            } else {
+                let (mut lower, mut upper) = (left, right);
+                for _ in 0..42 {
+                    let middle = add(lower, half(upper - lower)?)?;
+                    let residual = position(point, middle)[0] - target;
+                    if (rising && residual < 0.0) || (!rising && residual > 0.0) {
+                        lower = middle;
+                    } else {
+                        upper = middle;
+                    }
+                }
+                add(lower, half(upper - lower)?)?
+            };
+            consider(root);
+        }
+        left = right;
+        left_residual = right_residual;
     }
-    Ok(Some(add(start, half(end - start)?)?))
+    Ok(closest.map(|(_, time)| time))
 }
 
 pub fn shadow_speed(point: Point, time: DateTime<Utc>) -> Result<f64, String> {
@@ -312,6 +353,29 @@ pub unsafe extern "C" fn firesky_solar_glow_window_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossing_finds_directional_roots_inside_a_short_day_search() {
+        let point = Point {
+            lat: 75.0,
+            lon: 0.0,
+            elevation_m: 0.0,
+        };
+        let anchor = DateTime::parse_from_rfc3339("2026-10-28T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let target = 90.0 - super::super::astronomy::apparent_event_zenith(0.0);
+        let sunrise = crossing(point, anchor, target, true, 360.0)
+            .unwrap()
+            .unwrap();
+        let sunset = crossing(point, anchor, target, false, 360.0)
+            .unwrap()
+            .unwrap();
+        assert!(sunrise < anchor && sunset > anchor);
+        assert!((position(point, sunrise)[0] - target).abs() < 0.0015);
+        assert!((position(point, sunset)[0] - target).abs() < 0.0015);
+    }
+
     #[test]
     fn half_uses_bankers_rounding() {
         for (input, expected) in [(1, 0), (3, 2), (5, 2), (-1, 0), (-3, -2)] {
@@ -408,5 +472,22 @@ mod tests {
             .unwrap()
             .expect("valid target depth window");
         assert!(window.maximum_distance > expected_max);
+    }
+
+    #[test]
+    fn crossing_selects_root_closest_to_anchor_when_window_contains_two_days() {
+        let point = Point {
+            lat: 35.0,
+            lon: 0.0,
+            elevation_m: 0.0,
+        };
+        let anchor = DateTime::from_timestamp(1781697600, 0).unwrap(); // 2026-06-17T12:00Z
+        let sunset = crossing(point, anchor, 0.0, false, 1440.0)
+            .unwrap()
+            .expect("sunset crossing");
+        assert!(
+            (sunset - anchor).num_hours().abs() <= 12,
+            "crossing returned distant root instead of nearest to anchor: {sunset}"
+        );
     }
 }

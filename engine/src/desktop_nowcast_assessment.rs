@@ -17,8 +17,8 @@
 //! 3. The signal sort is stable, so equal scores keep storage (query) order.
 
 use crate::native::{
-    aerosol_transmission_samples_impl, angular_difference, curvature_drop_m, estimated_cloud_base,
-    py_clamp, solar_illumination_elevation_deg, v2_apparent_cloud_elevation,
+    aerosol_transmission_samples_in_sector_impl, angular_difference, curvature_drop_m,
+    estimated_cloud_base, py_clamp, solar_illumination_elevation_deg, v2_apparent_cloud_elevation,
     v2_feature_metrics_row, FEATURE_ROW_V2_CLOUD_PROBABILITY_GIVEN_CLOUD,
     FEATURE_ROW_V2_FIELD_COUNT, FEATURE_ROW_V2_FOOTPRINT_AZIMUTH_WIDTH_DEG,
     FEATURE_ROW_V2_FOOTPRINT_FAR_DISTANCE_KM, FEATURE_ROW_V2_FOOTPRINT_NEAR_DISTANCE_KM,
@@ -36,10 +36,19 @@ const MAX_REQUEST_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FEATURES: usize = 250_000;
 const MAX_SCANS: usize = 16;
-const ASSESSMENT_CONTRACT: &str = "rust-desktop-nowcast-assessment-v2";
-const ASSESSMENT_FILE_CONTRACT: &str = "rust-desktop-nowcast-assessment-file-v1";
+const ASSESSMENT_CONTRACT: &str = "rust-desktop-nowcast-assessment-v5";
+const ASSESSMENT_FILE_CONTRACT: &str = "rust-desktop-nowcast-assessment-file-v2";
 const FEATURE_ROW_CONTRACT: &str = "hsd-assessment-feature-row-v2";
-const SATELLITE_SCORING_SCOPE: &str = "satellite_sector_proxy_v1";
+const SATELLITE_SCORING_SCOPE: &str = "satellite_sector_proxy_v5";
+const REQUIRED_FEATURE_FIELDS: [&str; 7] = [
+    "lat",
+    "lon",
+    "distance_km",
+    "bearing_deg",
+    "pressure_hpa",
+    "geopotential_height_m",
+    "rh_percent",
+];
 
 const EARTH_RADIUS_KM: f64 = 6371.0;
 const MAX_ANALYSIS_RADIUS_KM: f64 = 1000.0;
@@ -76,6 +85,8 @@ pub struct ScanInput {
     #[serde(default)]
     forecast_hour: i64,
     features: Vec<Vec<Option<f64>>>,
+    #[serde(default)]
+    retrieved_phases: Vec<Option<String>>,
     solar_elevation_deg: f64,
     solar_azimuth_deg: f64,
     #[serde(default)]
@@ -181,6 +192,7 @@ pub struct PathSample {
 struct Feature<'a> {
     row: &'a [f64; FEATURE_ROW_V2_FIELD_COUNT],
     metrics: &'a [f64; METRIC_COUNT],
+    retrieved_phase: Option<&'a str>,
 }
 
 impl Feature<'_> {
@@ -216,6 +228,10 @@ impl Feature<'_> {
     }
     fn cloud_ice_kg_kg(&self) -> Option<f64> {
         optional(self.row[13])
+    }
+    fn retrieved_phase(&self) -> Option<&str> {
+        self.retrieved_phase
+            .filter(|phase| matches!(*phase, "ice" | "water" | "mixed"))
     }
     fn source_lat(&self) -> Option<f64> {
         optional(self.row[14])
@@ -326,6 +342,17 @@ fn angular_difference_deg(a: f64, b: f64) -> f64 {
     angular_difference(a, b)
 }
 
+fn solar_alignment_score(
+    target_delta_deg: f64,
+    solar_delta_deg: f64,
+    target_tolerance_deg: f64,
+    solar_tolerance_deg: f64,
+) -> f64 {
+    let target_offset = target_delta_deg / target_tolerance_deg.max(1.0);
+    let solar_offset = solar_delta_deg / solar_tolerance_deg.max(1.0);
+    clamp(1.0 - target_offset.min(solar_offset))
+}
+
 /// `round(x, n)` with Python semantics: half-even on the exact binary value.
 /// `x * 10^n` is computed exactly in u128 from the mantissa/exponent split,
 /// so no float-multiply rounding can move a value across a decimal boundary.
@@ -381,6 +408,19 @@ fn python_round(value: f64, digits: u32) -> f64 {
 
 fn clamp(value: f64) -> f64 {
     py_clamp(value, 0.0, 1.0)
+}
+
+fn material_quality_for_scoring(
+    candidates: [Option<f64>; 3],
+    satellite_fallback: Option<f64>,
+) -> f64 {
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|value| *value != 0.0)
+        .or(satellite_fallback)
+        .map(clamp)
+        .unwrap_or(0.0)
 }
 
 fn curvature_drop_at_distance_m(distance_km: f64) -> f64 {
@@ -484,11 +524,12 @@ fn solar_ray_height_at_distance_m(
     target_height_m: f64,
     sample_distance_km: f64,
     solar_elevation_deg: f64,
+    sector_delta_deg: f64,
 ) -> f64 {
     let distance_delta_m = (sample_distance_km - target_distance_km) * 1000.0;
     let target_local_elevation_rad = solar_illumination_elevation_deg(solar_elevation_deg)
         .to_radians()
-        + target_distance_km / EARTH_RADIUS_KM;
+        + target_distance_km / EARTH_RADIUS_KM * sector_delta_deg.to_radians().cos();
     target_height_m
         + target_local_elevation_rad.tan() * distance_delta_m
         + distance_delta_m * distance_delta_m / (2.0 * EARTH_RADIUS_KM * 1000.0)
@@ -984,6 +1025,19 @@ fn build_cloud_columns(
             let score = score_of(position);
             liquid_presence = liquid_presence.max(score.liquid);
             ice_presence = ice_presence.max(score.ice);
+            let feature = &features[position];
+            if feature.cloud_liquid_kg_kg().is_none() && feature.cloud_ice_kg_kg().is_none() {
+                match feature.retrieved_phase() {
+                    Some("ice") => ice_presence = ice_presence.max(score.presence),
+                    Some("water") => liquid_presence = liquid_presence.max(score.presence),
+                    Some("mixed") => {
+                        let mixed_support = 0.5 * score.presence;
+                        ice_presence = ice_presence.max(mixed_support);
+                        liquid_presence = liquid_presence.max(mixed_support);
+                    }
+                    _ => {}
+                }
+            }
             explicit_cloud_evidence =
                 explicit_cloud_evidence.max(score.explicit.max(score.horizontal));
         }
@@ -1360,6 +1414,7 @@ pub struct CandidateSignalOutput {
     cloud_fraction_percent: Option<f64>,
     cloud_liquid_kg_kg: Option<f64>,
     cloud_ice_kg_kg: Option<f64>,
+    retrieved_phase: Option<String>,
     atmospheric_clarity_score: f64,
     illumination_score: f64,
     horizon_gap_score: f64,
@@ -1563,6 +1618,7 @@ fn solar_inflow_blocking_risk(
             target_height_m,
             feature.distance_km(),
             solar_elevation_deg,
+            angular_difference_deg(target.bearing_deg(), solar_azimuth_deg),
         );
         let cloud_base = feature.cloud_base_m();
         let intersection =
@@ -1572,18 +1628,16 @@ fn solar_inflow_blocking_risk(
         }
         let distance_factor =
             clamp(1.0 - (gap_km - 20.0) / (MAX_SOLAR_INFLOW_BLOCKER_DISTANCE_KM - 20.0));
-        let raw_alignment = 1.0
-            - (angular_difference_deg(feature.bearing_deg(), target.bearing_deg())
-                / bearing_tolerance.max(1.0))
-            .max(
-                angular_difference_deg(feature.bearing_deg(), solar_azimuth_deg)
-                    / solar_tolerance.max(1.0),
-            );
         let far_factor = if gap_km <= 360.0 { 1.0 } else { 0.72 };
         max_penalty = max_penalty.max(
             opacity
                 * intersection
-                * clamp(raw_alignment)
+                * solar_alignment_score(
+                    angular_difference_deg(feature.bearing_deg(), target.bearing_deg()),
+                    angular_difference_deg(feature.bearing_deg(), solar_azimuth_deg),
+                    bearing_tolerance,
+                    solar_tolerance,
+                )
                 * (0.45 + 0.55 * distance_factor)
                 * far_factor,
         );
@@ -1744,9 +1798,11 @@ fn assess_horizon_illumination_discrimination_from_corridor(
     features: &[Feature<'_>],
     sunward_columns: &[(&CloudColumnOutput, f64)],
     candidate_distance_km: f64,
+    candidate_bearing_deg: f64,
     candidate_cloud_base_m: f64,
     required_height_m: f64,
     solar_elevation_deg: f64,
+    solar_azimuth_deg: f64,
 ) -> HorizonIlluminationDiscrimination {
     if solar_elevation_deg >= 0.0 {
         return HorizonIlluminationDiscrimination {
@@ -1767,6 +1823,7 @@ fn assess_horizon_illumination_discrimination_from_corridor(
             candidate_cloud_base_m,
             column.distance_km,
             solar_elevation_deg,
+            angular_difference_deg(candidate_bearing_deg, solar_azimuth_deg),
         );
         let col_block = column_sub_ray_blocking_depth(features, column, ray_height_m);
         weight_sum += align_weight;
@@ -1818,9 +1875,11 @@ fn assess_horizon_illumination_discrimination(
         features,
         &sunward,
         candidate_distance_km,
+        solar_azimuth_deg,
         candidate_cloud_base_m,
         required_height_m,
         solar_elevation_deg,
+        solar_azimuth_deg,
     )
 }
 
@@ -1951,14 +2010,22 @@ fn assess_candidates(
     // The aerosol batch is the same implementation the Python path calls via
     // firesky_aerosol_transmission_batch, so its outputs match bit-for-bit.
     for (row_index, values) in aerosol_inputs.iter().enumerate() {
-        let samples = aerosol_transmission_samples_impl(
-            values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7],
+        let eligible_row = &eligible[row_index];
+        let samples = aerosol_transmission_samples_in_sector_impl(
+            values[0],
+            values[1],
+            values[2],
+            values[3],
+            values[4],
+            values[5],
+            values[6],
+            values[7],
+            eligible_row.sector_delta,
         );
         let minimum = samples.iter().copied().fold(f64::INFINITY, f64::min);
         let maximum = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let spread = maximum - minimum;
         let weight = ((samples[0] + samples[1] + samples[2]) / 3.0 - 0.15 * spread).clamp(0.0, 1.0);
-        let eligible_row = &eligible[row_index];
         let position = eligible_row.position;
         let sector_delta = eligible_row.sector_delta;
         let required_height = eligible_row.required_height;
@@ -1971,9 +2038,11 @@ fn assess_candidates(
             features,
             &sunward_horizon_columns,
             feature.distance_km(),
+            feature.bearing_deg(),
             cloud_base_m,
             required_height,
             solar_elevation_deg,
+            solar_azimuth_deg,
         );
         let raw_illumination_score = clamp((cloud_base_m - required_height + 700.0) / 2600.0);
         let illumination_score = if solar_elevation_deg < 0.0 {
@@ -2075,6 +2144,7 @@ fn assess_candidates(
             cloud_fraction_percent: feature.cloud_fraction_percent(),
             cloud_liquid_kg_kg: feature.cloud_liquid_kg_kg(),
             cloud_ice_kg_kg: feature.cloud_ice_kg_kg(),
+            retrieved_phase: feature.retrieved_phase().map(str::to_owned),
             atmospheric_clarity_score: atmospheric_clarity,
             illumination_score,
             horizon_gap_score: horizon_disc.horizon_gap_score,
@@ -2312,12 +2382,34 @@ fn build_result(request: AssessmentRequest) -> Result<AssessmentOutput, String> 
                     "feature row {row_index} must have {FEATURE_ROW_V2_FIELD_COUNT} columns"
                 ));
             }
+            for (field_index, field_name) in REQUIRED_FEATURE_FIELDS.iter().enumerate() {
+                if !row[field_index].is_some_and(f64::is_finite) {
+                    return Err(format!(
+                        "feature row {row_index} required field {field_name} must be finite"
+                    ));
+                }
+            }
             let mut packed = [f64::NAN; FEATURE_ROW_V2_FIELD_COUNT];
             for (cell, value) in row.iter().enumerate() {
                 packed[cell] = value.unwrap_or(f64::NAN);
             }
             rows_v2.push(packed);
         }
+        let retrieved_phases: Vec<Option<&str>> = if scan.retrieved_phases.is_empty() {
+            vec![None; feature_count]
+        } else {
+            if scan.retrieved_phases.len() != feature_count {
+                return Err("retrieved_phases must align with feature rows".into());
+            }
+            scan.retrieved_phases
+                .iter()
+                .map(|phase| match phase.as_deref() {
+                    None | Some("unknown") => Ok(None),
+                    Some(value @ ("ice" | "water" | "mixed")) => Ok(Some(value)),
+                    Some(_) => Err("retrieved phase is invalid".to_string()),
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let metrics: Vec<[f64; METRIC_COUNT]> = rows_v2
             .iter()
             .map(|row| {
@@ -2327,9 +2419,11 @@ fn build_result(request: AssessmentRequest) -> Result<AssessmentOutput, String> 
         let features: Vec<Feature<'_>> = rows_v2
             .iter()
             .zip(metrics.iter())
-            .map(|(row, metric)| Feature {
+            .zip(&retrieved_phases)
+            .map(|((row, metric), phase)| Feature {
                 row,
                 metrics: metric,
+                retrieved_phase: *phase,
             })
             .collect();
         let index = SpatialIndex::build(&features);
@@ -2434,7 +2528,10 @@ fn build_result(request: AssessmentRequest) -> Result<AssessmentOutput, String> 
         scan_block_risk.push(
             scan.solar_incoming_block_risk
                 .max(solar_inflow_blockage.as_ref().map_or(0.0, |v| v.score))
-                .max(cross_section.blocking_risk),
+                .max(cross_section_blocking_risk_for_scoring(
+                    cross_section.samples_count,
+                    cross_section.blocking_risk,
+                )),
         );
         scan_load_overrides.push((
             scan.forward_burnable_cloud_load,
@@ -2455,36 +2552,30 @@ fn build_result(request: AssessmentRequest) -> Result<AssessmentOutput, String> 
         let burnable = clamp(step.forward_burnable_cloud_field_amount);
         let local_view = clamp(step.observer_local_cloud_field_amount);
         let incoming_block = clamp(scan_block_risk[index]);
-        let material_quality = {
-            let candidate_quality = step
-                .top_candidate
-                .as_ref()
-                .map(|signal| signal.cloud_type_burnability_score);
-            let boundary_quality = step
-                .top_boundary
-                .as_ref()
-                .map(|signal| signal.cloud_type_burnability_score);
-            let hole_quality = step
-                .top_cloud_hole
-                .as_ref()
-                .map(|signal| signal.rear_target_burnability_score);
-            // Python `or` truthiness: a 0.0 quality falls through to the next.
-            let quality = [candidate_quality, boundary_quality, hole_quality]
-                .into_iter()
-                .flatten()
-                .find(|value| *value != 0.0)
-                .unwrap_or(0.0);
-            clamp(quality)
-        };
-        let material_quality = match scan_material[index] {
-            Some(evidence) => clamp(evidence),
-            None => material_quality,
-        };
+        let material_quality = material_quality_for_scoring(
+            [
+                step.top_candidate
+                    .as_ref()
+                    .map(|signal| signal.cloud_type_burnability_score),
+                step.top_boundary
+                    .as_ref()
+                    .map(|signal| signal.cloud_type_burnability_score),
+                step.top_cloud_hole
+                    .as_ref()
+                    .map(|signal| signal.rear_target_burnability_score),
+            ],
+            scan_material[index],
+        );
         let (load_override, material_override, incoming_override) = scan_load_overrides[index];
         let derived_material_load = burnable * 2.5 * material_quality;
         let material_load = py_clamp(material_override.unwrap_or(derived_material_load), 0.0, 2.5);
-        let burn_load = py_clamp(load_override.unwrap_or(material_load), 0.0, 2.5);
         let incoming_aerosol_load = py_clamp(incoming_override.unwrap_or(material_load), 0.0, 2.5);
+        // Candidate transmission already combines the incoming and return
+        // paths. Apply its established perceptual factor once at the load
+        // consumed by the shared scorer; explicit precomputed loads remain
+        // authoritative.
+        let path_adjusted_load = incoming_aerosol_load * step.scoring_aerosol_path_factor;
+        let burn_load = py_clamp(load_override.unwrap_or(path_adjusted_load), 0.0, 2.5);
         let ceiling = match &steps[index].observation_score_ceiling {
             Some(value) => py_clamp(
                 *value * crate::native::empirical::MAX_SCORE,
@@ -2553,7 +2644,7 @@ fn build_result(request: AssessmentRequest) -> Result<AssessmentOutput, String> 
         fields["scoring_scope"] = json!(SATELLITE_SCORING_SCOPE);
         fields["quality_coverage_source"] = json!(coverage_source);
         fields["score_formula"] = json!(
-            "satellite sector cloud posterior and candidate-path diagnostics -> shared empirical material, aerosol, visibility and duration response");
+            "satellite sector cloud posterior and candidate-path diagnostics -> shared empirical material, selected aerosol-path, visibility and duration response");
         fields["forward_sector_half_angle_deg"] = json!(60.0);
         fields["candidate_sector_half_angle_deg"] = json!(70.0);
     }
@@ -2595,6 +2686,74 @@ mod tests {
             row[index] = value;
         }
         row
+    }
+
+    fn low_cloud_row(
+        lat: f64,
+        lon: f64,
+        distance_km: f64,
+        bearing_deg: f64,
+        cloud_fraction_percent: f64,
+        near_km: f64,
+        far_km: f64,
+    ) -> [f64; FEATURE_ROW_V2_FIELD_COUNT] {
+        row([
+            (0, lat),
+            (1, lon),
+            (2, distance_km),
+            (3, bearing_deg),
+            (4, 850.0),
+            (5, 1500.0),
+            (
+                6,
+                if cloud_fraction_percent > 0.0 {
+                    100.0
+                } else {
+                    10.0
+                },
+            ),
+            (11, cloud_fraction_percent),
+            (
+                12,
+                if cloud_fraction_percent > 0.0 {
+                    0.001
+                } else {
+                    0.0
+                },
+            ),
+            (FEATURE_ROW_V2_FOOTPRINT_AZIMUTH_WIDTH_DEG, 15.0),
+            (FEATURE_ROW_V2_FOOTPRINT_NEAR_DISTANCE_KM, near_km),
+            (FEATURE_ROW_V2_FOOTPRINT_FAR_DISTANCE_KM, far_km),
+        ])
+    }
+
+    fn low_cloud_penalty_for_rows(
+        rows: &[[f64; FEATURE_ROW_V2_FIELD_COUNT]],
+        solar_azimuth_deg: f64,
+    ) -> f64 {
+        let metrics = vec![[0.0; METRIC_COUNT]; rows.len()];
+        let features: Vec<Feature<'_>> = rows
+            .iter()
+            .zip(&metrics)
+            .map(|(row, metrics)| Feature {
+                row,
+                metrics,
+                retrieved_phase: None,
+            })
+            .collect();
+        let index = SpatialIndex::build(&features);
+        low_cloud_penalty(&features, &index, solar_azimuth_deg)
+    }
+
+    #[test]
+    fn cloud_edge_reach_includes_observer_and_cloud_horizons() {
+        let observer_height_km = 2.0;
+        let cloud_height_km = 3.0;
+        let expected = (2.0 * EARTH_RADIUS_KM * observer_height_km).sqrt()
+            + (2.0 * EARTH_RADIUS_KM * cloud_height_km).sqrt();
+        let actual = cloud_edge_max_distance_km(3000.0, 2000.0);
+        assert!((actual - expected).abs() < 1e-9);
+        assert!(actual > 300.0);
     }
 
     #[test]
@@ -2684,6 +2843,7 @@ mod tests {
         let unknown = Feature {
             row: &missing,
             metrics: &metrics,
+            retrieved_phase: None,
         };
         assert_eq!(feature_blocker_opacity_standalone(&unknown), 0.0);
         assert_eq!(feature_cloud_opacity_standalone(&unknown), 0.0);
@@ -2704,16 +2864,45 @@ mod tests {
                 Feature {
                     row: &low,
                     metrics: &metrics,
+                    retrieved_phase: None,
                 },
                 Feature {
                     row: &high,
                     metrics: &metrics,
+                    retrieved_phase: None,
                 },
             ];
             low_cloud_penalty(&features, &SpatialIndex::build(&features), 45.0)
         };
         assert!(evaluate(0.08) < 0.08);
         assert!(evaluate(1.0) > 0.90);
+    }
+
+    #[test]
+    fn low_cloud_penalty_includes_center_sample_for_every_solar_azimuth() {
+        let center = low_cloud_row(30.0, 120.0, 0.0, 0.0, 100.0, 0.0, 10.0);
+        for azimuth in [0.0, 90.0, 180.0, 270.0] {
+            let penalty = low_cloud_penalty_for_rows(&[center], azimuth);
+            assert!(penalty > 0.95, "azimuth={azimuth}, penalty={penalty}");
+        }
+    }
+
+    #[test]
+    fn low_cloud_penalty_includes_footprints_crossing_sector_edge() {
+        let edge = low_cloud_row(30.0, 120.0, 50.0, 77.0, 100.0, 40.0, 60.0);
+        let penalty = low_cloud_penalty_for_rows(&[edge], 0.0);
+        assert!(penalty > 0.95, "edge footprint penalty={penalty}");
+    }
+
+    #[test]
+    fn low_cloud_penalty_uses_only_observed_footprint_area() {
+        let cloudy = low_cloud_row(30.0, 120.0, 50.0, 0.0, 100.0, 40.0, 60.0);
+        let clear = low_cloud_row(30.0, 120.1, 50.0, 30.0, 0.0, 40.0, 60.0);
+        let penalty = low_cloud_penalty_for_rows(&[cloudy, clear], 0.0);
+        assert!(
+            (0.45..=0.55).contains(&penalty),
+            "observed-area penalty={penalty}"
+        );
     }
 
     #[test]
@@ -2762,6 +2951,7 @@ mod tests {
             valid_time_utc: valid_time_utc.to_string(),
             forecast_hour: 0,
             features,
+            retrieved_phases: Vec::new(),
             solar_elevation_deg: 20.0,
             solar_azimuth_deg: 150.0,
             radar: None,
@@ -2772,6 +2962,23 @@ mod tests {
             forward_burnable_cloud_incoming_aerosol_load: None,
             observer_lat: None,
         }
+    }
+
+    #[test]
+    fn candidate_material_quality_takes_precedence_over_satellite_fallback() {
+        assert_eq!(
+            material_quality_for_scoring([Some(0.93), Some(0.62), Some(0.48)], Some(0.72)),
+            0.93
+        );
+    }
+
+    #[test]
+    fn satellite_material_quality_is_used_only_when_candidate_quality_is_missing() {
+        assert_eq!(
+            material_quality_for_scoring([None, None, None], Some(0.72)),
+            0.72
+        );
+        assert_eq!(material_quality_for_scoring([None, None, None], None), 0.0);
     }
 
     #[test]
@@ -2798,6 +3005,121 @@ mod tests {
                 .unwrap()
                 .contains("360°"));
         }
+    }
+
+    #[test]
+    fn assessment_rejects_missing_required_feature_fields() {
+        let values = row([]);
+        let mut fields = values
+            .into_iter()
+            .map(|value| value.is_finite().then_some(value))
+            .collect::<Vec<_>>();
+        fields[5] = None;
+        let scan = empty_scan(vec![fields]);
+
+        match build_result(batch_request(vec![scan])) {
+            Err(error) => assert!(error.contains("geopotential_height_m")),
+            Ok(_) => panic!("missing required row field was accepted"),
+        }
+    }
+
+    #[test]
+    fn retrieved_ice_phase_classifies_high_satellite_cloud_as_cirrus() {
+        let values = row([
+            (4, 300.0),
+            (5, 9000.0),
+            (6, 85.0),
+            (FEATURE_ROW_V2_HORIZONTAL_CLOUD_PROBABILITY, 0.85),
+            (FEATURE_ROW_V2_CLOUD_PROBABILITY_GIVEN_CLOUD, 0.85),
+        ]);
+        let fields = values
+            .into_iter()
+            .map(|value| value.is_finite().then_some(value))
+            .collect();
+        let mut scan = empty_scan(vec![fields]);
+        scan.retrieved_phases = vec![Some("ice".into())];
+
+        let result = build_result(batch_request(vec![scan])).unwrap();
+        let AssessmentScanOutput::Full(step) = &result.scans[0] else {
+            panic!("expected full step");
+        };
+        assert_eq!(step.columns[0].cloud_type, "卷云");
+    }
+
+    #[test]
+    fn color_phase_uses_retrieval_when_condensate_is_absent() {
+        let phase = cloud_phase_diagnosis(None, None, Some("ice"));
+        assert_eq!(phase.label, "ice");
+        assert_eq!(phase.ice_fraction, Some(1.0));
+        assert!(phase.confidence > 0.0);
+    }
+
+    #[test]
+    fn assessment_contract_versions_changed_scoring_semantics_without_changing_feature_rows() {
+        let result = build_result(batch_request(vec![empty_scan(vec![])])).unwrap();
+        assert_eq!(result.contract, "rust-desktop-nowcast-assessment-v5");
+        assert_eq!(result.feature_row_contract, "hsd-assessment-feature-row-v2");
+        assert_eq!(
+            result.quality["metadata"]["scoring_scope"],
+            "satellite_sector_proxy_v5"
+        );
+        assert_eq!(
+            result.quality["event"]["components"]["scoring_scope"],
+            "satellite_sector_proxy_v5"
+        );
+    }
+
+    #[test]
+    fn missing_cross_section_samples_do_not_enter_blocking_score() {
+        let result = build_result(batch_request(vec![empty_scan(vec![])])).unwrap();
+        assert_eq!(result.rows[0][5], 0.0);
+    }
+
+    #[test]
+    fn observed_cross_section_blocking_risk_remains_in_scoring() {
+        assert_eq!(cross_section_blocking_risk_for_scoring(12, 0.73), 0.73);
+    }
+
+    #[test]
+    fn reliable_radar_path_precipitation_still_applies_a_score_ceiling() {
+        let mut scan = empty_scan(vec![]);
+        scan.radar = Some(RadarInput {
+            source: Some("rainviewer".into()),
+            coverage_ratio: Some(1.0),
+            age_minutes: Some(5.0),
+            max_dbz: None,
+            local_precip_ratio: Some(0.0),
+            path_precip_ratio: Some(1.0),
+            convective_ratio: Some(0.0),
+            convective_risk: Some(0.0),
+        });
+
+        let result = build_result(batch_request(vec![scan])).unwrap();
+        assert!(result.score_ceiling_applied);
+        let expected = 0.12 * crate::native::empirical::MAX_SCORE;
+        assert!((result.rows[0][16] - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn local_radar_convection_is_diagnostic_without_a_path_score_ceiling() {
+        let diagnostics = radar_diagnostics(json!({
+            "source":"rainviewer",
+            "coverage_ratio":1.0,
+            "age_minutes":5.0,
+            "max_dbz":50.0,
+            "local_precip_ratio":1.0,
+            "path_precip_ratio":0.0,
+            "convective_ratio":0.0,
+            "convective_risk":0.0
+        }))
+        .unwrap();
+
+        assert!(diagnostics["effective_convective_risk"].as_f64().unwrap() > 0.9);
+        assert_eq!(diagnostics["effective_path_blocking_risk"], 0.0);
+        assert_eq!(
+            diagnostics["convective_score_ceiling"].as_f64().unwrap(),
+            1.0
+        );
     }
 
     #[test]
@@ -2853,6 +3175,104 @@ mod tests {
         assert_eq!(result.rows[2][8], 10.0);
         // The valid column defaults to 1.0 without a core window.
         assert_eq!(result.rows[0][17], 1.0);
+    }
+
+    #[test]
+    fn solar_alignment_keeps_a_blocker_that_matches_either_accepted_sector() {
+        let target_aligned = solar_alignment_score(2.0, 88.0, 16.0, 18.0);
+        let solar_aligned = solar_alignment_score(80.0, 3.0, 16.0, 18.0);
+        let outside_both = solar_alignment_score(20.0, 30.0, 16.0, 18.0);
+        assert!((target_aligned - 0.875).abs() < 1e-12);
+        assert!((solar_aligned - (1.0 - 3.0 / 18.0)).abs() < 1e-12);
+        assert_eq!(outside_both, 0.0);
+    }
+
+    #[test]
+    fn solar_ray_curvature_projects_target_offset_onto_solar_azimuth() {
+        let target_distance_km = 400.0;
+        let sample_distance_km = 500.0;
+        let target_height_m = 1200.0;
+        let solar_elevation_deg = -5.0;
+        let local_elevation = solar_illumination_elevation_deg(solar_elevation_deg).to_radians()
+            + target_distance_km / EARTH_RADIUS_KM * 60.0_f64.to_radians().cos();
+        let distance_delta_m = (sample_distance_km - target_distance_km) * 1000.0;
+        let expected = target_height_m
+            + local_elevation.tan() * distance_delta_m
+            + distance_delta_m.powi(2) / (2.0 * EARTH_RADIUS_KM * 1000.0);
+
+        let actual = solar_ray_height_at_distance_m(
+            target_distance_km,
+            target_height_m,
+            sample_distance_km,
+            solar_elevation_deg,
+            60.0,
+        );
+        let aligned = solar_ray_height_at_distance_m(
+            target_distance_km,
+            target_height_m,
+            sample_distance_km,
+            solar_elevation_deg,
+            0.0,
+        );
+
+        assert!((actual - expected).abs() < 1e-9);
+        assert!(aligned > actual);
+    }
+
+    #[test]
+    fn boundary_clearance_ignores_clouds_that_do_not_intersect_the_observer_ray() {
+        let blocker_row = row([
+            (2, 25.0),
+            (3, 0.0),
+            (4, 400.0),
+            (5, 6_000.0),
+            (11, 100.0),
+            (12, 0.001),
+        ]);
+        let boundary_row = row([
+            (2, 100.0),
+            (3, 0.0),
+            (4, 400.0),
+            (5, 2_000.0),
+            (11, 100.0),
+            (12, 0.001),
+        ]);
+        let mut above_ray_metrics = [0.0; METRIC_COUNT];
+        above_ray_metrics[5] = 1.0;
+        above_ray_metrics[6] = 1.0;
+        above_ray_metrics[7] = 5_000.0;
+        let mut crossing_ray_metrics = above_ray_metrics;
+        crossing_ray_metrics[7] = 300.0;
+        let boundary_metrics = [0.0; METRIC_COUNT];
+
+        let evaluate = |blocker_metrics: &[f64; METRIC_COUNT]| {
+            let features = [
+                Feature {
+                    row: &blocker_row,
+                    metrics: blocker_metrics,
+                    retrieved_phase: None,
+                },
+                Feature {
+                    row: &boundary_row,
+                    metrics: &boundary_metrics,
+                    retrieved_phase: None,
+                },
+            ];
+            boundary_path_clearance(
+                &features,
+                &SpatialIndex::build(&features),
+                1,
+                2_000.0,
+                20.0,
+                180.0,
+                0.0,
+            )
+        };
+
+        let above_ray = evaluate(&above_ray_metrics);
+        let crossing_ray = evaluate(&crossing_ray_metrics);
+        assert_eq!(above_ray, 1.0);
+        assert!(crossing_ray < above_ray);
     }
 
     #[test]
@@ -3024,6 +3444,68 @@ mod tests {
     }
 
     #[test]
+    fn shared_quality_row_uses_candidate_material_instead_of_satellite_fallback() {
+        let mut scan = horizon_test_scan(4.0, vec![]);
+        scan.satellite_material_evidence = Some(0.72);
+        let result = build_result(batch_request(vec![scan])).unwrap();
+        let AssessmentScanOutput::Full(step) = &result.scans[0] else {
+            panic!("expected full step");
+        };
+        let candidate_quality = step
+            .top_candidate
+            .as_ref()
+            .expect("fixture has a candidate")
+            .cloud_type_burnability_score;
+        let burnable = result.rows[0][1];
+        let scored_quality = result.rows[0][3] / (2.5 * burnable);
+
+        assert!(burnable > 0.0);
+        assert!((scored_quality - candidate_quality).abs() < 1e-6);
+        assert_ne!(scored_quality, 0.72);
+    }
+
+    #[test]
+    fn nowcast_shared_quality_is_nonincreasing_with_incoming_aod() {
+        let assess = |aod550| {
+            let mut scan = horizon_test_scan(4.0, vec![]);
+            scan.satellite_material_evidence = Some(0.72);
+            scan.features[0][FEATURE_ROW_V2_FOOTPRINT_AZIMUTH_WIDTH_DEG] = Some(120.0);
+            scan.features[0][FEATURE_ROW_V2_FOOTPRINT_NEAR_DISTANCE_KM] = Some(0.0);
+            scan.features[0][FEATURE_ROW_V2_FOOTPRINT_FAR_DISTANCE_KM] = Some(120.0);
+            let mut request = batch_request(vec![scan]);
+            request.aerosol.aod550 = aod550;
+            let result = build_result(request).unwrap();
+            assert!(result.rows[0][1] >= 0.005, "fixture must activate scoring");
+            let AssessmentScanOutput::Full(step) = &result.scans[0] else {
+                panic!("expected full step");
+            };
+            let candidate_transmission = step
+                .top_candidate
+                .as_ref()
+                .map(|candidate| candidate.aerosol_transmission_score)
+                .unwrap_or(1.0);
+            (
+                result.rows[0][2],
+                result.quality["event"]["index"].as_f64().unwrap(),
+                step.scoring_aerosol_path_factor,
+                candidate_transmission,
+            )
+        };
+        let low = assess(0.05);
+        let medium = assess(1.5);
+        let high = assess(4.0);
+
+        assert!(low.0 > medium.0 && medium.0 >= high.0);
+        assert!(low.1 > medium.1 && medium.1 >= high.1);
+        assert!(
+            low.2 > medium.2 && medium.2 >= high.2,
+            "path factors at low/medium/high AOD: {:?}; candidate transmission: {:?}",
+            [low.2, medium.2, high.2],
+            [low.3, medium.3, high.3]
+        );
+    }
+
+    #[test]
     fn negative_elevation_low_overcast_deck_suppresses_dawn_boost() {
         let low_overcast_far: Vec<Vec<Option<f64>>> = vec![240.0, 380.0, 540.0]
             .into_iter()
@@ -3163,6 +3645,7 @@ fn solar_inflow_aerosol_optical_depth(
     target_distance_km: f64,
     target_height_m: f64,
     solar_elevation_deg: f64,
+    sector_delta_deg: f64,
     max_distance_km: f64,
     scale_height_m: f64,
     observer_elevation_m: f64,
@@ -3188,6 +3671,7 @@ fn solar_inflow_aerosol_optical_depth(
             target_height_m,
             distance,
             solar_elevation_deg,
+            sector_delta_deg,
         );
         if height <= 0.0 {
             let fraction = previous_height / (previous_height - height).max(1.0);
@@ -3232,6 +3716,7 @@ fn local_deck_aerosol_transmission_samples(
             0.0,
             cloud_base_m,
             solar_elevation_deg,
+            0.0,
             MAX_SOLAR_INFLOW_BLOCKER_DISTANCE_KM,
             *scale_height_m,
             observer_elevation_m,
@@ -3283,11 +3768,10 @@ fn smoothstep(value: f64, low: f64, high: f64) -> f64 {
 }
 
 fn cloud_edge_max_distance_km(cloud_base_m: f64, observer_elevation_m: f64) -> f64 {
-    let effective_height_km = (cloud_base_m - observer_elevation_m).max(0.0) / 1000.0;
-    if effective_height_km <= 0.0 {
-        return 0.0;
-    }
-    (2.0 * EARTH_RADIUS_KM * effective_height_km).sqrt()
+    let observer_height_km = observer_elevation_m.max(0.0) / 1000.0;
+    let cloud_height_km = cloud_base_m.max(0.0) / 1000.0;
+    (2.0 * EARTH_RADIUS_KM * observer_height_km).sqrt()
+        + (2.0 * EARTH_RADIUS_KM * cloud_height_km).sqrt()
 }
 
 fn cloud_edge_reach_km(solar_elevation_deg: f64) -> f64 {
@@ -3381,8 +3865,6 @@ fn boundary_path_clearance(
     observer_elevation_m: f64,
 ) -> f64 {
     let boundary = &features[boundary_position];
-    let target_elevation =
-        apparent_cloud_elevation_deg(boundary.distance_km(), cloud_base_m, observer_elevation_m);
     let mut legacy_risk = 0.0f64;
     for position in index.query(
         &[(boundary.bearing_deg(), 16.0)],
@@ -3408,8 +3890,19 @@ fn boundary_path_clearance(
             continue;
         }
         let blocker_base = feature.cloud_base_m();
-        let blocker_elevation = feature.apparent_top_deg();
-        if blocker_elevation < target_elevation - 0.35 && blocker_base > cloud_base_m + 800.0 {
+        let sightline_height = sightline_height_at_distance_m(
+            boundary.distance_km(),
+            cloud_base_m,
+            feature.distance_km(),
+            observer_elevation_m,
+        );
+        let intersection = vertical_ray_intersection_score(
+            sightline_height,
+            blocker_base,
+            feature.height_m(),
+            650.0,
+        );
+        if intersection <= 0.0 {
             continue;
         }
         let distance_factor = clamp(1.0 - feature.distance_km() / boundary.distance_km().max(1.0));
@@ -3418,7 +3911,8 @@ fn boundary_path_clearance(
         } else {
             0.55
         };
-        legacy_risk = legacy_risk.max(opacity * layer_factor * (0.55 + 0.45 * distance_factor));
+        legacy_risk = legacy_risk
+            .max(opacity * intersection * layer_factor * (0.55 + 0.45 * distance_factor));
     }
     let sightline_risk = observer_sightline_blocking_risk(
         features,
@@ -3618,6 +4112,7 @@ fn local_deck_path_clearance(
             cloud_base_m,
             column.distance_km,
             solar_elevation_deg,
+            0.0,
         );
         if ray_height_m <= 0.0 {
             return 0.0;
@@ -4071,8 +4566,22 @@ fn boundary_lightpath_signals(
     }
     let mut signals: Vec<BoundarySignalOutput> = Vec::new();
     for (eligible_index, values) in aerosol_inputs.iter().enumerate() {
-        let samples = aerosol_transmission_samples_impl(
-            values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7],
+        let (row_index, clearance, observer_path_aod, inflow_path_aod, path_variability) =
+            eligible[eligible_index];
+        let row = &boundary_rows[row_index];
+        let position = row.position;
+        let feature = &features[position];
+        let sector_delta = angular_difference(feature.bearing_deg(), solar_azimuth_deg);
+        let samples = aerosol_transmission_samples_in_sector_impl(
+            values[0],
+            values[1],
+            values[2],
+            values[3],
+            values[4],
+            values[5],
+            values[6],
+            values[7],
+            sector_delta,
         );
         let minimum = samples.iter().copied().fold(f64::INFINITY, f64::min);
         let maximum = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -4080,11 +4589,6 @@ fn boundary_lightpath_signals(
         let aerosol_weight =
             ((samples[0] + samples[1] + samples[2]) / 3.0 - 0.15 * spread).clamp(0.0, 1.0);
         let aerosol_sensitivity = clamp(spread);
-        let (row_index, clearance, observer_path_aod, inflow_path_aod, path_variability) =
-            eligible[eligible_index];
-        let row = &boundary_rows[row_index];
-        let position = row.position;
-        let feature = &features[position];
         let edge_contrast = boundary_edge_contrast_score(features, index, position);
         let clear_slot = boundary_clear_slot_score(features, index, position, solar_azimuth_deg);
         let column = row
@@ -4666,6 +5170,7 @@ fn diagnose_solar_inflow_blockage(
             target.cloud_base_m,
             feature.distance_km(),
             solar_elevation_deg,
+            angular_difference_deg(target.bearing_deg, solar_azimuth_deg),
         );
         let cloud_base = feature.cloud_base_m();
         let intersection =
@@ -4675,9 +5180,11 @@ fn diagnose_solar_inflow_blockage(
         }
         let distance_factor =
             clamp(1.0 - (gap_km - 20.0) / (MAX_SOLAR_INFLOW_BLOCKER_DISTANCE_KM - 20.0));
-        let alignment = clamp(
-            1.0 - (target_delta / bearing_tolerance.max(1.0))
-                .max(solar_delta / solar_tolerance.max(1.0)),
+        let alignment = solar_alignment_score(
+            target_delta,
+            solar_delta,
+            bearing_tolerance,
+            solar_tolerance,
         );
         let far_factor = if gap_km <= 360.0 { 1.0 } else { 0.72 };
         let score =
@@ -4713,34 +5220,48 @@ fn low_cloud_penalty(
     solar_azimuth_deg: f64,
 ) -> f64 {
     let mut penalties: HashMap<ColumnKey, (f64, f64)> = HashMap::new();
-    let mut has_footprints = true;
-    for position in index.query(&[(solar_azimuth_deg, 70.0)], 0.0, 120.0, false) {
+    let mut positions = index.query(&[(solar_azimuth_deg, 77.5)], 0.0, 120.0, false);
+    positions.extend(index.query(&[(solar_azimuth_deg, 180.0)], 0.0, 1e-6, false));
+    positions.sort_unstable();
+    positions.dedup();
+    let mut complete_footprints = true;
+    for position in positions {
         let feature = &features[position];
-        if feature.distance_km() > 120.0 {
+        let distance = feature.distance_km();
+        if distance > 120.0 {
             continue;
         }
         let sector_delta = angular_difference_deg(feature.bearing_deg(), solar_azimuth_deg);
-        if sector_delta > 70.0 {
-            continue;
-        }
-        let weight = match (
+        let footprint = (
             feature.footprint_azimuth_width_deg(),
             feature.footprint_near_distance_km(),
             feature.footprint_far_distance_km(),
-        ) {
-            (Some(width), Some(near), Some(far)) => {
-                let half_width = width * 0.5;
+        );
+        let half_width = footprint.0.unwrap_or(0.0).max(0.0) * 0.5;
+        let at_center = distance <= 1e-6;
+        if !at_center && sector_delta > 70.0 + half_width {
+            continue;
+        }
+        let weight = match footprint {
+            (Some(_width), Some(near), Some(far)) => {
                 let offset =
                     (feature.bearing_deg() - solar_azimuth_deg + 180.0).rem_euclid(360.0) - 180.0;
-                let angle = (offset + half_width).min(70.0) - (offset - half_width).max(-70.0);
+                let angle = if at_center {
+                    140.0
+                } else {
+                    (offset + half_width).min(70.0) - (offset - half_width).max(-70.0)
+                };
                 angle.max(0.0)
-                    * (far.min(120.0).powi(2) - near.max(0.0).min(120.0).powi(2)).max(0.0)
+                    * (far.max(0.0).min(120.0).powi(2) - near.max(0.0).min(120.0).powi(2)).max(0.0)
             }
             _ => {
-                has_footprints = false;
+                complete_footprints = false;
                 1.0
             }
         };
+        if weight <= 0.0 {
+            continue;
+        }
         let penalty = if feature.pressure_hpa() >= 750 {
             feature_blocker_opacity_standalone(feature)
                 * feature.cloud_probability_given_cloud().map_or(1.0, clamp)
@@ -4755,13 +5276,13 @@ fn low_cloud_penalty(
     if penalties.is_empty() {
         return 0.0;
     }
+    if !complete_footprints {
+        for (_, weight) in penalties.values_mut() {
+            *weight = 1.0;
+        }
+    }
     let covered_area: f64 = penalties.values().map(|(_, weight)| weight).sum();
-    let area = if has_footprints {
-        covered_area.max(140.0 * 120.0_f64.powi(2))
-    } else {
-        covered_area
-    };
-    if area <= 0.0 {
+    if covered_area <= 0.0 {
         return 0.0;
     }
     clamp(
@@ -4769,7 +5290,7 @@ fn low_cloud_penalty(
             .values()
             .map(|(penalty, weight)| penalty * weight)
             .sum::<f64>()
-            / area,
+            / covered_area,
     )
 }
 
@@ -4974,8 +5495,10 @@ fn column_3d_blocking_risk(
     features: &[Feature<'_>],
     column: &CloudColumnOutput,
     target_distance_km: f64,
+    target_bearing_deg: f64,
     target_height_m: f64,
     solar_elevation_deg: f64,
+    solar_azimuth_deg: f64,
     observer_elevation_m: f64,
 ) -> f64 {
     if (column.distance_km - target_distance_km).abs() < 8.0 {
@@ -4997,6 +5520,7 @@ fn column_3d_blocking_risk(
             target_height_m,
             column.distance_km,
             solar_elevation_deg,
+            angular_difference_deg(target_bearing_deg, solar_azimuth_deg),
         );
         distance_factor = clamp(
             1.0 - (column.distance_km - target_distance_km - 20.0)
@@ -5053,6 +5577,7 @@ fn lightpath_blocking_risk(
     features: &[Feature<'_>],
     samples: &[&CloudColumnOutput],
     solar_elevation_deg: f64,
+    solar_azimuth_deg: f64,
     target_column: Option<&CloudColumnOutput>,
     observer_elevation_m: f64,
 ) -> f64 {
@@ -5073,8 +5598,10 @@ fn lightpath_blocking_risk(
                     features,
                     column,
                     target_column.distance_km,
+                    target_column.bearing_deg,
                     target_height_m,
                     solar_elevation_deg,
+                    solar_azimuth_deg,
                     observer_elevation_m,
                 ));
             }
@@ -5136,6 +5663,7 @@ fn profile_blocking_risk(
     features: &[Feature<'_>],
     column: &CloudColumnOutput,
     solar_elevation_deg: f64,
+    solar_azimuth_deg: f64,
     target_column: Option<&CloudColumnOutput>,
     observer_elevation_m: f64,
 ) -> f64 {
@@ -5161,8 +5689,10 @@ fn profile_blocking_risk(
                     features,
                     column,
                     target_column.distance_km,
+                    target_column.bearing_deg,
                     target_column.cloud_base_m,
                     solar_elevation_deg,
+                    solar_azimuth_deg,
                     observer_elevation_m,
                 ));
             }
@@ -5191,6 +5721,7 @@ fn profile_sample(
         features,
         column,
         solar_elevation_deg,
+        solar_azimuth_deg,
         target_column,
         observer_elevation_m,
     );
@@ -5296,6 +5827,7 @@ fn diagnose_cross_section(
         features,
         &samples,
         solar_elevation_deg,
+        solar_azimuth_deg,
         Some(best_column),
         observer_elevation_m,
     );
@@ -5350,6 +5882,14 @@ fn diagnose_cross_section(
         target_cloud_score: target_score,
         summary,
         profile,
+    }
+}
+
+fn cross_section_blocking_risk_for_scoring(samples_count: usize, blocking_risk: f64) -> f64 {
+    if samples_count == 0 {
+        0.0
+    } else {
+        clamp(blocking_risk)
     }
 }
 
@@ -5950,7 +6490,23 @@ pub struct CloudPhaseOutput {
 fn cloud_phase_diagnosis(
     cloud_ice_kg_kg: Option<f64>,
     cloud_liquid_kg_kg: Option<f64>,
+    retrieved_phase: Option<&str>,
 ) -> CloudPhaseOutput {
+    if cloud_ice_kg_kg.is_none() && cloud_liquid_kg_kg.is_none() {
+        let (label, ice_fraction) = match retrieved_phase {
+            Some("ice") => ("ice", 1.0),
+            Some("water") => ("water", 0.0),
+            Some("mixed") => ("mixed", 0.5),
+            _ => ("unknown", f64::NAN),
+        };
+        if ice_fraction.is_finite() {
+            return CloudPhaseOutput {
+                label: label.to_string(),
+                ice_fraction: Some(ice_fraction),
+                confidence: 0.6,
+            };
+        }
+    }
     let ice = cloud_ice_kg_kg.unwrap_or(0.0).max(0.0);
     let liquid = cloud_liquid_kg_kg.unwrap_or(0.0).max(0.0);
     let total = ice + liquid;
@@ -6116,6 +6672,8 @@ pub struct AssessmentStepOutput {
     surface_weather_penalty: SurfaceWeatherPenaltyOutput,
     horizon_gap_score: f64,
     overcast_shadow_factor: f64,
+    #[serde(skip)]
+    scoring_aerosol_path_factor: f64,
     // Kept alongside (not TimeStepAssessment fields) for the differential.
     columns: Vec<CloudColumnOutput>,
     candidate_signals: Vec<CandidateSignalOutput>,
@@ -6381,6 +6939,8 @@ fn assemble_step(
     let phase = cloud_phase_diagnosis(
         top.as_ref().and_then(|signal| signal.cloud_ice_kg_kg),
         top.as_ref().and_then(|signal| signal.cloud_liquid_kg_kg),
+        top.as_ref()
+            .and_then(|signal| signal.retrieved_phase.as_deref()),
     );
     let color = color_diagnosis(
         burn_score,
@@ -6727,6 +7287,7 @@ fn assemble_step(
         surface_weather_penalty: weather.clone(),
         horizon_gap_score: step_horizon_disc.horizon_gap_score,
         overcast_shadow_factor: step_horizon_disc.overcast_shadow_factor,
+        scoring_aerosol_path_factor: path_illumination_factor,
         columns: if full_detail {
             columns.iter().map(|(_, column)| column.clone()).collect()
         } else {

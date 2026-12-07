@@ -17,7 +17,7 @@ use std::{
     time::Instant,
 };
 
-const KIND: &str = "native-derived-frame-v1";
+const KIND: &str = "native-derived-frame-v2";
 fn default_timeout() -> f64 {
     30.0
 }
@@ -86,6 +86,8 @@ impl Data {
             || levels.windows(2).any(|w| w[0] >= w[1])
             || levels.iter().any(|v| !gfs::PRESSURE_LEVELS.contains(v))
             || self.derived.profiles.len() != cells * levels.len()
+            || self.derived.families.len() != cells * levels.len()
+            || self.derived.families.iter().any(|&v| v > 2)
             || !matches!(
                 self.boundary_semantics.as_str(),
                 "instantaneous" | "average-envelope-not-instantaneous" | "unknown"
@@ -133,7 +135,14 @@ impl Data {
             || meta.pressure_levels.is_empty()
             || meta.pressure_levels.len() > gfs::PRESSURE_LEVELS.len()
             || bundle.names().collect::<Vec<_>>()
-                != ["columns", "latitudes", "longitudes", "profiles", "surface"]
+                != [
+                    "columns",
+                    "families",
+                    "latitudes",
+                    "longitudes",
+                    "profiles",
+                    "surface",
+                ]
         {
             return Err("invalid derived cache metadata/arrays".into());
         }
@@ -146,6 +155,17 @@ impl Data {
                 .map(|v| v[0])
                 .collect())
         };
+        let families = bundle
+            .rows::<1>("families", &[n, p])?
+            .into_iter()
+            .map(|[v]| {
+                if !v.is_finite() || !(0.0..=2.0).contains(&v) || v.fract() != 0.0 {
+                    Err("invalid derived cache cloud-family code".into())
+                } else {
+                    Ok(v as u8)
+                }
+            })
+            .collect::<Result<Vec<u8>, String>>()?;
         let data = Self {
             latitudes: scalar("latitudes")?,
             longitudes: scalar("longitudes")?,
@@ -154,6 +174,7 @@ impl Data {
                 levels: meta.pressure_levels,
                 columns: bundle.rows::<36>("columns", &[n, 36])?,
                 profiles: bundle.rows::<24>("profiles", &[n, p, 24])?,
+                families,
             },
             boundary_semantics: meta.boundary_semantics,
             ec_proxy_coverage: meta.ec_proxy_coverage,
@@ -201,6 +222,11 @@ impl Data {
             "profiles",
             &[n, self.derived.levels.len() as u64, 24],
             self.derived.profiles.iter().flatten().copied(),
+        )?;
+        writer.f32(
+            "families",
+            &[n, self.derived.levels.len() as u64],
+            self.derived.families.iter().map(|&f| f32::from(f)),
         )?;
         writer.commit(source_path)?;
         Ok(())
@@ -385,6 +411,7 @@ mod tests {
                 levels: vec![300],
                 columns: vec![[f32::from_bits(0x7fc01234); 36]; 4],
                 profiles: vec![[f32::from_bits(0x7fc05678); 24]; 4],
+                families: vec![0; 4],
             },
             boundary_semantics: "unknown".into(),
             ec_proxy_coverage: None,
@@ -465,6 +492,7 @@ mod tests {
             .unwrap();
         assert_eq!(hit.derived.columns[0][0].to_bits(), 0x7fc01234);
         assert_eq!(hit.derived.profiles[0][0].to_bits(), 0x7fc05678);
+        assert_eq!(hit.derived.families, vec![0; 4]);
         assert_eq!(cache.frames[1]["status"], "hit");
     }
     #[test]
