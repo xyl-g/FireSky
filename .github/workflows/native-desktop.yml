@@ -87,6 +87,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-macos-${{ runner.arch }}
+          workspaces: engine
       - name: Install ecCodes
         # ripgrep: test_macos_native.sh 的契约 grep 依赖 rg；macos-26 镜像未预装。
         run: brew install eccodes ripgrep
@@ -140,6 +144,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-windows-${{ matrix.target }}
+          workspaces: engine
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "8.0.x"
@@ -147,24 +155,9 @@ jobs:
         with:
           node-version: "22"
       - name: Build Windows ecCodes bundle
-        shell: pwsh
-        env:
-          VCPKG_TRIPLET: ${{ matrix.triplet }}
-        run: |
-          git clone --filter=blob:none --no-checkout https://github.com/microsoft/vcpkg.git "$env:RUNNER_TEMP/vcpkg"
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg clone failed" }
-          git -C "$env:RUNNER_TEMP/vcpkg" checkout 2ec0f1747d8186a5c9babe276e2ad57cd2b12d2a
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg checkout failed" }
-          & "$env:RUNNER_TEMP/vcpkg/bootstrap-vcpkg.bat" -disableMetrics
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed" }
-          & "$env:RUNNER_TEMP/vcpkg/vcpkg.exe" install "eccodes[aec,png]:$env:VCPKG_TRIPLET" --classic
-          if ($LASTEXITCODE -ne 0) { throw "ecCodes build failed" }
-          node apps/shared-web/scripts/bundle-vcpkg-eccodes.mjs `
-            "$env:RUNNER_TEMP/vcpkg/installed" `
-            "$env:RUNNER_TEMP/vcpkg/ports" `
-            "$env:VCPKG_TRIPLET" `
-            "$env:RUNNER_TEMP/eccodes-bundle"
-          if ($LASTEXITCODE -ne 0) { throw "ecCodes bundle failed" }
+        uses: ./.github/actions/windows-eccodes
+        with:
+          triplet: ${{ matrix.triplet }}
       - name: Build and package WinUI native app
         shell: pwsh
         run: |
@@ -222,6 +215,8 @@ jobs:
           load: true
           push: false
           tags: firesky:ci-${{ matrix.architecture }}
+          cache-from: type=gha,scope=firesky-docker-${{ matrix.architecture }}
+          cache-to: type=gha,mode=max,scope=firesky-docker-${{ matrix.architecture }},ignore-error=true
       - name: Verify image platform, start Rust service, and smoke shared SPA
         shell: bash
         env:
