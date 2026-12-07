@@ -1352,6 +1352,16 @@ impl Runtime {
                     .ok_or("cached point HTML report identity missing")?;
                 crate::report_publication::read(&self.report_dir, id)?;
             }
+            // Forecast results can outlive the bounded, evictable profile store.
+            crate::desktop_profiles::verify_cached_source(
+                &self.workspace,
+                &result["profile_source"],
+                model,
+                result["cycle_time_utc"]
+                    .as_str()
+                    .ok_or("cached cycle missing")?,
+            )
+            .map_err(|error| format!("native cache profile source is unavailable: {error}"))?;
             let sources = result["input_manifest"]["sources"]
                 .as_array()
                 .filter(|v| !v.is_empty())

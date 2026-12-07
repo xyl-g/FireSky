@@ -406,6 +406,108 @@ fn native_cache_persists_beyond_300s_while_rejecting_future_timestamps() {
 }
 
 #[test]
+fn native_cache_requires_live_profile_sources_for_point_and_regional_results() {
+    for regional in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(dir.path()).unwrap();
+        runtime.report_dir = dir.path().join("reports");
+        runtime.point_cache_dir = dir.path().join("point-cache");
+        runtime.regional_cache_dir = dir.path().join("regional-cache");
+        runtime.inventory.cams_cache_dir = dir.path().join("cams");
+        let (profile, anchor) = crate::desktop_profiles::tests::model_fixture(dir.path(), "gfs");
+        let payload = json!({"model_source":"gfs","target_date":"2026-11-09",
+            "gfs_cycle_override":profile["cycle_utc"]});
+        let input = dir.path().join("input.grib");
+        fs::write(&input, b"native-profile-cache-fixture").unwrap();
+        let html = b"<html>native-profile-cache-fixture</html>";
+        let html_id = format!(
+            "{}.html",
+            Sha256::digest(html)
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<String>()
+        );
+        fs::create_dir_all(runtime.report_dir.join("native-html")).unwrap();
+        fs::write(runtime.report_dir.join("native-html").join(&html_id), html).unwrap();
+        let key = cache_key(&payload, regional).unwrap();
+        let catalog = runtime
+            .aerosol_catalog_identity(&payload, &AtomicBool::new(false))
+            .unwrap();
+        let mut result = json!({"model_results":{"gfs":{
+            "cycle_time_utc":profile["cycle_utc"],"profile_source":profile,
+            "html_report_url":format!("/api/v1/firesky/reports/{html_id}"),
+            "input_manifest":{"sources":[{"path":input,
+                "identity":tensor_bundle::regular_identity(&input).unwrap()}]}}},"model_errors":{}});
+        let publish = |result| {
+            runtime
+                .publish_cache(
+                    &payload,
+                    regional,
+                    &key,
+                    result,
+                    Some(&catalog),
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+        };
+        let read = || runtime.read_cache(json!({"key":key,"regional":regional}));
+        publish(result.clone());
+        let record_path = runtime
+            .cache_dir(regional)
+            .join("rust-runtime-v1")
+            .join(format!("{key}.json"));
+        let mut record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        record["generated_at_utc"] = json!(time_contract::iso(
+            chrono::DateTime::<Utc>::from(std::time::SystemTime::now())
+                - chrono::Duration::hours(2)
+        ));
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(read().unwrap()["cache"]["status"], "hit");
+        assert_eq!(runtime.dispatch("profile_query", json!({
+            "result_id":profile["result_id"],"source_identity":profile["source_identity"],
+            "model_source":"gfs","lat":0.25,"lon":100.25,"valid_time_utc":anchor,
+        })).unwrap()["status"], "ready");
+
+        let profiles = crate::paths::resolve(
+            dir.path(),
+            "FIRESKY_PROFILES_DIR",
+            ".cache/profiles/rust-v1",
+            "profiles/rust-v1",
+        );
+        let source_path = profiles
+            .join(profile["result_id"].as_str().unwrap())
+            .join("source.json");
+        let source_bytes = fs::read(&source_path).unwrap();
+        fs::remove_file(&source_path).unwrap();
+        assert!(read().unwrap_err().contains("profile source"));
+        fs::write(&source_path, source_bytes).unwrap();
+        assert!(read().is_ok());
+        fs::remove_dir_all(source_path.parent().unwrap()).unwrap();
+        assert!(read().unwrap_err().contains("profile source"));
+
+        let (profile, _) = crate::desktop_profiles::tests::model_fixture(dir.path(), "ec");
+        let mut wrong_model = result.clone();
+        wrong_model["model_results"]["gfs"]["profile_source"] = profile.clone();
+        publish(wrong_model);
+        assert!(read().unwrap_err().contains("profile source"));
+        fs::remove_dir_all(dir.path().join("fixture-gfs")).unwrap();
+        let (replacement, _) = crate::desktop_profiles::tests::model_fixture(dir.path(), "gfs");
+        result["model_results"]["gfs"]["profile_source"] = replacement.clone();
+        publish(result.clone());
+        assert!(read().is_ok());
+        let expired = crate::desktop_profiles::tests::expire_fixture(dir.path(), replacement);
+        let mut expired_result = result.clone();
+        expired_result["model_results"]["gfs"]["profile_source"] = expired;
+        publish(expired_result);
+        assert!(read().unwrap_err().contains("expired"));
+
+        result["model_results"]["gfs"]["profile_source"] = json!({"available":false});
+        publish(result);
+        assert!(read().is_ok());
+    }
+}
+
+#[test]
 fn native_cache_rejects_newer_aerosol_while_old_inputs_are_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::new(dir.path()).unwrap();
