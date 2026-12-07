@@ -1947,16 +1947,9 @@ impl Runtime {
         if files.source != tensor_bundle::regular_identity(&path)?
             || files.metadata["frame_payload"]["contract"] != "rust-regional-frames-v1"
             || files.metadata["frame_payload"]["public_forecast_complete"] != false
-        {
-            return Err("regional frame artifact source/contract is invalid".into());
-        }
-        let document = artifact(&output, &files.metadata["frame_payload"], "forecast.json")?;
-        if document["point_core"] != Value::Null
-            || document["results"].as_array().map(Vec::len) != Some(points.len())
-            || !document["frames"]["precision"].is_object()
             || files.metadata["frame_payload"]["compact_results"] != true
         {
-            return Err("regional frame artifact payload identity is invalid".into());
+            return Err("regional frame artifact source/contract is invalid".into());
         }
         let coverage = coverage(payload)?;
         let city_ranking = match self.city_ranking(
@@ -1981,7 +1974,15 @@ impl Runtime {
                 "items":[],
             }),
         };
+        drop(shared_cache);
         check(cancel)?;
+        let document = artifact(&output, &files.metadata["frame_payload"], "forecast.json")?;
+        if document["point_core"] != Value::Null
+            || document["results"].as_array().map(Vec::len) != Some(points.len())
+            || !document["frames"]["precision"].is_object()
+        {
+            return Err("regional frame artifact payload identity is invalid".into());
+        }
         let profile_source = if files.metadata["cross_section_source"].is_object() {
             let rows = document["results"]
                 .as_array()
