@@ -373,6 +373,7 @@ fn view_azimuth_weight(azimuth_bin: usize) -> f32 {
 // prevents one isolated range cell from representing the entire line of sight.
 const VIEW_ELEVATION_BINS: usize = 90;
 const VIEW_ANGULAR_CELLS: usize = VIEW_AZIMUTH_BINS * VIEW_ELEVATION_BINS;
+const ANGULAR_BITMAP_WORDS: usize = VIEW_ANGULAR_CELLS.div_ceil(64);
 static VIEW_ELEVATION_SOLID_ANGLE_WEIGHTS: LazyLock<[f32; VIEW_ELEVATION_BINS]> =
     LazyLock::new(|| {
         std::array::from_fn(|elevation_bin| {
@@ -465,6 +466,83 @@ static AEROSOL_PROFILE_HEIGHTS_M: LazyLock<[f32; AEROSOL_PROFILE_LEVELS]> = Lazy
     AEROSOL_PROFILE_PRESSURE_HPA
         .map(|pressure_hpa| 44_330.0 * (1.0 - (pressure_hpa / 1013.25).powf(0.1903)))
 });
+static AEROSOL_PROFILE_DH_M: LazyLock<[f32; AEROSOL_PROFILE_LEVELS - 1]> = LazyLock::new(|| {
+    let heights = &*AEROSOL_PROFILE_HEIGHTS_M;
+    std::array::from_fn(|level| heights[level + 1] - heights[level])
+});
+static AEROSOL_PROFILE_INV_DH_M: LazyLock<[f32; AEROSOL_PROFILE_LEVELS - 1]> =
+    LazyLock::new(|| {
+        let dh = &*AEROSOL_PROFILE_DH_M;
+        std::array::from_fn(|level| 1.0 / dh[level])
+    });
+
+/// Binary decision tree matching `<= heights[level + 1]` boundaries in at most 4 comparisons.
+#[inline]
+fn aerosol_height_level(height_asl_m: f32, heights: &[f32; AEROSOL_PROFILE_LEVELS]) -> usize {
+    if height_asl_m <= heights[5] {
+        if height_asl_m <= heights[2] {
+            if height_asl_m <= heights[1] {
+                0
+            } else {
+                1
+            }
+        } else if height_asl_m <= heights[4] {
+            if height_asl_m <= heights[3] {
+                2
+            } else {
+                3
+            }
+        } else {
+            4
+        }
+    } else if height_asl_m <= heights[8] {
+        if height_asl_m <= heights[6] {
+            5
+        } else if height_asl_m <= heights[7] {
+            6
+        } else {
+            7
+        }
+    } else if height_asl_m <= heights[9] {
+        8
+    } else {
+        9
+    }
+}
+
+/// Binary decision tree matching `< heights[level + 1]` boundaries (`heights[lvl] <= h < heights[lvl + 1]`).
+#[inline]
+fn aerosol_height_level_lower(height_asl_m: f32, heights: &[f32; AEROSOL_PROFILE_LEVELS]) -> usize {
+    if height_asl_m < heights[5] {
+        if height_asl_m < heights[2] {
+            if height_asl_m < heights[1] {
+                0
+            } else {
+                1
+            }
+        } else if height_asl_m < heights[4] {
+            if height_asl_m < heights[3] {
+                2
+            } else {
+                3
+            }
+        } else {
+            4
+        }
+    } else if height_asl_m < heights[8] {
+        if height_asl_m < heights[6] {
+            5
+        } else if height_asl_m < heights[7] {
+            6
+        } else {
+            7
+        }
+    } else if height_asl_m < heights[9] {
+        8
+    } else {
+        9
+    }
+}
 
 #[cfg(test)]
 struct SphericalPathGeometry {
@@ -812,10 +890,22 @@ struct AerosolColumn {
 
 #[derive(Clone, Copy, Default)]
 struct AerosolPathCache {
-    column: AerosolColumn,
-    normalization: f32,
-    support: Option<(f32, f32)>,
-    valid: bool,
+    extinction_m_inv: [f32; AEROSOL_PROFILE_LEVELS],
+    /// Top-down suffix integrals: `suffix_integral[i]` is the raw integral over
+    /// `[heights[i], heights[AEROSOL_PROFILE_LEVELS - 1]]` (`suffix_integral[10] == 0.0`).
+    suffix_integral: [f32; AEROSOL_PROFILE_LEVELS],
+    scale: f32,
+    terrain_asl_m: f32,
+}
+
+#[derive(Clone, Copy)]
+enum AerosolCacheSlot {
+    Local(usize),
+    Shared {
+        key_index: usize,
+        origin_cell: usize,
+        path_index: usize,
+    },
 }
 
 impl AerosolColumn {
@@ -838,43 +928,11 @@ impl AerosolColumn {
     }
 
     fn raw_value_at_height(&self, height_asl_m: f32) -> f32 {
-        if !height_asl_m.is_finite()
-            || height_asl_m > AEROSOL_PROFILE_HEIGHTS_M[AEROSOL_PROFILE_LEVELS - 1]
-        {
+        let heights = &*AEROSOL_PROFILE_HEIGHTS_M;
+        if !height_asl_m.is_finite() || height_asl_m > heights[AEROSOL_PROFILE_LEVELS - 1] {
             return 0.0;
         }
-        let heights = &*AEROSOL_PROFILE_HEIGHTS_M;
-        // Binary decision tree matching the exact `<= heights[level + 1]`
-        // boundaries of the linear scan in at most 4 comparisons.
-        let level = if height_asl_m <= heights[5] {
-            if height_asl_m <= heights[2] {
-                if height_asl_m <= heights[1] {
-                    0
-                } else {
-                    1
-                }
-            } else if height_asl_m <= heights[4] {
-                if height_asl_m <= heights[3] {
-                    2
-                } else {
-                    3
-                }
-            } else {
-                4
-            }
-        } else if height_asl_m <= heights[8] {
-            if height_asl_m <= heights[6] {
-                5
-            } else if height_asl_m <= heights[7] {
-                6
-            } else {
-                7
-            }
-        } else if height_asl_m <= heights[9] {
-            8
-        } else {
-            9
-        };
+        let level = aerosol_height_level(height_asl_m, heights);
         let lower_height = heights[level];
         let upper_height = heights[level + 1];
         let weight =
@@ -928,35 +986,7 @@ impl AerosolColumn {
             }
         }
         let mut lower_value = self.raw_value_at_height(segment_lower);
-        let start_level = if segment_lower < heights[5] {
-            if segment_lower < heights[2] {
-                if segment_lower < heights[1] {
-                    0
-                } else {
-                    1
-                }
-            } else if segment_lower < heights[4] {
-                if segment_lower < heights[3] {
-                    2
-                } else {
-                    3
-                }
-            } else {
-                4
-            }
-        } else if segment_lower < heights[8] {
-            if segment_lower < heights[6] {
-                5
-            } else if segment_lower < heights[7] {
-                6
-            } else {
-                7
-            }
-        } else if segment_lower < heights[9] {
-            8
-        } else {
-            9
-        };
+        let start_level = aerosol_height_level_lower(segment_lower, heights);
         for level in start_level..AEROSOL_PROFILE_LEVELS - 1 {
             let level_lower = heights[level];
             let level_upper = heights[level + 1];
@@ -1107,46 +1137,129 @@ impl AerosolColumn {
 
 impl AerosolPathCache {
     #[inline]
-    fn extinction_km_inv(&self, height_asl_m: f32) -> f32 {
-        if !self.valid || self.column.aod550 == 0.0 {
-            return 0.0;
+    fn new(column: AerosolColumn, terrain_asl_m: f32, valid: bool) -> Self {
+        let heights = &*AEROSOL_PROFILE_HEIGHTS_M;
+        let top = heights[AEROSOL_PROFILE_LEVELS - 1];
+        if !valid || column.aod550 == 0.0 || !terrain_asl_m.is_finite() || terrain_asl_m >= top {
+            return Self {
+                extinction_m_inv: column.extinction_m_inv,
+                suffix_integral: [0.0; AEROSOL_PROFILE_LEVELS],
+                scale: 0.0,
+                terrain_asl_m,
+            };
         }
-        let Some((lower, upper)) = self.support else {
-            return 0.0;
+        let dh = &*AEROSOL_PROFILE_DH_M;
+        let ext = &column.extinction_m_inv;
+        let mut suffix_integral = [0.0f32; AEROSOL_PROFILE_LEVELS];
+        let mut acc = 0.0f32;
+        for level in (0..AEROSOL_PROFILE_LEVELS - 1).rev() {
+            acc += 0.5 * (ext[level] + ext[level + 1]) * dh[level];
+            suffix_integral[level] = acc;
+        }
+        let normalization = if terrain_asl_m <= heights[0] {
+            acc + ext[0] * (heights[0] - terrain_asl_m)
+        } else {
+            let level = aerosol_height_level_lower(terrain_asl_m, heights);
+            let inv_dh = AEROSOL_PROFILE_INV_DH_M[level];
+            let weight = ((terrain_asl_m - heights[level]) * inv_dh).clamp(0.0, 1.0);
+            let e_t = ext[level] + weight * (ext[level + 1] - ext[level]);
+            0.5 * (e_t + ext[level + 1]) * (heights[level + 1] - terrain_asl_m)
+                + suffix_integral[level + 1]
         };
-        if !height_asl_m.is_finite() || height_asl_m < lower || height_asl_m > upper {
+        let scale = if normalization.is_finite() && normalization > 0.0 {
+            let s = column.aod550 / normalization;
+            if s.is_finite() {
+                s
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        Self {
+            extinction_m_inv: column.extinction_m_inv,
+            suffix_integral,
+            scale,
+            terrain_asl_m,
+        }
+    }
+
+    #[inline]
+    fn raw_integral_fast(&self, lower: f32, upper: f32) -> f32 {
+        let heights = &*AEROSOL_PROFILE_HEIGHTS_M;
+        let ext = &self.extinction_m_inv;
+        if upper <= heights[0] {
+            return ext[0] * (upper - lower);
+        }
+        let below = if lower < heights[0] {
+            ext[0] * (heights[0] - lower)
+        } else {
+            0.0
+        };
+        let lo = lower.max(heights[0]);
+        let inv_dh = &*AEROSOL_PROFILE_INV_DH_M;
+        let level_lo = aerosol_height_level_lower(lo, heights);
+        let e0_lo = ext[level_lo];
+        let w_lo = ((lo - heights[level_lo]) * inv_dh[level_lo]).clamp(0.0, 1.0);
+        let e_lo = e0_lo + w_lo * (ext[level_lo + 1] - e0_lo);
+        let top = heights[AEROSOL_PROFILE_LEVELS - 1];
+        if upper >= top {
+            return below
+                + 0.5 * (e_lo + ext[level_lo + 1]) * (heights[level_lo + 1] - lo)
+                + self.suffix_integral[level_lo + 1];
+        }
+        let level_hi = aerosol_height_level(upper, heights);
+        let e0_hi = ext[level_hi];
+        let w_hi = ((upper - heights[level_hi]) * inv_dh[level_hi]).clamp(0.0, 1.0);
+        let e_hi = e0_hi + w_hi * (ext[level_hi + 1] - e0_hi);
+        if level_lo == level_hi {
+            return below + 0.5 * (e_lo + e_hi) * (upper - lo);
+        }
+        if level_lo + 1 == level_hi {
+            return below
+                + 0.5 * (e_lo + ext[level_hi]) * (heights[level_hi] - lo)
+                + 0.5 * (ext[level_hi] + e_hi) * (upper - heights[level_hi]);
+        }
+        let tail_lo = 0.5 * (e_lo + ext[level_lo + 1]) * (heights[level_lo + 1] - lo);
+        let mid = self.suffix_integral[level_lo + 1] - self.suffix_integral[level_hi];
+        let head_hi = 0.5 * (ext[level_hi] + e_hi) * (upper - heights[level_hi]);
+        below + tail_lo + mid + head_hi
+    }
+
+    #[inline]
+    fn extinction_km_inv(&self, height_asl_m: f32) -> f32 {
+        let heights = &*AEROSOL_PROFILE_HEIGHTS_M;
+        if self.scale == 0.0
+            || !height_asl_m.is_finite()
+            || height_asl_m < self.terrain_asl_m
+            || height_asl_m > heights[AEROSOL_PROFILE_LEVELS - 1]
+        {
             return 0.0;
         }
-        if !self.normalization.is_finite() || self.normalization <= 0.0 {
-            return 0.0;
-        }
-        self.column.aod550 * self.column.raw_value_at_height(height_asl_m) / self.normalization
-            * 1000.0
+        let level = aerosol_height_level(height_asl_m, heights);
+        let weight =
+            ((height_asl_m - heights[level]) * AEROSOL_PROFILE_INV_DH_M[level]).clamp(0.0, 1.0);
+        let value = self.extinction_m_inv[level]
+            + weight * (self.extinction_m_inv[level + 1] - self.extinction_m_inv[level]);
+        value * self.scale * 1000.0
     }
 
     #[inline]
     fn vertical_optical_depth(&self, lower_height_asl_m: f32, upper_height_asl_m: f32) -> f32 {
-        if !self.valid
-            || self.column.aod550 == 0.0
+        if self.scale == 0.0
             || !lower_height_asl_m.is_finite()
             || !upper_height_asl_m.is_finite()
             || upper_height_asl_m <= lower_height_asl_m
         {
             return 0.0;
         }
-        let Some((support_lower, support_upper)) = self.support else {
-            return 0.0;
-        };
-        if !self.normalization.is_finite() || self.normalization <= 0.0 {
-            return 0.0;
-        }
-        let lower = lower_height_asl_m.max(support_lower);
-        let upper = upper_height_asl_m.min(support_upper);
+        let top = AEROSOL_PROFILE_HEIGHTS_M[AEROSOL_PROFILE_LEVELS - 1];
+        let lower = lower_height_asl_m.max(self.terrain_asl_m);
+        let upper = upper_height_asl_m.min(top);
         if upper <= lower {
             return 0.0;
         }
-        let path_integral = self.column.raw_integral(lower, upper);
-        (self.column.aod550 * path_integral / self.normalization).max(0.0)
+        (self.raw_integral_fast(lower, upper) * self.scale).max(0.0)
     }
 }
 
@@ -1795,20 +1908,16 @@ impl SharedSolarPathSamples {
     }
 
     #[inline(always)]
-    fn aerosol_path(
+    fn aerosol_path_ref(
         &self,
         key_index: usize,
         cell: usize,
         path_index: usize,
-    ) -> Option<AerosolPathCache> {
+    ) -> Option<&AerosolPathCache> {
         let offset = cell
             .checked_mul(self.nodes_per_cell)?
             .checked_add(path_index)?;
-        self.aerosol_paths
-            .as_ref()?
-            .get(key_index)?
-            .get(offset)
-            .copied()
+        self.aerosol_paths.as_ref()?.get(key_index)?.get(offset)
     }
 }
 
@@ -2616,6 +2725,9 @@ fn for_each_angular_cloud_rect_precomputed(
                 ((seg_start_deg.max(bin_start) - bin_start) / VIEW_AZIMUTH_BIN_DEG).clamp(0.0, 1.0);
             let x1 =
                 ((seg_end_deg.min(bin_end) - bin_start) / VIEW_AZIMUTH_BIN_DEG).clamp(0.0, 1.0);
+            if x1 <= x0 {
+                continue;
+            }
             let base = if footprint.contains_observer {
                 let exit_distance_km = containing_cell_exit_distance_km(
                     bearing,
@@ -2636,20 +2748,52 @@ fn for_each_angular_cloud_rect_precomputed(
             }
             let elevation_start = base.floor().clamp(0.0, VIEW_ELEVATION_BINS as f32) as usize;
             let elevation_end = top.ceil().clamp(1.0, VIEW_ELEVATION_BINS as f32) as usize;
-            for elevation_bin in elevation_start..elevation_end {
-                let bin_base = elevation_bin as f32;
+            if elevation_start >= elevation_end {
+                continue;
+            }
+            let base_index = azimuth_bin * VIEW_ELEVATION_BINS;
+            if elevation_start + 1 == elevation_end {
+                let bin_base = elevation_start as f32;
                 let y0 = (base.max(bin_base) - bin_base).clamp(0.0, 1.0);
-                let rect = AngularRect {
+                let y1 = (top.min(bin_base + 1.0) - bin_base).clamp(0.0, 1.0);
+                if y1 > y0 {
+                    visit(base_index + elevation_start, AngularRect { x0, x1, y0, y1 });
+                }
+            } else {
+                let first_y0 = (base - elevation_start as f32).clamp(0.0, 1.0);
+                if 1.0 > first_y0 {
+                    visit(
+                        base_index + elevation_start,
+                        AngularRect {
+                            x0,
+                            x1,
+                            y0: first_y0,
+                            y1: 1.0,
+                        },
+                    );
+                }
+                let full_rect = AngularRect {
                     x0,
                     x1,
-                    y0,
-                    y1: (top.min(bin_base + 1.0) - bin_base).clamp(0.0, 1.0),
+                    y0: 0.0,
+                    y1: 1.0,
                 };
-                if rect.area() <= 0.0 {
-                    continue;
+                for elevation_bin in (elevation_start + 1)..(elevation_end - 1) {
+                    visit(base_index + elevation_bin, full_rect);
                 }
-                let index = azimuth_bin * VIEW_ELEVATION_BINS + elevation_bin;
-                visit(index, rect);
+                let last_bin = elevation_end - 1;
+                let last_y1 = (top - last_bin as f32).clamp(0.0, 1.0);
+                if last_y1 > 0.0 {
+                    visit(
+                        base_index + last_bin,
+                        AngularRect {
+                            x0,
+                            x1,
+                            y0: 0.0,
+                            y1: last_y1,
+                        },
+                    );
+                }
             }
         }
     }
@@ -3219,9 +3363,8 @@ struct SkyBuffers {
     cloud_optical_depth: Vec<f32>,
     peak_blocking: Vec<f32>,
     clear_gap_count: Vec<f32>,
-    angular_generation: u32,
-    angular_cell_generation: Vec<u32>,
-    touched_angular_cells: Vec<u16>,
+    touched_angular_bitmap: [u64; ANGULAR_BITMAP_WORDS],
+    has_touched_angular_cells: bool,
 }
 
 impl SkyBuffers {
@@ -3352,9 +3495,8 @@ impl SkyBuffers {
             cloud_optical_depth: vec![0.0; VIEW_ANGULAR_CELLS],
             peak_blocking: vec![0.0; VIEW_ANGULAR_CELLS],
             clear_gap_count: vec![0.0; VIEW_ANGULAR_CELLS],
-            angular_generation: 1,
-            angular_cell_generation: vec![0; VIEW_ANGULAR_CELLS],
-            touched_angular_cells: Vec::with_capacity(VIEW_ANGULAR_CELLS / 4),
+            touched_angular_bitmap: [0u64; ANGULAR_BITMAP_WORDS],
+            has_touched_angular_cells: false,
         }
     }
 
@@ -3382,10 +3524,8 @@ impl SkyBuffers {
 
     #[inline(always)]
     fn mark_angular_cell_touched(&mut self, index: usize) {
-        if self.angular_cell_generation[index] != self.angular_generation {
-            self.angular_cell_generation[index] = self.angular_generation;
-            self.touched_angular_cells.push(index as u16);
-        }
+        self.touched_angular_bitmap[index >> 6] |= 1u64 << (index & 63);
+        self.has_touched_angular_cells = true;
     }
 
     fn reset(&mut self, audit_enabled: bool) {
@@ -3397,38 +3537,45 @@ impl SkyBuffers {
         self.pending_solar_cells.clear();
         self.cloud_compositor.reset();
         self.ledger_cloud_compositor.reset();
-        for index in self.touched_angular_cells.drain(..) {
-            let idx = index as usize;
-            self.sky_view[idx] = 0.0;
-            self.sky_burn[idx] = 0.0;
-            self.sky_load[idx] = 0.0;
-            self.sky_material_load[idx] = 0.0;
-            self.sky_incoming_aerosol_load[idx] = 0.0;
-            self.observer_aerosol_optical_depth[idx] = 0.0;
-            self.observer_aerosol_transmission[idx] = 0.0;
-            self.layer_view[0][idx] = 0.0;
-            self.layer_view[1][idx] = 0.0;
-            self.layer_view[2][idx] = 0.0;
-            self.layer_burn[0][idx] = 0.0;
-            self.layer_burn[1][idx] = 0.0;
-            self.layer_burn[2][idx] = 0.0;
-            self.ledger_view[idx] = 0.0;
-            self.ledger_target_eligible[idx] = 0.0;
-            self.ledger_geometry_reachable[idx] = 0.0;
-            self.ledger_external_path_transmission[idx] = 0.0;
-            self.unoccluded_burn_upper[idx] = 0.0;
-            self.incoming_blocked[idx] = 0.0;
-            self.target_deck_connected[idx] = 0.0;
-            self.target_deck_attenuated[idx] = 0.0;
-            self.target_deep_risk[idx] = 0.0;
-            self.cloud_optical_depth[idx] = 0.0;
-            self.peak_blocking[idx] = 0.0;
-            self.clear_gap_count[idx] = 0.0;
-        }
-        self.angular_generation = self.angular_generation.wrapping_add(1);
-        if self.angular_generation == 0 {
-            self.angular_cell_generation.fill(0);
-            self.angular_generation = 1;
+        if self.has_touched_angular_cells {
+            for word_idx in 0..ANGULAR_BITMAP_WORDS {
+                let mut word = self.touched_angular_bitmap[word_idx];
+                if word == 0 {
+                    continue;
+                }
+                self.touched_angular_bitmap[word_idx] = 0;
+                let word_base = word_idx << 6;
+                while word != 0 {
+                    let idx = word_base + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    self.sky_view[idx] = 0.0;
+                    self.sky_burn[idx] = 0.0;
+                    self.sky_load[idx] = 0.0;
+                    self.sky_material_load[idx] = 0.0;
+                    self.sky_incoming_aerosol_load[idx] = 0.0;
+                    self.observer_aerosol_optical_depth[idx] = 0.0;
+                    self.observer_aerosol_transmission[idx] = 0.0;
+                    self.layer_view[0][idx] = 0.0;
+                    self.layer_view[1][idx] = 0.0;
+                    self.layer_view[2][idx] = 0.0;
+                    self.layer_burn[0][idx] = 0.0;
+                    self.layer_burn[1][idx] = 0.0;
+                    self.layer_burn[2][idx] = 0.0;
+                    self.ledger_view[idx] = 0.0;
+                    self.ledger_target_eligible[idx] = 0.0;
+                    self.ledger_geometry_reachable[idx] = 0.0;
+                    self.ledger_external_path_transmission[idx] = 0.0;
+                    self.unoccluded_burn_upper[idx] = 0.0;
+                    self.incoming_blocked[idx] = 0.0;
+                    self.target_deck_connected[idx] = 0.0;
+                    self.target_deck_attenuated[idx] = 0.0;
+                    self.target_deep_risk[idx] = 0.0;
+                    self.cloud_optical_depth[idx] = 0.0;
+                    self.peak_blocking[idx] = 0.0;
+                    self.clear_gap_count[idx] = 0.0;
+                }
+            }
+            self.has_touched_angular_cells = false;
         }
     }
 
@@ -3763,6 +3910,29 @@ impl SkyBuffers {
             return sets.paths.get(path_index);
         }
         self.shared_solar_path_samples.as_deref()
+    }
+
+    #[inline(always)]
+    fn aerosol_cache_ref(&self, solar: bool, slot: AerosolCacheSlot) -> Option<&AerosolPathCache> {
+        match slot {
+            AerosolCacheSlot::Local(path_index) => {
+                let vec = if solar {
+                    &self.solar_aerosol_path_cache
+                } else {
+                    &self.observer_aerosol_path_cache
+                };
+                vec.get(path_index)?.as_ref()
+            }
+            AerosolCacheSlot::Shared {
+                key_index,
+                origin_cell,
+                path_index,
+            } => self.selected_shared_solar_path_samples()?.aerosol_path_ref(
+                key_index,
+                origin_cell,
+                path_index,
+            ),
+        }
     }
 
     fn shared_solar_path_cloud_layers(
@@ -4291,7 +4461,11 @@ fn accumulate_angular_cell(buffers: &SkyBuffers, reduction: &mut AngularReductio
         clamp01(buffers.ledger_external_path_transmission[index]) * solid_angle_weight;
     reduction.unoccluded_burn_upper_solid_angle +=
         clamp01(buffers.unoccluded_burn_upper[index]) * solid_angle_weight;
-    reduction.field_view_solid_angle += clamp01(buffers.sky_view[index]) * solid_angle_weight;
+    let sky_view = buffers.sky_view[index];
+    if sky_view == 0.0 {
+        return;
+    }
+    reduction.field_view_solid_angle += clamp01(sky_view) * solid_angle_weight;
     reduction.field_burn_solid_angle += clamp01(buffers.sky_burn[index]) * solid_angle_weight;
     reduction.field_load_solid_angle += clamp01(buffers.sky_load[index]) * solid_angle_weight;
     reduction.field_material_load_solid_angle +=
@@ -4309,7 +4483,7 @@ fn accumulate_angular_cell(buffers: &SkyBuffers, reduction: &mut AngularReductio
     reduction.incoming_blocked_solid_angle +=
         clamp01(buffers.incoming_blocked[index]) * solid_angle_weight;
 
-    let visible_weight = buffers.sky_view[index].max(0.0) * solid_angle_weight;
+    let visible_weight = sky_view.max(0.0) * solid_angle_weight;
     reduction.weighted_visible += visible_weight;
     reduction.observer_aerosol_optical_depth_weighted_sum +=
         buffers.observer_aerosol_optical_depth[index].max(0.0) * solid_angle_weight;
@@ -4330,26 +4504,21 @@ fn accumulate_angular_cell(buffers: &SkyBuffers, reduction: &mut AngularReductio
 }
 
 fn reduce_angular_fields(buffers: &mut SkyBuffers) -> AngularReduction {
-    const SPARSE_REDUCTION_THRESHOLD: usize = 2048;
     let mut reduction = AngularReduction::default();
-    if buffers.touched_angular_cells.is_empty() {
+    if !buffers.has_touched_angular_cells {
         return reduction;
     }
-    if buffers.touched_angular_cells.len() < SPARSE_REDUCTION_THRESHOLD {
-        // Sort touched indices ascending so floating-point accumulation order
-        // stays bitwise-identical to the dense 0..VIEW_ANGULAR_CELLS scan.
-        buffers.touched_angular_cells.sort_unstable();
-        for &index in &buffers.touched_angular_cells {
-            accumulate_angular_cell(buffers, &mut reduction, index as usize);
-        }
-        return reduction;
-    }
-    let generation = buffers.angular_generation;
-    for index in 0..VIEW_ANGULAR_CELLS {
-        if buffers.angular_cell_generation[index] != generation {
+    for word_idx in 0..ANGULAR_BITMAP_WORDS {
+        let mut word = buffers.touched_angular_bitmap[word_idx];
+        if word == 0 {
             continue;
         }
-        accumulate_angular_cell(buffers, &mut reduction, index);
+        let word_base = word_idx << 6;
+        while word != 0 {
+            let index = word_base + word.trailing_zeros() as usize;
+            word &= word - 1;
+            accumulate_angular_cell(buffers, &mut reduction, index);
+        }
     }
     reduction
 }
@@ -4734,9 +4903,8 @@ mod phase_progress_tests {
         }
         // Compute dense reference before calling reduce_angular_fields.
         let mut dense = AngularReduction::default();
-        let generation = buffers.angular_generation;
         for index in 0..VIEW_ANGULAR_CELLS {
-            if buffers.angular_cell_generation[index] == generation {
+            if (buffers.touched_angular_bitmap[index >> 6] & (1u64 << (index & 63))) != 0 {
                 accumulate_angular_cell(&buffers, &mut dense, index);
             }
         }
@@ -5344,19 +5512,8 @@ impl Batch<'_> {
                                     &node.horizontal,
                                 );
                                 let terrain_m = terrain.values[path_cell];
-                                let support = AerosolColumn::support(terrain_m);
                                 let valid = column.is_valid();
-                                let normalization = if valid && column.aod550 != 0.0 {
-                                    column.normalization_integral(terrain_m)
-                                } else {
-                                    0.0
-                                };
-                                *value = AerosolPathCache {
-                                    column,
-                                    normalization,
-                                    support,
-                                    valid,
-                                };
+                                *value = AerosolPathCache::new(column, terrain_m, valid);
                             }
                             if (cell + 1) % 1024 == 0 {
                                 if let Some(progress) = progress {
@@ -6837,11 +6994,57 @@ impl Batch<'_> {
                 extinction_m_inv: [0.0; AEROSOL_PROFILE_LEVELS],
             };
         }
+        let has_profiles = !self.aerosol_profiles.is_empty();
+        if horizontal[0].1 == 1.0
+            && !(horizontal[1].1 > 0.0)
+            && !(horizontal[2].1 > 0.0)
+            && !(horizontal[3].1 > 0.0)
+        {
+            let cell = horizontal[0].0;
+            let cached_slot = if cell < self.cell_count && cell < buffers.aerosol_column_cache.len()
+            {
+                if buffers.aerosol_column_cache_generation[cell]
+                    != buffers.layer_cache_current_generation
+                {
+                    let value = self.temporal_aerosol_column(left, right, weight, cell);
+                    buffers.aerosol_column_cache[cell] = value;
+                    buffers.aerosol_column_cache_generation[cell] =
+                        buffers.layer_cache_current_generation;
+                }
+                Some(cell)
+            } else {
+                None
+            };
+            let fallback;
+            let column = match cached_slot {
+                Some(slot) => &buffers.aerosol_column_cache[slot],
+                None => {
+                    fallback = self.temporal_aerosol_column(left, right, weight, cell);
+                    &fallback
+                }
+            };
+            return AerosolColumn {
+                aod550: if column.aod550.is_finite() {
+                    column.aod550
+                } else {
+                    0.0
+                },
+                extinction_m_inv: if has_profiles {
+                    column.extinction_m_inv
+                } else {
+                    [0.0; AEROSOL_PROFILE_LEVELS]
+                },
+            };
+        }
         let mut aod550 = 0.0f32;
         let mut aod_total_weight = 0.0f32;
         let mut total_weight = 0.0f32;
         let mut extinction_sums = [0.0f32; AEROSOL_PROFILE_LEVELS];
-        let has_profiles = !self.aerosol_profiles.is_empty();
+        #[cfg(target_arch = "aarch64")]
+        let (mut ext_v0, mut ext_v1) = unsafe {
+            use std::arch::aarch64::*;
+            (vdupq_n_f32(0.0), vdupq_n_f32(0.0))
+        };
         for index in 0..4 {
             let (cell, horizontal_weight) = horizontal[index];
             if !(horizontal_weight > 0.0) {
@@ -6875,9 +7078,31 @@ impl Batch<'_> {
             }
             total_weight += horizontal_weight;
             if has_profiles {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let w = vdupq_n_f32(horizontal_weight);
+                    let src = column.extinction_m_inv.as_ptr();
+                    ext_v0 = vaddq_f32(ext_v0, vmulq_f32(w, vld1q_f32(src)));
+                    ext_v1 = vaddq_f32(ext_v1, vmulq_f32(w, vld1q_f32(src.add(4))));
+                    for level in 8..AEROSOL_PROFILE_LEVELS {
+                        extinction_sums[level] +=
+                            horizontal_weight * column.extinction_m_inv[level];
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
                 for level in 0..AEROSOL_PROFILE_LEVELS {
                     extinction_sums[level] += horizontal_weight * column.extinction_m_inv[level];
                 }
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if has_profiles {
+            unsafe {
+                use std::arch::aarch64::*;
+                let dst = extinction_sums.as_mut_ptr();
+                vst1q_f32(dst, ext_v0);
+                vst1q_f32(dst.add(4), ext_v1);
             }
         }
         let aod550 = if aod_total_weight == 1.0 {
@@ -6921,38 +7146,41 @@ impl Batch<'_> {
         weight: f32,
         horizontal: &[(usize, f32); 4],
         terrain_asl_m: f32,
-    ) -> Option<AerosolPathCache> {
+    ) -> Option<AerosolCacheSlot> {
         if solar && buffers.shared_solar_path_aerosol_enabled {
             if let (Some(cache), Some(key_index), Some(origin_cell)) = (
                 buffers.selected_shared_solar_path_samples(),
                 buffers.shared_solar_path_sample_index,
                 buffers.shared_solar_path_cell,
             ) {
-                if buffers.shared_solar_path_bearing_matches {
-                    if let Some(cached) = cache.aerosol_path(key_index, origin_cell, path_index) {
-                        return Some(cached);
-                    }
+                if buffers.shared_solar_path_bearing_matches
+                    && cache
+                        .aerosol_path_ref(key_index, origin_cell, path_index)
+                        .is_some()
+                {
+                    return Some(AerosolCacheSlot::Shared {
+                        key_index,
+                        origin_cell,
+                        path_index,
+                    });
                 }
             }
         }
-        let cached = if solar {
+        let has_local = if solar {
             buffers
                 .solar_aerosol_path_cache
                 .get(path_index)
-                .copied()
-                .flatten()
+                .is_some_and(Option::is_some)
         } else {
             buffers
                 .observer_aerosol_path_cache
                 .get(path_index)
-                .copied()
-                .flatten()
+                .is_some_and(Option::is_some)
         };
-        if let Some(cached) = cached {
-            return Some(cached);
+        if has_local {
+            return Some(AerosolCacheSlot::Local(path_index));
         }
         let column = self.interpolated_aerosol_column(buffers, left, right, weight, horizontal);
-        let support = AerosolColumn::support(terrain_asl_m);
         let horizontal_weights_are_valid = horizontal.iter().all(|(_, value)| value.is_finite())
             && horizontal.iter().any(|(_, value)| *value > 0.0);
         let valid = if buffers.aerosol_interpolation_fast_path_safe
@@ -6963,17 +7191,7 @@ impl Batch<'_> {
         } else {
             column.is_valid()
         };
-        let normalization = if valid && column.aod550 != 0.0 {
-            column.normalization_integral(terrain_asl_m)
-        } else {
-            0.0
-        };
-        let entry = AerosolPathCache {
-            normalization,
-            support,
-            valid,
-            column,
-        };
+        let entry = AerosolPathCache::new(column, terrain_asl_m, valid);
         if solar {
             if buffers.solar_aerosol_path_cache.len() <= path_index {
                 buffers
@@ -6989,7 +7207,7 @@ impl Batch<'_> {
             }
             buffers.observer_aerosol_path_cache[path_index] = Some(entry);
         }
-        Some(entry)
+        Some(AerosolCacheSlot::Local(path_index))
     }
 
     fn horizontal_at_time(&self, time: usize, horizontal: &[(usize, f32); 4], field: usize) -> f32 {
@@ -9537,9 +9755,13 @@ impl Batch<'_> {
                     terrain_m,
                 );
                 let horizontal_km = distance_from_observer - previous_distance_km;
+                let prev_ref =
+                    previous_aerosol.and_then(|slot| buffers.aerosol_cache_ref(false, slot));
+                let curr_ref =
+                    current_aerosol.and_then(|slot| buffers.aerosol_cache_ref(false, slot));
                 optical_depth += AerosolColumn::slant_segment_optical_depth(
-                    previous_aerosol.as_ref(),
-                    current_aerosol.as_ref(),
+                    prev_ref,
+                    curr_ref,
                     previous_ray_height_m,
                     ray_height_m,
                     horizontal_km,
@@ -9605,12 +9827,7 @@ impl Batch<'_> {
                     weight,
                     &self.horizontal_weights(lat, lon),
                 );
-                Some(AerosolPathCache {
-                    column,
-                    support: AerosolColumn::support(terrain),
-                    valid: column.is_valid(),
-                    normalization: column.normalization_integral(terrain),
-                })
+                Some(AerosolPathCache::new(column, terrain, column.is_valid()))
             } else {
                 None
             };
@@ -9825,9 +10042,13 @@ impl Batch<'_> {
                 let previous_ray_height = previous_ray_height_m[layer];
                 if !buffers.aerosol_empty {
                     let horizontal_km = distance_from_observer - previous_distance;
+                    let prev_ref = previous_aerosol[layer]
+                        .and_then(|slot| buffers.aerosol_cache_ref(false, slot));
+                    let curr_ref =
+                        current_aerosol.and_then(|slot| buffers.aerosol_cache_ref(false, slot));
                     optical_depth[layer] += AerosolColumn::slant_segment_optical_depth(
-                        previous_aerosol[layer].as_ref(),
-                        current_aerosol.as_ref(),
+                        prev_ref,
+                        curr_ref,
                         previous_ray_height,
                         ray_height_m,
                         horizontal_km,
@@ -10961,7 +11182,7 @@ impl Batch<'_> {
         }
 
         let aerosol_top_m = AEROSOL_PROFILE_HEIGHTS_M[AEROSOL_PROFILE_LEVELS - 1];
-        let mut previous_aerosol = [None::<AerosolPathCache>; 3];
+        let mut previous_aerosol = [None::<AerosolCacheSlot>; 3];
         let mut previous_aerosol_deferred: [Option<(usize, [(usize, f32); 4], f32)>; 3] = [None; 3];
         if !buffers.aerosol_empty && target_cell.is_some() {
             let target_terrain_m = target_terrain_override_m.unwrap_or_else(|| {
@@ -11133,10 +11354,14 @@ impl Batch<'_> {
                                 );
                             }
                             let horizontal_km = distance_from_target - previous_distance_km[layer];
+                            let prev_ref = previous_aerosol[layer]
+                                .and_then(|slot| buffers.aerosol_cache_ref(true, slot));
+                            let curr_ref = current_aerosol
+                                .and_then(|slot| buffers.aerosol_cache_ref(true, slot));
                             aerosol_optical_depth[layer] +=
                                 AerosolColumn::slant_segment_optical_depth(
-                                    previous_aerosol[layer].as_ref(),
-                                    current_aerosol.as_ref(),
+                                    prev_ref,
+                                    curr_ref,
                                     previous_ray_height_m[layer],
                                     ray_height_m[layer],
                                     horizontal_km,
@@ -11799,9 +12024,13 @@ impl Batch<'_> {
                         terrain_m,
                     );
                     let horizontal_km = distance_from_target - previous_distance_km;
+                    let prev_ref =
+                        previous_aerosol.and_then(|slot| buffers.aerosol_cache_ref(true, slot));
+                    let curr_ref =
+                        current_aerosol.and_then(|slot| buffers.aerosol_cache_ref(true, slot));
                     aerosol_optical_depth += AerosolColumn::slant_segment_optical_depth(
-                        previous_aerosol.as_ref(),
-                        current_aerosol.as_ref(),
+                        prev_ref,
+                        curr_ref,
                         previous_ray_height_m,
                         ray_height_m,
                         horizontal_km,
@@ -17344,12 +17573,7 @@ mod tests {
         };
         let terrain = 0.0;
         let normalization = column.normalization_integral(terrain);
-        let cache = AerosolPathCache {
-            column,
-            support: AerosolColumn::support(terrain),
-            valid: column.is_valid(),
-            normalization,
-        };
+        let cache = AerosolPathCache::new(column, terrain, column.is_valid());
         let top = AEROSOL_PROFILE_HEIGHTS_M[AEROSOL_PROFILE_LEVELS - 1];
         for distance_km in [25.0f32, 55.0, 110.0] {
             let observer_height_m = 0.0;
@@ -21955,6 +22179,99 @@ mod tests {
                     "raw_integral general mismatch for [{lower}, {upper}]"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn aerosol_path_cache_suffix_matches_f64_without_cancellation() {
+        let col = AerosolColumn {
+            aod550: 0.8,
+            extinction_m_inv: [
+                1e-3, 8e-4, 5e-4, 2e-4, 5e-5, 1e-5, 1e-6, 2e-7, 5e-8, 1e-8, 2e-9,
+            ],
+        };
+        let heights = &*AEROSOL_PROFILE_HEIGHTS_M;
+        let top = heights[AEROSOL_PROFILE_LEVELS - 1];
+        let h64: [f64; AEROSOL_PROFILE_LEVELS] = heights.map(f64::from);
+        let e64: [f64; AEROSOL_PROFILE_LEVELS] = col.extinction_m_inv.map(f64::from);
+        let exact_raw_f64 = |lower: f32, upper: f32| -> f64 {
+            let lo = f64::from(lower);
+            let hi = f64::from(upper).min(h64[AEROSOL_PROFILE_LEVELS - 1]);
+            if hi <= lo {
+                return 0.0;
+            }
+            let val = |z: f64| -> f64 {
+                if z <= h64[0] {
+                    return e64[0];
+                }
+                for l in 0..AEROSOL_PROFILE_LEVELS - 1 {
+                    if z <= h64[l + 1] {
+                        let w = ((z - h64[l]) / (h64[l + 1] - h64[l])).clamp(0.0, 1.0);
+                        return e64[l] + w * (e64[l + 1] - e64[l]);
+                    }
+                }
+                e64[AEROSOL_PROFILE_LEVELS - 1]
+            };
+            let mut sum = 0.0f64;
+            let mut seg_lo = lo;
+            if seg_lo < h64[0] {
+                let seg_hi = hi.min(h64[0]);
+                sum += e64[0] * (seg_hi - seg_lo);
+                seg_lo = seg_hi;
+                if seg_lo >= hi {
+                    return sum;
+                }
+            }
+            let mut v_lo = val(seg_lo);
+            for l in 0..AEROSOL_PROFILE_LEVELS - 1 {
+                if h64[l + 1] <= seg_lo || h64[l] >= hi {
+                    continue;
+                }
+                let seg_hi = hi.min(h64[l + 1]);
+                let v_hi = val(seg_hi);
+                sum += 0.5 * (v_lo + v_hi) * (seg_hi - seg_lo);
+                seg_lo = seg_hi;
+                v_lo = v_hi;
+            }
+            sum
+        };
+
+        for &terrain in &[-100.0f32, 0.0, 1500.0, 4800.0, 5500.0] {
+            let cache = AerosolPathCache::new(col, terrain, col.is_valid());
+            let norm64 = exact_raw_f64(terrain, top);
+            let intervals = [
+                (terrain, top),
+                (terrain.max(heights[2]), heights[3]),
+                (terrain.max(6900.0), 7500.0),
+                (terrain.max(4500.0), 8500.0),
+                (terrain.max(heights[6]), heights[6] + 100.0),
+                (terrain.max(heights[7]), heights[9]),
+            ];
+            for (lo, hi) in intervals {
+                if hi <= lo {
+                    continue;
+                }
+                let actual = cache.vertical_optical_depth(lo, hi);
+                let expected = f64::from(col.aod550) * exact_raw_f64(lo, hi) / norm64;
+                let rel_err = (f64::from(actual) - expected).abs() / expected.max(1e-30);
+                assert!(
+                    rel_err < 1e-5,
+                    "terrain={terrain} [{lo}, {hi}]: actual={actual} expected={expected} rel_err={rel_err}"
+                );
+            }
+        }
+
+        // Tiny subnormal/underflow profile keeps scale finite and outputs non-negative.
+        for val in [1e-38f32, 1e-44f32] {
+            let tiny = AerosolColumn {
+                aod550: 0.5,
+                extinction_m_inv: [val; AEROSOL_PROFILE_LEVELS],
+            };
+            let cache = AerosolPathCache::new(tiny, 0.0, tiny.is_valid());
+            let vod = cache.vertical_optical_depth(0.0, top);
+            let ext = cache.extinction_km_inv(1000.0);
+            assert!(vod.is_finite() && vod >= 0.0);
+            assert!(ext.is_finite() && ext >= 0.0);
         }
     }
 }
