@@ -50,6 +50,10 @@ pub struct Params {
     min_overlap: f64,
     #[serde(default = "default_min_correlation")]
     min_correlation: f64,
+    /// Optional lookup/evaluation UTC timestamp; when present, `age_minutes` is
+    /// reported as `latest` relative to `lookup` time rather than the pair interval.
+    #[serde(default)]
+    lookup_time_utc: Option<String>,
 }
 
 fn default_min_overlap() -> f64 {
@@ -1306,12 +1310,22 @@ fn execute_uncached(params: &Params) -> Result<Value, String> {
     let latest_pair = pairs.last().unwrap();
     let previous = &frames[frames.len() - 2];
     let latest = frames.last().unwrap();
+    let reported_age_minutes = if let Some(lookup_utc) = params.lookup_time_utc.as_deref() {
+        let lookup_time = time_contract::parse_utc(lookup_utc)?;
+        let delta_us = lookup_time
+            .signed_duration_since(latest.valid_time)
+            .num_microseconds()
+            .ok_or("HSD motion lookup age overflows")?;
+        (delta_us as f64 / 60_000_000.0).max(0.0)
+    } else {
+        latest_pair.age_minutes
+    };
     if !latest_pair.strong {
         return Ok(unknown(
             previous,
             latest,
             latest_pair.overlap_ratio,
-            latest_pair.age_minutes,
+            reported_age_minutes,
             0,
         ));
     }
@@ -1320,7 +1334,7 @@ fn execute_uncached(params: &Params) -> Result<Value, String> {
             previous,
             latest,
             latest_pair.overlap_ratio,
-            latest_pair.age_minutes,
+            reported_age_minutes,
             0,
         ));
     };
@@ -1340,7 +1354,7 @@ fn execute_uncached(params: &Params) -> Result<Value, String> {
         "dy_px_per_hour": dy,
         "correlation": latest_pair.correlation,
         "overlap_ratio": latest_pair.overlap_ratio,
-        "age_minutes": latest_pair.age_minutes,
+        "age_minutes": reported_age_minutes,
         "quality": "strong",
         "pair_count": consistent_indices.len(),
         "lagrangian_b13_trend_k_per_hour": lagrangian_trend,
@@ -1462,6 +1476,7 @@ mod tests {
             earlier_manifests: Vec::new(),
             min_overlap: DEFAULT_MIN_OVERLAP,
             min_correlation: DEFAULT_MIN_CORRELATION,
+            lookup_time_utc: None,
         })
         .unwrap();
         (result, directory)
@@ -1558,6 +1573,7 @@ mod tests {
             earlier_manifests: Vec::new(),
             min_overlap: 0.0,
             min_correlation: 0.0,
+            lookup_time_utc: None,
         })
         .unwrap();
 
@@ -1607,6 +1623,7 @@ mod tests {
             earlier_manifests: Vec::new(),
             min_overlap: DEFAULT_MIN_OVERLAP,
             min_correlation: DEFAULT_MIN_CORRELATION,
+            lookup_time_utc: None,
         };
 
         assert_eq!(execute(params()).unwrap()["quality"], "strong");
@@ -1679,6 +1696,7 @@ mod tests {
             earlier_manifests: manifests[..count - 2].to_vec(),
             min_overlap: DEFAULT_MIN_OVERLAP,
             min_correlation: DEFAULT_MIN_CORRELATION,
+            lookup_time_utc: None,
         })
         .unwrap();
         (result, directory)

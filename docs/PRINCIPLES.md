@@ -1,7 +1,7 @@
 # 火烧云预测原理（PRINCIPLES）
 
 > 本文档解释 firesky 引擎"从数值模式到档位"的完整物理与算法链路。所有数字与
-> 公式均取自源码（文件:行号标注，行号对应算法版本 `2026.11.04.87`）。
+> 公式均取自 Rust 引擎源码（`engine/src/`，口径同步至 `v2.6.10` / Phase 5）。
 >
 > 公式以 LaTeX 书写，GitHub、VS Code、Obsidian、Typora 均可直接渲染。
 > English version: [PRINCIPLES.en.md](PRINCIPLES.en.md)
@@ -83,16 +83,15 @@ $$z_b=\min\left(\min_{i\in\mathcal M}z^{\rm lower}_{i}, z_b^{\rm model}\right), 
 5. **深云风险**：跨族连续、且液/冰凝结物丰厚的对流砧状厚云单独量化为
    $r_{\rm deep}$ ，用于"太阳照不进去"的深云惩罚（`national_batch.py:1760-1830`）。
 
-单层不透明度本身是相对湿度与凝结物的混合代理
-（`national_batch.py:1673-1705`）：
+单层不透明度在具备气压、温度、层厚 $\Delta z$ 与液/冰凝结物时优先采用物理微物理光学厚度（`cloud::optics_with_microphysics`）：
 
-$$o=\mathrm{clamp}_{01}\left(0.22 u_{\rm rh}+0.78 u_{\rm op}\right),\qquad u_{\rm rh}=\mathrm{clamp}_{01}\left(\frac{{\rm RH}-82}{16}\right)$$
+$$\beta_{\rm ext}=\frac{3}{2}\rho(p,T)\left(\frac{q_{w,\rm in}}{\rho_w r_{{\rm eff},w}}+\frac{q_{i,\rm in}}{\rho_i r_{{\rm eff},i}}\right),\qquad \tau=\beta_{\rm ext}\Delta z$$
+
+其中 $\rho(p,T)=p/(R_d T)$，$r_{{\rm eff},w}=10\,\mu\text{m}$，$r_{{\rm eff},i}=30\,\mu\text{m}$，并以固定云内增强因子保证不透明度随云量单调。同时通过 `RhReference` 将 ECMWF IFS 0°C 以下混合相/冰面相对湿度按饱和水汽压比换算至 GFS 液面 RH 基准，消除高空薄卷云的 EC/GFS 系统偏差。缺少凝结物字段时自动回退至相对湿度与云量混合代理：
+
+$$o=\mathrm{clamp}_{01}\left(0.22 u_{\rm rh}+0.78 u_{\rm op}\right),\qquad u_{\rm rh}=\mathrm{clamp}_{01}\left(\frac{{\rm RH}_w-82}{16}\right)$$
 
 $$u_{\rm op}=\mathrm{clamp}_{01}\left(0.35+0.65 u_{\rm cond}\right),\qquad u_{\rm cond}=\mathrm{clamp}_{01}\left(\frac{\log_{10}q_{c}+7}{3.5}\right)$$
-
-$q_c$ 为液水 + 冰水混合比（kg/kg）。相对湿度始终占 22% 权重（它区分灰霾背景与
-真正能占满天空的云）； $u_{\rm op}$ 的前置常数 $0.35$ 只在模式给出云量分数时生效，
-仅有凝结物时退化为裸的 $u_{\rm cond}$ ，两样都没有则整层不透明度记 0。
 
 ### 3.2 云底几何：层间中点 + 模式边界高度
 
@@ -200,11 +199,12 @@ $$\sigma(d)=\begin{cases} 0.20, & d\le60\ {\rm km}\\\\[2pt] 0.20+0.80 \dfrac{d-6
 
 $$z_t-z_b\le6.5\ {\rm km},\qquad o\le0.60,\qquad r_{\rm deep} \lt 0.20$$
 
-太阳角度使用目标所在地的折射后入射角，包含目标沿太阳方向的球面位置修正。
+太阳角度由地心（ECEF）太阳单位向量在目标 `(target_lat, target_lon)` 局部 ENU 坐标系精确投影得到局部几何仰角与方位角（消除中高纬经线收敛横偏），再按目标局部几何仰角查 **US76 球面 Snell 折射表**（平滑覆盖 $-15°\ldots90°$，统一海平面上边缘 $-0.8333°$，消除原 NOAA `85°` 阶跃与 `92 m` 折点）求受光仰角。观测点与目标格元的水平距离与初始方位角统一采用精确球面 Haversine 公式。
+
 在目标局部坐标中，光线相对云底的高度为
 $h(x)=sx+x^2/(2R)$，其中 $s$ 是入射角正切。计算光线处于
 $0\le h(x)\le z_t-z_b$ 的路径占比 $f$，目标云体透过率为
-$T_{\rm body}=\exp(-2.4of)$；目标云体的积分长度沿用两倍格元半径。
+$T_{\rm body}=\exp(-2.4of)$；目标云体的参考弦长固定为 **25 km 物理尺度**（`TARGET_SELF_REFERENCE_LENGTH_KM`），消除网格分辨率依赖。主入射光路的气溶胶 550 nm 光学厚度同步应用默认 $\alpha=1.3$ 的 Ångström 550 → 630 nm 红光缩放（系数 $(550/630)^{1.3}\approx 0.8382$）。
 深厚云的未解析自遮光项也计入同一入射光学深度，审计与评分共用该结果。
 
 同层延伸甲板在距离 $d$ 内也用此几何计算路径占比 $f_d$，其有效系数为
@@ -212,23 +212,21 @@ $\sigma_{\rm eff}(d)=\sigma(d)+(1-\sigma(d))f_d$。
 因此光线穿过云体时恢复完整阻挡，从云底以下入射时逐步获得豁免；
 不再用观测点太阳角度是否跨过 0° 作整层开关。
 
-连通判定带 **3 格迟滞**（`national.rs:417-423, 9306-9320`）：硬清空（ $A\lt 0.02$ ）立即
+连通判定带 **3 格迟滞**（`national.rs`）：硬清空（ $A\lt 0.02$ ）立即
 断开，边缘值不连通需连续 3 格才判为断开，否则保持连通。
 
 $$\text{connected}\leftarrow \begin{cases} \text{false}, & A \lt 0.02\\\\[2pt] \text{false}, & 3\ \text{consecutive misses}\\\\[2pt] \text{true}, & \text{otherwise} \end{cases}$$
 
 单格的边缘值不会翻转状态，避免一次双线性抖动就让整块甲板的透过率跳变约 2.6 倍。
 
-#### 4.1.2 风场平流（半拉格朗日 + RK2 中点风）
+#### 4.1.2 风场平流（半拉格朗日 + RK2 中点风与中点纬度）
 
 目标时刻的云从哪里来？对左右两个模式时刻各做一次风位移采样
-（`national.rs:5929-5956`）：
+（`national.rs`、`cross_section.rs`）：
 
 $$\mathbf{x}_{1/2}=\mathbf{x}+\tfrac{1}{2}\Delta t \mathbf{u}\left(\mathbf{x}\right), \qquad \mathbf{x}'=\mathbf{x}+\Delta t \mathbf{u}\left(\mathbf{x}_{1/2}\right)$$
 
-先用半步位置采样中点风，再用中点风做整步位移——这正是 RK2，在强切变下修正约
-70 km 的落点偏差。位移出界一律钳制到网格边缘（`national.rs:5847-5854,
-5961-5975`），平移后的入流边界保持可见，不再静默变晴空。
+先用半步位置采样中点风，再用中点风配合中点纬度 $\cos\phi_{1/2}$ 做整步经向位移——这正是球面 RK2，在强切变与高纬度下显著降低轨迹偏差。位移出界一律钳制到网格边缘，平移后的入流边界保持可见，不再静默变晴空。
 
 两时刻只有一侧有云时，线性混合会把整块甲板稀释成永久半透墙
 （ $e^{-\tau/2}\ne\frac{1}{2}e^{-\tau}+\frac{1}{2}$ ），也抹掉了事件的时长。因此改用
@@ -281,22 +279,21 @@ $$w_e=\sin\left(e+1\right)°-\sin\left(e\right)°,\qquad \sum_{e=0}^{89}w_e=\sin
 
 $$F=\frac{1}{36}\sum_{a=0}^{35}\sum_{e=0}^{89}w_e \mathrm{clamp}_{01}\left(X_{a,e}\right)$$
 
-天空积分的 bin 0 严格覆盖 **0° 至 1°**。投影几何可保留到 −1.5° 的负仰角范围，
-但负仰角部分不进入可见天空积分，也不会折叠到 bin 0 去遮挡正仰角的云。
-跨越 0° 的云仅积分其地平线以上部分；太阳折射与入射遮挡由独立的太阳光路处理。
+天空积分的 bin 0 严格覆盖 **0° 至 1°**。高海拔站点的几何视界裁剪按切距
+$d_{\rm hor}=\sqrt{2 R_{\rm eff} z_o}$ 放开地平线以下负仰角云海；投影几何可保留到 −1.5°
+的负仰角范围，但负仰角部分不折叠到 bin 0 去遮挡正仰角的云。
 
-**由近及远、按族去重的光学可见份额**（`cloud_compositor.rs`）。云的有效覆盖为
+**由近及远、按族与距离去重的光学可见份额**（`cloud_compositor.rs`）。云的有效覆盖为
 $\alpha_k=\mathrm{clamp}_{01}(A_k o_k)$，其中 $A_k$ 是云量，$o_k$ 是云内不透明度。
 边界角元按投影的真实方位、仰角交集分割；同处一个 bin 但不相交的云不会互相遮挡。
-每个子区域维护整体占据量 $V$ 和每族最大覆盖 $C^{\rm fam}$：
+同一云族在相邻云体尺度（$\Delta d\le 90$ km）内采用最大重叠；当两段云沿视线分离超过
+90 km 时，按去相关长度 $L_0=80$ km 指数过渡到远距随机重叠：
 
-$$C^{\rm fam}\leftarrow\max\left(C^{\rm fam}_{\rm prev},\alpha_k\right)$$
+$$C^{\rm fam}_{\rm next}=\gamma C_{\max}+(1-\gamma)C_{\rm rand},\qquad \gamma=\exp\!\left(-\frac{\max(\Delta d-90, 0)}{80}\right)$$
 
-$$\kappa_k=\frac{C^{\rm fam}-C^{\rm fam}_{\rm prev}}{1-C^{\rm fam}_{\rm prev}},\qquad \Delta V_k=\left(1-V_{ \lt k}\right)\kappa_k,\qquad V_{ \lt k+1}=V_{ \lt k}+\Delta V_k$$
-
+其中 $C_{\max}=\max(C^{\rm fam}_{\rm prev},\alpha_k)$，$C_{\rm rand}=1-(1-C^{\rm fam}_{\rm prev})(1-\alpha_k)$。
 当该族覆盖已为 1 时，新增份额为 0。$v_k=\sum_r\omega_r\Delta V_{k,r}$ 是按子区域
-面积占比 $\omega_r$ 积分后的角元可见份额；同族云仍按连续云层的最大覆盖去重。
-可见量因此表示光学有效覆盖，薄云的单层可见量和相关评分也会随不透明度变化。
+面积占比 $\omega_r$ 积分后的角元可见份额。
 
 前景云遮挡只在这里计算一次。云到观察者的路径另行计算地形阻挡与气溶胶消光，
 不再重复叠加云消光；$b_k$ 仅表示入射受光和目标云自身遮光，前景损失不计入自遮光。
@@ -401,16 +398,14 @@ $A_{\rm burn}\approx0.9124$ 。
 | $\lt 2.00$ | 优质大烧 |
 | $\ge2.00$ | 世纪大烧 |
 
-另有**色彩诊断**（golden / orange_red / deep_red / muted，按太阳仰角 + CAMS AOD
-0.32 门槛 + 云相；`forecast_characteristics.py:225-231`）、**时间窗诊断**（按
-coverage 0.003 插值的活动起止）与**趋势诊断**（forming / steady / dissipating）。
+另有**物理光谱云色**（`glow_spectrum.rs`：结合 5778 K Planck 黑体、US76 掠地折射、瑞利/气溶胶与 300 DU 平流层臭氧 Chappuis 500–700 nm 吸收带、晴空暮光散射及 5 量级对数-Reinhard 自适应曝光，使 `"紫红余晖"` 物理可达且 $e=-2°\ldots-3°$ 深暮光保持可读）、**16 方位云场雷达**（`cross_section.rs`：含 $R_{\rm eff}$ 视界地平线、内环径向地形遮挡与地影裁剪）、**时间窗诊断**与**趋势诊断**。
 
 ## 6. 实况 nowcast 原理
 
 | 输入 | 反演 | 进分方式 |
 |---|---|---|
-| 向日葵 9 HSD（B07/B13/B15 分段足迹） | 多光谱云相 + 冰概率启发式；GFS 垂直先验 + 卫星云顶 → 云柱 base 后验 | 观测点本地云柱直接进分；低云检出阈值见下方 $t_{\rm low}$ 式；聚合需 known 列 $\ge34\\%$ 检出（`satellite_cloud_column.py:3571, 3920`） |
-| 卫星运动 | 全图 FFT 相位相关 → 位移场 | `strong` 门： $r\ge0.35$ **且** 运动年龄 $\le40$ min； $0$ – $2$ h 全权外推， $2$ – $4$ h 按 $s=\frac{4-t}{2}$ 线性衰减， $\gt 4$ h 仅诊断（`satellite_cloud_column.py:2811, 2899-2926`） |
+| 向日葵 9 HSD（B07/B13/B15 分段足迹） | 静止轨道 VZA 临边变暗/水汽连续体修正（`140.7°E`）与像元尺度雅可比；B07/B13/B15 平流在 Planck 辐射空间双线性插值；多光谱云相 + GFS 垂直先验 → 云柱后验 | 观测点本地云柱直接进分；低云检出阈值见下方 $t_{\rm low}$ 式；聚合需 known 列 $\ge34\\%$ 检出 |
+| 卫星运动 | 全图/分块 FFT 能量加权互相关 → 位移场（支持按 `lookup_time_utc` 相对 `latest` 定义 `age_minutes`） | `strong` 门： $r\ge0.35$ **且** 运动年龄 $\le40$ min； $0$ – $2$ h 全权外推， $2$ – $4$ h 按 $s=\frac{4-t}{2}$ 线性衰减， $\gt 4$ h 仅诊断 |
 | 天气雷达（RainViewer） | 65 km 邻域 + 光路采样 | 采样权重 $\max\left(0.25,\frac{220-d}{100}\right)$ （ $d\le120$ km 时取 1）；对流顶棚见下 |
 
 **低云检出阈值**（`satellite_cloud_column.py:3571`）：
@@ -444,12 +439,8 @@ $$\text{nowcast}=\min\left(q, 2.5\, q_{\rm conv}\right)$$
 ## 8. 已知边界（诚实清单）
 
 - 模式水平分辨率 0.25°（约 27 km）：亚格云墙、云隙几何只能近似；
-- CAMS 层高度用标准大气而非实际温度层（逐层约 100 m 偏差）；
-- 双线性采样对"占空比"的时间/空间稀释已部分修正（dither / 边界钳制），但空间
-  双线性的面积再平均仍是模式固有限制；
-- 不透明度 $o$ 是 CLWMR/ICMR + RH 的相对代理，不是绝对光学厚度或有效半径——
-  `national_batch.py:128-136` 对此有显式声明；
-- 入射腿曲率用纯几何 $R=6371$ km，折射只体现在受光仰角 $\theta_{\rm ill}$ 与视线
-  仰角（ $R_{\rm eff}$ ）两处。二者不是同一个半径，改动时必须分开处理；
-- 负载因子是各角元的加权均值，账本按因子连乘重组，相当于把"乘积的均值"近似为
-  "均值的乘积"——当天空各处的云材质/气溶胶条件差异很大时，这是一种有意的平滑。
+- CAMS 层高度目前仍以标准大气映射为主（逐层约 100 m 偏差），后续可按可用 NWP 位势高度替换；
+- 双线性采样对"占空比"的时间/空间稀释已部分修正（dither / 边界钳制），但空间双线性的面积再平均仍是模式固有限制；
+- `cloud::optics_with_microphysics` 已基于 $\beta_{\mathrm{ext}}\Delta z$ 与液面统一 RH 计算物理光学厚度，但在缺少凝结物字段的旧版/仅云量场（如 EC fraction-only）上仍自动回退到云量 + RH 相对代理；
+- 入射腿曲率用纯几何 $R=6371$ km，折射由 US76 球面 Snell 查表按目标云局部几何仰角体现在受光仰角 $\theta_{\rm ill}$，视线仰角与视界切距统一采用 $R_{\rm eff}=\tfrac{7}{6}R$（`EFFECTIVE_VISUAL_EARTH_RADIUS_KM`）。二者不是同一个半径，改动时必须分开处理；
+- 负载因子是各角元的加权均值，账本按因子连乘重组，相当于把"乘积的均值"近似为"均值的乘积"——当天空各处的云材质/气溶胶条件差异很大时，这是一种有意的平滑。

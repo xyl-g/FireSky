@@ -1354,7 +1354,11 @@ fn identical_stationary_frames_preserve_real_cloud_gaps_at_every_interpolation_w
                         );
                     }
                 } else {
-                    assert!(out[44] > 0.005);
+                    assert!(
+                        out[44] > 0.002,
+                        "family={cloud_family} weight={weight} out[44]={}",
+                        out[44]
+                    );
                     reference = Some(out);
                 }
             }

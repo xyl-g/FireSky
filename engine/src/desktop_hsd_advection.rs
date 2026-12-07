@@ -214,6 +214,69 @@ fn materialize_frame(header: FrameHeader) -> Result<Frame, String> {
     })
 }
 
+/// Central wavelengths (micrometers) for Himawari AHI bands B07, B13, B15.
+const AHI_BAND_WAVELENGTHS_UM: [f64; 3] = [3.885, 10.41, 12.38];
+const PLANCK_C2_UM_K: f64 = 14_387.768_77;
+
+#[inline]
+fn planck_radiance_rel(temp_k: f64, wavelength_um: f64) -> f64 {
+    let x = (PLANCK_C2_UM_K / (wavelength_um * temp_k)).min(700.0);
+    1.0 / (x.exp() - 1.0).max(1e-30)
+}
+
+#[inline]
+fn inv_planck_temp_k(radiance_rel: f64, wavelength_um: f64) -> f64 {
+    PLANCK_C2_UM_K / (wavelength_um * (1.0 + 1.0 / radiance_rel.max(1e-30)).ln())
+}
+
+/// Spatial bilinear interpolation in Planck radiance space for thermal IR bands,
+/// eliminating brightness-temperature cold bias across sharp cloud edges.
+#[inline]
+fn bilinear_sample_4_planck(
+    v00: f32,
+    v01: f32,
+    v10: f32,
+    v11: f32,
+    wx: f64,
+    wy: f64,
+    wavelength_um: f64,
+) -> Option<f32> {
+    let one_minus_wy = 1.0 - wy;
+    let one_minus_wx = 1.0 - wx;
+    let w00 = one_minus_wy * one_minus_wx;
+    let w01 = one_minus_wy * wx;
+    let w10 = wy * one_minus_wx;
+    let w11 = wy * wx;
+    if (w00 > 0.0 && !v00.is_finite())
+        || (w01 > 0.0 && !v01.is_finite())
+        || (w10 > 0.0 && !v10.is_finite())
+        || (w11 > 0.0 && !v11.is_finite())
+    {
+        return None;
+    }
+    let positive_thermal = (w00 == 0.0 || v00 > 120.0)
+        && (w01 == 0.0 || v01 > 120.0)
+        && (w10 == 0.0 || v10 > 120.0)
+        && (w11 == 0.0 || v11 > 120.0);
+    if !positive_thermal {
+        return bilinear_sample_4(v00, v01, v10, v11, wx, wy);
+    }
+    let mut rad_sum = 0.0f64;
+    if w00 > 0.0 {
+        rad_sum += planck_radiance_rel(f64::from(v00), wavelength_um) * w00;
+    }
+    if w01 > 0.0 {
+        rad_sum += planck_radiance_rel(f64::from(v01), wavelength_um) * w01;
+    }
+    if w10 > 0.0 {
+        rad_sum += planck_radiance_rel(f64::from(v10), wavelength_um) * w10;
+    }
+    if w11 > 0.0 {
+        rad_sum += planck_radiance_rel(f64::from(v11), wavelength_um) * w11;
+    }
+    Some(inv_planck_temp_k(rad_sum, wavelength_um) as f32)
+}
+
 #[inline]
 fn bilinear_sample_4(v00: f32, v01: f32, v10: f32, v11: f32, wx: f64, wy: f64) -> Option<f32> {
     let one_minus_wy = 1.0 - wy;
@@ -245,7 +308,18 @@ fn bilinear_sample_4(v00: f32, v01: f32, v10: f32, v11: f32, wx: f64, wy: f64) -
     Some(sum as f32)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn shifted(values: &[f32], shape: [usize; 2], dx: f64, dy: f64) -> Vec<f32> {
+    shifted_band(values, shape, dx, dy, None)
+}
+
+fn shifted_band(
+    values: &[f32],
+    shape: [usize; 2],
+    dx: f64,
+    dy: f64,
+    wavelength_um: Option<f64>,
+) -> Vec<f32> {
     let [height, width] = shape;
     let mut result = vec![f32::NAN; values.len()];
     let dx_f32 = dx as f32;
@@ -273,14 +347,26 @@ fn shifted(values: &[f32], shape: [usize; 2], dx: f64, dy: f64) -> Vec<f32> {
             let x0 = source_x.floor() as usize;
             let x1 = (x0 + 1).min(width - 1);
             let wx = source_x - x0 as f64;
-            if let Some(sampled) = bilinear_sample_4(
-                values[row0 + x0],
-                values[row0 + x1],
-                values[row1 + x0],
-                values[row1 + x1],
-                wx,
-                wy,
-            ) {
+            let sample = match wavelength_um {
+                Some(wl) => bilinear_sample_4_planck(
+                    values[row0 + x0],
+                    values[row0 + x1],
+                    values[row1 + x0],
+                    values[row1 + x1],
+                    wx,
+                    wy,
+                    wl,
+                ),
+                None => bilinear_sample_4(
+                    values[row0 + x0],
+                    values[row0 + x1],
+                    values[row1 + x0],
+                    values[row1 + x1],
+                    wx,
+                    wy,
+                ),
+            };
+            if let Some(sampled) = sample {
                 result[dst_row + x] = sampled;
             }
         }
@@ -631,9 +717,27 @@ pub fn execute(params: Params) -> Result<Value, String> {
         ]
     } else {
         [
-            shifted(&frame.bands[0], frame.shape, dx, dy),
-            shifted(&frame.bands[1], frame.shape, dx, dy),
-            shifted(&frame.bands[2], frame.shape, dx, dy),
+            shifted_band(
+                &frame.bands[0],
+                frame.shape,
+                dx,
+                dy,
+                Some(AHI_BAND_WAVELENGTHS_UM[0]),
+            ),
+            shifted_band(
+                &frame.bands[1],
+                frame.shape,
+                dx,
+                dy,
+                Some(AHI_BAND_WAVELENGTHS_UM[1]),
+            ),
+            shifted_band(
+                &frame.bands[2],
+                frame.shape,
+                dx,
+                dy,
+                Some(AHI_BAND_WAVELENGTHS_UM[2]),
+            ),
         ]
     };
     let mut writer = BundleWriter::create(

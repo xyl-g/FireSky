@@ -71,6 +71,85 @@ unsafe impl Sync for BatchCancel {}
 const SOLAR_RAY_LAYER_COUNT: usize = 3;
 const SOLAR_RAY_WORK_FLAG_TARGET_TERRAIN_OVERRIDE: u32 = 1 << 0;
 const SOLAR_RAY_WORK_FLAG_EXACT: u32 = 1 << 1;
+const SOLAR_RAY_WORK_FLAG_LOCAL_SOLAR_ANGLES: u32 = 1 << 2;
+
+/// Exact spherical great-circle distance (km) and initial forward bearing (deg, 0..360)
+/// from `(obs_lat_deg, obs_lon_deg)` to `(target_lat_deg, target_lon_deg)`.
+fn spherical_distance_and_bearing_km(
+    obs_lat_deg: f32,
+    obs_lon_deg: f32,
+    target_lat_deg: f32,
+    target_lon_deg: f32,
+) -> (f32, f32) {
+    let lat1 = f64::from(obs_lat_deg).to_radians();
+    let lat2 = f64::from(target_lat_deg).to_radians();
+    let dlat = lat2 - lat1;
+    let dlon = f64::from(target_lon_deg - obs_lon_deg).to_radians();
+    let sin_half_dlat = (dlat * 0.5).sin();
+    let sin_half_dlon = (dlon * 0.5).sin();
+    let a = (sin_half_dlat * sin_half_dlat
+        + lat1.cos() * lat2.cos() * sin_half_dlon * sin_half_dlon)
+        .clamp(0.0, 1.0);
+    let central_angle = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
+    let distance_km = (central_angle * f64::from(EARTH_RADIUS_KM)) as f32;
+    if central_angle < 1e-12 {
+        return (0.0, 0.0);
+    }
+    let y = dlon.sin() * lat2.cos();
+    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos();
+    let bearing_deg = y.atan2(x).to_degrees().rem_euclid(360.0) as f32;
+    (distance_km, bearing_deg)
+}
+
+/// Reconstructs the 3D Earth-centered (ECEF) solar unit vector from observer coordinates
+/// and local solar elevation/azimuth (degrees, azimuth clockwise from North).
+fn solar_unit_vector_ecef(
+    obs_lat_deg: f32,
+    obs_lon_deg: f32,
+    solar_elev_deg: f32,
+    solar_az_deg: f32,
+) -> [f64; 3] {
+    let lat = f64::from(obs_lat_deg).to_radians();
+    let lon = f64::from(obs_lon_deg).to_radians();
+    let elev = f64::from(solar_elev_deg).to_radians();
+    let az = f64::from(solar_az_deg).to_radians();
+
+    let (sin_lat, cos_lat) = lat.sin_cos();
+    let (sin_lon, cos_lon) = lon.sin_cos();
+    let (sin_el, cos_el) = elev.sin_cos();
+    let (sin_az, cos_az) = az.sin_cos();
+
+    let se = cos_el * sin_az;
+    let sn = cos_el * cos_az;
+    let su = sin_el;
+
+    let sx = -sin_lon * se - sin_lat * cos_lon * sn + cos_lat * cos_lon * su;
+    let sy = cos_lon * se - sin_lat * sin_lon * sn + cos_lat * sin_lon * su;
+    let sz = cos_lat * sn + sin_lat * su;
+    [sx, sy, sz]
+}
+
+/// Projects the ECEF solar unit vector onto the local ENU frame at `(target_lat_deg, target_lon_deg)`,
+/// returning exact `(local_solar_elevation_deg, local_solar_azimuth_deg)`.
+fn local_solar_angles_from_ecef(
+    solar_ecef: [f64; 3],
+    target_lat_deg: f32,
+    target_lon_deg: f32,
+) -> (f32, f32) {
+    let lat = f64::from(target_lat_deg).to_radians();
+    let lon = f64::from(target_lon_deg).to_radians();
+    let (sin_lat, cos_lat) = lat.sin_cos();
+    let (sin_lon, cos_lon) = lon.sin_cos();
+    let [sx, sy, sz] = solar_ecef;
+
+    let se = -sin_lon * sx + cos_lon * sy;
+    let sn = -sin_lat * cos_lon * sx - sin_lat * sin_lon * sy + cos_lat * sz;
+    let su = cos_lat * cos_lon * sx + cos_lat * sin_lon * sy + sin_lat * sz;
+
+    let local_elev_deg = su.atan2(se.hypot(sn)).to_degrees() as f32;
+    let local_az_deg = se.atan2(sn).to_degrees().rem_euclid(360.0) as f32;
+    (local_elev_deg, local_az_deg)
+}
 
 /// One target-cell solar trace consumed by the authoritative scalar evaluator.
 #[derive(Clone, Copy)]
@@ -317,6 +396,7 @@ const TEMPORAL_CLOUD_PRESENCE_FLOOR: f32 = 0.02;
 // field amount includes clear cells and is independent of target ranking.
 // Keep a narrow uncertainty band around the squared-radius boundary. The
 // final hypot comparison preserves the previous f32 inclusion semantics.
+#[cfg(test)]
 const RADIUS_SQUARED_PREFILTER_MARGIN: f32 = 1.0e-5;
 const MAX_SELF_SHIELD_TARGET_THICKNESS_M: f32 = 6_500.0;
 const MAX_LAYERED_SELF_SHIELD_TARGET_AMOUNT: f32 = 0.75;
@@ -451,24 +531,7 @@ fn clamp01(value: f32) -> f32 {
 }
 
 fn solar_refraction_deg(geometric_elevation_deg: f32) -> f32 {
-    if !geometric_elevation_deg.is_finite() || geometric_elevation_deg >= 85.0 {
-        return 0.0;
-    }
-    let tangent = geometric_elevation_deg.to_radians().tan();
-    if tangent.abs() < 1e-6 {
-        return 1735.0 / 3600.0;
-    }
-    let arc_seconds = if geometric_elevation_deg > 5.0 {
-        58.1 / tangent - 0.07 / tangent.powi(3) + 0.000086 / tangent.powi(5)
-    } else if geometric_elevation_deg > -0.575 {
-        let step1 = -12.79 + geometric_elevation_deg * 0.711;
-        let step2 = 103.4 + geometric_elevation_deg * step1;
-        let step3 = -518.2 + geometric_elevation_deg * step2;
-        1735.0 + geometric_elevation_deg * step3
-    } else {
-        -20.774 / tangent
-    };
-    arc_seconds / 3600.0
+    super::solar_refraction_deg(f64::from(geometric_elevation_deg)) as f32
 }
 
 fn solar_illumination_elevation_deg(geometric_elevation_deg: f32) -> f32 {
@@ -493,16 +556,20 @@ fn target_cloud_path_fraction(solar_ray_slope: f32, thickness_km: f32, length_km
     ((exit_km.min(length_km) - enter_km.min(length_km)) / length_km).clamp(0.0, 1.0)
 }
 
+/// Fixed physical reference chord length (km) for target cloud self-transmission,
+/// eliminating grid-resolution dependence from `2 * cell_radius_km`.
+const TARGET_SELF_REFERENCE_LENGTH_KM: f32 = 25.0;
+
 fn geometric_target_self_transmission(
     opacity: f32,
     thickness_m: f32,
-    cell_radius_km: f32,
+    _cell_radius_km: f32,
     solar_ray_slope: f32,
 ) -> f32 {
     let path_fraction = target_cloud_path_fraction(
         solar_ray_slope,
         thickness_m.max(0.0) / 1000.0,
-        2.0 * cell_radius_km.max(1.0),
+        TARGET_SELF_REFERENCE_LENGTH_KM,
     );
     (-2.4 * clamp01(opacity) * path_fraction).exp()
 }
@@ -1727,7 +1794,6 @@ impl ObserverGeometryTemplates {
             }
         }
 
-        let radius_sq = radius_km * radius_km;
         let lat_radius = radius_km / 110.574;
         let max_row_delta = (lat_radius / spacing).ceil() as usize + 1;
         let estimated_row_span = max_row_delta.saturating_mul(2).saturating_add(1);
@@ -1771,23 +1837,25 @@ impl ObserverGeometryTemplates {
             let mut template_cells = Vec::new();
             for target_row in row_min..=row_max {
                 let target_lat = lat0 + target_row as f32 * spacing;
-                let north_km = (target_lat - observer_lat) * 110.574;
                 let row_bearing_cos = ((observer_lat + target_lat) * 0.5).to_radians().cos();
                 let longitude_radius =
                     (radius_km / (111.320 * row_bearing_cos.abs().max(1e-6))).min(180.0);
                 let max_col_delta = ((longitude_radius / spacing).ceil() as usize + 1).min(cols);
                 let row_start = template_cells.len();
                 for col_offset in -(max_col_delta as isize)..=(max_col_delta as isize) {
-                    let east_km = col_offset as f32 * spacing * 111.320 * row_bearing_cos;
-                    let Some((_distance_sq, distance_km)) =
-                        radius_distance_km(north_km, east_km, radius_km, radius_sq)
-                    else {
+                    let (distance_km, bearing_deg) = spherical_distance_and_bearing_km(
+                        observer_lat,
+                        0.0,
+                        target_lat,
+                        col_offset as f32 * spacing,
+                    );
+                    if distance_km > radius_km {
                         continue;
-                    };
+                    }
                     template_cells.push(ObserverGeometryTemplateCell {
                         col_offset,
                         lat: target_lat,
-                        bearing_deg: east_km.atan2(north_km).to_degrees().rem_euclid(360.0),
+                        bearing_deg,
                         distance_km,
                         area_weight: target_lat.to_radians().cos().abs().max(0.2),
                         local_cell_radius_km: local_cell_radius_km(spacing, target_lat),
@@ -1822,6 +1890,9 @@ fn solar_rayleigh_reddening_factor(local_solar_elevation_deg: f32) -> f32 {
     // Above +2 deg toward +8 deg, sunlight transitions to neutral white daylight.
     1.0 - 0.75 * smooth_gate(local_solar_elevation_deg, 2.0, 8.0)
 }
+
+/// Ångström 550 nm -> 630 nm red-glow wavelength scaling factor `(550 / 630)^1.3`.
+const SOLAR_GLOW_ANGSTROM_550_TO_630_SCALE: f32 = 0.838_232_5;
 
 fn fire_cloud_illumination_from_aerosol_tau(optical_depth: f32) -> f32 {
     if !optical_depth.is_finite() {
@@ -1901,10 +1972,12 @@ fn signed_angular_difference(value: f32, reference: f32) -> f32 {
     (value - reference + 180.0).rem_euclid(360.0) - 180.0
 }
 
+#[cfg(test)]
 fn radius_squared_prefilter_allows(distance_sq: f32, radius_sq: f32) -> bool {
     distance_sq <= radius_sq * (1.0 + RADIUS_SQUARED_PREFILTER_MARGIN)
 }
 
+#[cfg(test)]
 fn radius_distance_km(
     north_km: f32,
     east_km: f32,
@@ -3551,6 +3624,15 @@ impl SolarRayWork {
         batch: &Batch<'_>,
         buffers: &mut SkyBuffers,
     ) -> [SolarCloudBaseLight; 3] {
+        // When target-local solar elevation/azimuth have already been computed
+        // at (target_lat, target_lon), pass 0.0 for the observer-to-target
+        // distance shift so solar_cloud_base_lights_with_illumination does not
+        // double-add directional_distance / EARTH_RADIUS_KM.
+        let illumination_distance_km = if self.flags & SOLAR_RAY_WORK_FLAG_LOCAL_SOLAR_ANGLES != 0 {
+            0.0
+        } else {
+            self.target_distance_km
+        };
         batch.solar_cloud_base_lights_with_illumination(
             self.left as usize,
             self.right as usize,
@@ -3559,7 +3641,7 @@ impl SolarRayWork {
             self.right_seconds,
             self.target_lat,
             self.target_lon,
-            self.target_distance_km,
+            illumination_distance_km,
             self.target_sector_deg,
             self.target_sector_cos,
             self.active_layers(),
@@ -5558,12 +5640,10 @@ impl Batch<'_> {
             .clamp(0, self.rows as isize - 1) as usize;
         let row_max = (((obs_lat + lat_radius - self.lat0) / self.spacing).ceil() as isize)
             .clamp(0, self.rows as isize - 1) as usize;
-        let radius_sq = self.radius_km * self.radius_km;
 
         for row in row_min..=row_max {
             let lat = self.lat0 + row as f32 * self.spacing;
             let area_weight = lat.to_radians().cos().abs().max(0.2);
-            let north_km = (lat - obs_lat) * 110.574;
             let row_bearing_cos = ((obs_lat + lat) * 0.5).to_radians().cos();
             let lon_radius =
                 (self.radius_km / (111.320 * row_bearing_cos.abs().max(1e-6))).min(180.0);
@@ -5584,10 +5664,9 @@ impl Batch<'_> {
                 let grid_lon = self.lon0 + col as f32 * self.spacing;
                 let lon = grid_lon + 360.0 * ((obs_lon - grid_lon) / 360.0).round();
                 let cell = row * self.cols + col;
-                let east_km = (lon - obs_lon) * 111.320 * row_bearing_cos;
-                let Some((_distance_sq, distance_km)) =
-                    radius_distance_km(north_km, east_km, self.radius_km, radius_sq)
-                else {
+                let (distance_km, bearing_deg) =
+                    spherical_distance_and_bearing_km(obs_lat, obs_lon, lat, lon);
+                if distance_km > self.radius_km {
                     if let Some(first_col) = first_col.take() {
                         buffers.observer_geometry_rows.push(ObserverGeometryRow {
                             start: row_start,
@@ -5597,7 +5676,7 @@ impl Batch<'_> {
                         row_start = buffers.observer_geometry.len();
                     }
                     continue;
-                };
+                }
                 if first_col.is_none() {
                     first_col = Some(col);
                 }
@@ -5605,7 +5684,7 @@ impl Batch<'_> {
                     cell,
                     lat,
                     lon,
-                    bearing_deg: east_km.atan2(north_km).to_degrees().rem_euclid(360.0),
+                    bearing_deg,
                     distance_km,
                     area_weight,
                     local_cell_radius_km: local_cell_radius_km(self.spacing, lat),
@@ -6376,6 +6455,7 @@ impl Batch<'_> {
         self.wind_displaced_position_with_wind(lat, lon, seconds, direction, u_ms, v_ms)
     }
 
+    #[cfg(test)]
     fn wind_displaced_position_with_wind(
         &self,
         lat: f32,
@@ -6385,11 +6465,26 @@ impl Batch<'_> {
         u_ms: f32,
         v_ms: f32,
     ) -> (f32, f32) {
+        self.wind_displaced_position_with_wind_at_cos_lat(
+            lat, lon, lat, seconds, direction, u_ms, v_ms,
+        )
+    }
+
+    fn wind_displaced_position_with_wind_at_cos_lat(
+        &self,
+        lat: f32,
+        lon: f32,
+        cos_lat: f32,
+        seconds: f32,
+        direction: f32,
+        u_ms: f32,
+        v_ms: f32,
+    ) -> (f32, f32) {
         if seconds <= 0.0 || !seconds.is_finite() {
             return (lat, lon);
         }
         let dlat_deg = (v_ms * seconds / (EARTH_RADIUS_KM * 1000.0)).to_degrees();
-        let latitude_cosine = lat.to_radians().cos().abs().max(0.2);
+        let latitude_cosine = cos_lat.to_radians().cos().abs().max(0.2);
         let dlon_deg = (u_ms * seconds / (EARTH_RADIUS_KM * 1000.0 * latitude_cosine)).to_degrees();
         let displaced_lat = (lat + direction * dlat_deg).clamp(-89.9, 89.9);
         let displaced_lon = (lon + direction * dlon_deg + 180.0).rem_euclid(360.0) - 180.0;
@@ -6824,16 +6919,19 @@ impl Batch<'_> {
         // This is still one explicit midpoint step, not an exact trajectory;
         // validate finer stepping against real shear before changing it.
         let displaced_side = |seconds: f32, direction: f32, source: (f32, f32), side: usize| {
-            let (half_lat, half_lon) = self.wind_displaced_position_with_wind(
+            let (half_lat, half_lon) = self.wind_displaced_position_with_wind_at_cos_lat(
                 lat,
                 lon,
+                lat,
                 seconds * 0.5,
                 direction,
                 source.0,
                 source.1,
             );
             let (mid_u, mid_v) = midpoint_wind(half_lat, half_lon, side);
-            self.wind_displaced_position_with_wind(lat, lon, seconds, direction, mid_u, mid_v)
+            self.wind_displaced_position_with_wind_at_cos_lat(
+                lat, lon, half_lat, seconds, direction, mid_u, mid_v,
+            )
         };
         let (left_lat, left_lon) = displaced_side(left_seconds, -1.0, (winds[0], winds[1]), 0);
         let (right_lat, right_lon) = displaced_side(right_seconds, 1.0, (winds[2], winds[3]), 1);
@@ -10289,7 +10387,8 @@ impl Batch<'_> {
                             cloud_transmission: 0.0,
                             geometry_reachable: true,
                             path_cloud_transmission_before_target_self: 0.0,
-                            aerosol_optical_depth: aerosol_optical_depth[layer].max(0.0),
+                            aerosol_optical_depth: aerosol_optical_depth[layer].max(0.0)
+                                * SOLAR_GLOW_ANGSTROM_550_TO_630_SCALE,
                             rayleigh_reddening: solar_rayleigh_reddening_factor(
                                 local_solar_elevation.to_degrees(),
                             ),
@@ -10359,7 +10458,8 @@ impl Batch<'_> {
                 path_cloud_transmission_before_target_self: clamp01(
                     path_cloud_transmission_before_target_self,
                 ),
-                aerosol_optical_depth: aerosol_optical_depth[layer].max(0.0),
+                aerosol_optical_depth: aerosol_optical_depth[layer].max(0.0)
+                    * SOLAR_GLOW_ANGSTROM_550_TO_630_SCALE,
                 rayleigh_reddening: solar_rayleigh_reddening_factor(
                     local_solar_elevation.to_degrees(),
                 ),
@@ -11062,12 +11162,19 @@ impl Batch<'_> {
         } else {
             0.0
         };
+        let observer_horizon_distance_km =
+            (2.0 * OBSERVER_EFFECTIVE_RADIUS_KM * (obs_elevation_m.max(0.0) / 1000.0)).sqrt();
         let ground_horizon_drop_for =
             |is_observer_cell: bool, dist_km: f32, local_cell_radius_km: f32| -> f32 {
                 if !is_observer_cell && dist_km > containing_cell_cutoff_km {
                     let near_distance_km = (dist_km - local_cell_radius_km).max(1.0);
-                    near_distance_km * near_distance_km * 1000.0
-                        / (2.0 * OBSERVER_EFFECTIVE_RADIUS_KM)
+                    let min_visible_asl_m = if near_distance_km > observer_horizon_distance_km {
+                        let excess_km = near_distance_km - observer_horizon_distance_km;
+                        excess_km * excess_km * 1000.0 / (2.0 * OBSERVER_EFFECTIVE_RADIUS_KM)
+                    } else {
+                        0.0
+                    };
+                    min_visible_asl_m - obs_elevation_m.max(0.0)
                 } else {
                     -f32::INFINITY
                 }
@@ -11418,6 +11525,7 @@ impl Batch<'_> {
         }
 
         let horizon_cull_enabled = !buffers.audit_enabled && target_output.is_none();
+        let solar_ecef = solar_unit_vector_ecef(obs_lat, obs_lon, solar_elevation, solar_azimuth);
         let observer_geometry_row_count = buffers.observer_geometry_rows.len();
         for row_index in 0..observer_geometry_row_count {
             let row_geometry = buffers.observer_geometry_rows[row_index];
@@ -11667,9 +11775,28 @@ impl Batch<'_> {
                     (0.0, 0.0)
                 };
                 let target_sector_cos = target_sector.to_radians().cos();
+                let (
+                    target_solar_elevation,
+                    target_solar_illumination_elevation_rad,
+                    target_solar_azimuth,
+                ) = if observer_cell_sample {
+                    (
+                        solar_elevation,
+                        solar_illumination_elevation_rad,
+                        solar_azimuth,
+                    )
+                } else {
+                    let (local_elev, local_az) =
+                        local_solar_angles_from_ecef(solar_ecef, target_lat, target_lon);
+                    (
+                        local_elev,
+                        solar_illumination_elevation_deg(local_elev).to_radians(),
+                        local_az,
+                    )
+                };
                 // One merged three-layer work per target cell; the scalar
                 // evaluator treats each active bit independently.
-                let work = SolarRayWork::from_solar_inputs(
+                let mut work = SolarRayWork::from_solar_inputs(
                     left,
                     right,
                     weight,
@@ -11683,15 +11810,18 @@ impl Batch<'_> {
                     active_solar_layers,
                     layers,
                     target_deep_risks,
-                    solar_elevation,
-                    solar_illumination_elevation_rad,
-                    solar_azimuth,
+                    target_solar_elevation,
+                    target_solar_illumination_elevation_rad,
+                    target_solar_azimuth,
                     if observer_cell_sample {
                         Some(obs_elevation_m)
                     } else {
                         None
                     },
                 );
+                if !observer_cell_sample {
+                    work.flags |= SOLAR_RAY_WORK_FLAG_LOCAL_SOLAR_ANGLES;
+                }
                 pending_solar_cells.push(PendingSolarCell {
                     geometry_index,
                     observer_cell_sample,
@@ -11794,15 +11924,20 @@ impl Batch<'_> {
                     |index, rect| {
                         let coverage = clamp01(cloud.amount * cloud.target_opacity);
                         let ledger_visible = if share_view_compositor {
-                            buffers
-                                .cloud_compositor
-                                .composite(index, rect, cloud.layer, coverage)
-                        } else {
-                            buffers.ledger_cloud_compositor.composite(
+                            buffers.cloud_compositor.composite_with_distance(
                                 index,
                                 rect,
                                 cloud.layer,
                                 coverage,
+                                cloud.distance_km,
+                            )
+                        } else {
+                            buffers.ledger_cloud_compositor.composite_with_distance(
+                                index,
+                                rect,
+                                cloud.layer,
+                                coverage,
+                                cloud.distance_km,
                             )
                         };
                         if ledger_visible > 0.0 {
@@ -11905,11 +12040,12 @@ impl Batch<'_> {
                     buffers.angular_footprint_cache_enabled,
                     |index, rect| {
                         let coverage = clamp01(cloud.amount * cloud.target_opacity);
-                        let visible = buffers.ledger_cloud_compositor.composite(
+                        let visible = buffers.ledger_cloud_compositor.composite_with_distance(
                             index,
                             rect,
                             cloud.layer,
                             coverage,
+                            cloud.distance_km,
                         );
                         if let Some(record) = target_accumulators.get_mut(cloud.audit_slot) {
                             let azimuth_bin = index / VIEW_ELEVATION_BINS;
@@ -19716,5 +19852,46 @@ mod tests {
         let cancel = BatchCancel::from_ref(&flag);
         assert!(batch.build_shared_wind_cache(&cancel).is_none());
         assert!(batch.build_shared_terrain_cache(&cancel).is_none());
+    }
+
+    #[test]
+    fn spherical_distance_and_bearing_match_great_circle_geometry_at_high_latitude() {
+        // At 60 deg N, 6 deg of longitude along a parallel bends slightly northward along
+        // the great circle (~87.4 deg initial bearing rather than flat-Earth 90.0 deg).
+        let (dist_km, bearing_deg) = spherical_distance_and_bearing_km(60.0, 120.0, 60.0, 126.0);
+        let expected_km = 2.0
+            * EARTH_RADIUS_KM
+            * ((60.0_f32.to_radians().cos() * (3.0_f32.to_radians()).sin()).asin());
+        assert!(
+            (dist_km - expected_km).abs() < 0.05,
+            "dist={dist_km} expected={expected_km}"
+        );
+        assert!(
+            bearing_deg < 88.0 && bearing_deg > 87.0,
+            "expected northward great-circle initial bearing at 60N: {bearing_deg}"
+        );
+    }
+
+    #[test]
+    fn local_solar_angles_from_ecef_capture_meridian_convergence_and_elevation_shift() {
+        // Sunset at 60N, 120E: solar elevation = 0 deg, azimuth = 270 deg (due West).
+        let solar = solar_unit_vector_ecef(60.0, 120.0, 0.0, 270.0);
+        // At the observer itself, angles round-trip identically.
+        let (obs_el, obs_az) = local_solar_angles_from_ecef(solar, 60.0, 120.0);
+        assert!(obs_el.abs() < 1e-4, "obs_el={obs_el}");
+        assert!((obs_az - 270.0).abs() < 1e-3, "obs_az={obs_az}");
+
+        // 8 deg West of observer at 60N (still in the sunset direction):
+        // Sun is higher in the sky (~+4.0 deg) AND local azimuth shifts due to meridian convergence
+        // (~dlon * sin(60N) ≈ -6.9 deg -> ~263 deg).
+        let (west_el, west_az) = local_solar_angles_from_ecef(solar, 60.0, 112.0);
+        assert!(
+            west_el > 3.5 && west_el < 4.5,
+            "expected higher sun 8 deg west at 60N: {west_el}"
+        );
+        assert!(
+            west_az < 265.0 && west_az > 261.0,
+            "expected meridian convergence azimuth shift at 60N: {west_az}"
+        );
     }
 }

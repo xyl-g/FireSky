@@ -174,25 +174,55 @@ pub fn py_clamp(value: f64, low: f64, high: f64) -> f64 {
     }
 }
 
+/// Effective Earth radius for refracted visual sightlines and horizon drop (k = 1/7).
+pub(crate) const EFFECTIVE_VISUAL_EARTH_RADIUS_KM: f64 = EARTH_RADIUS_KM * (7.0 / 6.0);
+
+/// US76 spherical Snell refraction table: `(geometric_elevation_deg, refraction_deg)`.
+/// Smooth and monotone from `-15 deg` to `90 deg`:
+/// - `e = -0.8333 deg` (upper limb on sea-level horizon): `0.5667 deg` (`34'`), so
+///   `solar_illumination_elevation_deg(-0.833333) == 0.0`.
+/// - `e = 0.0 deg` (geometric center on horizon): `0.4819 deg` (`28.9'`).
+/// - Eliminates the NOAA `85 deg` step jump, `-0.575 deg` (`~92 m`) derivative kink,
+///   and `-20.774 / tan(e)` unphysical deep-twilight tail.
+const US76_SOLAR_REFRACTION_TABLE: [(f64, f64); 20] = [
+    (-15.0, 0.0),
+    (-10.0, 0.020),
+    (-5.0, 0.065),
+    (-3.0, 0.110),
+    (-2.3, 0.140),
+    (-1.9, 0.170),
+    (-1.2, 0.280),
+    (-0.8333333, 0.5666667),
+    (-0.5666667, 0.5666667),
+    (0.0, 0.4819444),
+    (0.5, 0.4220),
+    (1.0, 0.3710),
+    (2.0, 0.2920),
+    (3.0, 0.2360),
+    (5.0, 0.1640),
+    (10.0, 0.0910),
+    (20.0, 0.0450),
+    (45.0, 0.0165),
+    (85.0, 0.0014),
+    (90.0, 0.0),
+];
+
 pub fn solar_refraction_deg(geometric_elevation_deg: f64) -> f64 {
-    if !geometric_elevation_deg.is_finite() || geometric_elevation_deg >= 85.0 {
+    if !geometric_elevation_deg.is_finite() {
         return 0.0;
     }
-    let tangent = geometric_elevation_deg.to_radians().tan();
-    if tangent.abs() < 1e-12 {
-        return 1735.0 / 3600.0;
+    let table = &US76_SOLAR_REFRACTION_TABLE;
+    if geometric_elevation_deg <= table[0].0 || geometric_elevation_deg >= table[table.len() - 1].0
+    {
+        return 0.0;
     }
-    let arc_seconds = if geometric_elevation_deg > 5.0 {
-        58.1 / tangent - 0.07 / tangent.powi(3) + 0.000086 / tangent.powi(5)
-    } else if geometric_elevation_deg > -0.575 {
-        let step1 = -12.79 + geometric_elevation_deg * 0.711;
-        let step2 = 103.4 + geometric_elevation_deg * step1;
-        let step3 = -518.2 + geometric_elevation_deg * step2;
-        1735.0 + geometric_elevation_deg * step3
-    } else {
-        -20.774 / tangent
-    };
-    arc_seconds / 3600.0
+    for w in table.windows(2) {
+        if geometric_elevation_deg >= w[0].0 && geometric_elevation_deg <= w[1].0 {
+            let t = (geometric_elevation_deg - w[0].0) / (w[1].0 - w[0].0);
+            return w[0].1 + t * (w[1].1 - w[0].1);
+        }
+    }
+    0.0
 }
 
 pub fn solar_illumination_elevation_deg(geometric_elevation_deg: f64) -> f64 {

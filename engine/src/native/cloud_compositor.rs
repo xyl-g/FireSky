@@ -31,9 +31,17 @@ impl AngularRect {
     }
 }
 
+/// Within a contiguous cloud deck (`delta_km <= ADJACENT_DECK_CORRELATION_KM`),
+/// cells in the same pressure family are strictly correlated (maximum overlap).
+/// Beyond that separation, distant decks transition exponentially toward random
+/// overlap over `OVERLAP_DECORRELATION_KM` (Hogan & Illingworth 2000).
+const ADJACENT_DECK_CORRELATION_KM: f32 = 90.0;
+const OVERLAP_DECORRELATION_KM: f32 = 80.0;
+
 #[derive(Clone, Copy)]
 struct CloudState {
     family_coverage: [f32; 3],
+    family_last_distance_km: [f32; 3],
     transmission: f32,
 }
 
@@ -41,29 +49,48 @@ impl Default for CloudState {
     fn default() -> Self {
         Self {
             family_coverage: [0.0; 3],
+            family_last_distance_km: [f32::NAN; 3],
             transmission: 1.0,
         }
     }
 }
 
 impl CloudState {
-    fn composite(&mut self, layer: usize, coverage: f32) -> f32 {
+    fn composite_with_distance(&mut self, layer: usize, coverage: f32, distance_km: f32) -> f32 {
         let previous = self.family_coverage[layer];
-        if coverage <= previous + 1e-6 {
+        if previous >= 1.0 - 1e-6 || coverage <= 1e-6 {
             return 0.0;
         }
-        // A continuous deck is correlated within its pressure family: only
-        // the increase over its previous maximum can fill additional sky.
-        // T * (coverage - previous) / (1 - previous) cancels this family's
-        // factor in T. The product of the other two avoids division and drift.
+        let prev_dist = self.family_last_distance_km[layer];
+        let corr = if distance_km.is_finite() && prev_dist.is_finite() {
+            let delta_km = (distance_km - prev_dist).abs();
+            if delta_km <= ADJACENT_DECK_CORRELATION_KM {
+                1.0
+            } else {
+                (-(delta_km - ADJACENT_DECK_CORRELATION_KM) / OVERLAP_DECORRELATION_KM)
+                    .exp()
+                    .clamp(0.0, 1.0)
+            }
+        } else {
+            1.0
+        };
+        let c_max = previous.max(coverage);
+        let c_rand = 1.0 - (1.0 - previous) * (1.0 - coverage);
+        let next_coverage = (corr * c_max + (1.0 - corr) * c_rand).clamp(previous, 1.0);
+        if next_coverage <= previous + 1e-6 {
+            return 0.0;
+        }
         let other = match layer {
             0 => (1.0 - self.family_coverage[1]) * (1.0 - self.family_coverage[2]),
             1 => (1.0 - self.family_coverage[0]) * (1.0 - self.family_coverage[2]),
             _ => (1.0 - self.family_coverage[0]) * (1.0 - self.family_coverage[1]),
         };
-        let visible = (coverage - previous) * other;
-        self.transmission = (1.0 - coverage) * other;
-        self.family_coverage[layer] = coverage;
+        let visible = (next_coverage - previous) * other;
+        self.transmission = (1.0 - next_coverage) * other;
+        self.family_coverage[layer] = next_coverage;
+        if distance_km.is_finite() {
+            self.family_last_distance_km[layer] = distance_km;
+        }
         visible
     }
 }
@@ -107,12 +134,24 @@ impl CloudCompositor {
         self.scratch.clear();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn composite(
         &mut self,
         index: usize,
         rect: AngularRect,
         layer: usize,
         coverage: f32,
+    ) -> f32 {
+        self.composite_with_distance(index, rect, layer, coverage, f32::NAN)
+    }
+
+    pub fn composite_with_distance(
+        &mut self,
+        index: usize,
+        rect: AngularRect,
+        layer: usize,
+        coverage: f32,
+        distance_km: f32,
     ) -> f32 {
         let coverage = coverage.clamp(0.0, 1.0);
         if self.cell_generations[index] != self.generation {
@@ -123,14 +162,19 @@ impl CloudCompositor {
             self.cell_generations[index] = self.generation;
         }
         let cell = &mut self.cells[index];
-        if coverage <= cell.minimum_coverage[layer] + 1e-6 {
+        if coverage <= 1e-6 || cell.minimum_coverage[layer] >= 1.0 - 1e-6 {
+            return 0.0;
+        }
+        if !distance_km.is_finite() && coverage <= cell.minimum_coverage[layer] + 1e-6 {
             return 0.0;
         }
         let Some(rect) = rect.intersection(AngularRect::UNIT) else {
             return 0.0;
         };
         if cell.regions.is_empty() && rect.area() == 1.0 {
-            let visible = cell.uniform.composite(layer, coverage);
+            let visible = cell
+                .uniform
+                .composite_with_distance(layer, coverage, distance_km);
             cell.minimum_coverage = cell.uniform.family_coverage;
             return visible;
         }
@@ -146,8 +190,9 @@ impl CloudCompositor {
         let mut minimum = 1.0f32;
         for region in &mut cell.regions {
             let previous = region.state.family_coverage[layer];
-            if coverage <= region.state.family_coverage[layer] + 1e-6
-                || region.state.transmission == 0.0
+            if region.state.transmission == 0.0
+                || previous >= 1.0 - 1e-6
+                || (!distance_km.is_finite() && coverage <= previous + 1e-6)
             {
                 minimum = minimum.min(previous);
                 continue;
@@ -194,7 +239,10 @@ impl CloudCompositor {
                 });
             }
             region.rect = overlap;
-            visible += overlap.area() * region.state.composite(layer, coverage);
+            visible += overlap.area()
+                * region
+                    .state
+                    .composite_with_distance(layer, coverage, distance_km);
             minimum = minimum.min(region.state.family_coverage[layer]);
         }
         cell.regions.append(&mut self.scratch);
@@ -348,5 +396,24 @@ mod tests {
             assert!((area - 1.0).abs() < 1e-6);
         }
         assert!(total <= 1.0 + 1e-6);
+    }
+
+    #[test]
+    fn distant_same_family_clouds_transition_from_correlated_to_random_overlap() {
+        let mut adjacent = CloudCompositor::new(1);
+        let a1 = adjacent.composite_with_distance(0, AngularRect::UNIT, 0, 0.5, 100.0);
+        let a2 = adjacent.composite_with_distance(0, AngularRect::UNIT, 0, 0.5, 160.0);
+        assert!((a1 - 0.5).abs() < 1e-6);
+        assert_eq!(a2, 0.0, "adjacent deck (<= 90 km) uses maximum overlap");
+
+        let mut separated = CloudCompositor::new(1);
+        let s1 = separated.composite_with_distance(0, AngularRect::UNIT, 0, 0.5, 80.0);
+        let s2 = separated.composite_with_distance(0, AngularRect::UNIT, 0, 0.5, 350.0);
+        assert!((s1 - 0.5).abs() < 1e-6);
+        // 270 km separation (180 km beyond correlation length) -> near-random overlap.
+        assert!(
+            s2 > 0.21 && s2 < 0.25,
+            "expected near-random overlap for distant decks: s2={s2}"
+        );
     }
 }

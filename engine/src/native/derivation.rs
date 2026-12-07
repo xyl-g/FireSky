@@ -619,6 +619,7 @@ fn derive_cell(
         sparse,
         raw_sparse,
         None,
+        cloud::RhReference::Water,
         &mut profiles,
         &mut families,
     )?;
@@ -635,6 +636,7 @@ fn derive_cell_into(
     sparse: f32,
     raw_sparse: f32,
     family_override: Option<&[u8]>,
+    rh_reference: cloud::RhReference,
     output_profile: &mut [[f32; PROFILE_FIELDS]],
     output_families: &mut [u8],
 ) -> Result<[f32; COLUMN_FIELDS], String> {
@@ -679,9 +681,43 @@ fn derive_cell_into(
         if level == 300 && sparse > 0.0 {
             fraction = clean(fraction).max(sparse);
         }
-        let optics = cloud::optics(row[1], fraction, row[2], row[3]);
+        let rh_water = cloud::normalize_rh_to_water(row[1], row[5], rh_reference);
+        let thickness_m = if n >= 2 && row[4].is_finite() {
+            let upper = if i > 0 && raw[i - 1][4].is_finite() {
+                (raw[i - 1][4] - row[4]).abs()
+            } else {
+                0.0
+            };
+            let lower = if i + 1 < n && raw[i + 1][4].is_finite() {
+                (row[4] - raw[i + 1][4]).abs()
+            } else {
+                0.0
+            };
+            let dz = if upper > 0.0 && lower > 0.0 {
+                0.5 * (upper + lower)
+            } else {
+                upper.max(lower)
+            };
+            if dz > 50.0 {
+                dz
+            } else {
+                1_000.0
+            }
+        } else {
+            1_000.0
+        };
+        let optics = cloud::optics_with_microphysics(
+            row[1],
+            fraction,
+            row[2],
+            row[3],
+            ctx.pressure[i],
+            row[5],
+            thickness_m,
+            rh_reference,
+        );
         output_profile[i] = [
-            clean(row[1]),
+            clean(rh_water),
             heights[i],
             row[5],
             row[6],
@@ -1099,11 +1135,26 @@ fn derive_cell_into(
 }
 
 pub fn derive(raw: &RawGrid) -> Result<DerivedGrid, String> {
-    derive_with_parallelism(raw, true)
+    derive_with_rh_reference(raw, cloud::RhReference::Water)
+}
+
+pub fn derive_with_rh_reference(
+    raw: &RawGrid,
+    rh_reference: cloud::RhReference,
+) -> Result<DerivedGrid, String> {
+    derive_with_parallelism_and_rh_reference(raw, true, rh_reference)
 }
 
 /// The serial mode is retained for bitwise verification and profiling.
 pub fn derive_with_parallelism(raw: &RawGrid, parallel: bool) -> Result<DerivedGrid, String> {
+    derive_with_parallelism_and_rh_reference(raw, parallel, cloud::RhReference::Water)
+}
+
+pub fn derive_with_parallelism_and_rh_reference(
+    raw: &RawGrid,
+    parallel: bool,
+    rh_reference: cloud::RhReference,
+) -> Result<DerivedGrid, String> {
     let cells = raw.latitudes.len();
     let levels = raw.levels.len();
     if cells > MAX_WRAPPED_CELLS
@@ -1167,6 +1218,7 @@ pub fn derive_with_parallelism(raw: &RawGrid, parallel: bool) -> Result<DerivedG
             raw.family_overrides
                 .as_ref()
                 .map(|values| &values[cell * levels..(cell + 1) * levels]),
+            rh_reference,
             output_profile,
             output_families,
         )?;
@@ -1689,6 +1741,7 @@ mod tests {
             0.0,
             0.0,
             Some(&overrides),
+            cloud::RhReference::Water,
             &mut profiles,
             &mut families,
         )
