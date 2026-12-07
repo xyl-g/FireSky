@@ -532,90 +532,201 @@ pub fn fetch(workspace: &Path, payload: &Value, cancel: &AtomicBool) -> Result<V
     let start = Instant::now();
     let plan = plan(workspace, payload, cancel)?;
     let cfg = config(workspace);
-    let mut results = Vec::new();
-    let mut errors = Vec::new();
-    for dataset in plan.public["datasets"].as_array().unwrap() {
-        let source = dataset["source"].as_str().ok_or("model missing")?;
-        if source == "cams" {
-            continue;
-        }
-        let bboxes = dataset["bboxes"]
-            .as_array()
-            .ok_or("planned bboxes missing")?;
-        for bbox in bboxes
-            .iter()
-            .take(if source == "ecmwf" { 1 } else { bboxes.len() })
-        {
-            for hour in dataset["required_hours"]
-                .as_array()
-                .ok_or("planned hours missing")?
-            {
-                check(cancel)?;
-                let outcome = if source == "gfs" {
-                    serde_json::from_value(
-                        json!({"operation":"resolve","cache_dir":cfg.gfs_cache_dir,
-                        "cycle_utc":dataset["cycle_utc"],"forecast_hours":[hour],"bbox":bbox,
-                        "allow_download":true}),
-                    )
-                    .map_err(|e| e.to_string())
-                    .and_then(|params| gfs_data::execute_cancellable(params, cancel))
-                } else {
-                    serde_json::from_value(json!({"operation":"resolve",
-                        "config":{"cache_dir":cfg.ecmwf_cache_dir,"source":dataset["ecmwf_source"]},
-                        "cycle_utc":dataset["cycle_utc"],"forecast_hour":hour,"allow_download":true}))
-                        .map_err(|e|e.to_string())
-                        .and_then(|params| ecmwf_data::execute_cancellable(params, cancel))
-                };
-                match outcome {
-                    Ok(value) if source == "gfs" && value["complete"] != true => {
-                        errors.push(format!("gfs inputs incomplete: {}", value["missing_hours"]))
+    let datasets = plan.public["datasets"]
+        .as_array()
+        .ok_or("planned datasets missing")?;
+
+    let (results, mut errors) = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(datasets.len());
+        for dataset in datasets {
+            let cfg_ref = &cfg;
+            handles.push(
+                scope.spawn(move || -> Result<(Vec<Value>, Vec<String>), String> {
+                    let source = dataset["source"].as_str().ok_or("model missing")?;
+                    let mut local_results = Vec::new();
+                    let mut local_errors = Vec::new();
+                    if source == "cams" {
+                        for area in dataset["areas"]
+                            .as_array()
+                            .ok_or("planned CAMS areas missing")?
+                        {
+                            check(cancel)?;
+                            let params = cams_data::Params {
+                                operation: "resolve".into(),
+                                cache_dir: cfg_ref.cams_cache_dir.clone(),
+                                area: area.clone(),
+                                target_utcs: serde_json::from_value(
+                                    dataset["required_valid_times"].clone(),
+                                )
+                                .map_err(|e| e.to_string())?,
+                                target_utc: None,
+                                config: ads::Config::default(),
+                                allow_download: true,
+                                require_exact_valid_time: true,
+                                refresh_before_cycle: None,
+                                all_leads: false,
+                                model_bbox: None,
+                                aerosol_source: dataset["aerosol_source"]
+                                    .as_str()
+                                    .map(str::to_owned),
+                            };
+                            match cams_data::execute_cancellable(params, cancel, None) {
+                                Ok(value)
+                                    if value["missing_valid_times"]
+                                        .as_array()
+                                        .is_some_and(Vec::is_empty) =>
+                                {
+                                    local_results.push(json!({"source":"cams","result":value}))
+                                }
+                                Ok(value) => local_errors.push(format!(
+                                    "cams inputs incomplete: {}",
+                                    value["missing_valid_times"]
+                                )),
+                                Err(error) => local_errors.push(format!("cams: {error}")),
+                            }
+                        }
+                        return Ok((local_results, local_errors));
                     }
-                    Ok(value) => results.push(json!({"source":source,"result":value})),
-                    Err(error) => errors.push(format!("{source} hour {hour}: {error}")),
-                }
-            }
-        }
-    }
-    if plan.selected.contains("cams") {
-        let dataset = plan.public["datasets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["source"] == "cams")
-            .unwrap();
-        for area in dataset["areas"].as_array().unwrap() {
-            check(cancel)?;
-            let params = cams_data::Params {
-                operation: "resolve".into(),
-                cache_dir: cfg.cams_cache_dir.clone(),
-                area: area.clone(),
-                target_utcs: serde_json::from_value(dataset["required_valid_times"].clone())
-                    .map_err(|e| e.to_string())?,
-                target_utc: None,
-                config: ads::Config::default(),
-                allow_download: true,
-                require_exact_valid_time: true,
-                refresh_before_cycle: None,
-                all_leads: false,
-                model_bbox: None,
-                aerosol_source: dataset["aerosol_source"].as_str().map(str::to_owned),
-            };
-            match cams_data::execute_cancellable(params, cancel, None) {
-                Ok(value)
-                    if value["missing_valid_times"]
+
+                    let bboxes = dataset["bboxes"]
                         .as_array()
-                        .is_some_and(Vec::is_empty) =>
-                {
-                    results.push(json!({"source":"cams","result":value}))
-                }
-                Ok(value) => errors.push(format!(
-                    "cams inputs incomplete: {}",
-                    value["missing_valid_times"]
-                )),
-                Err(error) => errors.push(format!("cams: {error}")),
-            }
+                        .ok_or("planned bboxes missing")?;
+                    let required_hours = dataset["required_hours"]
+                        .as_array()
+                        .ok_or("planned hours missing")?;
+                    let mut work = Vec::new();
+                    for bbox in bboxes
+                        .iter()
+                        .take(if source == "ecmwf" { 1 } else { bboxes.len() })
+                    {
+                        for hour in required_hours {
+                            work.push((bbox, hour));
+                        }
+                    }
+                    if source == "gfs" {
+                        let cycle = time_contract::parse_utc(
+                            dataset["cycle_utc"]
+                                .as_str()
+                                .ok_or("planned cycle missing")?,
+                        )?;
+                        let items = crate::cancel_scope::with_shared_cancel(cancel, |shared| {
+                            let client = gfs_data::GfsClient::with_cancel(
+                                gfs_data::Config {
+                                    cache_dir: cfg_ref.gfs_cache_dir.clone(),
+                                    resolution: "0p25".into(),
+                                    region: None,
+                                    timeout_seconds: 90.0,
+                                    lock_timeout_seconds: 300.0,
+                                    download_attempts: 4,
+                                },
+                                shared,
+                            )?;
+                            crate::desktop_sync::download_pool(
+                                &work,
+                                cancel,
+                                &|_, _, _| Ok(()),
+                                |(bbox_val, hour_val)| {
+                                    check(cancel)?;
+                                    let hour = hour_val
+                                        .as_u64()
+                                        .and_then(|v| u32::try_from(v).ok())
+                                        .ok_or("planned GFS hour invalid")?;
+                                    let bbox: [f64; 4] =
+                                        serde_json::from_value((*bbox_val).clone())
+                                            .map_err(|e| e.to_string())?;
+                                    let outcome =
+                                        client.resolve_parts(cycle, hour, Some(bbox), false, true);
+                                    let item = match outcome {
+                                        Ok(rows) if rows.is_empty() => json!({
+                                            "err": format!("gfs inputs incomplete: [{hour}]")
+                                        }),
+                                        Ok(mut rows) => {
+                                            for row in &mut rows {
+                                                row["hour"] = json!(hour);
+                                            }
+                                            json!({
+                                                "ok": {
+                                                    "source": "gfs",
+                                                    "result": {
+                                                        "contract": "rust-gfs-data-v1",
+                                                        "files": rows,
+                                                        "missing_hours": [],
+                                                        "complete": true,
+                                                    }
+                                                }
+                                            })
+                                        }
+                                        Err(error) => json!({
+                                            "err": format!("gfs hour {hour_val}: {error}")
+                                        }),
+                                    };
+                                    Ok((item, 0))
+                                },
+                            )
+                        })?;
+                        for mut item in items {
+                            if let Some(err) = item.get("err").and_then(Value::as_str) {
+                                local_errors.push(err.to_owned());
+                            } else if let Some(val) = item.get_mut("ok").map(Value::take) {
+                                local_results.push(val);
+                            }
+                        }
+                    } else {
+                        let items = crate::desktop_sync::download_pool(
+                            &work,
+                            cancel,
+                            &|_, _, _| Ok(()),
+                            |(_, hour_val)| {
+                                check(cancel)?;
+                                let outcome = serde_json::from_value(json!({
+                                    "operation": "resolve",
+                                    "config": {
+                                        "cache_dir": cfg_ref.ecmwf_cache_dir,
+                                        "source": dataset["ecmwf_source"],
+                                    },
+                                    "cycle_utc": dataset["cycle_utc"],
+                                    "forecast_hour": hour_val,
+                                    "allow_download": true,
+                                }))
+                                .map_err(|e| e.to_string())
+                                .and_then(|params| ecmwf_data::execute_cancellable(params, cancel));
+                                let item = match outcome {
+                                    Ok(value) => json!({
+                                        "ok": {
+                                            "source": source,
+                                            "result": value,
+                                        }
+                                    }),
+                                    Err(error) => json!({
+                                        "err": format!("{source} hour {hour_val}: {error}")
+                                    }),
+                                };
+                                Ok((item, 0))
+                            },
+                        )?;
+                        for mut item in items {
+                            if let Some(err) = item.get("err").and_then(Value::as_str) {
+                                local_errors.push(err.to_owned());
+                            } else if let Some(val) = item.get_mut("ok").map(Value::take) {
+                                local_results.push(val);
+                            }
+                        }
+                    }
+                    Ok((local_results, local_errors))
+                }),
+            );
         }
-    }
+        let mut all_results = Vec::new();
+        let mut all_errors = Vec::new();
+        for handle in handles {
+            let (res, errs) = handle
+                .join()
+                .unwrap_or_else(|_| Err("data fetch worker panicked".into()))?;
+            all_results.extend(res);
+            all_errors.extend(errs);
+        }
+        Ok::<_, String>((all_results, all_errors))
+    })?;
     let readiness = verify_plan(workspace, &plan.public, cancel)?;
     let ready = readiness["ready"] == true;
     if !ready {
@@ -641,25 +752,11 @@ pub fn fetch(workspace: &Path, payload: &Value, cancel: &AtomicBool) -> Result<V
     Ok(response)
 }
 
-fn cache_file_lock_held(file: &Path) -> bool {
-    let mut candidates = Vec::new();
-    if let Some(name) = file.file_name().and_then(|v| v.to_str()) {
-        candidates.push(file.with_file_name(format!("{name}.lock")));
-        if let Some(stem) = name.strip_suffix(".json") {
-            candidates.push(file.with_file_name(format!("{stem}.lock")));
-        }
-    }
-    if candidates
-        .into_iter()
-        .any(|lock| lock.exists() && crate::cache_lock::Lock::acquire(&lock, 0.0).is_err())
-    {
-        return true;
-    }
-
-    // CAMS serializes a whole run/area bundle with a hidden lock in the
-    // containing directory, rather than a lock beside each GRIB file.
-    file.parent()
-        .and_then(|parent| fs::read_dir(parent).ok())
+fn dir_has_active_cams_lock(dir: &Path) -> bool {
+    // CAMS and GEOS-FP serialize run/area bundles with hidden locks in the
+    // containing directory, rather than a lock beside each cache file.
+    fs::read_dir(dir)
+        .ok()
         .into_iter()
         .flatten()
         .flatten()
@@ -668,10 +765,23 @@ fn cache_file_lock_held(file: &Path) -> bool {
             let Some(name) = name.to_str() else {
                 return false;
             };
-            name.starts_with(".cams-")
+            (name.starts_with(".cams-") || name.starts_with(".geosfp-"))
                 && name.ends_with(".lock")
                 && crate::cache_lock::Lock::acquire(&entry.path(), 0.0).is_err()
         })
+}
+
+fn file_lock_held(file: &Path) -> bool {
+    let mut candidates = Vec::new();
+    if let Some(name) = file.file_name().and_then(|v| v.to_str()) {
+        candidates.push(file.with_file_name(format!("{name}.lock")));
+        if let Some(stem) = name.strip_suffix(".json") {
+            candidates.push(file.with_file_name(format!("{stem}.lock")));
+        }
+    }
+    candidates
+        .into_iter()
+        .any(|lock| lock.exists() && crate::cache_lock::Lock::acquire(&lock, 0.0).is_err())
 }
 
 fn prune_legacy_trash(
@@ -712,6 +822,7 @@ fn prune_legacy_trash(
     }
 
     while let Some(directory) = pending.pop() {
+        let cams_locked = dir_has_active_cams_lock(&directory);
         for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
             *root_scanned += 1;
@@ -735,7 +846,8 @@ fn prune_legacy_trash(
                     file.extension().and_then(|value| value.to_str()),
                     Some("grib" | "grib2" | "fsopt" | "idx" | "json" | "gz")
                 )
-                || cache_file_lock_held(&file)
+                || cams_locked
+                || file_lock_held(&file)
             {
                 continue;
             }
@@ -849,6 +961,7 @@ pub fn prune(workspace: &Path, payload: &Value) -> Result<Value, String> {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.to_string()),
             };
+            let cams_locked = dir_has_active_cams_lock(&directory);
             for entry in entries {
                 let entry = entry.map_err(|e| e.to_string())?;
                 root_scanned += 1;
@@ -879,7 +992,8 @@ pub fn prune(workspace: &Path, payload: &Value) -> Result<Value, String> {
                         file.extension().and_then(|v| v.to_str()),
                         Some("grib" | "grib2" | "fsopt" | "idx" | "json" | "gz")
                     )
-                    || cache_file_lock_held(&file)
+                    || cams_locked
+                    || file_lock_held(&file)
                 {
                     continue;
                 }
@@ -1021,9 +1135,17 @@ mod tests {
         let lock_path = run_dir.join(".cams-0000-area.lock");
         let _held = crate::cache_lock::Lock::acquire(&lock_path, 1.0).unwrap();
 
+        let geos_dir = root.join("2026-12-05/06Z");
+        fs::create_dir_all(&geos_dir).unwrap();
+        let geos_file = geos_dir.join("geosfp-optics-v2-2026-12-05-0600-003-abcdef123456.fsopt");
+        fs::write(&geos_file, b"active geosfp cache").unwrap();
+        let geos_lock = geos_dir.join(".geosfp-0600-003-abcdef123456.lock");
+        let _geos_held = crate::cache_lock::Lock::acquire(&geos_lock, 1.0).unwrap();
+
         let result = prune(dir.path(), &json!({"max_age_days":0})).unwrap();
 
         assert!(cache_file.is_file());
+        assert!(geos_file.is_file());
         assert!(result["removed"].as_array().unwrap().is_empty());
     }
 

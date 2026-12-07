@@ -32,8 +32,8 @@ const COVERAGE_PROXIMITY_TAU_MINUTES: f64 = 15.0;
 const MOTION_ACCEPT_CORRELATION: f64 = 0.35;
 const MOTION_RELIABILITY_FLOOR: f64 = 0.7;
 const NOWCAST_ALGORITHM: &str =
-    "satellite-nowcast-2026.11.04.87-hsd-only-multi-observation-aerosol-ground-touchdown-coverage-gate-v4";
-const CLOUD_COLUMN_SCHEMA_VERSION: u64 = 4;
+    "satellite-nowcast-2026.11.04.87-hsd-only-multi-observation-aerosol-ground-touchdown-coverage-gate-v7";
+const CLOUD_COLUMN_SCHEMA_VERSION: u64 = 7;
 const SOURCE_KIND: &str = "hsd";
 const SOURCE_LABEL: &str = "noaa-himawari9-hsd-calibrated+gfs-prior";
 const IMAGE_CHANNEL: &str = "hsd-b07+b13+b15";
@@ -177,6 +177,7 @@ fn column_set_value(set: &ColumnSetRecord) -> Value {
     let mut value = json!({
         "schema_version": set.schema_version,
         "valid_time_utc": set.valid_time_utc,
+        "observation_time_utc": set.observation_time_utc,
         "source": set.source,
         "vertical_prior_identity": set.vertical_prior_identity,
         "retrieval_quality": set.retrieval_quality,
@@ -301,12 +302,20 @@ fn rounded_scaled(value: f64, scale: f64) -> i64 {
     (value * scale).round_ties_even() as i64
 }
 
+fn rounded_bearing_key(value: f64) -> i64 {
+    rounded_scaled(value.rem_euclid(360.0), 100.0).rem_euclid(36_000)
+}
+
+fn rounded_bearing(value: f64) -> f64 {
+    rounded_bearing_key(value) as f64 / 100.0
+}
+
 fn calibrated_coverage(sets: &[ColumnSetRecord], samples: &[(f64, f64)]) -> f64 {
     let mut statuses = BTreeMap::<(i64, i64), bool>::new();
     for column in sets.iter().flat_map(|set| set.columns.iter()) {
         let key = (
             rounded_scaled(column.distance_km, 100.0),
-            rounded_scaled(column.bearing_deg, 100.0),
+            rounded_bearing_key(column.bearing_deg),
         );
         statuses
             .entry(key)
@@ -357,7 +366,7 @@ fn cloud_column_coverage<'a>(
             rounded_scaled(column.lat, 100_000.0),
             rounded_scaled(column.lon, 100_000.0),
             rounded_scaled(column.distance_km, 100.0),
-            rounded_scaled(column.bearing_deg, 100.0),
+            rounded_bearing_key(column.bearing_deg),
         );
         statuses
             .entry(key)
@@ -660,7 +669,18 @@ fn refine_multispectral_sample(
         .iter()
         .map(|level| level_prior_support(level, 60.0))
         .fold(0.0, f64::max);
-    let solar_elevation = time_contract::parse_utc(&prior.valid_time_utc)
+    let observation_time = columns[0]
+        .observation_time_utc
+        .as_deref()
+        .and_then(|value| time_contract::parse_utc(value).ok())
+        .or_else(|| {
+            columns
+                .iter()
+                .filter_map(|col| col.observation_time_utc.as_deref())
+                .find_map(|value| time_contract::parse_utc(value).ok())
+        })
+        .or_else(|| time_contract::parse_utc(&prior.valid_time_utc).ok());
+    let solar_elevation = observation_time
         .map(|time| {
             crate::astronomy::position(
                 crate::astronomy::Point {
@@ -735,6 +755,8 @@ fn refine_multispectral_sample(
             }
             if primary_col.cloud_type == "high_thin_cirrus_proxy" {
                 primary_col.cloud_type = "multilayer_proxy".into();
+            } else if primary_col.cloud_type == "unknown" || primary_col.cloud_type == "clear" {
+                primary_col.cloud_type = "low_stratus_fog_proxy".into();
             }
             if primary_col.retrieval_quality == "unknown" {
                 primary_col.retrieval_quality = if low_prob >= 0.45 && max_low_prior >= 0.55 {
@@ -787,11 +809,23 @@ fn refine_multispectral_sample(
             .filter(|v| v.is_finite())
             .fold(0.0, f64::max);
         if horizontal > 0.0 {
-            let round_lat = (primary_col.lat * 100_000.0).round() / 100_000.0;
-            let round_lon = (primary_col.lon * 100_000.0).round() / 100_000.0;
-            let round_dist = (primary_col.distance_km * 100.0).round() / 100.0;
-            let round_bearing = (primary_col.bearing_deg * 100.0).round() / 100.0;
+            let round_lat = rounded_scaled(primary_col.lat, 100_000.0) as f64 / 100_000.0;
+            let round_lon = rounded_scaled(primary_col.lon, 100_000.0) as f64 / 100_000.0;
+            let round_dist = rounded_scaled(primary_col.distance_km, 100.0) as f64 / 100.0;
+            let round_bearing = rounded_bearing(primary_col.bearing_deg);
             let sample_ckey = column_key(round_lat, round_lon, round_dist, round_bearing);
+            let phase = (primary_col.phase != "unknown" && !primary_col.phase.is_empty())
+                .then(|| primary_col.phase.clone());
+            let upper_low_cutoff = columns
+                .iter()
+                .filter_map(|column| {
+                    let top = column.top_asl_m?;
+                    let terrain = column.terrain_asl_m?;
+                    (top - terrain > 3500.0).then_some(top - 2500.0)
+                })
+                .fold(None, |cutoff: Option<f64>, candidate| {
+                    Some(cutoff.map_or(candidate, |current| current.max(candidate)))
+                });
             for level in &prior.levels {
                 let mut merged_p = 0.0;
                 for col in columns.iter() {
@@ -804,7 +838,23 @@ fn refine_multispectral_sample(
                         merged_p = 1.0 - (1.0 - merged_p) * (1.0 - p);
                     }
                 }
+                let suppressed = upper_low_cutoff.is_some_and(|cutoff| level.height_asl_m < cutoff)
+                    && merged_p >= 0.08;
+                if upper_low_cutoff.is_some_and(|cutoff| level.height_asl_m < cutoff) {
+                    merged_p = merged_p.min(0.20 * horizontal);
+                }
                 if merged_p < 0.08 {
+                    if suppressed {
+                        if let Some(existing) = features.iter_mut().find(|f| {
+                            column_key(f.lat, f.lon, f.distance_km, f.bearing_deg) == sample_ckey
+                                && f.pressure_hpa == level.pressure_hpa
+                        }) {
+                            existing.cloud_fraction_percent = Some(0.0);
+                            existing.horizontal_cloud_probability = Some(horizontal);
+                            existing.cloud_probability_given_cloud = Some(0.0);
+                            existing.retrieved_phase = None;
+                        }
+                    }
                     continue;
                 }
                 let conditional = (merged_p / horizontal.max(1e-9)).clamp(0.0, 1.0);
@@ -815,6 +865,7 @@ fn refine_multispectral_sample(
                     existing.cloud_fraction_percent = Some(conditional * 100.0);
                     existing.horizontal_cloud_probability = Some(horizontal);
                     existing.cloud_probability_given_cloud = Some(conditional);
+                    existing.retrieved_phase = phase.clone();
                 } else {
                     features.push(FeatureRecord {
                         lat: round_lat,
@@ -831,6 +882,7 @@ fn refine_multispectral_sample(
                         cloud_fraction_percent: Some(conditional * 100.0),
                         cloud_liquid_kg_kg: None,
                         cloud_ice_kg_kg: None,
+                        retrieved_phase: phase.clone(),
                         source_lat: None,
                         source_lon: None,
                         source_distance_km: None,
@@ -890,7 +942,7 @@ fn refine_multispectral_frame(
             continue;
         };
         let dist_key = rounded_scaled(distance_km, 100.0);
-        let bearing_key = rounded_scaled(bearing_deg.rem_euclid(360.0), 100.0);
+        let bearing_key = rounded_bearing_key(bearing_deg);
         let d_idx = distances
             .binary_search_by(|v| v.total_cmp(&distance_km))
             .unwrap_or(0);
@@ -918,7 +970,7 @@ fn refine_multispectral_frame(
             .flat_map(|set| set.columns.iter_mut())
             .filter(|col| {
                 rounded_scaled(col.distance_km, 100.0) == dist_key
-                    && rounded_scaled(col.bearing_deg.rem_euclid(360.0), 100.0) == bearing_key
+                    && rounded_bearing_key(col.bearing_deg) == bearing_key
             })
             .collect();
         if matched.is_empty() {
@@ -1252,7 +1304,7 @@ fn column_key(lat: f64, lon: f64, distance: f64, bearing: f64) -> (i64, i64, i64
         rounded_scaled(lat, 100_000.0),
         rounded_scaled(lon, 100_000.0),
         rounded_scaled(distance, 100.0),
-        rounded_scaled(bearing, 100.0),
+        rounded_bearing_key(bearing),
     )
 }
 
@@ -1579,7 +1631,10 @@ fn assemble_result(
         .advection
         .as_ref()
         .filter(|plan| plan.motion_quality == "decayed")
-        .map_or(1.0, |plan| 0.55 + 0.45 * plan.scale);
+        .map_or(1.0, |plan| {
+            let instant_decay = ((4.0 - plan.horizon_hours) / 2.0).clamp(0.0, 1.0);
+            0.55 + 0.45 * instant_decay
+        });
     let historical_decay = if request.single_historical_observation {
         (-request
             .advection
@@ -1694,7 +1749,7 @@ fn assemble_result(
         .map_or_else(|| "unknown".to_string(), |plan| plan.motion_quality.clone());
     let trend_score = compute_trend_score(request, results, primary);
     serde_json::to_value(AdjustmentOutput {
-        contract: "rust-desktop-nowcast-adjustment-v1",
+        contract: "rust-desktop-nowcast-adjustment-v3",
         runtime_python_used: false,
         target_time_utc: time_contract::iso(target),
         nowcast_algorithm: NOWCAST_ALGORITHM,
@@ -1781,7 +1836,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
         return Err(error.to_string());
     }
     Ok(json!({
-        "contract": "rust-desktop-nowcast-adjustment-file-v1",
+        "contract": "rust-desktop-nowcast-adjustment-file-v3",
         "runtime_python_used": false,
         "output_path": params.output_path,
         "bytes": bytes.len(),
@@ -1890,6 +1945,7 @@ mod tests {
             cloud_fraction_percent: Some(cloud_fraction),
             cloud_liquid_kg_kg: None,
             cloud_ice_kg_kg: None,
+            retrieved_phase: None,
             source_lat: None,
             source_lon: None,
             source_distance_km: None,
@@ -1916,8 +1972,9 @@ mod tests {
             ),
             features: vec![test_feature(valid_time, cloud_fraction)],
             column_sets: vec![ColumnSetRecord {
-                schema_version: 4,
+                schema_version: 7,
                 valid_time_utc: time_contract::iso(valid_time),
+                observation_time_utc: Some(time_contract::iso(valid_time)),
                 source: "fixture".into(),
                 vertical_prior_identity: "gfs-prior:fixture".into(),
                 retrieval_quality: "high".into(),
@@ -1954,6 +2011,7 @@ mod tests {
         let older = retrieved_test_frame(older_valid, 0.9);
         let contract = FrameContract {
             valid_time: display_valid,
+            observation_time: display_valid,
             source: "display-fixture".into(),
             quality: "medium".into(),
             range_bytes: 4096,
@@ -1975,6 +2033,7 @@ mod tests {
         assert_eq!(result["near_cloud_ratio"], 0.4);
         assert_eq!(result["far_cloud_ratio"].as_f64().unwrap(), 0.5);
         assert_eq!(result["satellite_range_bytes"], 4096);
+        assert_eq!(result["cloud_column_schema_version"], 7);
         assert_eq!(
             result["observed_features_by_offset"]["0"][0]["cloud_fraction_percent"],
             0.4
@@ -1998,7 +2057,9 @@ mod tests {
         let sets = result["cloud_column_sets"].as_array().unwrap();
         assert_eq!(sets.len(), 2);
         assert_eq!(sets[0]["valid_time_utc"], "2026-11-10T08:00:00+00:00");
+        assert_eq!(sets[0]["observation_time_utc"], "2026-11-10T08:00:00+00:00");
         assert_eq!(sets[1]["valid_time_utc"], "2026-11-10T07:55:00+00:00");
+        assert_eq!(sets[1]["observation_time_utc"], "2026-11-10T07:55:00+00:00");
         assert_eq!(result["vertical_prior_identity"], "gfs-prior:fixture");
         assert_eq!(
             result["vertical_prior_source"],
@@ -2164,6 +2225,14 @@ mod tests {
     }
 
     #[test]
+    fn rounded_bearing_keys_wrap_a_360_degree_rounding_result() {
+        assert_eq!(rounded_bearing_key(-1.77e-15), 0);
+        assert_eq!(rounded_bearing_key(359.999_999), 0);
+        assert_eq!(rounded_bearing_key(359.994), 35_999);
+        assert_eq!(rounded_bearing(-1.77e-15), 0.0);
+    }
+
+    #[test]
     fn parallel_frame_retrieval_preserves_input_order() {
         let values = parallel_map_ordered(&[4, 1, 3, 2], 3, |value| Ok(value * 2)).unwrap();
         assert_eq!(values, [8, 2, 6, 4]);
@@ -2186,8 +2255,9 @@ mod tests {
         let mut column = test_column(valid_time);
         column.retrieval_quality = quality.into();
         ColumnSetRecord {
-            schema_version: 4,
+            schema_version: 7,
             valid_time_utc: time_contract::iso(valid_time),
+            observation_time_utc: Some(time_contract::iso(valid_time)),
             source: "fixture".into(),
             vertical_prior_identity: "gfs-prior:fixture".into(),
             retrieval_quality: quality.into(),
@@ -2587,5 +2657,215 @@ mod tests {
                 "false low cloud at {time}"
             );
         }
+    }
+
+    #[test]
+    fn warm_low_cloud_signature_assigns_low_stratus_proxy_type() {
+        let valid_time = parse_utc("2026-11-10T20:00:00Z", "valid").unwrap();
+        let prior = Prior {
+            surface_temperature_k: None,
+            valid_time_utc: time_contract::iso(valid_time),
+            source: "gfs-interpolated-vertical-prior".into(),
+            identity: "gfs-prior:fog-type".into(),
+            terrain_asl_m: 10.0,
+            target_lat: 30.2741,
+            target_lon: 120.1551,
+            levels: vec![Level {
+                pressure_hpa: 925,
+                height_asl_m: 780.0,
+                temperature_k: Some(288.0),
+                rh_percent: Some(92.0),
+                model_cloud_fraction: Some(0.65),
+            }],
+        };
+        let mut column = OutputColumn::unknown(
+            valid_time,
+            prior.target_lat,
+            prior.target_lon,
+            30.0,
+            25.0,
+            Some(prior.terrain_asl_m),
+            "noaa-himawari9-hsd-calibrated:fixture",
+            &prior.identity,
+            &prior.source,
+            3.0,
+            -1.0,
+        );
+
+        refine_multispectral_sample(
+            &mut [&mut column],
+            &mut Vec::new(),
+            &prior,
+            [283.8, 287.0, 286.6],
+            (15.0, 15.0, 50.0),
+        );
+
+        assert_eq!(column.cloud_type, "low_stratus_fog_proxy");
+    }
+
+    #[test]
+    fn multispectral_feature_rebuild_preserves_upper_low_probability_cutoff() {
+        let valid_time = parse_utc("2026-11-10T20:00:00Z", "valid").unwrap();
+        let prior = Prior {
+            surface_temperature_k: None,
+            valid_time_utc: time_contract::iso(valid_time),
+            source: "gfs-interpolated-vertical-prior".into(),
+            identity: "gfs-prior:multilayer-cutoff".into(),
+            terrain_asl_m: 10.0,
+            target_lat: 30.2741,
+            target_lon: 120.1551,
+            levels: vec![
+                Level {
+                    pressure_hpa: 925,
+                    height_asl_m: 780.0,
+                    temperature_k: Some(288.0),
+                    rh_percent: Some(92.0),
+                    model_cloud_fraction: Some(0.65),
+                },
+                Level {
+                    pressure_hpa: 500,
+                    height_asl_m: 5600.0,
+                    temperature_k: Some(258.0),
+                    rh_percent: Some(50.0),
+                    model_cloud_fraction: Some(0.10),
+                },
+                Level {
+                    pressure_hpa: 300,
+                    height_asl_m: 9300.0,
+                    temperature_k: Some(232.0),
+                    rh_percent: Some(82.0),
+                    model_cloud_fraction: Some(0.55),
+                },
+            ],
+        };
+        let mut column = OutputColumn::unknown(
+            valid_time,
+            prior.target_lat,
+            prior.target_lon,
+            30.0,
+            25.0,
+            Some(prior.terrain_asl_m),
+            "noaa-himawari9-hsd-calibrated:fixture",
+            &prior.identity,
+            &prior.source,
+            3.0,
+            -1.0,
+        );
+        let mut features = Vec::new();
+
+        refine_multispectral_sample(
+            &mut [&mut column],
+            &mut features,
+            &prior,
+            [283.8, 287.0, 283.8],
+            (15.0, 15.0, 50.0),
+        );
+
+        let low_feature = features
+            .iter()
+            .find(|feature| feature.pressure_hpa == 925)
+            .expect("the low-level multispectral feature should be retained");
+        assert!(
+            low_feature
+                .cloud_probability_given_cloud
+                .is_some_and(|probability| probability <= 0.20 + 1e-12),
+            "low feature escaped the upper-layer cutoff: {:?}",
+            low_feature.cloud_probability_given_cloud
+        );
+    }
+
+    #[test]
+    fn multispectral_refinement_preserves_phase_observation_time_and_even_rounding() {
+        let obs_time = parse_utc("2026-12-07T07:00:00Z", "obs").unwrap();
+        let target_time = parse_utc("2026-12-07T10:00:00Z", "valid").unwrap();
+        let prior = Prior {
+            surface_temperature_k: Some(290.0),
+            valid_time_utc: time_contract::iso(target_time),
+            source: "gfs-interpolated-vertical-prior".into(),
+            identity: "gfs-prior:e2e".into(),
+            terrain_asl_m: 10.0,
+            target_lat: 30.000005,
+            target_lon: 120.000005,
+            levels: vec![
+                Level {
+                    pressure_hpa: 925,
+                    height_asl_m: 780.0,
+                    temperature_k: Some(288.0),
+                    rh_percent: Some(92.0),
+                    model_cloud_fraction: Some(0.65),
+                },
+                Level {
+                    pressure_hpa: 300,
+                    height_asl_m: 9300.0,
+                    temperature_k: Some(232.0),
+                    rh_percent: Some(82.0),
+                    model_cloud_fraction: Some(0.55),
+                },
+            ],
+        };
+        let mut column = OutputColumn::unknown(
+            target_time,
+            prior.target_lat,
+            prior.target_lon,
+            10.125,
+            12.125,
+            Some(prior.terrain_asl_m),
+            "noaa-himawari9-hsd-calibrated:fixture",
+            &prior.identity,
+            &prior.source,
+            0.0,
+            0.0,
+        );
+        column.observation_time_utc = Some(time_contract::iso(obs_time));
+        // Seed a clear-sky pre-existing feature rounded with round_ties_even (12.125 -> 12.12, 10.125 -> 10.12)
+        let mut features = vec![FeatureRecord {
+            lat: 30.0,
+            lon: 120.0,
+            distance_km: 10.12,
+            bearing_deg: 12.12,
+            pressure_hpa: 925,
+            geopotential_height_m: 780.0,
+            rh_percent: 92.0,
+            temperature_k: Some(288.0),
+            omega_pa_s: None,
+            u_ms: None,
+            v_ms: None,
+            cloud_fraction_percent: Some(0.0),
+            cloud_liquid_kg_kg: None,
+            cloud_ice_kg_kg: None,
+            retrieved_phase: None,
+            source_lat: None,
+            source_lon: None,
+            source_distance_km: None,
+            source_bearing_deg: None,
+            surface_visibility_m: None,
+            precip_rate_kg_m2_s: None,
+            surface_temperature_k: Some(290.0),
+            surface_dewpoint_k: None,
+            footprint_azimuth_width_deg: Some(15.0),
+            footprint_near_distance_km: Some(5.0),
+            footprint_far_distance_km: Some(15.0),
+            horizontal_cloud_probability: Some(0.0),
+            cloud_probability_given_cloud: Some(0.0),
+        }];
+
+        // Daytime B07>B13 stratus signal should fire at daytime obs_time even though target_time is night
+        refine_multispectral_sample(
+            &mut [&mut column],
+            &mut features,
+            &prior,
+            [295.0, 287.0, 286.8],
+            (15.0, 5.0, 15.0),
+        );
+
+        assert_eq!(column.phase, "water");
+        let matching: Vec<_> = features.iter().filter(|f| f.pressure_hpa == 925).collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "rounding mismatch duplicated 925 hPa feature"
+        );
+        assert_eq!(matching[0].retrieved_phase.as_deref(), Some("water"));
+        assert!(matching[0].cloud_fraction_percent.unwrap_or(0.0) > 0.0);
     }
 }

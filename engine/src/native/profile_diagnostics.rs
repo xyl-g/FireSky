@@ -25,6 +25,10 @@ impl Stencil {
         self.cells
     }
 
+    pub fn weights(&self) -> [f32; 4] {
+        self.weights
+    }
+
     pub fn remapped(mut self, mut map: impl FnMut(usize) -> usize) -> Self {
         self.cells = self.cells.map(&mut map);
         self
@@ -207,6 +211,73 @@ impl Stencil {
                 })
         })
     }
+
+    pub fn sample_family_column(
+        &self,
+        time_weight: f32,
+        levels: usize,
+        output: &mut [u8],
+        mut fetch_profile: impl FnMut(bool, usize, usize) -> [f32; 24],
+        mut fetch_family: impl FnMut(bool, usize, usize) -> u8,
+    ) -> Result<(), String> {
+        if !time_weight.is_finite() {
+            return Err("nonfinite selected-column time weight".into());
+        }
+        if output.len() != levels {
+            return Err("selected-column family output length mismatch".into());
+        }
+        let w = time_weight.clamp(0.0, 1.0);
+        let single_left = [(false, 1.0_f32)];
+        let single_right = [(true, 1.0_f32)];
+        let blended = [(false, 1.0_f32 - w), (true, w)];
+        let frames: &[(bool, f32)] = if w <= 0.0 {
+            &single_left
+        } else if w >= 1.0 {
+            &single_right
+        } else {
+            &blended
+        };
+        for (level_idx, slot) in output.iter_mut().enumerate() {
+            let mut cloud_votes = [0.0_f32; 3];
+            let mut weight_votes = [0.0_f32; 3];
+            for &(second, tw) in frames {
+                for (&cell, &sw) in self.cells.iter().zip(&self.weights) {
+                    let weight = tw * sw;
+                    if !weight.is_finite() || weight <= 0.0 {
+                        continue;
+                    }
+                    let fam = fetch_family(second, cell, level_idx);
+                    if fam > 2 {
+                        continue;
+                    }
+                    weight_votes[usize::from(fam)] += weight;
+                    let row = fetch_profile(second, cell, level_idx);
+                    let above_terrain =
+                        row[1].is_finite() && row[23].is_finite() && row[1] > row[23] + 25.0;
+                    let optics = cloud::effective_profile(&row);
+                    if above_terrain && optics[4] > 0.0 && optics[0].is_finite() && optics[0] > 0.0
+                    {
+                        cloud_votes[usize::from(fam)] += weight * optics[0];
+                    }
+                }
+            }
+            let votes = if cloud_votes.iter().any(|&v| v > 0.0) {
+                &cloud_votes
+            } else {
+                &weight_votes
+            };
+            let mut best = 0u8;
+            let mut best_vote = -1.0_f32;
+            for (fam, &vote) in votes.iter().enumerate() {
+                if vote > 0.0 && vote >= best_vote {
+                    best_vote = vote;
+                    best = fam as u8;
+                }
+            }
+            *slot = best;
+        }
+        Ok(())
+    }
 }
 
 fn clean(v: f32) -> f32 {
@@ -222,14 +293,26 @@ fn gate(v: f32, low: f32, high: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-fn aggregate_risk(amount: &[f32], levels: &[f32], profile: &[[f32; 24]], a: [f32; 7]) -> f32 {
+fn aggregate_risk(
+    amount: &[f32],
+    levels: &[f32],
+    families: Option<&[u8]>,
+    profile: &[[f32; 24]],
+    a: [f32; 7],
+) -> f32 {
     let mut high = 0.0_f32;
     let mut middle = 0.0_f32;
     let mut high_fraction = f32::NEG_INFINITY;
     let mut middle_fraction = f32::NEG_INFINITY;
-    for ((&amount, &level), row) in amount.iter().zip(levels).zip(profile) {
+    for (idx, ((&amount, &level), row)) in amount.iter().zip(levels).zip(profile).enumerate() {
         let amount = clean(amount).clamp(0.0, 1.0);
-        if level <= 400.0 {
+        if let Some(fams) = families {
+            match fams[idx] {
+                0 => high = high.max(amount),
+                1 => middle = middle.max(amount),
+                _ => {}
+            }
+        } else if level <= 400.0 {
             high = high.max(amount);
         } else if level <= 700.0 {
             middle = middle.max(amount);
@@ -283,9 +366,20 @@ pub fn diagnose(
     aggregate: [f32; 7],
     average_envelope: bool,
 ) -> Result<[f32; 7], String> {
+    diagnose_with_families(profile, levels, None, aggregate, average_envelope)
+}
+
+pub fn diagnose_with_families(
+    profile: &[[f32; 24]],
+    levels: &[f32],
+    families: Option<&[u8]>,
+    aggregate: [f32; 7],
+    average_envelope: bool,
+) -> Result<[f32; 7], String> {
     diagnose_with(
         profile,
         levels,
+        families,
         aggregate,
         average_envelope,
         &mut Scratch::new(levels.len()),
@@ -309,6 +403,7 @@ impl Scratch {
 fn diagnose_with(
     profile: &[[f32; 24]],
     levels: &[f32],
+    families: Option<&[u8]>,
     aggregate: [f32; 7],
     average_envelope: bool,
     scratch: &mut Scratch,
@@ -319,6 +414,9 @@ fn diagnose_with(
         || levels.iter().any(|v| !v.is_finite())
     {
         return Err("invalid selected-column pressure profile".into());
+    }
+    if families.is_some_and(|f| f.len() != levels.len() || f.iter().any(|&v| v > 2)) {
+        return Err("invalid selected-column cloud-family assignments".into());
     }
     let Scratch { amounts, rows } = scratch;
     amounts.clear();
@@ -343,8 +441,20 @@ fn diagnose_with(
             peak = peak.max(amount.clamp(0.0, 1.0));
         }
     }
-    let risk = aggregate_risk(amounts, levels, profile, aggregate);
-    let structure = cloud_structure::classify(rows, levels, Some(risk), None, false)?;
+    let risk = aggregate_risk(amounts, levels, families, profile, aggregate);
+    let mut masks = [[false; 3]; cloud_structure::MAX_LEVELS];
+    if let Some(fams) = families {
+        for (slot, &fam) in masks[..levels.len()].iter_mut().zip(fams) {
+            slot[usize::from(fam)] = true;
+        }
+    }
+    let structure = cloud_structure::classify(
+        rows,
+        levels,
+        Some(risk),
+        families.map(|_| &masks[..levels.len()]),
+        false,
+    )?;
     let boundary = aggregate[1..].iter().any(|&v| v.is_finite() && v > 0.0);
     let mut uncertainty = match count {
         0 => 0.0,
@@ -385,6 +495,7 @@ pub struct SelectedSample {
 
 pub struct FramePair<'a> {
     pub profiles: [&'a [f32]; 2],
+    pub families: Option<[&'a [u8]; 2]>,
     pub columns: [&'a [[f32; 36]]; 2],
     pub levels: &'a [f32],
     pub average_envelope: bool,
@@ -404,6 +515,10 @@ impl FramePair<'_> {
             || levels > 256
             || self.columns[1].len() != cells
             || self.profiles.iter().any(|v| v.len() != cells * levels * 24)
+            || self.families.is_some_and(|pair| {
+                pair.iter()
+                    .any(|v| v.len() != cells * levels || v.iter().any(|&c| c > 2))
+            })
             || samples.len() > 10_000_000
             || samples
                 .iter()
@@ -411,9 +526,16 @@ impl FramePair<'_> {
         {
             return Err("invalid selected-column frame pair".into());
         }
-        let initialize = || (vec![[0.0; 24]; levels], Scratch::new(levels));
-        let calculate = |scratch: &mut (Vec<[f32; 24]>, Scratch), sample: &SelectedSample| {
-            let (profile, diagnostic_scratch) = scratch;
+        let initialize = || {
+            (
+                vec![[0.0; 24]; levels],
+                vec![0u8; levels],
+                Scratch::new(levels),
+            )
+        };
+        let calculate = |scratch: &mut (Vec<[f32; 24]>, Vec<u8>, Scratch),
+                         sample: &SelectedSample| {
+            let (profile, col_families, diagnostic_scratch) = scratch;
             sample.stencil.sample_with_missing(
                 sample.time_weight,
                 profile.as_flattened_mut(),
@@ -422,6 +544,25 @@ impl FramePair<'_> {
                     self.profiles[usize::from(second)][cell * levels * 24 + field]
                 },
             )?;
+            let fam_arg = if let Some(fam_pair) = self.families {
+                sample.stencil.sample_family_column(
+                    sample.time_weight,
+                    levels,
+                    col_families,
+                    |second, cell, level_idx| {
+                        let start = (cell * levels + level_idx) * 24;
+                        self.profiles[usize::from(second)][start..start + 24]
+                            .try_into()
+                            .expect("profile row slice")
+                    },
+                    |second, cell, level_idx| {
+                        fam_pair[usize::from(second)][cell * levels + level_idx]
+                    },
+                )?;
+                Some(col_families.as_slice())
+            } else {
+                None
+            };
             let mut aggregate = [0.0; 7];
             sample.stencil.sample_with(
                 sample.time_weight,
@@ -433,6 +574,7 @@ impl FramePair<'_> {
             diagnose_with(
                 profile,
                 self.levels,
+                fam_arg,
                 aggregate,
                 self.average_envelope,
                 diagnostic_scratch,
@@ -672,6 +814,7 @@ mod tests {
         let columns = [[0.0; 36]; 4];
         let pair = FramePair {
             profiles: [&profiles, &profiles],
+            families: None,
             columns: [&columns, &columns],
             levels: &levels,
             average_envelope: false,
@@ -731,5 +874,73 @@ mod tests {
             samples[7].time_weight = 0.0;
             samples[29].time_weight = 0.0;
         }
+    }
+
+    #[test]
+    fn ec_highland_sigma_low_cloud_classifies_as_low_deck_when_families_provided() {
+        use crate::native::derivation::{self, RawGrid, EXTRA_FIELDS, RAW_FIELDS};
+
+        let levels = [250, 300, 400, 500, 600, 700, 850, 925];
+        let heights = [
+            10_500.0, 9_200.0, 7_300.0, 5_650.0, 4_250.0, 3_050.0, 1_500.0, 780.0,
+        ];
+        let mut rows = Vec::with_capacity(levels.len());
+        for (&level, height) in levels.iter().zip(heights) {
+            let mut row = [0.0_f32; RAW_FIELDS];
+            row[0] = if level == 600 { 80.0 } else { 0.0 };
+            row[1] = if level == 600 { 92.0 } else { 20.0 };
+            row[2] = f32::NAN;
+            row[3] = f32::NAN;
+            row[4] = height;
+            row[5] = 265.0;
+            row[6] = f32::NAN;
+            rows.push(row);
+        }
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = 3_650.0;
+        let raw = RawGrid {
+            levels: levels.to_vec(),
+            latitudes: vec![30.0],
+            longitudes: vec![100.0],
+            rows,
+            extras: vec![extra],
+            family_overrides: Some(vec![0, 0, 1, 1, 2, 2, 2, 2]),
+            semantics: [0; 3],
+        };
+        let derived = derivation::derive(&raw).unwrap();
+        let levels_f32: Vec<f32> = derived.levels.iter().map(|&l| l as f32).collect();
+        let col = &derived.columns[0];
+        let aggregate = [
+            col[14], col[17], col[18], col[19], col[20], col[21], col[22],
+        ];
+
+        let without_families = diagnose(&derived.profiles, &levels_f32, aggregate, false).unwrap();
+        assert_eq!(without_families[0], 2.0);
+
+        let with_families = diagnose_with_families(
+            &derived.profiles,
+            &levels_f32,
+            Some(&derived.families),
+            aggregate,
+            false,
+        )
+        .unwrap();
+        assert_eq!(with_families[0], 6.0);
+
+        let flat_profiles: Vec<f32> = derived.profiles.iter().flatten().copied().collect();
+        let columns = [derived.columns[0]];
+        let pair = FramePair {
+            profiles: [&flat_profiles, &flat_profiles],
+            families: Some([&derived.families, &derived.families]),
+            columns: [&columns, &columns],
+            levels: &levels_f32,
+            average_envelope: false,
+        };
+        let sample = SelectedSample {
+            stencil: Stencil::new([30.0, 100.0], [30.0, 100.0], 0.25, 1, 1).unwrap(),
+            time_weight: 0.0,
+        };
+        let paired = pair.diagnose_many(&[sample], false).unwrap();
+        assert_eq!(paired[0][0], 6.0);
     }
 }

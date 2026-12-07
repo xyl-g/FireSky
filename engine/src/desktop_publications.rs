@@ -148,21 +148,26 @@ fn heuristic(source: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> 
     }
 }
 
-fn http_client(timeout: StdDuration) -> Result<Client, String> {
-    crate::http_client::builder()
-        .timeout(timeout)
-        .connect_timeout(timeout)
+static PROBE_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn shared_http_client() -> Result<&'static Client, String> {
+    if let Some(client) = PROBE_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = crate::http_client::builder()
         .redirect(reqwest::redirect::Policy::limited(5))
         .referer(false)
         .retry(reqwest::retry::never())
         .user_agent("firesky/0.1 burning-sunset-engine")
         .build()
-        .map_err(|_| "cannot initialize publication probe HTTP client".into())
+        .map_err(|_| "cannot initialize publication probe HTTP client".to_string())?;
+    Ok(PROBE_HTTP_CLIENT.get_or_init(|| client))
 }
 
-fn head_ok(client: &Client, url: &str) -> bool {
+fn head_ok(client: &Client, url: &str, timeout: StdDuration) -> bool {
     client
         .head(url)
+        .timeout(timeout)
         .send()
         .is_ok_and(|response| response.status().is_success())
 }
@@ -190,10 +195,10 @@ fn ecmwf_probe_url(base: &str, cycle: DateTime<Utc>) -> String {
 
 fn query_gfs(now: DateTime<Utc>, timeout: StdDuration) -> Result<Value, String> {
     let fallback = heuristic("gfs", now)?;
-    let client = http_client(timeout)?;
+    let client = shared_http_client()?;
     let mut candidate = fallback;
     for _ in 0..4 {
-        if head_ok(&client, &gfs_probe_url(candidate)) {
+        if head_ok(client, &gfs_probe_url(candidate), timeout) {
             return Ok(publication(candidate, true));
         }
         candidate = candidate
@@ -221,13 +226,13 @@ fn query_ecmwf(
     preferred_source: Option<&str>,
 ) -> Result<Value, String> {
     let fallback = heuristic("ecmwf", now)?;
-    let client = http_client(timeout)?;
+    let client = shared_http_client()?;
     let ordered_bases = ecmwf_bases_for(preferred_source);
     let mut candidate = fallback;
     for _ in 0..2 {
         if ordered_bases
             .iter()
-            .any(|base| head_ok(&client, &ecmwf_probe_url(base, candidate)))
+            .any(|base| head_ok(client, &ecmwf_probe_url(base, candidate), timeout))
         {
             return Ok(publication(candidate, true));
         }

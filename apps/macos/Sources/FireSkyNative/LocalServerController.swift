@@ -251,11 +251,6 @@ final class LocalServerController: ObservableObject {
         guard !trimmedWorkspace.isEmpty,
               FileManager.default.fileExists(atPath: trimmedWorkspace, isDirectory: &isDirectory),
               isDirectory.boolValue else {
-            if let previousProcess, previousProcess.isRunning {
-                Task.detached(priority: .utility) {
-                    LocalServerController.terminateProcess(previousProcess)
-                }
-            }
             statusMessage = ""
             errorMessage = "请选择有效的 FireSky 数据目录。"
             return
@@ -371,7 +366,9 @@ final class LocalServerController: ObservableObject {
                 self.stopping = true
                 self.process = nil
                 if child.isRunning {
-                    child.terminate()
+                    Task.detached(priority: .utility) {
+                        LocalServerController.terminateProcess(child)
+                    }
                 }
                 self.running = false
                 self.statusMessage = ""

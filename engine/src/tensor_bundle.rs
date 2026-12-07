@@ -423,6 +423,7 @@ pub(crate) struct ProfileTensor {
     path: PathBuf,
     identity: SourceIdentity,
     entry: ArrayEntry,
+    families_entry: ArrayEntry,
     metadata: Value,
 }
 
@@ -473,10 +474,10 @@ impl ProfileTensor {
             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         if manifest.schema != "firesky.tensor-bundle.v1"
             || !manifest.producer.starts_with("firesky-engine/")
-            || manifest.kind != "regional-profiles-v1"
+            || manifest.kind != "regional-profiles-v2"
             || !manifest.metadata.is_object()
             || !valid_sha(&manifest.source.sha256)
-            || manifest.arrays.len() != 1
+            || manifest.arrays.len() != 2
         {
             return Err("incompatible profile manifest".into());
         }
@@ -484,12 +485,22 @@ impl ProfileTensor {
             .arrays
             .remove("profiles")
             .ok_or("missing profiles array")?;
+        let families_entry = manifest
+            .arrays
+            .remove("families")
+            .ok_or("missing families array")?;
         if entry.file != "profiles.npy"
             || entry.dtype != "<f4"
             || entry.shape != [cells as u64, levels as u64, 24]
             || !valid_sha(&entry.sha256)
             || entry.bytes > MAX_BUNDLE_BYTES
             || entry.bytes < cells as u64 * levels as u64 * 24 * 4
+            || families_entry.file != "families.npy"
+            || families_entry.dtype != "<f4"
+            || families_entry.shape != [cells as u64, levels as u64]
+            || !valid_sha(&families_entry.sha256)
+            || families_entry.bytes > MAX_BUNDLE_BYTES
+            || families_entry.bytes < cells as u64 * levels as u64 * 4
         {
             return Err("invalid profile tensor descriptor".into());
         }
@@ -497,6 +508,7 @@ impl ProfileTensor {
             path: path.to_owned(),
             identity,
             entry,
+            families_entry,
             metadata: manifest.metadata,
         })
     }
@@ -535,6 +547,24 @@ impl ProfileTensor {
         }
         self.revalidate_manifest()?;
         Ok(values)
+    }
+
+    pub(crate) fn load_families(&self) -> Result<Vec<u8>, String> {
+        let (mut file, identity) =
+            open_float_array(self.path.parent().unwrap(), &self.families_entry)?;
+        let values = npyz::NpyFile::new(BufReader::with_capacity(64 * 1024, &mut file))
+            .map_err(|e| e.to_string())?
+            .into_vec::<f32>()
+            .map_err(|e| e.to_string())?;
+        let families = values
+            .into_iter()
+            .map(decode_family_code)
+            .collect::<Result<Vec<u8>, String>>()?;
+        if file_identity(&mut file)? != identity {
+            return Err("profile family tensor changed while reading".into());
+        }
+        self.revalidate_manifest()?;
+        Ok(families)
     }
 
     /// Verify the entire file, but allocate/decode only sorted requested columns.
@@ -578,6 +608,48 @@ impl ProfileTensor {
         Ok(values)
     }
 
+    /// Verify `families.npy`, then allocate/decode only sorted requested columns.
+    pub(crate) fn load_family_cells(&self, cells: &[usize]) -> Result<Vec<u8>, String> {
+        let total_cells = self.families_entry.shape[0] as usize;
+        let levels = self.families_entry.shape[1] as usize;
+        if cells.is_empty()
+            || cells.len() > total_cells
+            || cells.iter().any(|&c| c >= total_cells)
+            || cells.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(
+                "sparse profile family cells must be nonempty, bounded and strictly increasing"
+                    .into(),
+            );
+        }
+        let (mut file, identity) =
+            open_float_array(self.path.parent().unwrap(), &self.families_entry)?;
+        let mut values = Vec::with_capacity(cells.len() * levels);
+        {
+            let mut reader = npyz::NpyFile::new(BufReader::with_capacity(64 * 1024, &mut file))
+                .map_err(|e| e.to_string())?
+                .data::<f32>()
+                .map_err(|e| e.to_string())?;
+            for &cell in cells {
+                reader
+                    .seek_to((cell * levels) as u64)
+                    .map_err(|e| e.to_string())?;
+                for _ in 0..levels {
+                    let value = reader
+                        .next()
+                        .ok_or("truncated profile family column")?
+                        .map_err(|e| e.to_string())?;
+                    values.push(decode_family_code(value)?);
+                }
+            }
+        }
+        if file_identity(&mut file)? != identity {
+            return Err("profile family tensor changed while reading selected columns".into());
+        }
+        self.revalidate_manifest()?;
+        Ok(values)
+    }
+
     fn revalidate_manifest(&self) -> Result<(), String> {
         if file_identity(&mut regular_file(&self.path)?)? != self.identity {
             return Err("profile manifest changed".into());
@@ -587,14 +659,23 @@ impl ProfileTensor {
 
     pub(crate) fn revalidate(&self) -> Result<(), String> {
         self.revalidate_manifest()?;
-        let actual = file_identity(&mut regular_file(
-            &self.path.parent().unwrap().join(&self.entry.file),
-        )?)?;
-        if actual.bytes != self.entry.bytes || actual.sha256 != self.entry.sha256 {
-            return Err("profile tensor changed".into());
+        for entry in [&self.entry, &self.families_entry] {
+            let actual = file_identity(&mut regular_file(
+                &self.path.parent().unwrap().join(&entry.file),
+            )?)?;
+            if actual.bytes != entry.bytes || actual.sha256 != entry.sha256 {
+                return Err("profile tensor changed".into());
+            }
         }
         Ok(())
     }
+}
+
+fn decode_family_code(value: f32) -> Result<u8, String> {
+    if !value.is_finite() || !(0.0..=2.0).contains(&value) || value.fract() != 0.0 {
+        return Err("invalid profile cloud-family code".into());
+    }
+    Ok(value as u8)
 }
 
 pub struct CoordinateGrid {
@@ -1140,7 +1221,7 @@ mod tests {
         fs::write(&source, b"model").unwrap();
         let mut writer = BundleWriter::create(
             &root,
-            "regional-profiles-v1",
+            "regional-profiles-v2",
             source_identity(&source).unwrap(),
             serde_json::json!({
                 "frame_index":0,"hour":24,"pressure_levels":[249.9_f32],"profile_fields":24,
@@ -1149,6 +1230,7 @@ mod tests {
         .unwrap();
         let values = (0..48).map(|i| if i == 7 { f32::NAN } else { i as f32 });
         writer.f32("profiles", &[2, 1, 24], values).unwrap();
+        writer.f32("families", &[2, 1], [0.0, 2.0]).unwrap();
         let path = writer.commit(&source).unwrap();
         let identity = source_identity(&path).unwrap();
         let frame = ProfileTensor::open(&path, identity.clone(), 2, 1).unwrap();
@@ -1166,14 +1248,32 @@ mod tests {
             .zip(sparse)
             .all(|(a, b)| a.to_bits() == b.to_bits()));
         assert_eq!(frame.load_cells(&[1]).unwrap(), values[24..]);
+        assert_eq!(frame.load_families().unwrap(), vec![0, 2]);
+        assert_eq!(frame.load_family_cells(&[0, 1]).unwrap(), vec![0, 2]);
+        assert_eq!(frame.load_family_cells(&[1]).unwrap(), vec![2]);
         for cells in [&[][..], &[2], &[1, 0], &[0, 0]] {
             assert!(frame.load_cells(cells).is_err());
+            assert!(frame.load_family_cells(cells).is_err());
         }
         assert!(ProfileTensor::open(&path, identity.clone(), 3, 1).is_err());
         assert!(ProfileTensor::open(&path, identity.clone(), 2, 257).is_err());
         let mut wrong = identity;
         wrong.sha256.replace_range(..1, "z");
         assert!(ProfileTensor::open(&path, wrong, 2, 1).is_err());
+        let fam_payload = root.join("families.npy");
+        let fam_orig = fs::read(&fam_payload).unwrap();
+        let mut fam_bad = fam_orig.clone();
+        let fam_end = fam_bad.len() - 1;
+        fam_bad[fam_end] ^= 1;
+        fs::write(&fam_payload, &fam_bad).unwrap();
+        assert!(frame.revalidate().is_err());
+        assert!(frame.load_families().is_err());
+        assert!(frame.load_family_cells(&[0]).is_err());
+        fs::write(&fam_payload, &fam_orig).unwrap();
+        frame.revalidate().unwrap();
+        assert!(decode_family_code(3.0).is_err());
+        assert!(decode_family_code(0.5).is_err());
+        assert!(decode_family_code(f32::NAN).is_err());
         let payload = root.join("profiles.npy");
         let mut bytes = fs::read(&payload).unwrap();
         let end = bytes.len() - 1;
@@ -1195,12 +1295,13 @@ mod tests {
         fs::write(&source, b"model").unwrap();
         let mut writer = BundleWriter::create(
             &root,
-            "regional-profiles-v1",
+            "regional-profiles-v2",
             source_identity(&source).unwrap(),
             serde_json::json!({}),
         )
         .unwrap();
         writer.f32("profiles", &[1, 1, 24], [0.0; 24]).unwrap();
+        writer.f32("families", &[1, 1], [0.0]).unwrap();
         let path = writer.commit(&source).unwrap();
         let frame = ProfileTensor::open(&path, source_identity(&path).unwrap(), 1, 1).unwrap();
         let payload = root.join("profiles.npy");

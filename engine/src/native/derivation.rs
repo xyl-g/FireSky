@@ -63,6 +63,8 @@ pub struct RawGrid {
     pub longitudes: Vec<f32>,
     pub rows: Vec<[f32; RAW_FIELDS]>,
     pub extras: Vec<[f32; EXTRA_FIELDS]>,
+    /// Optional cell-major family assignment from EC-basic sigma layers.
+    pub family_overrides: Option<Vec<u8>>,
     /// 0: missing, 1: instantaneous, 2: average.
     pub semantics: [u8; 3],
 }
@@ -72,6 +74,8 @@ pub struct DerivedGrid {
     pub columns: Vec<[f32; COLUMN_FIELDS]>,
     /// Cell-major, then pressure-level order.
     pub profiles: Vec<[f32; PROFILE_FIELDS]>,
+    /// Cell-major, then pressure-level resolved family (`0=high`, `1=mid`, `2=low`).
+    pub families: Vec<u8>,
 }
 
 impl RawGrid {
@@ -96,6 +100,7 @@ impl RawGrid {
                     "clwmr" | "icmr" => Some((0.0, 1.0)),
                     "gh" => Some((-1000.0, 50000.0)),
                     "orog" => Some((-500.0, 9000.0)),
+                    "family" if kind == "cloudFamily" => Some((0.0, 2.0)),
                     "pres" | "avg_pres" => Some((100.0, 110000.0)),
                     _ => None,
                 }
@@ -124,6 +129,32 @@ impl RawGrid {
         if levels.is_empty() {
             return Err("GFS decoded grid has no supported pressure levels".into());
         }
+        let has_family_overrides = grid
+            .fields
+            .keys()
+            .any(|(kind, _, name)| kind == "cloudFamily" && name == "family");
+        let family_overrides = if has_family_overrides {
+            let fields: Vec<_> = levels
+                .iter()
+                .map(|&level| field("cloudFamily", level, "family"))
+                .collect();
+            if fields.iter().any(Option::is_none) {
+                return Err("EC cloud-family assignments do not cover every pressure level".into());
+            }
+            let mut assignments = Vec::with_capacity(cells * levels.len());
+            for cell in 0..cells {
+                for values in fields.iter().flatten() {
+                    let value = values[cell];
+                    if !value.is_finite() || !(0.0..=2.0).contains(&value) || value.fract() != 0.0 {
+                        return Err("EC cloud-family assignment is invalid".into());
+                    }
+                    assignments.push(value as u8);
+                }
+            }
+            Some(assignments)
+        } else {
+            None
+        };
         let lookup = |kind: &str, level: i32, names: &[&str]| {
             std::array::from_fn::<_, 2, _>(|i| {
                 names
@@ -222,6 +253,7 @@ impl RawGrid {
             longitudes: grid.longitudes.clone(),
             rows,
             extras,
+            family_overrides,
             semantics,
         })
     }
@@ -281,46 +313,60 @@ fn boundary_height_with_logs(
     levels: &[i32],
     log_levels: &[f64],
     rows: &[[f32; RAW_FIELDS]],
-    sanitized: bool,
+    _sanitized: bool,
 ) -> f32 {
     if levels.len() < 2
+        || rows.len() < levels.len()
+        || log_levels.len() < levels.len()
         || !pressure.is_finite()
         || pressure <= 0.0
         || (f64::from(pressure) - 9999.0).abs() <= 0.5 + 1e-5 * 9999.0
-        || (!sanitized && rows.iter().any(|row| !row[4].is_finite()))
     {
         return f32::NAN;
     }
-    let target = f64::from(pressure) / 100.0;
-    let first = f64::from(levels[0]);
-    let last = f64::from(*levels.last().unwrap());
-    let log_target = target.clamp(first * 0.02, last * 2.0).ln();
-    let upper = log_levels
-        .partition_point(|&lp| lp <= log_target)
-        .clamp(1, levels.len() - 1);
-    let lower = upper - 1;
-    let height = |i: usize| {
-        f64::from(if sanitized {
-            clean(rows[i][4])
-        } else {
-            rows[i][4]
-        })
-    };
-    let temperature = |i: usize| {
-        if rows[i][5].is_finite() {
+    let target = (f64::from(pressure) / 100.0).clamp(
+        f64::from(levels[0]) * 0.02,
+        f64::from(*levels.last().unwrap()) * 2.0,
+    );
+    let log_target = target.ln();
+    let mut lower = None;
+    let mut upper = None;
+    for (i, (&level, row)) in levels.iter().zip(rows).enumerate() {
+        if !row[4].is_finite() || !log_levels[i].is_finite() {
+            continue;
+        }
+        let level = f64::from(level);
+        if (level - target).abs() < 1e-8 {
+            return row[4];
+        }
+        if level < target {
+            lower = Some(i);
+        } else if upper.is_none() {
+            upper = Some(i);
+        }
+    }
+    let scale_height = |i: usize| {
+        let temperature = if rows[i][5].is_finite() && rows[i][5] > 0.0 {
             f64::from(rows[i][5])
         } else {
             250.0
-        }
+        };
+        287.05 * temperature / 9.80665
     };
-    let result = if target < first {
-        height(0) + 287.05 * temperature(lower) / 9.80665 * (first / target.max(1e-6)).ln()
-    } else if target > last {
-        height(levels.len() - 1)
-            - 287.05 * temperature(upper) / 9.80665 * (target.max(1e-6) / last).ln()
-    } else {
-        let ratio = (log_target - log_levels[lower]) / (log_levels[upper] - log_levels[lower]);
-        height(lower) + ratio * (height(upper) - height(lower))
+    let result = match (lower, upper) {
+        (Some(lower), Some(upper)) => {
+            let ratio = (log_target - log_levels[lower]) / (log_levels[upper] - log_levels[lower]);
+            f64::from(rows[lower][4]) + ratio * f64::from(rows[upper][4] - rows[lower][4])
+        }
+        (None, Some(upper)) => {
+            let level = f64::from(levels[upper]);
+            f64::from(rows[upper][4]) + scale_height(upper) * (level / target).ln()
+        }
+        (Some(lower), None) => {
+            let level = f64::from(levels[lower]);
+            f64::from(rows[lower][4]) - scale_height(lower) * (target / level).ln()
+        }
+        (None, None) => return f32::NAN,
     };
     result as f32
 }
@@ -513,13 +559,16 @@ fn aggregate_risk(
     levels: &[i32],
     extra: &[f32; EXTRA_FIELDS],
     bounds: [[f32; 2]; 3],
+    family_override: Option<&[u8]>,
 ) -> f32 {
     let mut high = 0.0_f32;
     let mut middle = 0.0_f32;
-    for (&amount, &level) in amount.iter().zip(levels) {
-        if level <= 400 {
+    for (i, (&amount, &level)) in amount.iter().zip(levels).enumerate() {
+        let family =
+            family_override.map_or_else(|| base_family(level), |values| values[i] as usize);
+        if family == 0 {
             high = high.max(unit(amount));
-        } else if level <= 700 {
+        } else if family == 1 {
             middle = middle.max(unit(amount));
         }
     }
@@ -560,6 +609,7 @@ fn derive_cell(
 ) -> Result<([f32; COLUMN_FIELDS], Vec<[f32; PROFILE_FIELDS]>), String> {
     let ctx = LevelContext::new(levels);
     let mut profiles = vec![[0.0; PROFILE_FIELDS]; levels.len()];
+    let mut families = vec![0u8; levels.len()];
     let column = derive_cell_into(
         levels,
         &ctx,
@@ -568,7 +618,9 @@ fn derive_cell(
         semantics,
         sparse,
         raw_sparse,
+        None,
         &mut profiles,
+        &mut families,
     )?;
     Ok((column, profiles))
 }
@@ -582,7 +634,9 @@ fn derive_cell_into(
     semantics: [u8; 3],
     sparse: f32,
     raw_sparse: f32,
+    family_override: Option<&[u8]>,
     output_profile: &mut [[f32; PROFILE_FIELDS]],
+    output_families: &mut [u8],
 ) -> Result<[f32; COLUMN_FIELDS], String> {
     let n = levels.len();
     let log_levels = &ctx.log_levels[..n];
@@ -598,47 +652,8 @@ fn derive_cell_into(
     let mut fractions = [f32::NAN; MAX_LEVELS];
     let mut above = [false; MAX_LEVELS];
     for (i, (&level, row)) in levels.iter().zip(raw).enumerate() {
-        heights[i] = clean(row[4]);
+        heights[i] = if row[4].is_finite() { row[4] } else { f32::NAN };
         let profile_above = row[4].is_finite() && row[4] > surface + 25.0;
-        let effective = if level == 300 && sparse > 0.0 {
-            clean(resolved[i]).max(sparse)
-        } else {
-            resolved[i]
-        };
-        let profile_fraction = if effective.is_finite() {
-            effective
-        } else if level == 300 && semantics[0] == 1 {
-            extra[3]
-        } else {
-            effective
-        };
-        let profile_presence = cloud::optics(row[1], profile_fraction, row[2], row[3])[0];
-        output_profile[i] = [
-            clean(row[1]),
-            heights[i],
-            row[5],
-            row[6],
-            row[7],
-            row[8],
-            if profile_above { effective } else { 0.0 },
-            extra[3],
-            extra[6],
-            extra[7],
-            extra[8],
-            if profile_above { row[2] } else { 0.0 },
-            if profile_above { row[3] } else { 0.0 },
-            if profile_above { profile_presence } else { 0.0 },
-            ctx.pressure[i],
-            extra[4],
-            extra[5],
-            bounds[0][0],
-            bounds[0][1],
-            bounds[1][0],
-            bounds[1][1],
-            bounds[2][0],
-            bounds[2][1],
-            surface,
-        ];
         let fallback_family = match level {
             300 => Some(0),
             500 => Some(1),
@@ -654,6 +669,8 @@ fn derive_cell_into(
                 f32::NAN
             }
         });
+        // Scoring columns and exported profiles share the same resolved
+        // fraction; an explicit pressure-level zero remains authoritative.
         let mut fraction = if resolved[i].is_finite() {
             resolved[i]
         } else {
@@ -662,9 +679,35 @@ fn derive_cell_into(
         if level == 300 && sparse > 0.0 {
             fraction = clean(fraction).max(sparse);
         }
-        fractions[i] = fraction;
-        above[i] = heights[i].is_finite() && heights[i] > surface + 25.0;
         let optics = cloud::optics(row[1], fraction, row[2], row[3]);
+        output_profile[i] = [
+            clean(row[1]),
+            heights[i],
+            row[5],
+            row[6],
+            row[7],
+            row[8],
+            if profile_above { fraction } else { 0.0 },
+            extra[3],
+            extra[6],
+            extra[7],
+            extra[8],
+            if profile_above { row[2] } else { 0.0 },
+            if profile_above { row[3] } else { 0.0 },
+            if profile_above { optics[0] } else { 0.0 },
+            ctx.pressure[i],
+            extra[4],
+            extra[5],
+            bounds[0][0],
+            bounds[0][1],
+            bounds[1][0],
+            bounds[1][1],
+            bounds[2][0],
+            bounds[2][1],
+            surface,
+        ];
+        fractions[i] = fraction;
+        above[i] = row[4].is_finite() && row[4] > surface + 25.0;
         presence[i] = if above[i] { optics[0] } else { 0.0 };
         opacity[i] = if above[i] { optics[1] } else { 0.0 };
         amount[i] = if !above[i] {
@@ -699,12 +742,24 @@ fn derive_cell_into(
     };
     let continuous = boundary >= 0.60 && (middle_support < 0.40 || pair >= 0.80);
     let mut families = [0usize; MAX_LEVELS];
-    for (dst, &p) in families[..n].iter_mut().zip(levels) {
-        *dst = if p == 400 && upper_support >= 0.30 && !continuous {
-            1
-        } else {
-            base_family(p)
-        };
+    if let Some(overrides) = family_override {
+        if overrides.len() != n || overrides.iter().any(|&family| family > 2) {
+            return Err("invalid per-column cloud-family assignments".into());
+        }
+        for (dst, &family) in families[..n].iter_mut().zip(overrides) {
+            *dst = usize::from(family);
+        }
+    } else {
+        for (dst, &p) in families[..n].iter_mut().zip(levels) {
+            *dst = if p == 400 && upper_support >= 0.30 && middle_support >= 0.15 && !continuous {
+                1
+            } else {
+                base_family(p)
+            };
+        }
+    }
+    for (dst, &fam) in output_families[..n].iter_mut().zip(&families[..n]) {
+        *dst = fam as u8;
     }
     let mut family_decks = [[Deck::default(); MAX_LEVELS]; 3];
     let mut family_deck_counts = [0usize; 3];
@@ -741,41 +796,40 @@ fn derive_cell_into(
                     }
                 }
                 let supported = &supported_buf[..supported_len];
-                let effective_rh = supported
-                    .iter()
-                    .map(|&j| {
-                        let rh_water = clean(raw[j][1]);
-                        let temp_k = raw[j][5];
-                        // Upper-tropospheric cirrus saturates over ice; convert
-                        // water-referenced RH to approximate ice-referenced RH.
-                        let ice_ratio = if temp_k.is_finite() && temp_k < 273.15 {
-                            (-0.0097 * (273.15 - temp_k).clamp(0.0, 60.0)).exp()
-                        } else {
-                            1.0
-                        };
-                        (rh_water / ice_ratio.max(0.5)).min(100.0)
-                    })
-                    .fold(0.0_f32, f32::max);
-                let condensate = supported
-                    .iter()
-                    .map(|&j| clean(raw[j][2]).max(clean(raw[j][3])))
-                    .fold(0.0_f32, f32::max);
-                let has_explicit_fraction = supported.iter().any(|&j| fractions[j].is_finite());
                 let pressure = supported.iter().map(|&j| levels[j]).max().unwrap_or(0);
                 let minimum = supported
                     .iter()
                     .map(|&j| amount[j])
                     .fold(f32::INFINITY, f32::min);
-                let confidence = if supported.len() == 1 {
-                    if condensate >= 2.0e-6 || (has_explicit_fraction && effective_rh >= 85.0) {
+                let single_level_confidence = |j: usize| {
+                    let rh_water = clean(raw[j][1]);
+                    let temp_k = raw[j][5];
+                    // Upper-tropospheric cirrus saturates over ice; convert
+                    // water-referenced RH to approximate ice-referenced RH.
+                    let ice_ratio = if temp_k.is_finite() && temp_k < 273.15 {
+                        (-0.0097 * (273.15 - temp_k).clamp(0.0, 60.0)).exp()
+                    } else {
+                        1.0
+                    };
+                    let effective_rh = (rh_water / ice_ratio.max(0.5)).min(100.0);
+                    let condensate = clean(raw[j][2]).max(clean(raw[j][3]));
+                    if condensate >= 2.0e-6 || (fractions[j].is_finite() && effective_rh >= 85.0) {
                         let support =
                             gate(effective_rh, 75.0, 95.0).max(gate(condensate, 1.0e-6, 5.0e-6));
                         0.65 + 0.35 * support
                     } else {
                         0.25 + 0.55 * gate(effective_rh, 65.0, 95.0)
                     }
+                };
+                let single_confidence = supported
+                    .iter()
+                    .map(|&j| single_level_confidence(j))
+                    .fold(0.0_f32, f32::max);
+                let confidence = if supported.len() == 1 {
+                    single_confidence
                 } else if supported.len() == 2 && pressure <= 400 {
-                    0.20 + 0.80 * if peak > 0.0 { minimum / peak } else { 0.0 }
+                    single_confidence
+                        .max(0.20 + 0.80 * if peak > 0.0 { minimum / peak } else { 0.0 })
                 } else {
                     1.0
                 };
@@ -818,22 +872,32 @@ fn derive_cell_into(
     for family in 0..3 {
         let decks = &family_decks[family][..family_deck_counts[family]];
         let dominant = decks.iter().map(|d| d.amount).fold(0.0_f32, f32::max);
+        let mut optical_depth = 0.0_f64;
         for deck in decks {
             let significant = close(deck.amount, dominant)
                 || (deck.amount >= 0.10 && deck.amount >= 0.20 * dominant);
-            let mut deck_opacity = 0.0_f32;
             for j in deck.start..deck.end {
                 let member = significant
                     && (close(amount[j], deck.peak)
                         || (amount[j] >= 0.10 && amount[j] >= 0.20 * deck.peak));
                 geometry[j][family] |= member;
                 if member {
-                    deck_opacity = deck_opacity.max(clean(opacity[j]));
+                    let layer_opacity = f64::from(clean(opacity[j]).clamp(0.0, 1.0));
+                    if layer_opacity >= 1.0 {
+                        optical_depth = f64::INFINITY;
+                    } else if optical_depth.is_finite() {
+                        optical_depth += -(-layer_opacity).ln_1p();
+                    }
                 }
             }
-            family_opacity[family] =
-                (1.0 - (1.0 - family_opacity[family]) * (1.0 - deck_opacity)).clamp(0.0, 1.0);
         }
+        // Adding a bridge layer may merge two decks; layer optical depths keep
+        // that merge from discarding opacity previously counted in both decks.
+        family_opacity[family] = if optical_depth.is_finite() {
+            (1.0 - (-optical_depth).exp()).clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        };
     }
     let mut winds = [[0.0_f32; 2]; 3];
     for (family, wind) in winds.iter_mut().enumerate() {
@@ -922,14 +986,14 @@ fn derive_cell_into(
             profile[17 + family * 2..19 + family * 2].copy_from_slice(&family_bounds[family]);
         }
     }
-    let aggregate = aggregate_risk(amount_slice, levels, extra, column_bounds);
+    let aggregate = aggregate_risk(amount_slice, levels, extra, column_bounds, family_override);
     let mut classifier_rows = [[0.0_f32; cloud_structure::INPUT_FIELDS]; MAX_LEVELS];
     for (j, row) in raw.iter().enumerate() {
         classifier_rows[j] = [
             amount[j],
             heights[j],
-            row[2],
-            row[3],
+            if above[j] { row[2] } else { 0.0 },
+            if above[j] { row[3] } else { 0.0 },
             row[6],
             f32::from(
                 (fractions[j].is_finite() || row[2].is_finite() || row[3].is_finite()) && above[j],
@@ -937,8 +1001,19 @@ fn derive_cell_into(
         ];
     }
     let pressure = &ctx.pressure[..n];
-    let classification =
-        cloud_structure::classify(&classifier_rows[..n], pressure, Some(aggregate), None, true)?;
+    let mut classification_masks = [[false; 3]; MAX_LEVELS];
+    if family_override.is_some() {
+        for (i, mask) in classification_masks[..n].iter_mut().enumerate() {
+            mask[families[i]] = true;
+        }
+    }
+    let classification = cloud_structure::classify(
+        &classifier_rows[..n],
+        pressure,
+        Some(aggregate),
+        family_override.map(|_| &classification_masks[..n]),
+        true,
+    )?;
     let family_geometry = std::array::from_fn(|family| {
         [
             family_amount[family],
@@ -973,7 +1048,7 @@ fn derive_cell_into(
     let mut selected = 0;
     let mut suitability = f32::NEG_INFINITY;
     for j in 0..n {
-        let value = if levels[j] <= 700 {
+        let value = if families[j] < 2 {
             amount[j] * if families[j] == 0 { 1.0 } else { 0.86 } * (1.0 - 0.45 * deep)
         } else {
             -1.0
@@ -1037,6 +1112,10 @@ pub fn derive_with_parallelism(raw: &RawGrid, parallel: bool) -> Result<DerivedG
         || levels == 0
         || levels > gfs::PRESSURE_LEVELS.len()
         || raw.rows.len() != cells * levels
+        || raw
+            .family_overrides
+            .as_ref()
+            .is_some_and(|values| values.len() != cells * levels || values.iter().any(|&v| v > 2))
         || raw.levels.windows(2).any(|p| p[0] >= p[1])
         || raw.levels.iter().any(|p| !gfs::PRESSURE_LEVELS.contains(p))
         || raw.semantics.iter().any(|&s| s > 2)
@@ -1049,28 +1128,33 @@ pub fn derive_with_parallelism(raw: &RawGrid, parallel: bool) -> Result<DerivedG
         return Err("invalid raw cloud grid layout, semantics or pressure levels".into());
     }
     let level_ctx = LevelContext::new(&raw.levels);
-    let raw_sparse: Vec<_> = raw
-        .extras
-        .iter()
-        .enumerate()
-        .map(|(cell, extra)| {
-            sparse_support(
-                &raw.levels,
-                &raw.rows[cell * levels..(cell + 1) * levels],
-                if raw.semantics[0] == 1 {
-                    extra[3]
-                } else {
-                    f32::NAN
-                },
-            )
-        })
-        .collect();
+    let raw_sparse: Vec<_> = if raw.family_overrides.is_some() {
+        vec![0.0; cells]
+    } else {
+        raw.extras
+            .iter()
+            .enumerate()
+            .map(|(cell, extra)| {
+                sparse_support(
+                    &raw.levels,
+                    &raw.rows[cell * levels..(cell + 1) * levels],
+                    if raw.semantics[0] == 1 {
+                        extra[3]
+                    } else {
+                        f32::NAN
+                    },
+                )
+            })
+            .collect()
+    };
     let sparse = coherent_support(&raw_sparse, &raw.latitudes, &raw.longitudes);
     let mut columns = vec![[0.0; COLUMN_FIELDS]; cells];
     let mut profiles = vec![[0.0; PROFILE_FIELDS]; cells * levels];
+    let mut families = vec![0u8; cells * levels];
     let derive_row = |cell: usize,
                       output: &mut [f32; COLUMN_FIELDS],
-                      output_profile: &mut [[f32; PROFILE_FIELDS]]|
+                      output_profile: &mut [[f32; PROFILE_FIELDS]],
+                      output_families: &mut [u8]|
      -> Result<(), String> {
         *output = derive_cell_into(
             &raw.levels,
@@ -1080,7 +1164,11 @@ pub fn derive_with_parallelism(raw: &RawGrid, parallel: bool) -> Result<DerivedG
             raw.semantics,
             sparse[cell],
             raw_sparse[cell],
+            raw.family_overrides
+                .as_ref()
+                .map(|values| &values[cell * levels..(cell + 1) * levels]),
             output_profile,
+            output_families,
         )?;
         Ok(())
     };
@@ -1090,26 +1178,29 @@ pub fn derive_with_parallelism(raw: &RawGrid, parallel: bool) -> Result<DerivedG
         let results: Vec<_> = columns
             .par_iter_mut()
             .zip(profiles.par_chunks_mut(levels))
+            .zip(families.par_chunks_mut(levels))
             .enumerate()
             .with_min_len(128)
-            .map(|(cell, (column, profile))| derive_row(cell, column, profile))
+            .map(|(cell, ((column, profile), fam))| derive_row(cell, column, profile, fam))
             .collect();
         for result in results {
             result?;
         }
     } else {
-        for (cell, (column, profile)) in columns
+        for (cell, ((column, profile), fam)) in columns
             .iter_mut()
             .zip(profiles.chunks_mut(levels))
+            .zip(families.chunks_mut(levels))
             .enumerate()
         {
-            derive_row(cell, column, profile)?;
+            derive_row(cell, column, profile, fam)?;
         }
     }
     Ok(DerivedGrid {
         levels: raw.levels.clone(),
         columns,
         profiles,
+        families,
     })
 }
 
@@ -1153,6 +1244,7 @@ pub unsafe extern "C" fn firesky_derive_grid_v1(
         longitudes: coordinates.iter().map(|v| v[1]).collect(),
         rows: slice::from_raw_parts(rows.cast::<[f32; RAW_FIELDS]>(), cells * levels).to_vec(),
         extras: slice::from_raw_parts(extras.cast::<[f32; EXTRA_FIELDS]>(), cells).to_vec(),
+        family_overrides: None,
         semantics: slice::from_raw_parts(semantics, 3).try_into().unwrap(),
     };
     match derive(&raw) {
@@ -1204,6 +1296,83 @@ mod tests {
     }
 
     #[test]
+    fn high_cloud_amount_does_not_drop_when_a_second_supported_level_enters() {
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = 0.0;
+        let mut previous = None;
+        for half_percent in 0..=160 {
+            let lower = half_percent as f32 * 0.5;
+            let rows = [
+                [lower, 95.0, 0.0, 4.0e-6, 10_800.0, 220.0, 0.0, 0.0, 0.0],
+                [80.0, 95.0, 0.0, 4.0e-6, 9_200.0, 230.0, 0.0, 0.0, 0.0],
+            ];
+            let (column, _) = derive_cell(&[250, 300], &rows, &extra, [0; 3], 0.0, 0.0)
+                .expect("high-cloud profile derives");
+            if let Some(previous) = previous {
+                assert!(
+                    column[0] + 1e-6 >= previous,
+                    "250 hPa cover={lower}% lowered high-family amount from {previous} to {}",
+                    column[0]
+                );
+                assert!(
+                    column[0] - previous <= 0.05,
+                    "250 hPa cover={lower}% caused a high-family jump from {previous} to {}",
+                    column[0]
+                );
+            }
+            previous = Some(column[0]);
+        }
+    }
+
+    #[test]
+    fn four_hundred_hpa_cloud_is_not_promoted_without_middle_level_support() {
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = 0.0;
+        let rows = [
+            [80.0, 90.0, 0.0, 4.0e-6, 11_000.0, 220.0, 0.0, 0.0, 0.0],
+            [40.0, 90.0, 0.0, 4.0e-6, 9_000.0, 225.0, 0.0, 0.0, 0.0],
+            [40.0, 90.0, 0.0, 4.0e-6, 7_000.0, 235.0, 0.0, 0.0, 0.0],
+            [0.0, 30.0, 0.0, 0.0, 5_500.0, 250.0, 0.0, 0.0, 0.0],
+            [0.0, 30.0, 0.0, 0.0, 1_500.0, 275.0, 0.0, 0.0, 0.0],
+        ];
+        let (column, _) = derive_cell(&[250, 300, 400, 500, 850], &rows, &extra, [0; 3], 0.0, 0.0)
+            .expect("pressure profile derives");
+
+        assert_eq!(column[1], 0.0);
+        assert!(column[0] >= 0.79);
+    }
+
+    #[test]
+    fn high_family_opacity_does_not_drop_when_a_cloud_bridges_two_decks() {
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = 0.0;
+        let mut previous = None;
+        for half_percent in 0..=160 {
+            let bridge = half_percent as f32 * 0.5;
+            let rows = [
+                [80.0, 90.0, 0.0, 4.0e-6, 12_000.0, 220.0, 0.0, 0.0, 0.0],
+                [bridge, 90.0, 0.0, 4.0e-6, 10_500.0, 225.0, 0.0, 0.0, 0.0],
+                [80.0, 90.0, 0.0, 4.0e-6, 9_000.0, 230.0, 0.0, 0.0, 0.0],
+            ];
+            let (column, _) = derive_cell(&[200, 250, 300], &rows, &extra, [0; 3], 0.0, 0.0)
+                .expect("high-cloud profile derives");
+            let opacity = column[23];
+            assert!(
+                opacity > 0.5,
+                "bridge cover={bridge}% must keep positive high-family opacity, got {opacity}"
+            );
+            if let Some(previous) = previous {
+                assert!(
+                    opacity + 1e-6 >= previous,
+                    "bridge cover={bridge}% lowered high-family opacity from {previous} to {opacity}"
+                );
+            }
+            previous = Some(opacity);
+        }
+        assert!(previous.unwrap() > 0.89);
+    }
+
+    #[test]
     fn sparse_support_never_shrinks_larger_high_cloud_amount() {
         let mut extra = [f32::NAN; EXTRA_FIELDS];
         extra[0] = 0.0;
@@ -1249,6 +1418,7 @@ mod tests {
             longitudes: vec![120., 121.],
             rows: vec![dry, cloud, dry, cloud],
             extras: vec![extra; 2],
+            family_overrides: None,
             semantics: [1, 0, 0],
         };
         let before = derive(&raw).unwrap();
@@ -1349,6 +1519,36 @@ mod tests {
     }
 
     #[test]
+    fn pressure_boundary_skips_missing_height_without_collapsing_interpolation() {
+        let rows = [
+            [0., 80., 0., 0., 12_000., 220., 0., 0., 0.],
+            [0., 80., 0., 0., 9_000., 230., 0., 0., 0.],
+            [0., 80., 0., 0., f32::NAN, 240., 0., 0., 0.],
+            [0., 80., 0., 0., 5_000., 260., 0., 0., 0.],
+            [0., 80., 0., 0., 3_500., 270., 0., 0., 0.],
+        ];
+        let levels = [200, 300, 400, 500, 600];
+        let interpolated = boundary_height(45_000., &levels, &rows, true);
+        assert!(interpolated.is_finite());
+        assert!((5_000.0..9_000.0).contains(&interpolated), "{interpolated}");
+        assert_eq!(boundary_height(50_000., &levels, &rows, false), 5_000.0);
+    }
+
+    #[test]
+    fn missing_height_above_negative_terrain_does_not_create_a_cloud_level() {
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = -154.0;
+        let row = [80.0, 95.0, 0.0, 0.0, f32::NAN, 270.0, 0.0, 0.0, 0.0];
+        let (column, profile) = derive_cell(&[925], &[row], &extra, [0; 3], 0.0, 0.0).unwrap();
+        assert_eq!(
+            column[2], 0.0,
+            "missing 925 hPa height was counted as low cloud"
+        );
+        assert_eq!(profile[0][6], 0.0);
+        assert!(profile[0][1].is_nan());
+    }
+
+    #[test]
     fn published_column_layout_keeps_aerosol_placeholders_and_winds() {
         let mut extra = [f32::NAN; EXTRA_FIELDS];
         extra[0] = 0.0;
@@ -1358,6 +1558,7 @@ mod tests {
             longitudes: vec![120.0],
             rows: vec![[50., 90., 1e-6, 1e-6, 9000., 250., 0., 3., -2.]],
             extras: vec![extra],
+            family_overrides: None,
             semantics: [0; 3],
         };
         let result = derive(&raw).unwrap();
@@ -1398,6 +1599,7 @@ mod tests {
                 longitudes: (0..cells).map(|i| 100.0 + (i % 64) as f32 * 0.25).collect(),
                 rows: Vec::new(),
                 extras: Vec::new(),
+                family_overrides: None,
                 semantics,
             };
             for cell in 0..cells {
@@ -1448,5 +1650,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ec_sigma_low_cloud_override_assigns_low_material_above_high_terrain() {
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = 3650.0;
+        let levels = [250, 300, 400, 500, 600, 700, 850, 925];
+        let mut rows = [[0.0_f32; RAW_FIELDS]; 8];
+        let heights = [
+            10_500.0, 9_200.0, 7_300.0, 5_650.0, 4_250.0, 3_050.0, 1_500.0, 780.0,
+        ];
+        for (idx, row) in rows.iter_mut().enumerate() {
+            *row = [
+                0.0,
+                40.0,
+                f32::NAN,
+                f32::NAN,
+                heights[idx],
+                260.0,
+                f32::NAN,
+                0.0,
+                0.0,
+            ];
+        }
+        rows[4][0] = 80.0;
+        rows[4][1] = 88.0;
+        let ctx = LevelContext::new(&levels);
+        let mut profiles = vec![[0.0; PROFILE_FIELDS]; levels.len()];
+        let mut families = vec![0u8; levels.len()];
+        let overrides = [0, 0, 1, 1, 2, 2, 2, 2];
+        let column = derive_cell_into(
+            &levels,
+            &ctx,
+            &rows,
+            &extra,
+            [0; 3],
+            0.0,
+            0.0,
+            Some(&overrides),
+            &mut profiles,
+            &mut families,
+        )
+        .unwrap();
+        assert_eq!(families, overrides);
+        assert!(
+            column[2] >= 0.79,
+            "expected strong low amount, got {}",
+            column[2]
+        );
+        assert_eq!(column[1], 0.0);
+        assert_eq!(column[28], 0.0, "mid material must stay 0");
+        assert!(
+            column[29] > 0.0,
+            "sigma-overridden 600 hPa low cloud must populate low material (column[29]), got {}",
+            column[29]
+        );
     }
 }

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 const CACHE_SCHEMA_VERSION: u64 = 2;
 const FRAME_SCHEMA_VERSION: u64 = 1;
 const CACHE_ALGORITHM: &str = "ahi-hsd-calibrated-frame-v1";
+const ADVECTION_ALGORITHM_VERSION: &str = "ahi-hsd-motion-projection-v3";
 const PROJECTION_IDENTITY: &str = "ahi-geos9-himawari9-full-disk-5500x5500-v1";
 const MAX_CELLS: usize = 16_000_000;
 const MAX_HORIZON_HOURS: f64 = 4.0;
@@ -89,9 +90,20 @@ fn validate_metadata(metadata: &Value) -> Result<DateTime<Utc>, String> {
         return Err("HSD advection frame metadata contract is invalid".into());
     }
     let valid_time = time_contract::parse_utc(metadata_string(metadata, "valid_time_utc")?)?;
+    let observation_time = match metadata.get("observation_time_utc") {
+        Some(value) => time_contract::parse_utc(
+            value
+                .as_str()
+                .ok_or("HSD observation_time_utc must be a string")?,
+        )?,
+        None => valid_time,
+    };
     let ready_time = time_contract::parse_utc(metadata_string(metadata, "ready_time_utc")?)?;
     if ready_time != valid_time + Duration::minutes(5) {
         return Err("HSD advection frame ready time must be five minutes after valid time".into());
+    }
+    if observation_time > valid_time {
+        return Err("HSD observation time cannot be after its valid time".into());
     }
     Ok(valid_time)
 }
@@ -202,52 +214,75 @@ fn materialize_frame(header: FrameHeader) -> Result<Frame, String> {
     })
 }
 
+#[inline]
+fn bilinear_sample_4(v00: f32, v01: f32, v10: f32, v11: f32, wx: f64, wy: f64) -> Option<f32> {
+    let one_minus_wy = 1.0 - wy;
+    let one_minus_wx = 1.0 - wx;
+    let w00 = one_minus_wy * one_minus_wx;
+    let w01 = one_minus_wy * wx;
+    let w10 = wy * one_minus_wx;
+    let w11 = wy * wx;
+    if (w00 > 0.0 && !v00.is_finite())
+        || (w01 > 0.0 && !v01.is_finite())
+        || (w10 > 0.0 && !v10.is_finite())
+        || (w11 > 0.0 && !v11.is_finite())
+    {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    if w00 > 0.0 {
+        sum += f64::from(v00) * w00;
+    }
+    if w01 > 0.0 {
+        sum += f64::from(v01) * w01;
+    }
+    if w10 > 0.0 {
+        sum += f64::from(v10) * w10;
+    }
+    if w11 > 0.0 {
+        sum += f64::from(v11) * w11;
+    }
+    Some(sum as f32)
+}
+
 fn shifted(values: &[f32], shape: [usize; 2], dx: f64, dy: f64) -> Vec<f32> {
     let [height, width] = shape;
     let mut result = vec![f32::NAN; values.len()];
+    let dx_f32 = dx as f32;
+    let dy_f32 = dy as f32;
+    let max_x = (width - 1) as f64;
+    let max_y = (height - 1) as f64;
     for y in 0..height {
+        // Match NumPy's float32 coordinate grid: the scalar motion is
+        // cast during subtraction before bilinear weights are widened.
+        let source_y = f64::from(y as f32 - dy_f32);
+        if !source_y.is_finite() || source_y < 0.0 || source_y > max_y {
+            continue;
+        }
+        let y0 = source_y.floor() as usize;
+        let y1 = (y0 + 1).min(height - 1);
+        let wy = source_y - y0 as f64;
+        let row0 = y0 * width;
+        let row1 = y1 * width;
+        let dst_row = y * width;
         for x in 0..width {
-            // Match NumPy's float32 coordinate grid: the scalar motion is
-            // cast during subtraction before bilinear weights are widened.
-            let source_x = f64::from(x as f32 - dx as f32);
-            let source_y = f64::from(y as f32 - dy as f32);
-            let x0 = source_x.floor() as isize;
-            let y0 = source_y.floor() as isize;
-            if !source_x.is_finite()
-                || !source_y.is_finite()
-                || source_x < 0.0
-                || source_x > (width - 1) as f64
-                || source_y < 0.0
-                || source_y > (height - 1) as f64
-            {
+            let source_x = f64::from(x as f32 - dx_f32);
+            if !source_x.is_finite() || source_x < 0.0 || source_x > max_x {
                 continue;
             }
-            let x1 = (x0 + 1).min(width as isize - 1);
-            let y1 = (y0 + 1).min(height as isize - 1);
-            let index = |row: isize, column: isize| row as usize * width + column as usize;
-            let v00 = values[index(y0, x0)];
-            let v01 = values[index(y0, x1)];
-            let v10 = values[index(y1, x0)];
-            let v11 = values[index(y1, x1)];
+            let x0 = source_x.floor() as usize;
+            let x1 = (x0 + 1).min(width - 1);
             let wx = source_x - x0 as f64;
-            let wy = source_y - y0 as f64;
-            let samples = [
-                (v00, (1.0 - wy) * (1.0 - wx)),
-                (v01, (1.0 - wy) * wx),
-                (v10, wy * (1.0 - wx)),
-                (v11, wy * wx),
-            ];
-            if samples
-                .iter()
-                .any(|(value, weight)| *weight > 0.0 && !value.is_finite())
-            {
-                continue;
+            if let Some(sampled) = bilinear_sample_4(
+                values[row0 + x0],
+                values[row0 + x1],
+                values[row1 + x0],
+                values[row1 + x1],
+                wx,
+                wy,
+            ) {
+                result[dst_row + x] = sampled;
             }
-            result[y * width + x] = samples
-                .iter()
-                .filter(|(_, w)| *w > 0.0)
-                .map(|(value, weight)| f64::from(*value) * weight)
-                .sum::<f64>() as f32;
         }
     }
     result
@@ -291,6 +326,7 @@ fn field_fingerprint(field: &MotionField) -> String {
         .chain(&field.dy_px_per_hour)
         .chain(&field.confidence)
     {
+        let value = if *value == 0.0 { 0.0 } else { *value };
         input.push_str(&format!("|{value:.17e}"));
     }
     Sha256::digest(input.as_bytes())
@@ -313,28 +349,49 @@ fn field_displacements(
     let [grid_y, grid_x] = field.grid;
     let mut disp_x = Vec::with_capacity(height * width);
     let mut disp_y = Vec::with_capacity(height * width);
+    let col_interp: Vec<(usize, usize, f64, f64)> = (0..width)
+        .map(|x| {
+            let gx = ((x as f64 + 0.5) * grid_x as f64 / width as f64 - 0.5)
+                .clamp(0.0, (grid_x - 1) as f64);
+            let x0 = gx.floor() as usize;
+            let x1 = (x0 + 1).min(grid_x - 1);
+            let wx = gx - x0 as f64;
+            (x0, x1, wx, 1.0 - wx)
+        })
+        .collect();
     for y in 0..height {
         let gy = ((y as f64 + 0.5) * grid_y as f64 / height as f64 - 0.5)
             .clamp(0.0, (grid_y - 1) as f64);
         let y0 = gy.floor() as usize;
         let y1 = (y0 + 1).min(grid_y - 1);
         let wy = gy - y0 as f64;
-        for x in 0..width {
-            let gx = ((x as f64 + 0.5) * grid_x as f64 / width as f64 - 0.5)
-                .clamp(0.0, (grid_x - 1) as f64);
-            let x0 = gx.floor() as usize;
-            let x1 = (x0 + 1).min(grid_x - 1);
-            let wx = gx - x0 as f64;
-            let index = |row: usize, column: usize| row * grid_x + column;
-            let interp = |values: &[f64]| {
-                (1.0 - wy) * (1.0 - wx) * values[index(y0, x0)]
-                    + (1.0 - wy) * wx * values[index(y0, x1)]
-                    + wy * (1.0 - wx) * values[index(y1, x0)]
-                    + wy * wx * values[index(y1, x1)]
+        let one_minus_wy = 1.0 - wy;
+        let row0 = y0 * grid_x;
+        let row1 = y1 * grid_x;
+        for &(x0, x1, wx, one_minus_wx) in &col_interp {
+            let w00 = one_minus_wy * one_minus_wx;
+            let w01 = one_minus_wy * wx;
+            let w10 = wy * one_minus_wx;
+            let w11 = wy * wx;
+            let i00 = row0 + x0;
+            let i01 = row0 + x1;
+            let i10 = row1 + x0;
+            let i11 = row1 + x1;
+            let blend_block = |values: &[f64]| {
+                let blend = |index: usize| {
+                    let confidence = field.confidence[index].clamp(0.0, 1.0);
+                    confidence * values[index] + (1.0 - confidence) * global_dx
+                };
+                w00 * blend(i00) + w01 * blend(i01) + w10 * blend(i10) + w11 * blend(i11)
             };
-            let confidence = interp(&field.confidence).clamp(0.0, 1.0);
-            let vx = confidence * interp(&field.dx_px_per_hour) + (1.0 - confidence) * global_dx;
-            let vy = confidence * interp(&field.dy_px_per_hour) + (1.0 - confidence) * global_dy;
+            let vx = blend_block(&field.dx_px_per_hour);
+            let vy = {
+                let blend = |index: usize| {
+                    let confidence = field.confidence[index].clamp(0.0, 1.0);
+                    confidence * field.dy_px_per_hour[index] + (1.0 - confidence) * global_dy
+                };
+                w00 * blend(i00) + w01 * blend(i01) + w10 * blend(i10) + w11 * blend(i11)
+            };
             disp_x.push(vx * horizon_hours);
             disp_y.push(vy * horizon_hours);
         }
@@ -350,47 +407,42 @@ fn shifted_by_displacements(
 ) -> Vec<f32> {
     let [height, width] = shape;
     let mut result = vec![f32::NAN; values.len()];
+    let max_x = (width - 1) as f64;
+    let max_y = (height - 1) as f64;
     for y in 0..height {
+        let dst_row = y * width;
+        let y_f32 = y as f32;
         for x in 0..width {
-            let source_x = f64::from(x as f32 - disp_x[y * width + x] as f32);
-            let source_y = f64::from(y as f32 - disp_y[y * width + x] as f32);
-            let x0 = source_x.floor() as isize;
-            let y0 = source_y.floor() as isize;
+            let idx = dst_row + x;
+            let source_x = f64::from(x as f32 - disp_x[idx] as f32);
+            let source_y = f64::from(y_f32 - disp_y[idx] as f32);
             if !source_x.is_finite()
                 || !source_y.is_finite()
                 || source_x < 0.0
-                || source_x > (width - 1) as f64
+                || source_x > max_x
                 || source_y < 0.0
-                || source_y > (height - 1) as f64
+                || source_y > max_y
             {
                 continue;
             }
-            let x1 = (x0 + 1).min(width as isize - 1);
-            let y1 = (y0 + 1).min(height as isize - 1);
-            let index = |row: isize, column: isize| row as usize * width + column as usize;
-            let v00 = values[index(y0, x0)];
-            let v01 = values[index(y0, x1)];
-            let v10 = values[index(y1, x0)];
-            let v11 = values[index(y1, x1)];
+            let x0 = source_x.floor() as usize;
+            let y0 = source_y.floor() as usize;
+            let x1 = (x0 + 1).min(width - 1);
+            let y1 = (y0 + 1).min(height - 1);
+            let row0 = y0 * width;
+            let row1 = y1 * width;
             let wx = source_x - x0 as f64;
             let wy = source_y - y0 as f64;
-            let samples = [
-                (v00, (1.0 - wy) * (1.0 - wx)),
-                (v01, (1.0 - wy) * wx),
-                (v10, wy * (1.0 - wx)),
-                (v11, wy * wx),
-            ];
-            if samples
-                .iter()
-                .any(|(value, weight)| *weight > 0.0 && !value.is_finite())
-            {
-                continue;
+            if let Some(sampled) = bilinear_sample_4(
+                values[row0 + x0],
+                values[row0 + x1],
+                values[row1 + x0],
+                values[row1 + x1],
+                wx,
+                wy,
+            ) {
+                result[idx] = sampled;
             }
-            result[y * width + x] = samples
-                .iter()
-                .filter(|(_, w)| *w > 0.0)
-                .map(|(value, weight)| f64::from(*value) * weight)
-                .sum::<f64>() as f32;
         }
     }
     result
@@ -403,6 +455,14 @@ fn output_metadata(
     horizon_hours: f64,
 ) -> Result<Value, String> {
     let source = metadata_string(metadata, "source")?;
+    let observation_time = match metadata.get("observation_time_utc") {
+        Some(value) => time_contract::parse_utc(
+            value
+                .as_str()
+                .ok_or("HSD observation_time_utc must be a string")?,
+        )?,
+        None => time_contract::parse_utc(metadata_string(metadata, "valid_time_utc")?)?,
+    };
     let mut updated = metadata
         .as_object()
         .ok_or("HSD advection frame metadata is not an object")?
@@ -410,6 +470,10 @@ fn output_metadata(
     updated.insert(
         "valid_time_utc".into(),
         Value::String(time_contract::iso(target_time)),
+    );
+    updated.insert(
+        "observation_time_utc".into(),
+        Value::String(time_contract::iso(observation_time)),
     );
     updated.insert(
         "ready_time_utc".into(),
@@ -438,7 +502,7 @@ fn output_key(
         .map(field_fingerprint)
         .unwrap_or_default();
     let input = format!(
-        "{}|{}|{target_time}|{horizon_hours:.17e}|{scale:.17e}|{dx:.17e}|{dy:.17e}|{reason}|{field_part}",
+        "{ADVECTION_ALGORITHM_VERSION}|{}|{}|{target_time}|{horizon_hours:.17e}|{scale:.17e}|{dx:.17e}|{dy:.17e}|{reason}|{field_part}",
         source.sha256,
         time_contract::iso(valid_time),
         horizon_hours = params.horizon_hours,
@@ -452,12 +516,17 @@ fn output_key(
 }
 
 fn response(manifest_path: PathBuf, metadata: &Value, applied: bool) -> Result<Value, String> {
+    let observation_time = metadata
+        .get("observation_time_utc")
+        .and_then(Value::as_str)
+        .unwrap_or(metadata_string(metadata, "valid_time_utc")?);
     Ok(json!({
-        "contract": "rust-desktop-nowcast-hsd-advection-v1",
+        "contract": "rust-desktop-nowcast-hsd-advection-v2",
         "runtime_python_used": false,
         "manifest_path": manifest_path,
         "applied": applied,
         "valid_time_utc": metadata_string(metadata, "valid_time_utc")?,
+        "observation_time_utc": observation_time,
         "source": metadata_string(metadata, "source")?,
         "quality": metadata_string(metadata, "quality")?,
     }))
@@ -589,6 +658,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn advection_metadata_keeps_observation_time_separate_from_target_time() {
+        let source_time = time_contract::parse_utc("2026-12-07T08:00:00Z").unwrap();
+        let target_time = time_contract::parse_utc("2026-12-07T12:00:00Z").unwrap();
+        let metadata = json!({
+            "valid_time_utc": time_contract::iso(source_time),
+            "ready_time_utc": time_contract::iso(source_time + Duration::minutes(5)),
+            "source": "noaa-himawari9-hsd-calibrated:fixture"
+        });
+
+        let projected = output_metadata(&metadata, target_time, "strong", 4.0).unwrap();
+
+        assert_eq!(projected["valid_time_utc"], time_contract::iso(target_time));
+        assert_eq!(
+            projected["observation_time_utc"],
+            time_contract::iso(source_time)
+        );
+        assert_eq!(
+            projected["ready_time_utc"],
+            time_contract::iso(target_time + Duration::minutes(5))
+        );
+
+        let next_target = target_time + Duration::hours(1);
+        let advected_again = output_metadata(&projected, next_target, "decayed", 5.0).unwrap();
+        assert_eq!(
+            advected_again["valid_time_utc"],
+            time_contract::iso(next_target)
+        );
+        assert_eq!(
+            advected_again["observation_time_utc"],
+            time_contract::iso(source_time)
+        );
+    }
+
+    #[test]
     fn exact_edges_and_zero_weight_missing_neighbors_remain_sampleable() {
         let values = [1., 2., 3., f32::NAN, 5., 6.];
         let still = shifted(&values, [2, 3], 0., 0.);
@@ -652,6 +755,20 @@ mod tests {
         assert!(dx[7] < dx[15]);
         assert!((dx[15] - 10.0).abs() < 1e-9);
         assert!(dx[0].abs() < 1e-9);
+    }
+
+    #[test]
+    fn block_confidence_blends_velocity_before_spatial_interpolation() {
+        let f = field([1, 2], vec![10.0, 0.0], vec![0.0, 0.0], vec![1.0, 0.0]);
+        let (dx, _) = field_displacements([1, 3], 1.0, 0.0, 0.0, &f);
+        assert_eq!(dx, [10.0, 5.0, 0.0]);
+    }
+
+    #[test]
+    fn motion_field_fingerprint_normalizes_signed_zero() {
+        let positive = field([1, 1], vec![0.0], vec![0.0], vec![0.0]);
+        let negative = field([1, 1], vec![-0.0], vec![-0.0], vec![-0.0]);
+        assert_eq!(field_fingerprint(&positive), field_fingerprint(&negative));
     }
 
     #[test]

@@ -187,8 +187,17 @@ final class Updater: ObservableObject {
                 self.info = info
                 phase = .available
                 message = ""
+            } catch is CancellationError {
+                if phase == .checking {
+                    phase = .idle
+                }
             } catch {
-                try? Task.checkCancellation()
+                if Task.isCancelled {
+                    if phase == .checking {
+                        phase = .idle
+                    }
+                    return
+                }
                 info = nil
                 phase = .failed
                 // 静默检查失败不打扰；手动检查给出具体原因。
@@ -506,10 +515,10 @@ final class Updater: ObservableObject {
                     throw UpdateError.network("hdiutil \(arguments.first ?? "") 失败")
                 }
             }
-            defer { try? hdiutil(["detach", mount.path, "-force"]) }
+            defer { try? FileManager.default.removeItem(at: mount) }
             try hdiutil(["attach", archive.path, "-nobrowse", "-readonly",
                          "-mountpoint", mount.path])
-            defer { try? FileManager.default.removeItem(at: mount) }
+            defer { try? hdiutil(["detach", mount.path, "-force"]) }
             let mounted = mount.appendingPathComponent("FireSky.app")
             guard fileManager.fileExists(atPath: mounted.appendingPathComponent("Contents/MacOS/FireSky").path) else {
                 throw UpdateError.network("安装包内未找到 FireSky.app")

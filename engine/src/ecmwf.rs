@@ -92,8 +92,56 @@ fn allocate_cover_across_levels(
         max_support = max_support.max(support);
     }
     if max_support > 0.0 {
-        for (dst, &support) in out.iter_mut().zip(&supports[..levels.len()]) {
-            *dst = (cover * (support / max_support)).clamp(0.0, 100.0);
+        for _ in 0..levels.len() {
+            let mut segments = [(0usize, 0usize, 0.0_f32); LEVELS.len()];
+            let mut segment_count = 0;
+            let mut i = 0;
+            while i < levels.len() {
+                if supports[i] <= 0.0 {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                let mut peak = 0.0_f32;
+                while i < levels.len() && supports[i] > 0.0 {
+                    peak = peak.max(supports[i]);
+                    i += 1;
+                }
+                segments[segment_count] = (start, i, peak);
+                segment_count += 1;
+            }
+            if segment_count == 0 {
+                break;
+            }
+            let total_weight: f32 = segments[..segment_count]
+                .iter()
+                .map(|segment| segment.2)
+                .sum();
+            let uncovered = 1.0 - cover / 100.0;
+            out.fill(0.0);
+            for &(start, end, peak) in &segments[..segment_count] {
+                let segment_cover = if uncovered <= 0.0 {
+                    1.0
+                } else {
+                    1.0 - uncovered.powf(peak / total_weight)
+                } * 100.0;
+                for (dst, &support) in out[start..end].iter_mut().zip(&supports[start..end]) {
+                    *dst = (segment_cover * (support / peak)).clamp(0.0, 100.0);
+                }
+            }
+            if cover <= 0.5 || !out.iter().any(|&v| v > 0.5) {
+                return;
+            }
+            let mut pruned = false;
+            for idx in 0..levels.len() {
+                if supports[idx] > 0.0 && out[idx] <= 0.5 {
+                    supports[idx] = 0.0;
+                    pruned = true;
+                }
+            }
+            if !pruned {
+                return;
+            }
         }
         return;
     }
@@ -122,6 +170,27 @@ fn allocate_cover_across_levels(
     out[best_index] = cover;
 }
 
+fn basic_proxy_family(pressure_hpa: i32, surface_pressure_pa: Option<f32>) -> u8 {
+    if let Some(surface_pressure_pa) =
+        surface_pressure_pa.filter(|pressure| pressure.is_finite() && *pressure > 0.0)
+    {
+        let sigma = pressure_hpa as f32 * 100.0 / surface_pressure_pa;
+        if sigma < 0.45 {
+            0
+        } else if sigma <= 0.8 {
+            1
+        } else {
+            2
+        }
+    } else if pressure_hpa <= 400 {
+        0
+    } else if pressure_hpa <= 700 {
+        1
+    } else {
+        2
+    }
+}
+
 /// Allocate EC cloud cover vertically using RH gating and layer isolation.
 ///
 /// When `layer_covers` (`[hcc, mcc, lcc]` %) is available, each family is
@@ -129,36 +198,60 @@ fn allocate_cover_across_levels(
 /// `850..=925`), preventing high/low cloud from bleeding into dry middle layers
 /// and preserving shallow sub-925 hPa low cloud at 925 hPa. When only legacy
 /// `tcc` is cached, `tcc` is distributed strictly across RH-gated levels.
+#[cfg(test)]
 fn basic_proxy_column_cloud_fractions(
     tcc_percent: f32,
     rh_by_level: &[f32; LEVELS.len()],
     layer_covers: Option<[f32; 3]>,
 ) -> [f32; LEVELS.len()] {
+    let families = std::array::from_fn(|idx| basic_proxy_family(LEVELS[idx], None));
+    basic_proxy_column_cloud_fractions_for_levels(
+        tcc_percent,
+        rh_by_level,
+        layer_covers,
+        &families,
+        &[true; LEVELS.len()],
+    )
+}
+
+fn basic_proxy_column_cloud_fractions_for_levels(
+    tcc_percent: f32,
+    rh_by_level: &[f32; LEVELS.len()],
+    layer_covers: Option<[f32; 3]>,
+    families: &[u8; LEVELS.len()],
+    above_terrain: &[bool; LEVELS.len()],
+) -> [f32; LEVELS.len()] {
     let mut out = [0.0_f32; LEVELS.len()];
-    if let Some([hcc, mcc, lcc]) = layer_covers {
+    let covers = layer_covers.unwrap_or([tcc_percent; 3]);
+    for family in 0..if layer_covers.is_some() { 3 } else { 1 } {
+        let mut selected_levels = [0_i32; LEVELS.len()];
+        let mut selected_rh = [0.0_f32; LEVELS.len()];
+        let mut selected_indices = [0usize; LEVELS.len()];
+        let mut count = 0;
+        for idx in 0..LEVELS.len() {
+            if above_terrain[idx] && (layer_covers.is_none() || families[idx] == family as u8) {
+                selected_levels[count] = LEVELS[idx];
+                selected_rh[count] = rh_by_level[idx];
+                selected_indices[count] = idx;
+                count += 1;
+            }
+        }
+        let mut allocated = [0.0_f32; LEVELS.len()];
+        let fallback = if family == 0 && layer_covers.is_none() {
+            Some(925)
+        } else {
+            None
+        };
         allocate_cover_across_levels(
-            hcc,
-            &LEVELS[0..4],
-            &rh_by_level[0..4],
-            Some(300),
-            &mut out[0..4],
+            covers[family],
+            &selected_levels[..count],
+            &selected_rh[..count],
+            fallback,
+            &mut allocated[..count],
         );
-        allocate_cover_across_levels(
-            mcc,
-            &LEVELS[4..7],
-            &rh_by_level[4..7],
-            Some(600),
-            &mut out[4..7],
-        );
-        allocate_cover_across_levels(
-            lcc,
-            &LEVELS[7..9],
-            &rh_by_level[7..9],
-            Some(925),
-            &mut out[7..9],
-        );
-    } else {
-        allocate_cover_across_levels(tcc_percent, &LEVELS, rh_by_level, Some(925), &mut out);
+        for selected in 0..count {
+            out[selected_indices[selected]] = allocated[selected];
+        }
     }
     out
 }
@@ -242,11 +335,7 @@ fn validate_coordinates(
 fn date(message: &Message<'_>, date_key: &[u8], time_key: &[u8]) -> Result<DateTime<Utc>, String> {
     let date = message.long(date_key)?;
     let time = message.long(time_key)?;
-    let (hour, minute) = if time < 24 {
-        (time, 0)
-    } else {
-        (time / 100, time % 100)
-    };
+    let (hour, minute) = (time / 100, time % 100);
     if !(10_000_000..=99_999_999).contains(&date)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&minute)
@@ -317,6 +406,7 @@ pub struct InputTensor {
     hour: i64,
     records: BTreeMap<FieldKey, Record>,
     terrain: Vec<f32>,
+    surface_pressure: Option<Vec<f32>>,
     humidity_low: usize,
     humidity_high: usize,
     model_levels: Vec<i32>,
@@ -351,6 +441,8 @@ fn metadata(message: &Message<'_>, catalog: &Catalog) -> Result<Option<Metadata>
         )
     } else if level_type == "surface" && level == 0 && name == "z" {
         key("surface", 0, "z")
+    } else if !catalog.full() && level_type == "surface" && level == 0 && name == "sp" {
+        key("surface", 0, "sp")
     } else if catalog.full()
         && ((level_type == "surface"
             && level == 0
@@ -426,6 +518,7 @@ fn metadata(message: &Message<'_>, catalog: &Catalog) -> Result<Option<Metadata>
     let accepted: &[&str] = match name.as_str() {
         "gh" => &["gpm", "m"],
         "z" => &["m**2 s**-2", "m2 s-2", "m^2 s^-2", "m**2 s^-2"],
+        "sp" => &["Pa"],
         "r" => &["%"],
         "t" | "2t" | "2d" => &["K"],
         "w" => &["Pa s**-1", "Pa s-1", "Pa s^-1", "Pa/s"],
@@ -921,6 +1014,13 @@ fn decode(
     let mut humidity_high = 0;
     for level in LEVELS {
         let humidity = records.get_mut(&key("isobaricInhPa", level, "r")).unwrap();
+        if humidity
+            .values()
+            .iter()
+            .any(|&v| !v.is_finite() || !(-5.0..=140.0).contains(&v))
+        {
+            return Err("EC relative humidity is outside [-5, 140]%".into());
+        }
         let low = humidity.values().iter().filter(|&&v| v < 0.0).count();
         let high = humidity.values().iter().filter(|&&v| v > 100.0).count();
         humidity_low += low;
@@ -949,6 +1049,16 @@ fn decode(
     {
         return Err("EC surface geopotential produces invalid terrain elevation".into());
     }
+    let surface_pressure = records
+        .get(&key("surface", 0, "sp"))
+        .map(|record| record.values().to_vec());
+    if surface_pressure.as_ref().is_some_and(|values| {
+        values
+            .iter()
+            .any(|value| !(10_000.0..=120_000.0).contains(value))
+    }) {
+        return Err("EC surface pressure is outside 10000..120000 Pa".into());
+    }
     if !catalog.full() {
         for cloud_key in [
             key("entireAtmosphere", 0, "tcc"),
@@ -956,9 +1066,16 @@ fn decode(
             key("middleCloudLayer", 0, "mcc"),
             key("lowCloudLayer", 0, "lcc"),
         ] {
-            if let Some(record) = records.get(&cloud_key) {
-                if record.values().iter().any(|v| !(0.0..=100.0).contains(v)) {
+            if let Some(record) = records.get_mut(&cloud_key) {
+                if record
+                    .values()
+                    .iter()
+                    .any(|&v| !v.is_finite() || !(-0.05..=100.05).contains(&v))
+                {
                     return Err(format!("EC public {} cloud cover is invalid", cloud_key.2));
+                }
+                for value in record.values_mut() {
+                    *value = value.clamp(0.0, 100.0);
                 }
             }
         }
@@ -1000,6 +1117,7 @@ fn decode(
         hour,
         records,
         terrain,
+        surface_pressure,
         humidity_low,
         humidity_high,
         model_levels: catalog.levels().to_vec(),
@@ -1025,6 +1143,7 @@ impl InputTensor {
             "valid_time_utc": self.valid_time.to_rfc3339_opts(SecondsFormat::Secs, false),
             "forecast_hour": self.hour, "native_grid_shape": self.shape, "pressure_levels": LEVELS,
             "layer_cloud_cover_available": has_layers,
+            "surface_pressure_available": self.surface_pressure.is_some(),
             "raw_keys": self.records.values().map(|r| &r.raw_key).collect::<Vec<_>>(),
             "raw_units": self.records.values().map(|r| &r.units).collect::<Vec<_>>(),
             "value_diagnostics": {
@@ -1108,6 +1227,13 @@ impl InputTensor {
                 )?;
             }
         } else {
+            if let Some(surface_pressure) = &self.surface_pressure {
+                writer.f32(
+                    "surface_pressure",
+                    &[cells],
+                    surface_pressure.iter().copied(),
+                )?;
+            }
             writer.f32(
                 "total_cloud",
                 &[cells],
@@ -1248,14 +1374,55 @@ impl InputTensor {
         let rh_slices: [&[f32]; LEVELS.len()] = std::array::from_fn(|level_idx| {
             self.records[&key("isobaricInhPa", LEVELS[level_idx], "r")].values()
         });
+        let height_slices: [&[f32]; LEVELS.len()] = std::array::from_fn(|level_idx| {
+            self.records[&key("isobaricInhPa", LEVELS[level_idx], "gh")].values()
+        });
         let mut level_tcc: [Vec<f32>; LEVELS.len()] =
+            std::array::from_fn(|_| Vec::with_capacity(order.len()));
+        let mut level_families: [Vec<f32>; LEVELS.len()] =
             std::array::from_fn(|_| Vec::with_capacity(order.len()));
         for &i in &order {
             let rh_col: [f32; LEVELS.len()] = std::array::from_fn(|idx| rh_slices[idx][i]);
+            let surface_pressure = self.surface_pressure.as_ref().map(|values| values[i]);
+            let mut families =
+                std::array::from_fn(|idx| basic_proxy_family(LEVELS[idx], surface_pressure));
+            let above_terrain: [bool; LEVELS.len()] = std::array::from_fn(|idx| {
+                height_slices[idx][i].is_finite() && height_slices[idx][i] > self.terrain[i] + 25.0
+            });
             let layers = layer_covers.map(|(h, m, l)| [h[i], m[i], l[i]]);
-            let allocated = basic_proxy_column_cloud_fractions(tcc[i], &rh_col, layers);
+            if let Some(covers) = layers {
+                let active_families = covers.iter().filter(|cover| **cover > 0.0).count();
+                if active_families == 1 {
+                    if let Some(target_family) = covers.iter().position(|cover| *cover > 0.0) {
+                        let represented = (0..LEVELS.len())
+                            .any(|idx| above_terrain[idx] && families[idx] == target_family as u8);
+                        if !represented {
+                            let fallback_idx = if target_family == 0 {
+                                (0..LEVELS.len())
+                                    .filter(|&idx| above_terrain[idx])
+                                    .min_by_key(|&idx| LEVELS[idx])
+                            } else {
+                                (0..LEVELS.len())
+                                    .filter(|&idx| above_terrain[idx])
+                                    .max_by_key(|&idx| LEVELS[idx])
+                            };
+                            if let Some(fallback_idx) = fallback_idx {
+                                families[fallback_idx] = target_family as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            let allocated = basic_proxy_column_cloud_fractions_for_levels(
+                tcc[i],
+                &rh_col,
+                layers,
+                &families,
+                &above_terrain,
+            );
             for (idx, val) in allocated.into_iter().enumerate() {
                 level_tcc[idx].push(val);
+                level_families[idx].push(families[idx] as f32);
             }
         }
         for (level_idx, level) in LEVELS.into_iter().enumerate() {
@@ -1268,6 +1435,10 @@ impl InputTensor {
             fields.insert(
                 key("isobaricInhPa", level, "tcc"),
                 std::mem::take(&mut level_tcc[level_idx]),
+            );
+            fields.insert(
+                key("cloudFamily", level, "family"),
+                std::mem::take(&mut level_families[level_idx]),
             );
             for name in ["clwmr", "icmr"] {
                 fields.insert(
@@ -1487,6 +1658,145 @@ mod tests {
     }
 
     #[test]
+    fn separated_wet_high_cloud_segments_preserve_the_input_cover() {
+        let rh = [92.0, 20.0, 92.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0];
+        let families = [0; LEVELS.len()];
+        let above = [true; LEVELS.len()];
+        let fractions = basic_proxy_column_cloud_fractions_for_levels(
+            50.0,
+            &rh,
+            Some([50.0, 0.0, 0.0]),
+            &families,
+            &above,
+        );
+        assert!((fractions[0] - 29.289_322).abs() < 1e-3);
+        assert_eq!(fractions[1], 0.0);
+        assert!((fractions[2] - 29.289_322).abs() < 1e-3);
+
+        let mut extra = [f32::NAN; crate::native::derivation::EXTRA_FIELDS];
+        extra[0] = 0.0;
+        let rows = [
+            [
+                fractions[0],
+                92.0,
+                f32::NAN,
+                f32::NAN,
+                12_000.0,
+                220.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            [
+                fractions[1],
+                20.0,
+                f32::NAN,
+                f32::NAN,
+                11_000.0,
+                230.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            [
+                fractions[2],
+                92.0,
+                f32::NAN,
+                f32::NAN,
+                9_500.0,
+                240.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+        ];
+        let raw = crate::native::derivation::RawGrid {
+            levels: LEVELS[..3].to_vec(),
+            latitudes: vec![30.0],
+            longitudes: vec![120.0],
+            rows: rows.to_vec(),
+            extras: vec![extra],
+            family_overrides: Some(families[..3].to_vec()),
+            semantics: [0; 3],
+        };
+        let derived = crate::native::derivation::derive(&raw).unwrap();
+        assert!((derived.columns[0][0] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ec_basic_uses_surface_pressure_sigma_for_highland_low_cloud() {
+        let cycle = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let latitudes = vec![30.0, 30.0, 30.25, 30.25];
+        let longitudes = vec![120.0, 120.25, 120.0, 120.25];
+        let mut records = BTreeMap::new();
+        let add =
+            |records: &mut BTreeMap<FieldKey, Record>, field: FieldKey, units: &str, value: f32| {
+                records.insert(
+                    field.clone(),
+                    Record {
+                        raw_key: field,
+                        units: units.into(),
+                        raw: vec![value; 4],
+                        converted: None,
+                    },
+                );
+            };
+        add(&mut records, key("surface", 0, "z"), "m**2 s**-2", 35_794.2);
+        add(&mut records, key("entireAtmosphere", 0, "tcc"), "%", 80.0);
+        for (kind, name, value) in [
+            ("highCloudLayer", "hcc", 0.0),
+            ("middleCloudLayer", "mcc", 0.0),
+            ("lowCloudLayer", "lcc", 80.0),
+        ] {
+            add(&mut records, key(kind, 0, name), "%", value);
+        }
+        for level in LEVELS {
+            let height = 44_330.0 * (1.0 - (level as f32 / 1_013.25).powf(0.190_263));
+            let rh = if level == 600 { 95.0 } else { 20.0 };
+            for (name, units, value) in [
+                ("gh", "gpm", height),
+                ("r", "%", rh),
+                ("t", "K", 270.0),
+                ("w", "Pa s**-1", 0.0),
+                ("u", "m s**-1", 0.0),
+                ("v", "m s**-1", 0.0),
+            ] {
+                add(
+                    &mut records,
+                    key("isobaricInhPa", level, name),
+                    units,
+                    value,
+                );
+            }
+        }
+        let tensor = InputTensor {
+            latitudes: latitudes.clone(),
+            longitudes: longitudes.clone(),
+            native_latitudes: latitudes,
+            native_longitudes: longitudes,
+            shape: [2, 2],
+            cycle,
+            valid_time: cycle + Duration::hours(9),
+            hour: 9,
+            records,
+            terrain: vec![3_650.0; 4],
+            surface_pressure: Some(vec![65_000.0; 4]),
+            humidity_low: 0,
+            humidity_high: 0,
+            model_levels: Vec::new(),
+            hybrid_pv: None,
+        };
+        let (grid, _) = tensor.native_grid().unwrap();
+        let raw = crate::native::derivation::RawGrid::from_gfs(&grid).unwrap();
+        let families = raw.family_overrides.as_ref().unwrap();
+        assert!(families.chunks_exact(LEVELS.len()).all(|cell| cell[5] == 2));
+        let derived = crate::native::derivation::derive(&raw).unwrap();
+        assert!(derived.columns[0][2] >= 0.79);
+        assert_eq!(derived.columns[0][0], 0.0);
+        assert_eq!(derived.columns[0][1], 0.0);
+    }
+
+    #[test]
     fn native_grid_and_derivation_respect_ec_layer_cloud_isolation() {
         fn build_tensor(
             tcc: f32,
@@ -1574,6 +1884,7 @@ mod tests {
                 humidity_high: 0,
                 model_levels: Vec::new(),
                 hybrid_pv: None,
+                surface_pressure: None,
             }
         }
 
@@ -1636,6 +1947,22 @@ mod tests {
                 derived_b.columns[0][2]
             );
         }
+
+        // Weak bridge layer yielding <= 0.5% fraction is pruned so derivation
+        // does not split into two 50% decks and overshoot to 75%.
+        let mut bridge_rh = [20.0_f32; LEVELS.len()];
+        bridge_rh[1] = 92.0; // 250 hPa
+        bridge_rh[2] = 50.1; // 300 hPa
+        bridge_rh[3] = 92.0; // 400 hPa
+        let tensor_bridge = build_tensor(50.0, bridge_rh, Some([50.0, 0.0, 0.0]));
+        let (grid_bridge, _) = tensor_bridge.native_grid().unwrap();
+        let raw_bridge = crate::native::derivation::RawGrid::from_gfs(&grid_bridge).unwrap();
+        let derived_bridge = crate::native::derivation::derive(&raw_bridge).unwrap();
+        assert!(
+            (derived_bridge.columns[0][0] - 0.50).abs() < 0.02,
+            "50% hcc across [92, 50.1, 92] must stay near 0.50 instead of 0.75 overshoot, got {}",
+            derived_bridge.columns[0][0]
+        );
     }
     #[test]
     fn cartesian_proof_and_fallback_accept_all_scan_permutations() {

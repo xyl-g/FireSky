@@ -331,3 +331,15 @@ test("SSE stream delivers live progress and terminal result, and falls back to p
   assert.equal(polled, true);
   assert.deepEqual(plain(fallbackRes), { fallback: true });
 });
+
+test("sequential RPCs reuse active connection without redundant /status round-trips", async () => {
+  const { transport, calls } = fixture(({ path, body }) => {
+    if (path === "/jobs") return response(snapshot(body.request_id, "running"));
+    const id = path.split("/")[2].split("?")[0];
+    return response(snapshot(id, "done", { result: { id } }));
+  });
+  await transport.start("seq-1", "hello", {}).result;
+  await transport.start("seq-2", "inventory", {}).result;
+  await transport.start("seq-3", "check", {}).result;
+  assert.equal(calls.filter((call) => call.path === "/status").length, 1);
+});

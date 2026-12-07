@@ -229,12 +229,9 @@ fn transit(date: NaiveDate, point: Point, rising: bool) -> Result<f64, Error> {
     )?)
 }
 
-fn fallback(date: NaiveDate, point: Point, rising: bool, approximate: f64) -> Result<f64, Error> {
-    let local = utc(approximate)?.with_timezone(&point.timezone);
-    let seed_local = date.and_time(local.time());
-    let seed = local_epoch(seed_local, point.timezone)?;
+fn fallback(date: NaiveDate, point: Point, rising: bool) -> Result<f64, Error> {
     let target = 90.0 - apparent_event_zenith(f64::from(point.elevation_m as f32));
-    let start = local_epoch(
+    let mut left = local_epoch(
         date.and_hms_opt(0, 0, 0)
             .ok_or("invalid regional midnight")?,
         point.timezone,
@@ -246,27 +243,40 @@ fn fallback(date: NaiveDate, point: Point, rising: bool, approximate: f64) -> Re
             .ok_or("invalid regional midnight")?,
         point.timezone,
     )?;
-    let mut lower = start.max(seed - 21600.0);
-    let mut upper = end.min(seed + 21600.0);
-    let low = position_epoch(point, lower)[0] - target;
-    let high = position_epoch(point, upper)[0] - target;
-    if !(if rising {
-        low <= 0.0 && high >= 0.0
-    } else {
-        high <= 0.0 && low >= 0.0
-    }) {
-        return Err("unable to find regional event on requested local date".into());
-    }
-    for _ in 0..48 {
-        let middle = 0.5 * (lower + upper);
-        let residual = position_epoch(point, middle)[0] - target;
-        if (rising && residual < 0.0) || (!rising && residual > 0.0) {
-            lower = middle;
+    let mut left_residual = position_epoch(point, left)[0] - target;
+    while left < end {
+        let right = (left + 300.0).min(end);
+        let right_residual = position_epoch(point, right)[0] - target;
+        let brackets = if rising {
+            left_residual <= 0.0 && right_residual >= 0.0
         } else {
-            upper = middle;
+            left_residual >= 0.0 && right_residual <= 0.0
+        };
+        if brackets {
+            if left_residual == 0.0 {
+                return Ok(left);
+            }
+            if right_residual == 0.0 && right < end {
+                return Ok(right);
+            }
+            if right_residual != 0.0 {
+                let (mut lower, mut upper) = (left, right);
+                for _ in 0..48 {
+                    let middle = 0.5 * (lower + upper);
+                    let residual = position_epoch(point, middle)[0] - target;
+                    if (rising && residual < 0.0) || (!rising && residual > 0.0) {
+                        lower = middle;
+                    } else {
+                        upper = middle;
+                    }
+                }
+                return Ok(0.5 * (lower + upper));
+            }
         }
+        left = right;
+        left_residual = right_residual;
     }
-    Ok(0.5 * (lower + upper))
+    Err("unable to find regional event on requested local date".into())
 }
 
 fn row(point: Point, date: NaiveDate, rising: bool) -> Result<Row, Error> {
@@ -289,7 +299,7 @@ fn row(point: Point, date: NaiveDate, rising: bool) -> Result<Row, Error> {
     let mut anchor = epoch(transit_date)? + adjusted * 60.0;
     let local_date_fallback = utc(anchor)?.with_timezone(&point.timezone).date_naive() != date;
     if local_date_fallback {
-        anchor = fallback(date, point, rising, epoch(date)? + initial * 60.0)?;
+        anchor = fallback(date, point, rising)?;
     }
     let local_midnight = local_epoch(midnight, point.timezone)?;
     let anchor_minutes = (anchor - local_midnight) / 60.0;
@@ -312,6 +322,15 @@ fn row(point: Point, date: NaiveDate, rising: bool) -> Result<Row, Error> {
         utc(row.evaluation[i])?;
     }
     Ok(row)
+}
+
+fn azimuth_sample(value: f64) -> f32 {
+    let rounded = value.rem_euclid(360.0) as f32;
+    if rounded >= 360.0 {
+        0.0
+    } else {
+        rounded
+    }
 }
 
 fn sample_row(
@@ -348,7 +367,7 @@ fn sample_row(
         let active = valid && (exact || between);
         let values = [
             row.elevation[step] as f32,
-            row.azimuth[step] as f32,
+            azimuth_sample(row.azimuth[step]),
             left as f32,
             right as f32,
             weight as f32,
@@ -438,7 +457,8 @@ pub fn prepare_with_options(
             row.azimuth[step] = azimuth;
             row.valid[step] = u8::from((-7.5..=1.5).contains(&elevation));
         }
-        row.valid[if rising { 15 } else { 4 }] = 1;
+        let anchor_step = if rising { 15 } else { 4 };
+        row.valid[anchor_step] = u8::from((-7.5..=6.0).contains(&row.elevation[anchor_step]));
     };
     if parallel {
         points.par_iter().zip(rows.par_iter_mut()).for_each(fill);
@@ -646,6 +666,14 @@ pub unsafe extern "C" fn firesky_regional_timeline_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn azimuth_rounding_never_emits_the_exclusive_360_degree_bound() {
+        assert_eq!(azimuth_sample(359.999_995), 0.0);
+        assert_eq!(azimuth_sample(360.0), 0.0);
+        assert!((0.0..360.0).contains(&azimuth_sample(-0.1)));
+    }
+
     #[test]
     fn timezone_gap_and_fold_match_fold_zero() {
         let zone: Tz = "America/New_York".parse().unwrap();
@@ -660,6 +688,41 @@ mod tests {
         assert_eq!(fold_zero_offset(gap, zone).unwrap(), -5 * 3600);
         assert_eq!(fold_zero_offset(fold, zone).unwrap(), -4 * 3600);
     }
+
+    #[test]
+    fn fallback_finds_sunrise_on_a_short_arctic_day() {
+        let date = NaiveDate::from_ymd_opt(2026, 10, 28).unwrap();
+        let point = Point {
+            lat: 75.0,
+            lon: 0.0,
+            elevation_m: 0.0,
+            timezone: "UTC".parse().unwrap(),
+        };
+        let event = fallback(date, point, true).unwrap();
+        assert_eq!(utc(event).unwrap().date_naive(), date);
+        let target = 90.0 - apparent_event_zenith(0.0);
+        assert!(
+            (position_epoch(point, event)[0] - target).abs() < 0.0015,
+            "one-second solar-position resolution exceeded: {}",
+            (position_epoch(point, event)[0] - target).abs()
+        );
+    }
+
+    #[test]
+    fn polar_day_transit_does_not_force_a_high_sun_sample_valid() {
+        let point = Point {
+            lat: 89.0,
+            lon: 0.0,
+            elevation_m: 0.0,
+            timezone: "UTC".parse().unwrap(),
+        };
+        let date = NaiveDate::from_ymd_opt(2026, 6, 21).unwrap();
+        let timeline = prepare(&[point], date, false, None).unwrap();
+        let row = &timeline.rows[0];
+        assert!(row.elevation[4] > 6.0);
+        assert!(row.valid.iter().all(|valid| *valid == 0));
+    }
+
     #[test]
     fn left_insertion_and_exact_tolerance_are_not_symmetric() {
         let mut row = Row {
@@ -781,5 +844,20 @@ mod tests {
         assert!(Ephemeris::new(&rows[..1], false).is_none());
         rows[0].evaluation[0] -= 86400.0 * 3.0;
         assert!(Ephemeris::new(&rows, true).is_none());
+    }
+
+    #[test]
+    fn high_latitude_fallback_stays_within_requested_local_date() {
+        let tz: chrono_tz::Tz = "Atlantic/Reykjavik".parse().unwrap();
+        let point = Point {
+            lat: 64.1466,
+            lon: -21.9426,
+            elevation_m: 0.0,
+            timezone: tz,
+        };
+        let date = NaiveDate::from_ymd_opt(2026, 6, 16).unwrap();
+        let sunrise = fallback(date, point, true).unwrap();
+        let end = local_epoch(date.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap(), tz).unwrap();
+        assert!(sunrise < end);
     }
 }

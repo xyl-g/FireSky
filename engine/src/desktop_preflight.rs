@@ -290,6 +290,30 @@ impl CamsCatalog {
             } else {
                 BTreeMap::new()
             };
+        let coverage_axes = if !fast {
+            // The assessment maps CAMS onto the padded prepared bbox, not
+            // the raw request bbox; enforce coverage on the same grid.
+            let prepared = gfs_data::canonical_bbox(plan.input.bbox, "0p25")?;
+            let (lats, lons) = cams_cache::model_axes(prepared);
+            // A wrapped plan splits into parts; each part's tile only has
+            // to cover the model cells inside its own longitude arc.
+            let (part_west, part_east) = if area.bounds[1] <= area.bounds[3] {
+                (area.bounds[1], area.bounds[3])
+            } else {
+                (area.bounds[1], area.bounds[3] + 360.0)
+            };
+            let part_lons: Vec<f64> = lons
+                .iter()
+                .copied()
+                .filter(|&lon| {
+                    let unwrapped = if lon < part_west { lon + 360.0 } else { lon };
+                    unwrapped >= part_west && unwrapped <= part_east
+                })
+                .collect();
+            Some((lats, part_lons))
+        } else {
+            None
+        };
         let mut selected = BTreeMap::new();
         for (candidate, exact) in candidates {
             check(cancel)?;
@@ -332,32 +356,13 @@ impl CamsCatalog {
             // Enforce the scorer's fail-closed model-grid coverage contract so
             // a newer run whose tile misses the padded model boundary falls
             // through to the next candidate instead of failing the forecast.
-            if !fast {
-                // The assessment maps CAMS onto the padded prepared bbox, not
-                // the raw request bbox; enforce coverage on the same grid.
-                let prepared = gfs_data::canonical_bbox(plan.input.bbox, "0p25")?;
-                let (lats, lons) = cams_cache::model_axes(prepared);
-                // A wrapped plan splits into parts; each part's tile only has
-                // to cover the model cells inside its own longitude arc.
-                let (part_west, part_east) = if area.bounds[1] <= area.bounds[3] {
-                    (area.bounds[1], area.bounds[3])
-                } else {
-                    (area.bounds[1], area.bounds[3] + 360.0)
-                };
-                let part_lons: Vec<f64> = lons
-                    .iter()
-                    .copied()
-                    .filter(|&lon| {
-                        let unwrapped = if lon < part_west { lon + 360.0 } else { lon };
-                        unwrapped >= part_west && unwrapped <= part_east
-                    })
-                    .collect();
+            if let Some((lats, part_lons)) = coverage_axes.as_ref() {
                 if part_lons.len() < 2 {
                     continue;
                 }
                 let coverage = cams_cache::ModelCoverage {
-                    lats: &lats,
-                    lons: &part_lons,
+                    lats,
+                    lons: part_lons,
                 };
                 let mut group = vec![candidate.path.clone()];
                 if let Some(siblings) = sibling_groups.get(&candidate.valid_time) {
@@ -1069,14 +1074,14 @@ mod tests {
         let older_run = time_contract::parse_utc("2026-11-25T12:00:00Z").unwrap();
         let newer_run = time_contract::parse_utc("2026-11-26T00:00:00Z").unwrap();
         let older = cams_cache::Selection {
-            path: PathBuf::from("/tmp/geosfp-optics-v1-2026-11-25-1200-024-sibkey123456.fsopt"),
+            path: PathBuf::from("/tmp/geosfp-optics-v2-2026-11-25-1200-024-sibkey123456.fsopt"),
             valid_time: valid,
             run_time_utc: older_run,
             lead_hours: 24,
             source: cams_cache::AerosolSource::GeosFp,
         };
         let newer = cams_cache::Selection {
-            path: PathBuf::from("/tmp/geosfp-optics-v1-2026-11-26-0000-012-sibkey123456.fsopt"),
+            path: PathBuf::from("/tmp/geosfp-optics-v2-2026-11-26-0000-012-sibkey123456.fsopt"),
             valid_time: valid,
             run_time_utc: newer_run,
             lead_hours: 12,

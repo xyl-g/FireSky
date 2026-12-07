@@ -58,14 +58,8 @@ pub fn summarize(
         .map(|(i, &source)| {
             let allowed = field(i, 5).clamp(0.0, 1.0) >= quality::SURFACE_WEATHER_VETO_THRESHOLD
                 && gates.is_none_or(|g| g[source]);
-            let block = field(i, 60).clamp(0.0, 1.0);
-            let cap = if block > 1e-9 {
-                (field(i, 43) * (1.0 - block + 0.015)).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
             if allowed {
-                field(i, 44).clamp(0.0, 1.0).min(cap)
+                field(i, 44).clamp(0.0, 1.0)
             } else {
                 0.0
             }
@@ -213,6 +207,20 @@ pub fn summarize_many(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_diagnostics_preserve_raytraced_burn_under_full_block_flag() {
+        let mut values = vec![0.0; NATIONAL_OUTPUT_FIELDS];
+        values[5] = 1.0;
+        values[43] = 0.1;
+        values[44] = 0.1;
+        values[51] = 0.1;
+        values[60] = 1.0;
+        values[73] = 2.0;
+        let result = summarize(&values, &[0.0], &[0], None).unwrap();
+        assert_eq!(result[1], 2.0);
+    }
+
     #[test]
     fn selected_float32_means_match_numpy_boundary_vectors() {
         for (n, expected) in [

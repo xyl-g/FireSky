@@ -75,6 +75,7 @@ fn minimum(a: f32, b: f32) -> f32 {
 struct DeepStructure {
     amount: SmallBuf<f32, STACK_LEVELS>,
     structure: SmallBuf<f32, STACK_LEVELS>,
+    #[cfg_attr(not(test), allow(dead_code))]
     resolved: SmallBuf<[bool; 3], STACK_LEVELS>,
     active: SmallBuf<[bool; 3], STACK_LEVELS>,
     amounts: [f32; 3],
@@ -130,7 +131,7 @@ fn deep_structure(
     let continuous = boundary >= 0.60 && (middle < 0.40 || pair >= 0.80);
     let mut resolved = SmallBuf::<[bool; 3], STACK_LEVELS>::from_len(n, [false; 3]);
     for (dst, &p) in resolved.iter_mut().zip(levels) {
-        let adaptive = p == 400.0 && upper >= 0.30 && !continuous;
+        let adaptive = p == 400.0 && upper >= 0.30 && middle >= 0.15 && !continuous;
         *dst = [
             p <= 400.0 && !adaptive,
             (p > 400.0 && p <= 700.0) || adaptive,
@@ -153,15 +154,23 @@ fn deep_structure(
         amount.clone()
     };
     let strengths = family_max(&structure, &active);
+    let absolute_strengths = family_max(&amount, &active);
     let base_mid = levels
         .iter()
+        .enumerate()
         .zip(structure.iter())
-        .filter(|(p, _)| **p > 400.0 && **p <= 700.0)
+        .filter(|((i, p), _)| {
+            if masks.is_some() {
+                active[*i][1]
+            } else {
+                **p > 400.0 && **p <= 700.0
+            }
+        })
         .map(|(_, &v)| v)
         .fold(0.0_f32, f32::max);
-    let cloudy = structure.iter().filter(|&&v| v >= 0.35).count() as f32;
-    let mut deep = (0.45 * strengths[0].min(strengths[1])
-        + 0.35 * strengths[1].min(strengths[2])
+    let cloudy = amount.iter().filter(|&&v| v >= 0.35).count() as f32;
+    let mut deep = (0.45 * absolute_strengths[0].min(absolute_strengths[1])
+        + 0.35 * absolute_strengths[1].min(absolute_strengths[2])
         + 0.20 * cloudy / 5.0)
         .clamp(0.0, 1.0);
     if let Some(aggregate) = aggregate {
@@ -248,8 +257,10 @@ pub fn classify(
             lowest = lowest.min(row[1]);
             highest = highest.max(row[1]);
         }
-        liquid = liquid.max(condensate_presence(row[2]));
-        ice = ice.max(condensate_presence(row[3]));
+        if state.amount[i] > ACTIVE {
+            liquid = liquid.max(condensate_presence(row[2]));
+            ice = ice.max(condensate_presence(row[3]));
+        }
         if state.amount[i] > ACTIVE && state.structure[i] >= 0.35 && row[4].is_finite() {
             lift = lift.min(row[4]);
         }
@@ -306,13 +317,13 @@ pub fn classify(
         let mut isolated_masks = SmallBuf::<[bool; 3], STACK_LEVELS>::from_len(n, [false; 3]);
         for family in 0..3 {
             for (i, row) in rows.iter().enumerate() {
-                isolated_rows[i] = if state.resolved[i][family] {
+                isolated_rows[i] = if state.active[i][family] {
                     [state.amount[i], row[1], row[2], row[3], row[4], row[5]]
                 } else {
                     [0.0, row[1], 0.0, 0.0, 0.0, 0.0]
                 };
                 let mut mask = [false; 3];
-                mask[family] = state.resolved[i][family];
+                mask[family] = state.active[i][family];
                 isolated_masks[i] = mask;
             }
             let isolated = classify(&isolated_rows, levels, None, Some(&isolated_masks), false)?;
@@ -346,33 +357,43 @@ pub(crate) fn body_risks(
     let mut amount = SmallBuf::<f32, STACK_LEVELS>::from_len(n, 0.0);
     let mut masks = SmallBuf::<[bool; 3], STACK_LEVELS>::from_len(n, [false; 3]);
     for family in 0..3 {
-        for (dst, mask) in body.iter_mut().zip(members) {
-            *dst = mask[family];
+        let mut component = [false; 3];
+        component[family] = true;
+        loop {
+            let mut changed = false;
+            for source in 0..3 {
+                if !component[source] {
+                    continue;
+                }
+                for target in 0..3 {
+                    if !component[target] && connected(families[source], families[target]) {
+                        component[target] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
         }
-        let mut high_mid_connected = false;
-        for adjacent in 0..3 {
-            if family.abs_diff(adjacent) != 1 || !connected(families[family], families[adjacent]) {
-                continue;
-            }
-            high_mid_connected |= family < 2 && adjacent < 2;
-            for (b, mask) in body.iter_mut().zip(members) {
-                *b |= mask[adjacent];
-            }
+        let high_mid_connected =
+            component[0] && component[1] && connected(families[0], families[1]);
+        for (dst, mask) in body.iter_mut().zip(members) {
+            *dst = mask
+                .iter()
+                .zip(component)
+                .any(|(&member, included)| member && included);
         }
         for ((dst, &v), &keep) in amount.iter_mut().zip(amounts).zip(body.iter()) {
             *dst = if keep { unit(v) } else { 0.0 };
         }
         for ((dst, mask), &keep) in masks.iter_mut().zip(members).zip(body.iter()) {
-            *dst = mask.map(|v| v && keep);
+            *dst = std::array::from_fn(|member| mask[member] && component[member] && keep);
         }
         output[family] = deep_structure(
             &amount,
             levels,
-            Some(if family < 2 && high_mid_connected {
-                aggregate
-            } else {
-                0.0
-            }),
+            Some(if high_mid_connected { aggregate } else { 0.0 }),
             Some(&masks),
         )
         .deep;
@@ -558,12 +579,53 @@ mod tests {
     }
 
     #[test]
+    fn four_hundred_hpa_is_not_middle_without_500_to_700_hpa_support() {
+        let levels = [250.0, 300.0, 400.0, 500.0, 850.0];
+        let state = deep_structure(&[0.8, 0.4, 0.4, 0.0, 0.0], &levels, None, None);
+
+        assert!(state.resolved[2][0]);
+        assert!(!state.resolved[2][1]);
+        assert_eq!(state.amounts[1], 0.0);
+    }
+
+    #[test]
     fn sparse_cirrus_keeps_relative_material_but_absolute_coverage() {
         let rows = [[0.11, 10000.0, 0.0, 1e-5, 0.0, 1.0]];
         let result = classify(&rows, &[300.0], None, None, true).unwrap();
         assert_eq!(result[0], 0.11);
         assert_eq!(result[5], 1.0);
         assert!(result[7] > 0.8);
+    }
+
+    #[test]
+    fn weak_high_cloud_does_not_gain_deep_risk_from_shape_normalization() {
+        let levels = [250.0, 300.0, 500.0, 850.0];
+        let state = deep_structure(&[0.01, 0.01, 0.0, 0.0], &levels, None, None);
+
+        assert!(state.deep <= 0.01, "deep risk was {}", state.deep);
+    }
+
+    #[test]
+    fn body_risk_propagates_through_transitively_connected_cloud_families() {
+        let levels = [300.0, 500.0, 850.0];
+        let members = [
+            [true, false, false],
+            [false, true, false],
+            [false, false, true],
+        ];
+        let families = [
+            [0.8, 6800.0, 9000.0],
+            [0.8, 4400.0, 6600.0],
+            [0.8, 1800.0, 4150.0],
+        ];
+        assert!(connected(families[0], families[1]));
+        assert!(connected(families[1], families[2]));
+        assert!(!connected(families[0], families[2]));
+
+        let risks = body_risks(&[0.8, 0.8, 0.8], &levels, 0.0, &members, families);
+        assert!(risks[0] > 0.7);
+        assert!((risks[0] - risks[1]).abs() < 1e-6, "risks={risks:?}");
+        assert!((risks[1] - risks[2]).abs() < 1e-6, "risks={risks:?}");
     }
 
     #[test]

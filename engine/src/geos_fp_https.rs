@@ -5,7 +5,7 @@ use hdf5_pure::{FormatError, Source};
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -20,6 +20,8 @@ pub(crate) const BASE: &str = "https://portal.nccs.nasa.gov/datashare/gmao/geos-
 const PAGE: u64 = 256 * 1024;
 const MAX_TRANSFER: u64 = 512 * 1024 * 1024;
 const MAX_RANGE_CACHE: u64 = 1024 * 1024 * 1024;
+const RANGE_SWEEP_INTERVAL_BYTES: u64 = 32 * 1024 * 1024;
+static RANGE_CACHE_WRITTEN_SINCE_SWEEP: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub(crate) fn is_archive(base: &str) -> bool {
     base.trim_end_matches('/').ends_with("/forecast")
@@ -149,7 +151,7 @@ pub(crate) fn grids(
     subset: &SubsetSpec,
     cache_root: &Path,
     cancel: &AtomicBool,
-    on_bytes: &impl Fn(usize) -> Result<(), String>,
+    on_bytes: &(impl Fn(usize) -> Result<(), String> + Sync),
 ) -> Result<
     (
         DodsGrid,
@@ -240,7 +242,9 @@ pub(crate) fn grids(
                     let read_part = |west: usize, east: usize| -> Result<DodsGrid, String> {
                         let rows = subset.lat_end - subset.lat_start + 1;
                         let cols = east - west + 1;
-                        let mut values = Vec::new();
+                        let out_rows = rows.div_ceil(subset.stride);
+                        let out_cols = cols.div_ceil(subset.stride);
+                        let mut values = Vec::with_capacity(levels.len() * out_rows * out_cols);
                         for &level in &levels {
                             let (start, count) = if profile {
                                 (
@@ -294,14 +298,23 @@ pub(crate) fn grids(
             },
         )
     };
-    let (mut aod, seam) = read(COL_2D_AOD, &["TOTEXTTAU"], false)?;
-    let (ext, ext_seam) = read(
-        COL_3D_EXT,
-        &[
-            "DUEXT", "SSEXT", "SUEXT", "OCEXT", "BCEXT", "BREXT", "NIEXT",
-        ],
-        true,
-    )?;
+    // Fetch independent 2D AOD and 3D EXT NetCDF4 files concurrently.
+    let (aod_res, ext_res) = std::thread::scope(|scope| {
+        let aod_handle = scope.spawn(|| read(COL_2D_AOD, &["TOTEXTTAU"], false));
+        let ext_res = read(
+            COL_3D_EXT,
+            &[
+                "DUEXT", "SSEXT", "SUEXT", "OCEXT", "BCEXT", "BREXT", "NIEXT",
+            ],
+            true,
+        );
+        let aod_res = aod_handle
+            .join()
+            .unwrap_or_else(|_| Err("GEOS-FP 2D AOD reader panicked".into()));
+        (aod_res, ext_res)
+    });
+    let (mut aod, seam) = aod_res?;
+    let (ext, ext_seam) = ext_res?;
     Ok((aod.remove(0), seam.map(|mut s| s.remove(0)), ext, ext_seam))
 }
 
@@ -355,12 +368,40 @@ struct Transfer {
     bytes: AtomicU64,
 }
 
+#[derive(Default)]
+struct PageCache {
+    map: BTreeMap<u64, Vec<u8>>,
+    order: VecDeque<u64>,
+}
+
+impl PageCache {
+    fn insert(&mut self, offset: u64, page: Vec<u8>) {
+        if self.map.contains_key(&offset) {
+            self.map.insert(offset, page);
+            return;
+        }
+        // Evict oldest non-header page (keep first 2 pages pinned for HDF5 superblock/B-tree).
+        while self.map.len() >= 128 {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if oldest < 2 * PAGE && self.map.len() > 2 {
+                self.order.push_back(oldest);
+                continue;
+            }
+            self.map.remove(&oldest);
+        }
+        self.map.insert(offset, page);
+        self.order.push_back(offset);
+    }
+}
+
 struct Remote {
     client: Client,
     url: String,
     len: u64,
     etag: String,
-    pages: Mutex<BTreeMap<u64, Vec<u8>>>,
+    pages: Mutex<PageCache>,
     state: Arc<Transfer>,
     cache: Option<(PathBuf, String)>,
 }
@@ -424,7 +465,7 @@ impl Remote {
             url: url.into(),
             len,
             etag,
-            pages: Mutex::new(BTreeMap::new()),
+            pages: Mutex::new(PageCache::default()),
             state,
             cache: None,
         })
@@ -543,33 +584,42 @@ impl Remote {
         {
             return Err("range cache must be a directory".into());
         }
-        let _lock = crate::cache_lock::Lock::acquire(&root.join(".write.lock"), 0.5)?;
-        let mut entries = Vec::new();
-        let mut total = 0u64;
-        for entry in fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
-            if entry.path().extension().and_then(|s| s.to_str()) != Some("range") {
-                continue;
+        let entry_bytes = bytes.len() as u64 + 32;
+        let prev = RANGE_CACHE_WRITTEN_SINCE_SWEEP.load(Ordering::Relaxed);
+        let should_sweep =
+            prev == u64::MAX || prev.saturating_add(entry_bytes) >= RANGE_SWEEP_INTERVAL_BYTES;
+        if should_sweep {
+            let _lock = crate::cache_lock::Lock::acquire(&root.join(".write.lock"), 0.5)?;
+            let mut entries = Vec::new();
+            let mut total = 0u64;
+            for entry in fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
+                if entry.path().extension().and_then(|s| s.to_str()) != Some("range") {
+                    continue;
+                }
+                let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                if !metadata.is_file() {
+                    continue;
+                }
+                total = total.saturating_add(metadata.len());
+                entries.push((metadata.modified().ok(), entry.path(), metadata.len()));
             }
-            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            if !metadata.is_file() {
-                continue;
+            entries.sort_by_key(|entry| entry.0);
+            for (_, old, size) in entries {
+                if total.saturating_add(entry_bytes) <= MAX_RANGE_CACHE {
+                    break;
+                }
+                if fs::remove_file(old).is_ok() {
+                    total = total.saturating_sub(size);
+                }
             }
-            total = total.saturating_add(metadata.len());
-            entries.push((metadata.modified().ok(), entry.path(), metadata.len()));
-        }
-        entries.sort_by_key(|entry| entry.0);
-        for (_, old, size) in entries {
-            if total.saturating_add(bytes.len() as u64 + 32) <= MAX_RANGE_CACHE {
-                break;
+            RANGE_CACHE_WRITTEN_SINCE_SWEEP.store(0, Ordering::Relaxed);
+            if total.saturating_add(entry_bytes) > MAX_RANGE_CACHE {
+                return Ok(());
             }
-            if fs::remove_file(old).is_ok() {
-                total = total.saturating_sub(size);
-            }
-        }
-        if total.saturating_add(bytes.len() as u64 + 32) > MAX_RANGE_CACHE {
-            return Ok(());
+        } else {
+            RANGE_CACHE_WRITTEN_SINCE_SWEEP.fetch_add(entry_bytes, Ordering::Relaxed);
         }
         let mut temporary = tempfile::Builder::new()
             .prefix(".range-")
@@ -607,10 +657,7 @@ impl Source for Remote {
                     return Err("desktop operation cancelled".into());
                 }
                 let start = position / PAGE * PAGE;
-                if !pages.contains_key(&start) {
-                    if pages.len() >= 128 {
-                        pages.clear();
-                    }
+                if !pages.map.contains_key(&start) {
                     // Fetch a compressed HDF5 chunk in one request, rather than
                     // paying one network round trip for every page it spans.
                     let wanted_end = (offset + buf.len() as u64).div_ceil(PAGE) * PAGE;
@@ -620,7 +667,7 @@ impl Source for Remote {
                         pages.insert(start + index as u64 * PAGE, page.to_vec());
                     }
                 }
-                let page = &pages[&start];
+                let page = &pages.map[&start];
                 let at = (position - start) as usize;
                 let count = (buf.len() - written).min(page.len() - at);
                 buf[written..written + count].copy_from_slice(&page[at..at + count]);
@@ -729,7 +776,7 @@ mod tests {
             url: "http://127.0.0.1:1/file".into(),
             len: 16,
             etag: "original".into(),
-            pages: Mutex::new(BTreeMap::new()),
+            pages: Mutex::new(PageCache::default()),
             state: Arc::new(Transfer::default()),
             cache: Some((root.path().to_path_buf(), "identity-a".into())),
         };

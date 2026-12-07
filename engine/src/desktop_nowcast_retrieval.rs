@@ -91,6 +91,8 @@ pub(crate) struct FeatureRecord {
     pub(crate) cloud_fraction_percent: Option<f64>,
     pub(crate) cloud_liquid_kg_kg: Option<f64>,
     pub(crate) cloud_ice_kg_kg: Option<f64>,
+    #[serde(default)]
+    pub(crate) retrieved_phase: Option<String>,
     pub(crate) source_lat: Option<f64>,
     pub(crate) source_lon: Option<f64>,
     pub(crate) source_distance_km: Option<f64>,
@@ -111,6 +113,8 @@ pub(crate) struct FeatureRecord {
 pub(crate) struct ColumnSetRecord {
     pub(crate) schema_version: u64,
     pub(crate) valid_time_utc: String,
+    #[serde(default)]
+    pub(crate) observation_time_utc: Option<String>,
     pub(crate) source: String,
     pub(crate) vertical_prior_identity: String,
     pub(crate) retrieval_quality: String,
@@ -128,6 +132,7 @@ struct Point {
 
 struct HsdFrame {
     valid_time: DateTime<Utc>,
+    observation_time: DateTime<Utc>,
     source: String,
     quality: String,
     latitude_bounds: (f64, f64),
@@ -273,7 +278,10 @@ fn sample_points(azimuth_deg: f64, radius_km: f64) -> Result<Vec<(f64, f64)>, St
             samples.extend(
                 [-42.0, -28.0, -14.0, 0.0, 14.0, 28.0, 42.0]
                     .into_iter()
-                    .map(|offset| ((azimuth_deg + offset).rem_euclid(360.0), distance)),
+                    .map(|offset| {
+                        let wrapped = (azimuth_deg + offset).rem_euclid(360.0);
+                        (if wrapped >= 360.0 { 0.0 } else { wrapped }, distance)
+                    }),
             );
         }
     }
@@ -339,6 +347,7 @@ fn load_frame_uncached(path: &std::path::Path) -> Result<HsdFrame, String> {
         .ok_or("HSD calibrated frame has no finite latitudes")?;
     Ok(HsdFrame {
         valid_time: contract.valid_time,
+        observation_time: contract.observation_time,
         source: contract.source,
         quality: contract.quality,
         latitude_bounds: (f64::from(latitude_min), f64::from(latitude_max)),
@@ -590,13 +599,24 @@ fn prior_identity(prior: &Prior) -> &str {
 }
 
 fn round_coordinate(value: f64, scale: f64) -> f64 {
-    (value * scale).round() / scale
+    (value * scale).round_ties_even() / scale
+}
+
+fn round_bearing(value: f64) -> f64 {
+    let wrapped = value.rem_euclid(360.0);
+    let rounded = round_coordinate(if wrapped >= 360.0 { 0.0 } else { wrapped }, 100.0);
+    if rounded >= 360.0 {
+        0.0
+    } else {
+        rounded
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn unknown_column(
     prior: Option<&Prior>,
     valid_time: DateTime<Utc>,
+    observation_time: DateTime<Utc>,
     target: Point,
     distance_km: f64,
     bearing_deg: f64,
@@ -615,7 +635,7 @@ fn unknown_column(
         fallback_identity = format!("unknown-sample:{:+.5},{:+.5}", target.lat, target.lon);
         (fallback_identity.as_str(), "unknown", None)
     };
-    OutputColumn::unknown(
+    let mut column = OutputColumn::unknown(
         valid_time,
         target.lat,
         target.lon,
@@ -627,7 +647,9 @@ fn unknown_column(
         prior_source,
         motion_dx_px_per_hour,
         motion_dy_px_per_hour,
-    )
+    );
+    column.observation_time_utc = Some(time_contract::iso(observation_time));
+    column
 }
 
 fn aggregate_quality(values: impl IntoIterator<Item = String>, total_columns: usize) -> String {
@@ -706,6 +728,7 @@ fn column_set_record(
             0
         },
         valid_time_utc: time_contract::iso(frame.valid_time),
+        observation_time_utc: Some(time_contract::iso(frame.observation_time)),
         source: frame.source.clone(),
         vertical_prior_identity: identity.to_owned(),
         retrieval_quality: quality,
@@ -719,7 +742,7 @@ fn column_set_record(
 fn merge_column_profile(
     column: &OutputColumn,
     prior: &Prior,
-    merged_profile: &mut Vec<(i64, f64, Level)>,
+    merged_profile: &mut Vec<(i64, f64, Level, Option<String>)>,
     upper_low_cutoff: &mut Option<f64>,
 ) -> Result<(), String> {
     if column.low_cloud_state == "clear" || column.cloud_probability_by_height.is_empty() {
@@ -749,11 +772,12 @@ fn merge_column_profile(
         {
             entry
         } else {
-            merged_profile.push((level.pressure_hpa, 0.0, level.clone()));
+            merged_profile.push((level.pressure_hpa, 0.0, level.clone(), None));
             merged_profile
                 .last_mut()
                 .expect("merged pressure level was just appended")
         };
+        merge_retrieved_phase(&mut entry.3, &column.phase);
         entry.1 = 1.0 - (1.0 - entry.1) * (1.0 - probability);
     }
     if let Some(top) = column.top_asl_m {
@@ -768,12 +792,77 @@ fn merge_column_profile(
     Ok(())
 }
 
+fn merge_retrieved_phase(current: &mut Option<String>, incoming: &str) {
+    if !matches!(incoming, "ice" | "water" | "mixed") {
+        return;
+    }
+    match current.as_deref() {
+        None => *current = Some(incoming.to_owned()),
+        Some(existing) if existing == incoming || existing == "mixed" => {}
+        Some(_) if incoming == "mixed" => *current = Some("mixed".into()),
+        Some(_) => *current = Some("mixed".into()),
+    }
+}
+
+fn confirmed_clear_column(column: &OutputColumn) -> bool {
+    column.low_cloud_state == "clear"
+        && column.retrieval_quality != "unknown"
+        && column.horizontal_cloud_probability == Some(0.0)
+        && column.cloud_probability_by_height.is_empty()
+}
+
+fn clear_features_for_column(
+    column: &OutputColumn,
+    prior: &Prior,
+    footprint: (f64, f64, f64),
+) -> Vec<FeatureRecord> {
+    prior
+        .levels
+        .iter()
+        .map(|level| FeatureRecord {
+            lat: round_coordinate(column.lat, 100_000.0),
+            lon: round_coordinate(column.lon, 100_000.0),
+            distance_km: round_coordinate(column.distance_km, 100.0),
+            bearing_deg: round_bearing(column.bearing_deg),
+            pressure_hpa: level.pressure_hpa,
+            geopotential_height_m: level.height_asl_m,
+            rh_percent: level.rh_percent.unwrap_or(70.0),
+            temperature_k: level.temperature_k,
+            omega_pa_s: None,
+            u_ms: None,
+            v_ms: None,
+            cloud_fraction_percent: Some(0.0),
+            cloud_liquid_kg_kg: None,
+            cloud_ice_kg_kg: None,
+            retrieved_phase: None,
+            source_lat: None,
+            source_lon: None,
+            source_distance_km: None,
+            source_bearing_deg: None,
+            surface_visibility_m: None,
+            precip_rate_kg_m2_s: None,
+            surface_temperature_k: prior.surface_temperature_k,
+            surface_dewpoint_k: None,
+            footprint_azimuth_width_deg: Some(footprint.0),
+            footprint_near_distance_km: Some(footprint.1),
+            footprint_far_distance_km: Some(footprint.2),
+            horizontal_cloud_probability: Some(0.0),
+            cloud_probability_given_cloud: Some(0.0),
+        })
+        .collect()
+}
+
 fn features_for_column(
     columns: &[OutputColumn],
     prior: &Prior,
     footprint: (f64, f64, f64),
 ) -> Result<Vec<FeatureRecord>, String> {
-    let mut merged: Vec<(i64, f64, Level)> = Vec::new();
+    if columns.first().is_some_and(|column| {
+        confirmed_clear_column(column) && columns.iter().all(confirmed_clear_column)
+    }) {
+        return Ok(clear_features_for_column(&columns[0], prior, footprint));
+    }
+    let mut merged: Vec<(i64, f64, Level, Option<String>)> = Vec::new();
     let mut upper_low_cutoff = None;
     for column in columns {
         merge_column_profile(column, prior, &mut merged, &mut upper_low_cutoff)?;
@@ -787,7 +876,7 @@ fn features_for_column(
         return Ok(Vec::new());
     }
     if let Some(cutoff) = upper_low_cutoff {
-        for (_, probability, level) in &mut merged {
+        for (_, probability, level, _) in &mut merged {
             if level.height_asl_m < cutoff {
                 *probability = probability.min(0.20 * horizontal);
             }
@@ -797,13 +886,13 @@ fn features_for_column(
         return Ok(Vec::new());
     };
     let mut output = Vec::new();
-    for (_, probability, level) in merged {
+    for (_, probability, level, retrieved_phase) in merged {
         let conditional = (probability / horizontal.max(1e-9)).clamp(0.0, 1.0);
         output.push(FeatureRecord {
             lat: round_coordinate(first.lat, 100_000.0),
             lon: round_coordinate(first.lon, 100_000.0),
             distance_km: round_coordinate(first.distance_km, 100.0),
-            bearing_deg: round_coordinate(first.bearing_deg, 100.0),
+            bearing_deg: round_bearing(first.bearing_deg),
             pressure_hpa: level.pressure_hpa,
             geopotential_height_m: level.height_asl_m,
             rh_percent: level.rh_percent.unwrap_or(70.0),
@@ -814,6 +903,7 @@ fn features_for_column(
             cloud_fraction_percent: Some(conditional * 100.0),
             cloud_liquid_kg_kg: None,
             cloud_ice_kg_kg: None,
+            retrieved_phase,
             source_lat: None,
             source_lon: None,
             source_distance_km: None,
@@ -931,6 +1021,7 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
             output.push(vec![unknown_column(
                 None,
                 valid_time,
+                hsd.observation_time,
                 target,
                 distance_km,
                 bearing_deg,
@@ -945,6 +1036,7 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
             output.push(vec![unknown_column(
                 Some(&prior),
                 valid_time,
+                hsd.observation_time,
                 target,
                 distance_km,
                 bearing_deg,
@@ -968,6 +1060,7 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
             output.push(vec![unknown_column(
                 Some(&prior),
                 valid_time,
+                hsd.observation_time,
                 target,
                 distance_km,
                 bearing_deg,
@@ -982,10 +1075,18 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
             lat: target.lat,
             lon: target.lon,
             distance_km,
-            bearing_deg: bearing_deg.rem_euclid(360.0),
+            bearing_deg: {
+                let wrapped = bearing_deg.rem_euclid(360.0);
+                if wrapped >= 360.0 {
+                    0.0
+                } else {
+                    wrapped
+                }
+            },
             b07: Some(channels[0]),
             b13: Some(channels[1]),
             b15: Some(channels[2]),
+            observation_time_utc: Some(time_contract::iso(hsd.observation_time)),
             motion_dx_px_per_hour: params.motion_dx_px_per_hour,
             motion_dy_px_per_hour: params.motion_dy_px_per_hour,
             prior: prior.clone(),
@@ -995,6 +1096,7 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
             output.push(vec![unknown_column(
                 Some(&prior),
                 valid_time,
+                hsd.observation_time,
                 target,
                 distance_km,
                 bearing_deg,
@@ -1079,7 +1181,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
     let output_path = params.output_path.clone();
     let result = execute_retrieval(&params)?;
     let value = json!({
-        "contract": "rust-desktop-nowcast-calibrated-retrieval-v1",
+        "contract": "rust-desktop-nowcast-calibrated-retrieval-v2",
         "runtime_python_used": false,
         "features": result.features,
         "columns": result.column_sets,
@@ -1114,7 +1216,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
         return Err(error.to_string());
     }
     Ok(json!({
-        "contract": "rust-desktop-nowcast-calibrated-retrieval-file-v1",
+        "contract": "rust-desktop-nowcast-calibrated-retrieval-file-v2",
         "runtime_python_used": false,
         "output_path": output_path,
         "bytes": bytes.len(),
@@ -1150,6 +1252,9 @@ mod tests {
         let longitude_bounds = longitude_bounds(&longitudes).unwrap();
         HsdFrame {
             valid_time: DateTime::parse_from_rfc3339("2026-11-09T08:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            observation_time: DateTime::parse_from_rfc3339("2026-11-09T08:00:00Z")
                 .unwrap()
                 .with_timezone(&Utc),
             source: "unit-test".into(),
@@ -1248,5 +1353,130 @@ mod tests {
             ),
             Some(1)
         );
+    }
+
+    #[test]
+    fn confirmed_clear_columns_produce_zero_cloud_features_without_filling_gaps() {
+        let prior = Prior {
+            valid_time_utc: "2026-12-01T20:00:00Z".into(),
+            source: "gfs".into(),
+            identity: "fixture".into(),
+            terrain_asl_m: 0.0,
+            target_lat: 30.0,
+            target_lon: 120.0,
+            surface_temperature_k: Some(288.0),
+            levels: vec![
+                Level {
+                    pressure_hpa: 925,
+                    height_asl_m: 750.0,
+                    temperature_k: Some(288.0),
+                    rh_percent: Some(70.0),
+                    model_cloud_fraction: Some(0.0),
+                },
+                Level {
+                    pressure_hpa: 850,
+                    height_asl_m: 1_500.0,
+                    temperature_k: Some(282.0),
+                    rh_percent: Some(65.0),
+                    model_cloud_fraction: Some(0.0),
+                },
+                Level {
+                    pressure_hpa: 700,
+                    height_asl_m: 3_000.0,
+                    temperature_k: Some(272.0),
+                    rh_percent: Some(55.0),
+                    model_cloud_fraction: Some(0.0),
+                },
+            ],
+        };
+        let time = time_contract::parse_utc(&prior.valid_time_utc).unwrap();
+        let mut clear = OutputColumn::unknown(
+            time,
+            30.0,
+            120.0,
+            80.0,
+            45.0,
+            Some(0.0),
+            "hsd",
+            "fixture",
+            "gfs",
+            0.0,
+            0.0,
+        );
+        clear.low_cloud_state = "clear".into();
+        clear.retrieval_quality = "high".into();
+        clear.horizontal_cloud_probability = Some(0.0);
+
+        let features = features_for_column(&[clear], &prior, (15.0, 70.0, 90.0)).unwrap();
+        assert_eq!(features.len(), prior.levels.len());
+        assert!(features.iter().all(|feature| {
+            feature.cloud_fraction_percent == Some(0.0)
+                && feature.horizontal_cloud_probability == Some(0.0)
+                && feature.cloud_probability_given_cloud == Some(0.0)
+                && feature.footprint_azimuth_width_deg == Some(15.0)
+        }));
+
+        let unknown = OutputColumn::unknown(
+            time,
+            30.0,
+            120.0,
+            80.0,
+            45.0,
+            Some(0.0),
+            "hsd",
+            "fixture",
+            "gfs",
+            0.0,
+            0.0,
+        );
+        assert!(features_for_column(&[unknown], &prior, (15.0, 70.0, 90.0))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn retrieved_phase_is_carried_into_assessment_feature_records() {
+        let prior: Prior = serde_json::from_value(json!({
+            "valid_time_utc":"2026-12-01T20:00:00Z",
+            "source":"gfs",
+            "identity":"fixture",
+            "terrain_asl_m":0.0,
+            "target_lat":30.0,
+            "target_lon":120.0,
+            "surface_temperature_k":288.0,
+            "levels":[{
+                "pressure_hpa":300,
+                "height_asl_m":9000.0,
+                "temperature_k":230.0,
+                "rh_percent":85.0,
+                "model_cloud_fraction":0.2
+            }]
+        }))
+        .unwrap();
+        let valid_time = time_contract::parse_utc(&prior.valid_time_utc).unwrap();
+        let mut column = OutputColumn::unknown(
+            valid_time,
+            30.0,
+            120.0,
+            100.0,
+            270.0,
+            Some(0.0),
+            "hsd",
+            "fixture",
+            "gfs",
+            0.0,
+            0.0,
+        );
+        column.phase = "ice".into();
+        column.top_asl_m = Some(9000.0);
+        column.horizontal_cloud_probability = Some(0.8);
+        column.retrieval_quality = "high".into();
+        column
+            .cloud_probability_by_height
+            .insert("9000".into(), 0.8);
+
+        let features = features_for_column(&[column], &prior, (15.0, 70.0, 120.0)).unwrap();
+        assert_eq!(features.len(), 1);
+        assert_eq!(features[0].retrieved_phase.as_deref(), Some("ice"));
     }
 }

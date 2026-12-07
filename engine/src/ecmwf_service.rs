@@ -179,7 +179,7 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
     let quality = &ec["native_quality"];
     let dominant = &ec["dominant_burnable"];
     let profile = json!({"file":"cross_section_source.json","identity":profile_identity,
-        "contract":"rust-cross-section-source-v1","layout":"verified-per-hour-cell-pressure-24"});
+        "contract":"rust-cross-section-source-v2","layout":"verified-per-hour-cell-pressure-24"});
     let has_layer_clouds = evidence["source_tensor_metadata"]
         .as_array()
         .is_some_and(|rows| {
@@ -492,7 +492,7 @@ pub fn read_cross_section(params: ReadParams) -> Result<Value, String> {
     let source = &service["provenance"]["native_profile_source"];
     let source_path = root.join("cross_section_source.json");
     if source["file"] != "cross_section_source.json"
-        || source["contract"] != "rust-cross-section-source-v1"
+        || source["contract"] != "rust-cross-section-source-v2"
     {
         return Err("EC profile source must belong to its service bundle".into());
     }

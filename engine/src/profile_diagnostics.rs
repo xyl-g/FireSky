@@ -13,6 +13,8 @@ pub struct Params {
     profiles: Vec<Vec<Vec<[Option<f32>; 24]>>>,
     aggregates: Vec<Vec<[Option<f32>; 7]>>,
     #[serde(default)]
+    families: Option<Vec<Vec<Vec<u8>>>>,
+    #[serde(default)]
     pressure_levels: Vec<f32>,
     points: Vec<[f32; 2]>,
     samples: Vec<[f32; 9]>,
@@ -68,6 +70,15 @@ pub fn execute(params: Params) -> Result<Value, String> {
             .iter()
             .any(|frame| frame.len() != cells || frame.iter().any(|cell| cell.len() != levels))
         || params.aggregates.iter().any(|frame| frame.len() != cells)
+        || params.families.as_ref().is_some_and(|fam| {
+            fam.len() != frames
+                || fam.iter().any(|frame| {
+                    frame.len() != cells
+                        || frame
+                            .iter()
+                            .any(|cell| cell.len() != levels || cell.iter().any(|&v| v > 2))
+                })
+        })
     {
         return Err("invalid profile diagnostic shapes or bounded sample count".into());
     }
@@ -118,9 +129,29 @@ pub fn execute(params: Params) -> Result<Value, String> {
         stencil.sample_with(sample[4], &mut aggregate, |second, cell, field| {
             aggregates[if second { right } else { left }][cell][field]
         })?;
-        output.push(native::diagnose(
+        let sampled_families = params
+            .families
+            .as_ref()
+            .map(|fam| {
+                let mut col = vec![0u8; levels];
+                stencil.sample_family_column(
+                    sample[4],
+                    levels,
+                    &mut col,
+                    |second, cell, level_idx| {
+                        profiles[if second { right } else { left }][cell * levels + level_idx]
+                    },
+                    |second, cell, level_idx| {
+                        fam[if second { right } else { left }][cell][level_idx]
+                    },
+                )?;
+                Ok::<_, String>(col)
+            })
+            .transpose()?;
+        output.push(native::diagnose_with_families(
             &profile,
             &pressure_levels,
+            sampled_families.as_deref(),
             aggregate,
             params.average_envelope,
         )?);
@@ -181,7 +212,8 @@ pub(crate) fn append_with_data(
     }
     let levels: Vec<_> = input.levels.iter().map(|&v| v as f32).collect();
     let frame_bytes = cells as u128 * levels.len() as u128 * 24 * 4;
-    if frame_bytes * 2 > u128::from(MAX_BUNDLE_BYTES) {
+    let family_bytes = cells as u128 * levels.len() as u128;
+    if (frame_bytes + family_bytes) * 2 > u128::from(MAX_BUNDLE_BYTES) {
         return Err("selected-column two-frame working set exceeds 1 GiB".into());
     }
     let stencils = input
@@ -207,7 +239,7 @@ pub(crate) fn append_with_data(
             .or_default()
             .push(index);
     }
-    let mut cache: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+    let mut cache: BTreeMap<usize, (Vec<f32>, Vec<u8>)> = BTreeMap::new();
     let mut output = vec![[0.0; 7]; points * 20];
     let mut load_ms = 0.0;
     let mut compute_ms = 0.0;
@@ -217,7 +249,10 @@ pub(crate) fn append_with_data(
         let phase = Instant::now();
         for index in [left, right] {
             if let std::collections::btree_map::Entry::Vacant(entry) = cache.entry(index) {
-                entry.insert(input.profiles[index].load()?);
+                entry.insert((
+                    input.profiles[index].load()?,
+                    input.profiles[index].load_families()?,
+                ));
                 loads += 1;
             }
         }
@@ -231,7 +266,8 @@ pub(crate) fn append_with_data(
             })
             .collect();
         let pair = native::FramePair {
-            profiles: [&cache[&left], &cache[&right]],
+            profiles: [&cache[&left].0, &cache[&right].0],
+            families: Some([&cache[&left].1, &cache[&right].1]),
             columns: [
                 &input.columns[left * cells..(left + 1) * cells],
                 &input.columns[right * cells..(right + 1) * cells],
@@ -264,4 +300,108 @@ pub(crate) fn append_with_data(
         }),
         output,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::derivation::{self, RawGrid, EXTRA_FIELDS, RAW_FIELDS};
+    use crate::tensor_bundle::source_identity;
+
+    #[test]
+    fn append_with_data_loads_families_for_ec_highland_sigma_low_cloud() {
+        let levels = [250, 300, 400, 500, 600, 700, 850, 925];
+        let heights = [
+            10_500.0, 9_200.0, 7_300.0, 5_650.0, 4_250.0, 3_050.0, 1_500.0, 780.0,
+        ];
+        let mut rows = Vec::with_capacity(levels.len());
+        for (&level, height) in levels.iter().zip(heights) {
+            let mut row = [0.0_f32; RAW_FIELDS];
+            row[0] = if level == 600 { 80.0 } else { 0.0 };
+            row[1] = if level == 600 { 92.0 } else { 20.0 };
+            row[2] = f32::NAN;
+            row[3] = f32::NAN;
+            row[4] = height;
+            row[5] = 265.0;
+            row[6] = f32::NAN;
+            rows.push(row);
+        }
+        let mut extra = [f32::NAN; EXTRA_FIELDS];
+        extra[0] = 3_650.0;
+        let raw = RawGrid {
+            levels: levels.to_vec(),
+            latitudes: vec![30.0],
+            longitudes: vec![100.0],
+            rows,
+            extras: vec![extra],
+            family_overrides: Some(vec![0, 0, 1, 1, 2, 2, 2, 2]),
+            semantics: [0; 3],
+        };
+        let derived = derivation::derive(&raw).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"obs-highland").unwrap();
+        let levels_f32: Vec<f32> = levels.iter().map(|&l| l as f32).collect();
+        let mut prof_writer = BundleWriter::create(
+            &dir.path().join("profiles_000"),
+            "regional-profiles-v2",
+            source_identity(&source).unwrap(),
+            json!({
+                "frame_index": 0,
+                "hour": 0,
+                "pressure_levels": levels_f32,
+                "profile_fields": 24,
+            }),
+        )
+        .unwrap();
+        prof_writer
+            .f32(
+                "profiles",
+                &[1, levels.len() as u64, 24],
+                derived.profiles.iter().flatten().copied(),
+            )
+            .unwrap();
+        prof_writer
+            .f32(
+                "families",
+                &[1, levels.len() as u64],
+                derived.families.iter().map(|&f| f32::from(f)),
+            )
+            .unwrap();
+        let prof_manifest = prof_writer.commit(&source).unwrap();
+        let tensor = ProfileTensor::open(
+            &prof_manifest,
+            source_identity(&prof_manifest).unwrap(),
+            1,
+            levels.len(),
+        )
+        .unwrap();
+
+        let mut out_writer = BundleWriter::create(
+            &dir.path().join("out"),
+            "regional-diagnostics-v1",
+            source_identity(&source).unwrap(),
+            json!({}),
+        )
+        .unwrap();
+        let samples = vec![0.0_f32; 20 * 9];
+        let (_meta, output) = append_with_data(
+            &mut out_writer,
+            Stored {
+                profiles: &[tensor],
+                columns: &derived.columns,
+                observers: &[[30.0, 100.0, 3_650.0]],
+                samples: &samples,
+                levels: &levels,
+                rows: 1,
+                cols: 1,
+                origin: [30.0, 100.0],
+                spacing: 0.25,
+                boundary_semantics: "instantaneous",
+            },
+        )
+        .unwrap();
+        assert_eq!(output[0][0], 6.0);
+    }
 }

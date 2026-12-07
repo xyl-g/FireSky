@@ -17,17 +17,17 @@
 //! `unknown`. With only two frames the result is identical to the single-pair
 //! estimate. The output contract and `strong`/`unknown` gate are unchanged.
 
-use crate::tensor_bundle::{verify_files, F32Bundle};
+use crate::tensor_bundle::{regular_identity, verify_files, F32Bundle, SourceIdentity};
 use crate::time_contract;
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
 
 const DEFAULT_MIN_OVERLAP: f64 = 0.85;
 const DEFAULT_MIN_CORRELATION: f64 = 0.35;
@@ -69,8 +69,8 @@ struct Frame {
 #[derive(Clone, PartialEq, Eq)]
 struct ManifestVersion {
     path: PathBuf,
-    bytes: u64,
-    modified: SystemTime,
+    manifest: SourceIdentity,
+    band_b13: SourceIdentity,
 }
 
 struct CachedMotion {
@@ -85,14 +85,11 @@ struct CachedMotion {
 static MOTION_CACHE: OnceLock<Mutex<VecDeque<CachedMotion>>> = OnceLock::new();
 
 fn manifest_version(path: &Path) -> Result<ManifestVersion, String> {
-    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !metadata.file_type().is_file() {
-        return Err("HSD motion manifest must be a regular file".into());
-    }
+    let root = path.parent().ok_or("HSD motion manifest has no parent")?;
     Ok(ManifestVersion {
         path: path.to_path_buf(),
-        bytes: metadata.len(),
-        modified: metadata.modified().map_err(|e| e.to_string())?,
+        manifest: regular_identity(path)?,
+        band_b13: regular_identity(&root.join("band_b13.npy"))?,
     })
 }
 
@@ -424,7 +421,7 @@ fn pair_motion(
         age_minutes,
         strong: false,
     };
-    if overlap_ratio < min_overlap {
+    if finite_count == 0 || overlap_ratio < min_overlap {
         return Ok(gated);
     }
     let common_count = finite_count
@@ -616,6 +613,9 @@ fn refine_velocity(pairs: &[PairMotion]) -> Option<(f64, f64, Vec<usize>)> {
         return None;
     }
     consistent_indices.push(last);
+    if !weight_sum.is_finite() || weight_sum <= 0.0 {
+        return None;
+    }
     Some((sum_x / weight_sum, sum_y / weight_sum, consistent_indices))
 }
 
@@ -1532,6 +1532,92 @@ mod tests {
         assert!(x.abs() < 1e-9 && y.abs() < 1e-9);
         assert_eq!(result["quality"], "strong");
         assert!(result["correlation"].as_f64().unwrap() > 0.999);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn zero_finite_overlap_is_gated_even_when_minimum_overlap_is_zero() {
+        let directory = directory();
+        fs::create_dir_all(&directory).unwrap();
+        let previous = write_frame(
+            &directory,
+            "previous",
+            "2026-11-12T00:00:00+00:00",
+            vec![f32::NAN; SHAPE[0] * SHAPE[1]],
+        );
+        let latest = write_frame(
+            &directory,
+            "latest",
+            "2026-11-12T00:10:00+00:00",
+            vec![f32::NAN; SHAPE[0] * SHAPE[1]],
+        );
+
+        let result = execute(Params {
+            previous_manifest: previous,
+            latest_manifest: latest,
+            earlier_manifests: Vec::new(),
+            min_overlap: 0.0,
+            min_correlation: 0.0,
+        })
+        .unwrap();
+
+        assert_eq!(result["quality"], "unknown");
+        assert_eq!(result["overlap_ratio"], 0.0);
+        assert_eq!(result["dx_px_per_hour"], 0.0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn zero_correlation_anchor_cannot_create_nonfinite_velocity() {
+        let anchor = PairMotion {
+            shift_x: 2.0,
+            shift_y: -1.0,
+            correlation: 0.0,
+            overlap_ratio: 1.0,
+            age_minutes: 10.0,
+            strong: true,
+        };
+
+        assert!(refine_velocity(&[anchor]).is_none());
+    }
+
+    #[test]
+    fn changed_b13_payload_invalidates_cached_motion() {
+        let directory = directory();
+        fs::create_dir_all(&directory).unwrap();
+        let field = cloud_field();
+        let previous = write_frame(
+            &directory,
+            "previous",
+            "2026-11-12T00:00:00+00:00",
+            field.iter().map(|value| *value as f32).collect(),
+        );
+        let latest = write_frame(
+            &directory,
+            "latest",
+            "2026-11-12T00:10:00+00:00",
+            shifted_bilinear(&field, SHAPE, 2.0, -1.0)
+                .into_iter()
+                .map(|value| value as f32)
+                .collect(),
+        );
+        let params = || Params {
+            previous_manifest: previous.clone(),
+            latest_manifest: latest.clone(),
+            earlier_manifests: Vec::new(),
+            min_overlap: DEFAULT_MIN_OVERLAP,
+            min_correlation: DEFAULT_MIN_CORRELATION,
+        };
+
+        assert_eq!(execute(params()).unwrap()["quality"], "strong");
+
+        let payload_path = latest.parent().unwrap().join("band_b13.npy");
+        let mut payload = fs::read(&payload_path).unwrap();
+        let last = payload.last_mut().unwrap();
+        *last ^= 1;
+        fs::write(&payload_path, payload).unwrap();
+
+        assert!(execute(params()).is_err());
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -32,6 +32,18 @@ private final class MockURLProtocol: URLProtocol {
         handler = nil
     }
 
+    static func recordedRequestCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedRequests.count
+    }
+
+    static func recordedRequestSnapshots() -> [(method: String, url: URL, headers: [String: String], body: Data?)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedRequests
+    }
+
     override class func canInit(with request: URLRequest) -> Bool {
         true
     }
@@ -238,6 +250,7 @@ final class RemoteHttpTransportTests: XCTestCase {
             session: makeSession()
         )
         let client = EngineClient { transport }
+        defer { client.stop() }
         try client.start(workspace: "/ignored", transport: transport)
 
         var progressEvents: [JSONObject] = []
@@ -251,14 +264,16 @@ final class RemoteHttpTransportTests: XCTestCase {
         XCTAssertEqual(progressEvents[0]["percent"] as? Double, 25.0)
         XCTAssertEqual(progressEvents[1]["percent"] as? Double, 80.0)
 
-        let paths = MockURLProtocol.recordedRequests.map { "\($0.method) \($0.url.path)" }
+        await waitForRecordedRequests(atLeast: 4)
+        let snapshots = MockURLProtocol.recordedRequestSnapshots()
+        let paths = snapshots.map { "\($0.method) \($0.url.path)" }
         XCTAssertEqual(paths.count, 4)
         XCTAssertEqual(paths[0], "GET /api/v1/firesky/desktop/status")
         XCTAssertEqual(paths[1], "POST /api/v1/firesky/desktop/jobs")
         XCTAssertTrue(paths[2].hasPrefix("GET /api/v1/firesky/desktop/jobs/") && paths[2].hasSuffix("/events"))
         XCTAssertTrue(paths[3].hasPrefix("POST /api/v1/firesky/desktop/jobs/") && paths[3].hasSuffix("/release"))
-        XCTAssertEqual(MockURLProtocol.recordedRequests[2].headers["Accept"], "text/event-stream")
-        XCTAssertEqual(MockURLProtocol.recordedRequests[2].headers["Authorization"], "Bearer \(token)")
+        XCTAssertEqual(snapshots[2].headers["Accept"], "text/event-stream")
+        XCTAssertEqual(snapshots[2].headers["Authorization"], "Bearer \(token)")
     }
 
     func testSSE404FallsBackCleanlyToAdaptivePolling() async throws {
@@ -326,6 +341,7 @@ final class RemoteHttpTransportTests: XCTestCase {
             session: makeSession()
         )
         let client = EngineClient { transport }
+        defer { client.stop() }
         try client.start(workspace: "/nonexistent/local/path/ignored-for-remote", transport: transport)
 
         var progressEvents: [JSONObject] = []
@@ -337,7 +353,9 @@ final class RemoteHttpTransportTests: XCTestCase {
         XCTAssertEqual(progressEvents.count, 1)
         XCTAssertEqual(progressEvents.first?["percent"] as? Double, 42.0)
 
-        let paths = MockURLProtocol.recordedRequests.map { "\($0.method) \($0.url.path)" }
+        await waitForRecordedRequests(atLeast: 6)
+        let snapshots = MockURLProtocol.recordedRequestSnapshots()
+        let paths = snapshots.map { "\($0.method) \($0.url.path)" }
         XCTAssertEqual(paths.count, 6)
         XCTAssertEqual(paths[0], "GET /api/v1/firesky/desktop/status")
         XCTAssertEqual(paths[1], "POST /api/v1/firesky/desktop/jobs")
@@ -346,7 +364,7 @@ final class RemoteHttpTransportTests: XCTestCase {
         XCTAssertTrue(paths[4].hasPrefix("GET /api/v1/firesky/desktop/jobs/") && !paths[4].hasSuffix("/events"))
         XCTAssertTrue(paths[5].hasPrefix("POST /api/v1/firesky/desktop/jobs/") && paths[5].hasSuffix("/release"))
 
-        for recorded in MockURLProtocol.recordedRequests {
+        for recorded in snapshots {
             XCTAssertEqual(recorded.headers["Authorization"], "Bearer \(token)")
             let expectedAccept = recorded.url.path.hasSuffix("/events") ? "text/event-stream" : "application/json"
             XCTAssertEqual(recorded.headers["Accept"], expectedAccept)
@@ -464,12 +482,14 @@ final class RemoteHttpTransportTests: XCTestCase {
             session: makeSession()
         )
         let client = EngineClient { transport }
+        defer { client.stop() }
         try client.start(workspace: "/ignored", transport: transport)
 
         let result = try await client.call("hello")
         XCTAssertEqual(result["protocol"] as? Int, 1)
         XCTAssertEqual(statusCalls, 2)
         XCTAssertEqual(startCalls, 2)
+        await waitForRecordedRequests(atLeast: 7)
     }
 
     func test404SaveCamsKeyReturnsFriendlySecurityMessage() async throws {
@@ -505,6 +525,64 @@ final class RemoteHttpTransportTests: XCTestCase {
             XCTFail("Expected 404 save_cams_key to throw EngineError")
         } catch let error as EngineError {
             XCTAssertTrue(error.message.contains("远程模式下不支持通过网络修改 Mac 的 CAMS Key"))
+        }
+    }
+
+    func testSSE409EngineExitedFailsFastWithoutPolling() async throws {
+        var pollHits = 0
+        MockURLProtocol.reset { request, bodyData in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "GET" && path == "/api/v1/firesky/desktop/status" {
+                return (200, [
+                    "instance_id": "inst-sse-409",
+                    "running": true,
+                    "workspace": "/Users/test/FireSkyData",
+                    "protocol": 1,
+                    "engine": "firesky-rust",
+                ])
+            }
+            if request.httpMethod == "POST" && path == "/api/v1/firesky/desktop/jobs" {
+                let body = try XCTUnwrap(bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? JSONObject })
+                return (202, [
+                    "request_id": body["request_id"] as? String ?? "",
+                    "instance_id": "inst-sse-409",
+                    "status": "running",
+                ])
+            }
+            if request.httpMethod == "GET" && path.hasSuffix("/events") {
+                return (409, ["error": ["code": "engine_exited", "message": "desktop runtime changed"]])
+            }
+            if request.httpMethod == "GET" && path.hasPrefix("/api/v1/firesky/desktop/jobs/") {
+                pollHits += 1
+                return (200, ["status": "done", "result": [:]])
+            }
+            return (404, [:])
+        }
+
+        let transport = try RemoteHttpTransport(
+            urlString: "https://demo.trycloudflare.com",
+            token: "token-0123456789abcdef0123456789abcdef",
+            session: makeSession()
+        )
+        let client = EngineClient { transport }
+        try client.start(workspace: "/ignored", transport: transport)
+
+        do {
+            _ = try await client.call("forecast", [:])
+            XCTFail("Expected SSE 409 engine_exited to throw EngineError")
+        } catch let error as EngineError {
+            XCTAssertTrue(error.message.contains("服务端实例已重启"))
+            XCTAssertEqual(pollHits, 0)
+        }
+    }
+
+    private func waitForRecordedRequests(atLeast count: Int, timeoutNanoseconds: UInt64 = 2_000_000_000) async {
+        let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
+        while DispatchTime.now().uptimeNanoseconds < deadline {
+            if MockURLProtocol.recordedRequestCount() >= count {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
     }
 }

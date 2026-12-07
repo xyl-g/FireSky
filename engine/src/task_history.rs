@@ -133,12 +133,31 @@ impl Record {
     }
 }
 
+fn file_signature(metadata: &fs::Metadata) -> (u64, i128) {
+    #[cfg(unix)]
+    let mtime_ns = {
+        use std::os::unix::fs::MetadataExt;
+        i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec())
+    };
+    #[cfg(not(unix))]
+    let mtime_ns = match metadata
+        .modified()
+        .unwrap_or(UNIX_EPOCH)
+        .duration_since(UNIX_EPOCH)
+    {
+        Ok(value) => value.as_nanos() as i128,
+        Err(value) => -(value.duration().as_nanos() as i128),
+    };
+    (metadata.len(), mtime_ns)
+}
+
 pub struct TaskHistory {
     root: PathBuf,
     owner: String,
     _owner_lock: File,
     sequence: AtomicU64,
     active: Mutex<BTreeMap<String, String>>,
+    terminal_cache: Mutex<BTreeMap<String, (u64, i128, Record)>>,
 }
 
 pub struct Task {
@@ -186,6 +205,7 @@ impl TaskHistory {
             _owner_lock: owner_lock,
             sequence: AtomicU64::new(0),
             active: Mutex::new(BTreeMap::new()),
+            terminal_cache: Mutex::new(BTreeMap::new()),
         });
         history.list(1, None)?;
         history.prune_dead_owners();
@@ -440,17 +460,53 @@ impl TaskHistory {
         let _guard = self.lock()?;
         let mut records = Vec::new();
         let mut issues = Vec::new();
+        let mut cache = self
+            .terminal_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut seen = std::collections::BTreeSet::new();
         for entry in fs::read_dir(self.root.join("jobs")).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(id) = name.strip_suffix(".json").filter(|id| identifier(id)) else {
                 continue;
             };
+            seen.insert(id.to_owned());
+            let sig = fs::symlink_metadata(entry.path())
+                .ok()
+                .filter(|m| m.is_file() && !m.file_type().is_symlink())
+                .map(|m| file_signature(&m));
+            if let Some((len, mtime_ns)) = sig {
+                if let Some((cached_len, cached_mtime, cached_record)) = cache.get(id) {
+                    if *cached_len == len && *cached_mtime == mtime_ns {
+                        records.push(cached_record.clone());
+                        continue;
+                    }
+                }
+            }
             match self.read(id).and_then(|record| self.recover(record)) {
-                Ok(record) => records.push(record),
-                Err(_) => issues.push(json!({"task_id":id,"code":"invalid_record"})),
+                Ok(record) => {
+                    if record.status != "running" {
+                        if let Some((len, mtime_ns)) = fs::symlink_metadata(entry.path())
+                            .ok()
+                            .filter(|m| m.is_file() && !m.file_type().is_symlink())
+                            .map(|m| file_signature(&m))
+                        {
+                            cache.insert(id.to_owned(), (len, mtime_ns, record.clone()));
+                        }
+                    } else {
+                        cache.remove(id);
+                    }
+                    records.push(record);
+                }
+                Err(_) => {
+                    cache.remove(id);
+                    issues.push(json!({"task_id":id,"code":"invalid_record"}));
+                }
             }
         }
+        cache.retain(|id, _| seen.contains(id));
+        drop(cache);
         records.sort_by(|left, right| {
             right
                 .created_at_utc
@@ -583,6 +639,10 @@ impl TaskHistory {
         let _guard = self.lock()?;
         let path = self.path(id)?;
         if !path.exists() {
+            self.terminal_cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(id);
             return Ok(json!({"forgotten":false}));
         }
         let record = self.recover(self.read(id)?)?;
@@ -590,6 +650,10 @@ impl TaskHistory {
             return Err("cannot forget a running task".into());
         }
         fs::remove_file(path).map_err(|error| error.to_string())?;
+        self.terminal_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(id);
         #[cfg(unix)]
         File::open(self.root.join("jobs"))
             .and_then(|directory| directory.sync_all())
@@ -678,7 +742,7 @@ impl Task {
         self.history
             .active
             .lock()
-            .map_err(|_| "task active map poisoned")?
+            .unwrap_or_else(|error| error.into_inner())
             .remove(&self.request_id);
         Ok(())
     }
@@ -697,9 +761,11 @@ impl Drop for Task {
                 }
                 Ok(())
             });
-            if let Ok(mut active) = self.history.active.lock() {
-                active.remove(&self.request_id);
-            }
+            self.history
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.request_id);
         }
     }
 }

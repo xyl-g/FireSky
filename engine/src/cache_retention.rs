@@ -273,22 +273,33 @@ fn cams_bundle_lock_path(path: &Path) -> Option<PathBuf> {
     let stem = name
         .strip_suffix(".grib")
         .or_else(|| name.strip_suffix(".fsopt"))?;
-    let remainder = stem
-        .strip_prefix("cams-optics-v2-")
-        .or_else(|| stem.strip_prefix("geosfp-optics-v1-"))?;
+    let (is_geosfp, remainder) = if let Some(rest) = stem.strip_prefix("cams-optics-v2-") {
+        (false, rest)
+    } else if let Some(rest) = stem
+        .strip_prefix("geosfp-optics-v1-")
+        .or_else(|| stem.strip_prefix("geosfp-optics-v2-"))
+    {
+        (true, rest)
+    } else {
+        return None;
+    };
     let fields: Vec<_> = remainder.split('-').collect();
     if fields.len() != 6
         || fields[3].len() != 4
         || !fields[3].bytes().all(|byte| byte.is_ascii_digit())
+        || fields[4].len() != 3
+        || !fields[4].bytes().all(|byte| byte.is_ascii_digit())
         || fields[5].len() != 12
         || !fields[5].bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return None;
     }
-    Some(
-        path.parent()?
-            .join(format!(".cams-{}-{}.lock", fields[3], fields[5])),
-    )
+    let lock_name = if is_geosfp {
+        format!(".geosfp-{}-{}-{}.lock", fields[3], fields[4], fields[5])
+    } else {
+        format!(".cams-{}-{}.lock", fields[3], fields[5])
+    };
+    Some(path.parent()?.join(lock_name))
 }
 
 fn download_lock_held_except(path: &Path, ignored: Option<&Path>) -> bool {
@@ -416,7 +427,7 @@ fn parse_cycle(path: &Path, source: &str) -> Result<Option<DateTime<Utc>>, Strin
     }
     static CAMS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let re = CAMS.get_or_init(|| {
-        Regex::new(r"^(?:cams-optics-v2|geosfp-optics-v1)-(\d{4}-\d{2}-\d{2})-(\d{4})-\d{3}-")
+        Regex::new(r"^(?:cams-optics-v2|geosfp-optics-v1|geosfp-optics-v2)-(\d{4}-\d{2}-\d{2})-(\d{4})-\d{3}-")
             .unwrap()
     });
     re.captures(name)
@@ -431,36 +442,66 @@ fn parse_cycle(path: &Path, source: &str) -> Result<Option<DateTime<Utc>>, Strin
         .transpose()
 }
 
-pub(crate) fn related_files(path: &Path, source: &str, all: &[PathBuf]) -> Vec<PathBuf> {
-    let stem = path.file_name().and_then(|v| v.to_str()).unwrap_or("");
-    let prefix = stem
-        .strip_suffix(".grib2")
-        .or_else(|| stem.strip_suffix(".grib"))
-        .or_else(|| stem.strip_suffix(".fsopt"))
-        .unwrap_or(stem);
-    let parent = path.parent().unwrap_or(Path::new(""));
-    all.iter()
-        .filter(|candidate| candidate.parent() == Some(parent))
-        .filter(|candidate| {
-            let name = candidate.file_name().and_then(|v| v.to_str()).unwrap_or("");
-            if candidate.as_path() == path {
-                return true;
+/// Pre-indexed directory-grouped sidecar (`json`/`idx`) lookup table so
+/// `model_cycles` and `desktop_delete::model_candidates` resolve related
+/// sidecars in O(log N) per data file instead of O(N²) full scans.
+pub(crate) struct SidecarIndex {
+    by_parent: BTreeMap<PathBuf, Vec<(String, PathBuf)>>,
+}
+
+impl SidecarIndex {
+    pub(crate) fn build(all: &[PathBuf]) -> Self {
+        let mut by_parent = BTreeMap::<PathBuf, Vec<(String, PathBuf)>>::new();
+        for candidate in all {
+            if !matches!(
+                candidate.extension().and_then(|v| v.to_str()),
+                Some("json" | "idx")
+            ) {
+                continue;
             }
-            if source == "gfs" && name == format!("{prefix}.grib2.json") {
-                return true;
+            let Some(name) = candidate.file_name().and_then(|v| v.to_str()) else {
+                continue;
+            };
+            let parent = candidate.parent().unwrap_or(Path::new("")).to_path_buf();
+            by_parent
+                .entry(parent)
+                .or_default()
+                .push((name.to_owned(), candidate.clone()));
+        }
+        for entries in by_parent.values_mut() {
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        Self { by_parent }
+    }
+
+    pub(crate) fn related_files(&self, path: &Path, _source: &str) -> Vec<PathBuf> {
+        let mut out = vec![path.to_path_buf()];
+        let stem = path.file_name().and_then(|v| v.to_str()).unwrap_or("");
+        let prefix = stem
+            .strip_suffix(".grib2")
+            .or_else(|| stem.strip_suffix(".grib"))
+            .or_else(|| stem.strip_suffix(".fsopt"))
+            .unwrap_or(stem);
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let Some(entries) = self.by_parent.get(parent) else {
+            return out;
+        };
+        let start = entries.partition_point(|(name, _)| name.as_str() < prefix);
+        for (name, candidate) in &entries[start..] {
+            if !name.starts_with(prefix) {
+                break;
             }
-            name.starts_with(prefix)
-                && matches!(
-                    candidate.extension().and_then(|v| v.to_str()),
-                    Some("json" | "idx")
-                )
-        })
-        .cloned()
-        .collect()
+            if candidate.as_path() != path {
+                out.push(candidate.clone());
+            }
+        }
+        out
+    }
 }
 
 fn model_cycles(root: &Path, source: &str, keep: usize) -> Result<ResultSummary, String> {
     let files = walk(root)?;
+    let sidecar_index = SidecarIndex::build(&files);
     let mut groups = BTreeMap::<DateTime<Utc>, Vec<PathBuf>>::new();
     let mut summary = ResultSummary::default();
     for path in &files {
@@ -503,7 +544,7 @@ fn model_cycles(root: &Path, source: &str, keep: usize) -> Result<ResultSummary,
                 }
                 continue;
             }
-            for related in related_files(&data, source, &files) {
+            for related in sidecar_index.related_files(&data, source) {
                 if seen.insert(related.clone()) {
                     remove_file_with_lock_held(&related, &mut summary);
                 }
@@ -557,15 +598,21 @@ fn satellite_scan(path: &Path) -> Option<DateTime<Utc>> {
 fn satellite(root: &Path, days: f64, now: DateTime<Utc>) -> Result<ResultSummary, String> {
     let cutoff = now - Duration::milliseconds((days * 86_400_000.0).round() as i64);
     let mut summary = ResultSummary::default();
-    for subdir in ["raw", "compact"] {
-        let root = root.join(subdir);
-        if !root.is_dir() {
-            continue;
-        }
-        for path in walk(&root)? {
-            if subdir == "raw" {
+    let raw_root = root.join("raw");
+    if raw_root.is_dir() {
+        for entry in fs::read_dir(&raw_root).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
                 continue;
             }
+            if satellite_scan(&entry.path()).is_some_and(|scan| scan < cutoff) {
+                remove_tree(&entry.path(), &mut summary);
+            }
+        }
+    }
+    let compact_root = root.join("compact");
+    if compact_root.is_dir() {
+        for path in walk(&compact_root)? {
             let lower = path
                 .file_name()
                 .and_then(|v| v.to_str())
@@ -576,17 +623,6 @@ fn satellite(root: &Path, days: f64, now: DateTime<Utc>) -> Result<ResultSummary
             }
             if satellite_scan(&path).is_some_and(|scan| scan < cutoff) {
                 remove_file(&path, &mut summary);
-            }
-        }
-        if subdir == "raw" {
-            for entry in fs::read_dir(&root).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                    continue;
-                }
-                if satellite_scan(&entry.path()).is_some_and(|scan| scan < cutoff) {
-                    remove_tree(&entry.path(), &mut summary);
-                }
             }
         }
     }
@@ -860,9 +896,9 @@ pub fn apply(workspace: &Path, payload: &Value) -> Result<Value, String> {
             &BTreeSet::new(),
         )?);
     }
-    let mut preserve = referenced_maps(&report_roots, &map_root)?;
-    preserve.extend(snapshot_map_refs(&snapshot_root, &map_root)?);
     if let Some(days) = policy.map_days {
+        let mut preserve = referenced_maps(&report_roots, &map_root)?;
+        preserve.extend(snapshot_map_refs(&snapshot_root, &map_root)?);
         summary.merge(age_cleanup(&map_root, days, policy.now, &preserve)?);
     }
     // Always remove legacy intermediate scratch directories (derived tensors and
@@ -1230,6 +1266,32 @@ mod tests {
     }
 
     #[test]
+    fn geosfp_retention_scans_v2_and_keeps_legacy_v1_files_manageable() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cams");
+        fs::create_dir_all(&cache).unwrap();
+        let old_v1 = cache.join("geosfp-optics-v1-2026-11-21-0000-003-abcdef123456.fsopt");
+        let old_v2 = cache.join("geosfp-optics-v2-2026-11-21-0000-003-abcdef123456.fsopt");
+        let newest_v2 = cache.join("geosfp-optics-v2-2026-11-22-0000-003-abcdef123456.fsopt");
+        for path in [&old_v1, &old_v2, &newest_v2] {
+            fs::write(path, b"fsopt").unwrap();
+        }
+
+        let result = model_cycles(&cache, "cams", 1).unwrap();
+
+        assert!(
+            result.failed.is_empty(),
+            "unexpected failures: {:?}",
+            result.failed
+        );
+        assert!(result.deferred.is_empty());
+        assert_eq!(result.removed.len(), 2);
+        assert!(!old_v1.exists());
+        assert!(!old_v2.exists());
+        assert!(newest_v2.exists());
+    }
+
+    #[test]
     fn cams_retention_defers_while_bundle_lock_is_held() {
         let root = tempfile::tempdir().unwrap();
         let cache = root.path().join("cams");
@@ -1248,6 +1310,20 @@ mod tests {
             .any(|path| path == &old.display().to_string()));
         assert!(old.exists());
         drop(held);
+
+        let geos_old = cache.join("geosfp-optics-v2-2026-11-21-0000-003-abcdef123456.fsopt");
+        let geos_new = cache.join("geosfp-optics-v2-2026-11-22-0000-003-abcdef123456.fsopt");
+        fs::write(&geos_old, b"old-geos").unwrap();
+        fs::write(&geos_new, b"new-geos").unwrap();
+        let geos_lock_path = cache.join(".geosfp-0000-003-abcdef123456.lock");
+        let geos_held = crate::cache_lock::Lock::acquire(&geos_lock_path, 0.0).unwrap();
+        let geos_result = model_cycles(&cache, "cams", 1).unwrap();
+        assert!(geos_result
+            .deferred
+            .iter()
+            .any(|path| path == &geos_old.display().to_string()));
+        assert!(geos_old.exists());
+        drop(geos_held);
     }
 
     #[test]

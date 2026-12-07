@@ -589,7 +589,7 @@ fn ordinary_payload(
     } else if horizon <= 2.0 {
         (1.0, "strong", "strong_0_2h")
     } else if horizon <= 4.0 {
-        ((4.0 - horizon) / 2.0, "decayed", "decayed_2_4h")
+        (motion_scale_for_horizon(horizon), "decayed", "decayed_2_4h")
     } else {
         (0.0, "diagnostic-only", "beyond_4h")
     };
@@ -818,6 +818,17 @@ fn finite(value: &Value, name: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("cached nowcast requires finite {name}"))
 }
 
+fn motion_scale_for_horizon(horizon_hours: f64) -> f64 {
+    if !horizon_hours.is_finite() || horizon_hours <= 0.0 || horizon_hours > 4.0 {
+        return 0.0;
+    }
+    if horizon_hours <= 2.0 {
+        return 1.0;
+    }
+    let elapsed = horizon_hours - 2.0;
+    (horizon_hours - elapsed * elapsed / 4.0) / horizon_hours
+}
+
 fn utc(value: &str) -> Result<DateTime<Utc>, String> {
     DateTime::parse_from_rfc3339(value)
         .map(|v| v.with_timezone(&Utc))
@@ -892,9 +903,10 @@ fn assessment_request(
             .and_then(Value::as_str)
             .ok_or("cached nowcast observation is missing source time")?)?;
         source_times.insert(source_time);
-        let rows = features[&key]
+        let feature_records = features[&key]
             .as_array()
-            .ok_or("cached nowcast features are invalid")?
+            .ok_or("cached nowcast features are invalid")?;
+        let rows = feature_records
             .iter()
             .map(|feature| {
                 Value::Array(
@@ -905,6 +917,15 @@ fn assessment_request(
                 )
             })
             .collect::<Vec<_>>();
+        let retrieved_phases: Vec<Option<String>> = feature_records
+            .iter()
+            .map(|feature| {
+                feature
+                    .get("retrieved_phase")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
         let [elevation, azimuth] = astronomy::position(point, source_time);
         let radar = options["radar"]
             .as_object()
@@ -929,7 +950,7 @@ fn assessment_request(
             .unwrap_or(Value::Null);
         scans.push(json!({
             "valid_time_utc": time_contract::iso(source_time),
-            "forecast_hour": 0, "features": rows,
+            "forecast_hour": 0, "features": rows, "retrieved_phases": retrieved_phases,
             "solar_elevation_deg": elevation, "solar_azimuth_deg": azimuth,
             "radar": radar,
             "satellite_material_evidence": material_evidence(adjustment, source_time)?,
@@ -1334,6 +1355,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decayed_advection_displacement_is_monotonic_through_four_hours() {
+        let effective_horizon = |horizon: f64| horizon * motion_scale_for_horizon(horizon);
+        assert!((effective_horizon(2.0) - 2.0).abs() < 1e-12);
+        assert!((effective_horizon(3.0) - 2.75).abs() < 1e-12);
+        assert!((effective_horizon(4.0) - 3.0).abs() < 1e-12);
+        let values: Vec<_> = (0..=400)
+            .map(|step| effective_horizon(step as f64 / 100.0))
+            .collect();
+        assert!(values.windows(2).all(|pair| pair[1] >= pair[0]));
+
+        let left_slope = (effective_horizon(2.0) - effective_horizon(1.999_999)) / 0.000_001;
+        let right_slope = (effective_horizon(2.000_001) - effective_horizon(2.0)) / 0.000_001;
+        assert!((left_slope - right_slope).abs() < 1e-4);
+    }
+
+    #[test]
     fn prior_longitude_filter_preserves_wrapped_and_global_domains() {
         for lon in [179.0, 180.0, 181.0, -179.0, -180.0] {
             assert!(longitude_in_bbox([178.0, -178.0, 2.0, -1.0], lon));
@@ -1413,6 +1450,7 @@ mod tests {
                 "lat": 30.0, "lon": 120.0, "distance_km": 100.0, "bearing_deg": 150.0,
                 "pressure_hpa": 600, "geopotential_height_m": 5000.0, "rh_percent": 90.0,
                 "horizontal_cloud_probability": 0.8, "cloud_probability_given_cloud": 0.7,
+                "retrieved_phase": "ice",
             }]},
             "observed_feature_times_by_offset": {"0": source_time},
             "cloud_column_sets": [{"valid_time_utc": source_time, "columns": [{
@@ -1436,6 +1474,7 @@ mod tests {
         );
         assert_eq!(encoded["scans"][0]["features"][0][25], 0.8);
         assert_eq!(encoded["scans"][0]["features"][0][26], 0.7);
+        assert_eq!(encoded["scans"][0]["retrieved_phases"][0], "ice");
         assert!(encoded["scans"][0]["features"][0][7].is_null());
         assert_eq!(encoded["scans"][0]["satellite_material_evidence"], 0.72);
         assert_eq!(encoded["max_distance_km"], 1200.0);
@@ -1481,7 +1520,7 @@ mod tests {
         assert_eq!(report["forecast_mode"], "nowcast");
         assert_eq!(
             report["quality_components"]["scoring_scope"],
-            "satellite_sector_proxy_v1"
+            "satellite_sector_proxy_v5"
         );
         assert_eq!(
             report["quality_components"]["forward_sector_half_angle_deg"],

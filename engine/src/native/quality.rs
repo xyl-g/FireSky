@@ -195,6 +195,7 @@ pub struct Options {
     pub apply_duration: bool,
     pub local_columns: bool,
     pub score_ceiling: bool,
+    pub apply_blocker_cap: bool,
     pub radius_km: f64,
 }
 #[derive(Clone)]
@@ -241,19 +242,10 @@ fn normalized(row: &Row) -> Row {
     out
 }
 fn cap(row: &mut Row) -> f64 {
-    let native_nonburnable = if row[0] > 1e-9 {
-        ((row[0] - row[1]) / row[0]).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let excess_blocker = (row[5] - native_nonburnable).max(0.0);
-    // Native burn already includes the traced incoming cloud path. Apply a
-    // blocker ceiling only to risk beyond the nonburnable share in that result.
-    let ceiling = if excess_blocker > 1e-9 {
-        clip(row[0] * (1.0 - excess_blocker + 0.015), 1.0)
-    } else {
-        row[1]
-    };
+    // This helper is only for proxy scores whose burn has not traced the
+    // incoming blocker path. Keep the ceiling independent of burn so raising
+    // the candidate burn cannot lower the resulting score.
+    let ceiling = clip(row[0] * (1.0 - row[5].clamp(0.0, 1.0) + 0.015), 1.0);
     let burn = row[1].min(ceiling);
     let scale = clip(if row[1] > 1e-9 { burn / row[1] } else { 1.0 }, 1.0);
     row[1] = burn;
@@ -376,6 +368,7 @@ pub fn sample_widths(offsets: &[f64]) -> Vec<f64> {
     }
     widths
 }
+
 fn mean(values: impl Iterator<Item = f64>) -> f64 {
     let (sum, count) = values.fold((0.0, 0_usize), |(s, n), x| (s + x, n + 1));
     if count > 0 {
@@ -463,13 +456,36 @@ pub fn score_with_weather_gates(
     }
     let aod = scalar_aod.map_or_else(
         || {
-            let selected = rows
-                .iter()
-                .filter(|r| options.mode == Mode::Scalar || r[17] >= 0.5);
-            mean(selected.map(|r| r[9]).filter(|v| v.is_finite()))
+            let selected = rows.iter().filter(|r| r[17] >= 0.5);
+            mean(
+                selected
+                    .map(|r| r[9])
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.max(0.0)),
+            )
         },
-        |values| mean(values.iter().copied().filter(|v| v.is_finite())),
+        |values| {
+            mean(
+                values
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.max(0.0)),
+            )
+        },
     );
+    let input_rows = rows;
+    let offsets: Vec<_> = rows.iter().map(|row| row[8]).collect();
+    let event_widths = sample_widths(&offsets);
+    let valid_indices: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| (row[17] >= 0.5).then_some(index))
+        .collect();
+    let widths: Vec<_> = valid_indices
+        .iter()
+        .map(|&index| event_widths[index])
+        .collect();
     let weather_gates: Vec<_> = rows
         .iter()
         .enumerate()
@@ -502,24 +518,27 @@ pub fn score_with_weather_gates(
     let mut visibility_vetoed_steps = vec![false; rows.len()];
     for (index, row) in rows.iter_mut().enumerate() {
         let observation_allowed = options.mode == Mode::Regional || row[15] >= 0.5;
-        let mut uncapped = *row;
-        cap(&mut uncapped);
         let weather_gate = weather_gates[index];
+        let mut maybe_capped = *row;
+        if options.apply_blocker_cap {
+            cap(&mut maybe_capped);
+        }
         weather_vetoed_steps[index] = observation_allowed
             && weather_gate < SURFACE_WEATHER_VETO_THRESHOLD
-            && uncapped[1] >= 0.005;
-        visibility_vetoed_steps[index] =
-            observation_allowed && row[6] < SURFACE_WEATHER_VETO_THRESHOLD && uncapped[1] >= 0.005;
+            && maybe_capped[1] >= 0.005;
+        visibility_vetoed_steps[index] = observation_allowed
+            && row[6] < SURFACE_WEATHER_VETO_THRESHOLD
+            && maybe_capped[1] >= 0.005;
         let allowed = row[6] >= SURFACE_WEATHER_VETO_THRESHOLD
             && weather_gate >= SURFACE_WEATHER_VETO_THRESHOLD
             && observation_allowed;
         gate(row, allowed);
-        capped |= cap(row) < 1.0 - 1e-12;
+        if options.apply_blocker_cap {
+            capped |= cap(row) < 1.0 - 1e-12;
+        }
     }
     let n = rows.len();
-    let offsets: Vec<_> = rows.iter().map(|r| r[8]).collect();
-    let widths = sample_widths(&offsets);
-    if widths.iter().any(|v| !v.is_finite()) {
+    if event_widths.iter().any(|v| !v.is_finite()) {
         return Err("event widths overflow".into());
     }
     let active: Vec<_> = rows.iter().map(|r| u8::from(r[1] >= 0.005)).collect();
@@ -535,10 +554,22 @@ pub fn score_with_weather_gates(
         .map(|(row, gate)| score_instant_with_surface_weather_gate(row, true, false, false, *gate))
         .collect();
     let (weights, window) = if options.apply_duration && any_active {
-        let pre: Vec<_> = instant.iter().map(|v| v[1]).collect();
-        let window = empirical::event_window_weights(&pre, &active, &widths, Some(&offsets))
-            .map_err(str::to_string)?;
-        (window.weights, window.window_minutes)
+        // Invalid samples keep their support intervals, so separated bursts
+        // cannot become adjacent in the sliding event window.
+        let mut pre = vec![0.0; input_rows.len()];
+        let mut event_active = vec![0; input_rows.len()];
+        for (i, &index) in valid_indices.iter().enumerate() {
+            pre[index] = instant[i][1];
+            event_active[index] = active[i];
+        }
+        let window =
+            empirical::event_window_weights(&pre, &event_active, &event_widths, Some(&offsets))
+                .map_err(str::to_string)?;
+        let weights: Vec<_> = valid_indices
+            .iter()
+            .map(|&index| window.weights[index])
+            .collect();
+        (weights, window.window_minutes)
     } else {
         let total: f64 = widths
             .iter()
@@ -700,18 +731,19 @@ pub fn score_with_weather_gates(
     let local_max = |field: usize| statistics[2][field];
     let (local_quality, local_peak) = if options.local_columns {
         if rows.iter().any(|r| r[11] >= 0.005) {
-            let local: Vec<_> = rows
-                .iter()
-                .map(|r| {
-                    let mut local = *r;
-                    local[..5].copy_from_slice(&r[10..15]);
-                    local[5] = 0.0;
-                    local
-                })
-                .collect();
+            // Retain the original axis and validity mask for local scoring;
+            // only valid entries receive the normalized, gated cloud ledger.
+            let mut local = input_rows.to_vec();
+            for (&index, row) in valid_indices.iter().zip(&rows) {
+                let mut local_row = *row;
+                local_row[..5].copy_from_slice(&row[10..15]);
+                local_row[5] = 0.0;
+                local[index] = local_row;
+            }
             let mut local_options = options;
             local_options.local_columns = false;
             local_options.score_ceiling = false;
+            local_options.apply_blocker_cap = false;
             let local_aod = [aod];
             let local_result = score_with_weather_gates(
                 &local,
@@ -721,12 +753,13 @@ pub fn score_with_weather_gates(
                 } else {
                     None
                 },
-                Some(&weather_gates),
+                surface_weather_gates,
             )?;
             (
                 local_result.index(),
                 local
                     .iter()
+                    .filter(|row| row[17] >= 0.5)
                     .zip(&weather_gates)
                     .map(|(row, gate)| {
                         score_instant_with_surface_weather_gate(row, true, false, false, *gate)[0]
@@ -760,11 +793,7 @@ pub fn score_with_weather_gates(
     } else {
         6
     };
-    let aod = if options.mode == Mode::Regional {
-        aod.max(0.0)
-    } else {
-        aod
-    };
+    let aod = aod.max(0.0);
     macro_rules! put {
         ($field:ident, $value:expr) => {
             result.values[Metric::$field as usize] = $value;
@@ -941,24 +970,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocker_cap_only_applies_risk_beyond_native_nonburnable_share() {
-        let mut partly_unaccounted: Row = [
-            1.0, 0.9, 2.0, 2.0, 2.0, 0.5, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
-            1.0,
-        ];
-        let scale = cap(&mut partly_unaccounted);
-        assert!((partly_unaccounted[1] - 0.615).abs() < 1e-12);
-        assert!((scale - 0.615 / 0.9).abs() < 1e-12);
-        assert!((partly_unaccounted[2] - 2.0 * scale).abs() < 1e-12);
+    fn proxy_blocker_cap_is_monotonic_in_candidate_burn() {
+        let mut capped_burns = Vec::new();
+        for burn in [0.2, 0.5, 0.8, 1.0] {
+            let mut row: Row = [
+                1.0, burn, 2.0, 2.0, 2.0, 0.35, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                2.5, 1.0,
+            ];
+            cap(&mut row);
+            capped_burns.push(row[1]);
+        }
+        assert!(capped_burns.windows(2).all(|pair| pair[1] >= pair[0]));
+        assert!((capped_burns[3] - 0.665).abs() < 1e-12);
+    }
 
-        let mut accounted: Row = [
+    #[test]
+    fn native_raytraced_burn_is_not_capped_again_by_incoming_block() {
+        let row = [
             1.0, 0.57, 1.0, 1.0, 1.0, 0.54, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
             1.0,
         ];
-        let scale = cap(&mut accounted);
-        assert_eq!(scale, 1.0);
-        assert_eq!(accounted[1], 0.57);
-        assert_eq!(accounted[2], 1.0);
+        let result = score(
+            &[row],
+            Options {
+                mode: Mode::Scalar,
+                apply_duration: false,
+                local_columns: false,
+                score_ceiling: false,
+                apply_blocker_cap: false,
+                radius_km: 200.0,
+            },
+            None,
+        )
+        .unwrap();
+        let instant = score_instant(&row, true, false);
+        assert!((result.index() - instant[0]).abs() < 1e-12);
+        assert!(result.index() > 0.55);
+
+        let full_row = [
+            1.0, 1.0, 2.5, 2.5, 2.5, 0.35, 1.0, 1.0, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let full_result = score(
+            &[full_row],
+            Options {
+                mode: Mode::Scalar,
+                apply_duration: false,
+                local_columns: false,
+                score_ceiling: false,
+                apply_blocker_cap: false,
+                radius_km: 200.0,
+            },
+            None,
+        )
+        .unwrap();
+        assert!((full_result.index() - 2.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn proxy_blocker_cap_matches_between_event_and_instant_scoring() {
+        let row = [
+            0.25, 0.25, 0.5, 0.5, 0.5, 1.0, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let event = score(
+            &[row],
+            Options {
+                mode: Mode::Scalar,
+                apply_duration: false,
+                local_columns: false,
+                score_ceiling: false,
+                apply_blocker_cap: true,
+                radius_km: 200.0,
+            },
+            None,
+        )
+        .unwrap();
+        let instant = score_instant(&row, true, true);
+        assert_eq!(event.index(), 0.0);
+        assert_eq!(instant[0], 0.0);
+        assert_eq!(instant[5], 0.0);
+        assert_eq!(event.limiting, 0);
     }
 
     #[test]
@@ -974,6 +1066,7 @@ mod tests {
                 apply_duration: false,
                 local_columns: false,
                 score_ceiling: false,
+                apply_blocker_cap: false,
                 radius_km: 200.0,
             },
             None,
@@ -984,6 +1077,19 @@ mod tests {
     }
 
     #[test]
+    fn aerosol_attenuated_burn_load_lowers_instant_quality() {
+        let mut clear_path: Row = [
+            1.0, 0.5, 1.25, 1.25, 1.25, 0.0, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            2.5, 1.0,
+        ];
+        let clear_index = score_instant(&clear_path, true, false)[0];
+        clear_path[2] *= 0.70;
+        let attenuated_index = score_instant(&clear_path, true, false)[0];
+
+        assert!(clear_index > attenuated_index);
+    }
+
+    #[test]
     fn widths_and_empty_events_preserve_api_differences() {
         assert_eq!(sample_widths(&[10.0, 0.0, 5.0]), [2.5, 2.5, 5.0]);
         let options = Options {
@@ -991,6 +1097,7 @@ mod tests {
             apply_duration: true,
             local_columns: false,
             score_ceiling: false,
+            apply_blocker_cap: false,
             radius_km: 200.0,
         };
         assert!(!score(&[], options, None).unwrap().has_samples);
@@ -1016,6 +1123,29 @@ mod tests {
             .values[Metric::DurationFactor as usize],
             0.0
         );
+    }
+
+    #[test]
+    fn invalid_samples_do_not_expand_valid_time_interval_widths() {
+        let mut rows = [[1.0; INPUT_FIELDS]; 5];
+        for (index, row) in rows.iter_mut().enumerate() {
+            row[8] = index as f64 * 5.0;
+            row[17] = f64::from(index == 0 || index == 4);
+        }
+        let result = score(
+            &rows,
+            Options {
+                mode: Mode::Scalar,
+                apply_duration: true,
+                local_columns: false,
+                score_ceiling: false,
+                apply_blocker_cap: false,
+                radius_km: 200.0,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.values[Metric::Duration as usize], 5.0);
     }
 
     fn fixture(points: usize) -> Vec<Row> {
@@ -1112,6 +1242,7 @@ mod tests {
                     apply_duration: true,
                     local_columns: true,
                     score_ceiling: mode == Mode::Scalar,
+                    apply_blocker_cap: false,
                     radius_km: 200.0,
                 };
                 let expected = score_many(&rows, points, 20, options, false).unwrap();
@@ -1199,6 +1330,7 @@ mod tests {
             apply_duration: true,
             local_columns: false,
             score_ceiling: true,
+            apply_blocker_cap: false,
             radius_km: 200.0,
         };
         let without_ceiling = score(
@@ -1248,6 +1380,7 @@ mod tests {
                 apply_duration: false,
                 local_columns: false,
                 score_ceiling: true,
+                apply_blocker_cap: false,
                 radius_km: 200.0,
             },
             None,
@@ -1271,6 +1404,7 @@ mod tests {
             apply_duration: false,
             local_columns: false,
             score_ceiling: false,
+            apply_blocker_cap: false,
             radius_km: 200.0,
         };
         let clear_res = score(&[make(1.0)], options, None).unwrap();
@@ -1333,6 +1467,7 @@ mod tests {
                 apply_duration: false,
                 local_columns: false,
                 score_ceiling: false,
+                apply_blocker_cap: false,
                 radius_km: 200.0,
             },
             None,
@@ -1349,5 +1484,73 @@ mod tests {
             + value(Metric::CeilingDelta)
             + value(Metric::ResponseDelta);
         assert!((composed - score.index()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn scalar_aod_excludes_invalid_rows() {
+        let valid = [
+            0.8, 0.8, 2.0, 2.0, 2.0, 0.0, 1.0, 0.8, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let invalid = [
+            0.8, 0.8, 2.0, 2.0, 2.0, 0.0, 1.0, 0.8, 0.0, 9.8, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            0.0,
+        ];
+        let result = score(
+            &[valid, invalid],
+            Options {
+                mode: Mode::Scalar,
+                apply_duration: false,
+                local_columns: false,
+                score_ceiling: false,
+                apply_blocker_cap: false,
+                radius_km: 200.0,
+            },
+            None,
+        )
+        .unwrap();
+        assert!((result.values[Metric::LocalAod as usize] - 0.2).abs() < 1e-12);
+        assert!((result.values[Metric::QualityAod as usize] - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn scalar_aod_clamps_negative_samples_to_match_instant() {
+        let negative = [
+            0.8, 0.8, 2.0, 2.0, 2.0, 0.0, 1.0, 0.8, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let positive = [
+            0.8, 0.8, 2.0, 2.0, 2.0, 0.0, 1.0, 0.8, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        let opts = Options {
+            mode: Mode::Scalar,
+            apply_duration: false,
+            local_columns: false,
+            score_ceiling: false,
+            apply_blocker_cap: false,
+            radius_km: 200.0,
+        };
+        let neg_only = score(&[negative], opts, None).unwrap();
+        let neg_instant = score_instant(&negative, true, false);
+        assert_eq!(neg_only.values[Metric::LocalAod as usize], 0.0);
+        assert_eq!(neg_only.values[Metric::QualityAod as usize], 0.0);
+        assert_eq!(neg_only.values[Metric::LocalAod as usize], neg_instant[17]);
+        assert_eq!(
+            neg_only.values[Metric::QualityAod as usize],
+            neg_instant[18]
+        );
+
+        let pos_instant = score_instant(&positive, true, false);
+        let expected_mean = 0.5 * (neg_instant[17] + pos_instant[17]);
+        assert!((expected_mean - 0.25).abs() < 1e-12);
+
+        let paired = score(&[negative, positive], opts, None).unwrap();
+        assert!((paired.values[Metric::LocalAod as usize] - expected_mean).abs() < 1e-12);
+        assert!((paired.values[Metric::QualityAod as usize] - expected_mean).abs() < 1e-12);
+
+        let via_override = score(&[negative, positive], opts, Some(&[-0.5, 0.5])).unwrap();
+        assert!((via_override.values[Metric::LocalAod as usize] - expected_mean).abs() < 1e-12);
+        assert!((via_override.values[Metric::QualityAod as usize] - expected_mean).abs() < 1e-12);
     }
 }

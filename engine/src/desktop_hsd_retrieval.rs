@@ -20,8 +20,8 @@ const CACHE_SCHEMA_VERSION: u64 = 2;
 const FRAME_SCHEMA_VERSION: u64 = 1;
 const CACHE_ALGORITHM: &str = "ahi-hsd-calibrated-frame-v1";
 const PROJECTION_IDENTITY: &str = "ahi-geos9-himawari9-full-disk-5500x5500-v1";
-const CLOUD_COLUMN_SCHEMA_VERSION: u64 = 4;
-const CLOUD_COLUMN_ALGORITHM: &str = "ahi-calibrated-cloud-column-v4";
+const CLOUD_COLUMN_SCHEMA_VERSION: u64 = 7;
+const CLOUD_COLUMN_ALGORITHM: &str = "ahi-calibrated-cloud-column-v7";
 const MAX_SAMPLES: usize = 256;
 const MAX_LEVELS: usize = 256;
 const MAX_FRAME_CACHE: usize = 64;
@@ -49,6 +49,8 @@ pub(crate) struct Sample {
     pub(crate) b07: Option<f64>,
     pub(crate) b13: Option<f64>,
     pub(crate) b15: Option<f64>,
+    #[serde(default)]
+    pub(crate) observation_time_utc: Option<String>,
     pub(crate) motion_dx_px_per_hour: f64,
     pub(crate) motion_dy_px_per_hour: f64,
     pub(crate) prior: Prior,
@@ -124,6 +126,8 @@ pub(crate) struct OutputColumn {
     pub(crate) schema_version: u64,
     pub(crate) algorithm: String,
     pub(crate) valid_time_utc: String,
+    #[serde(default)]
+    pub(crate) observation_time_utc: Option<String>,
     pub(crate) lat: f64,
     pub(crate) lon: f64,
     pub(crate) distance_km: f64,
@@ -221,6 +225,7 @@ impl OutputColumn {
             schema_version: CLOUD_COLUMN_SCHEMA_VERSION,
             algorithm: CLOUD_COLUMN_ALGORITHM.into(),
             valid_time_utc: time_contract::iso(valid_time),
+            observation_time_utc: Some(time_contract::iso(valid_time)),
             lat,
             lon,
             distance_km,
@@ -262,6 +267,7 @@ pub(crate) struct BundleVersion {
 #[derive(Clone)]
 pub(crate) struct FrameContract {
     pub(crate) valid_time: DateTime<Utc>,
+    pub(crate) observation_time: DateTime<Utc>,
     pub(crate) source: String,
     pub(crate) quality: String,
     pub(crate) range_bytes: u64,
@@ -381,6 +387,17 @@ pub(crate) fn frame(path: &Path) -> Result<FrameContract, String> {
     }
     let valid_time =
         time_contract::parse_utc(metadata_string(&verified.metadata, "valid_time_utc")?)?;
+    let observation_time = match verified.metadata.get("observation_time_utc") {
+        Some(value) => time_contract::parse_utc(
+            value
+                .as_str()
+                .ok_or("HSD observation_time_utc must be a string")?,
+        )?,
+        None => valid_time,
+    };
+    if observation_time > valid_time {
+        return Err("HSD observation time cannot be after its valid time".into());
+    }
     let ready_time =
         time_contract::parse_utc(metadata_string(&verified.metadata, "ready_time_utc")?)?;
     if ready_time != valid_time + chrono::Duration::minutes(5) {
@@ -405,6 +422,7 @@ pub(crate) fn frame(path: &Path) -> Result<FrameContract, String> {
     }
     Ok(FrameContract {
         valid_time,
+        observation_time,
         source: source.to_owned(),
         quality: quality.to_owned(),
         range_bytes,
@@ -528,7 +546,8 @@ fn candidate_layers(prior: &Prior, top: f64, probability: f64) -> Vec<Level> {
         .levels
         .iter()
         .filter(|level| {
-            level.height_asl_m <= top + 900.0
+            level.height_asl_m >= prior.terrain_asl_m
+                && level.height_asl_m <= top + 900.0
                 && (level
                     .model_cloud_fraction
                     .is_some_and(|value| value >= 0.10)
@@ -560,6 +579,18 @@ fn candidate_layers(prior: &Prior, top: f64, probability: f64) -> Vec<Level> {
     } else {
         selected
     }
+}
+
+fn low_level_model_cloud_support(prior: &Prior) -> f64 {
+    prior
+        .levels
+        .iter()
+        .filter(|level| {
+            level.height_asl_m >= prior.terrain_asl_m
+                && level.height_asl_m - prior.terrain_asl_m <= 3500.0
+        })
+        .filter_map(|level| level.model_cloud_fraction)
+        .fold(0.0_f64, f64::max)
 }
 
 fn same_level(left: &Level, right: &Level) -> bool {
@@ -681,6 +712,28 @@ fn height_probabilities(
     result
 }
 
+fn cumulative_low_cloud_probability(
+    profiles: &[BTreeMap<String, f64>],
+    levels: &[Level],
+    top: f64,
+) -> f64 {
+    profiles
+        .iter()
+        .zip(levels)
+        .map(|(profile, level)| {
+            let cutoff = top.min(level.height_asl_m + 1200.0);
+            profile
+                .iter()
+                .filter_map(|(height, probability)| {
+                    let height = height.parse::<f64>().ok()?;
+                    (height <= cutoff && probability.is_finite()).then_some(*probability)
+                })
+                .fold(0.0_f64, f64::max)
+        })
+        .sum::<f64>()
+        .clamp(0.0, 1.0)
+}
+
 fn clear_evidence(source: &str, prior: &Prior, b07: f64, b13: f64, b15: f64) -> bool {
     if !source.starts_with("noaa-himawari9-hsd-calibrated:") {
         return false;
@@ -719,6 +772,7 @@ fn output_column(
     sample: &Sample,
     prior: &Prior,
     valid_time: DateTime<Utc>,
+    observation_time: DateTime<Utc>,
     source: &str,
     base: Option<(f64, f64, f64, String)>,
     top: Option<f64>,
@@ -733,6 +787,7 @@ fn output_column(
         schema_version: CLOUD_COLUMN_SCHEMA_VERSION,
         algorithm: CLOUD_COLUMN_ALGORITHM.into(),
         valid_time_utc: time_contract::iso(valid_time),
+        observation_time_utc: Some(time_contract::iso(observation_time)),
         lat: sample.lat,
         lon: sample.lon,
         distance_km: sample.distance_km,
@@ -765,6 +820,15 @@ pub(crate) fn retrieve(
     frame_quality: &str,
 ) -> Result<Vec<OutputColumn>, String> {
     validate_prior(&sample.prior, valid_time, sample)?;
+    let observation_time = sample
+        .observation_time_utc
+        .as_deref()
+        .map(time_contract::parse_utc)
+        .transpose()?
+        .unwrap_or(valid_time);
+    if observation_time > valid_time {
+        return Err("HSD observation time cannot be after its valid time".into());
+    }
     if !finite(sample.lat)
         || !(-90.0..=90.0).contains(&sample.lat)
         || !finite(sample.lon)
@@ -794,24 +858,20 @@ pub(crate) fn retrieve(
             lon: sample.lon,
             elevation_m: sample.prior.terrain_asl_m,
         },
-        valid_time,
+        observation_time,
     )[0];
     let inversion_ambiguous = sample.prior.surface_temperature_k.is_none()
         && sun_elevation < 0.0
         && cloud_top(&sample.prior, b13)
             .is_some_and(|top| top - sample.prior.terrain_asl_m <= 3500.0);
+    let mut cirrus_rescued = false;
     if inversion_ambiguous {
         // A cold ground surface under a nocturnal inversion can be colder than
         // the lowest pressure level. Require independent evidence in that case.
-        let model_support = sample
-            .prior
-            .levels
-            .iter()
-            .filter(|level| level.height_asl_m - sample.prior.terrain_asl_m <= 3500.0)
-            .filter_map(|level| level.model_cloud_fraction)
-            .fold(0.0_f64, f64::max);
+        let model_support = low_level_model_cloud_support(&sample.prior);
         let fog = ((b13 - b07 - 1.5) / 2.5).clamp(0.0, 1.0);
         let cirrus = ((b13 - b15 - 1.5) / 2.5).clamp(0.0, 1.0);
+        cirrus_rescued = cirrus > model_support.max(fog) && model_support.max(fog) < 0.35;
         cloud_probability *= model_support.max(fog).max(cirrus);
     }
     if cloud_probability < 0.20 {
@@ -820,6 +880,7 @@ pub(crate) fn retrieve(
             sample,
             &sample.prior,
             valid_time,
+            observation_time,
             source,
             None,
             None,
@@ -848,21 +909,22 @@ pub(crate) fn retrieve(
         supports.push(nearest_level(&sample.prior.levels, top).clone());
     }
     let weights = layer_weights(&supports, &sample.prior, top);
+    let profiles: Vec<BTreeMap<String, f64>> = supports
+        .iter()
+        .zip(&weights)
+        .map(|(level, weight)| {
+            height_probabilities(&sample.prior, top, cloud_probability * weight, level)
+        })
+        .collect();
+    let low_probability = cumulative_low_cloud_probability(&profiles, &supports, top);
     let mut columns = Vec::new();
     for (index, level) in supports.iter().enumerate() {
-        let layer_probability = cloud_probability * weights[index];
         let (p10, p50, p90, base_source) = cloud_base(&sample.prior, level, top);
-        let profile = height_probabilities(&sample.prior, top, layer_probability, level);
+        let profile = profiles[index].clone();
         let low_top = top - sample.prior.terrain_asl_m <= 3500.0;
-        let low_probability = profile
-            .iter()
-            .filter(|(height, _)| {
-                let height = height.parse::<f64>().unwrap_or(f64::NAN);
-                height <= top.min(level.height_asl_m + 1200.0)
-            })
-            .map(|(_, probability)| *probability)
-            .fold(0.0, f64::max);
-        let low_state = if low_top
+        let low_state = if cirrus_rescued {
+            "unknown"
+        } else if low_top
             && low_probability
                 >= 0.55 + 0.15 * ((sample.prior.terrain_asl_m - 1500.0) / 2000.0).clamp(0.0, 1.0)
             && level.height_asl_m - sample.prior.terrain_asl_m <= 3500.0
@@ -877,6 +939,7 @@ pub(crate) fn retrieve(
             sample,
             &sample.prior,
             valid_time,
+            observation_time,
             source,
             Some((p10, p50, p90, base_source.to_owned())),
             Some(top),
@@ -884,7 +947,11 @@ pub(crate) fn retrieve(
             Some(cloud_probability),
             low_state,
             quality(frame_quality, cloud_probability),
-            "unknown",
+            if cirrus_rescued {
+                "high_thin_cirrus_proxy"
+            } else {
+                "unknown"
+            },
             format!("hsd-b13-top-proxy+{base_source}"),
         ));
     }
@@ -917,6 +984,25 @@ pub(crate) fn retrieve(
 mod tests {
     use super::*;
 
+    #[test]
+    fn cloud_column_output_advertises_the_new_retrieval_contract() {
+        let output = OutputColumn::unknown(
+            time_contract::parse_utc("2026-12-01T20:00:00Z").unwrap(),
+            30.0,
+            120.0,
+            0.0,
+            0.0,
+            Some(0.0),
+            "hsd",
+            "fixture",
+            "gfs",
+            0.0,
+            0.0,
+        );
+        assert_eq!(output.schema_version, 7);
+        assert_eq!(output.algorithm, "ahi-calibrated-cloud-column-v7");
+    }
+
     fn inversion_sample() -> Sample {
         serde_json::from_value(json!({
             "lat":30.0,"lon":120.0,"distance_km":0.0,"bearing_deg":0.0,
@@ -930,6 +1016,22 @@ mod tests {
                     {"pressure_hpa":700,"height_asl_m":3000.0,"temperature_k":272.0,"rh_percent":50.0}
                 ]}
         })).unwrap()
+    }
+
+    fn level(
+        pressure_hpa: i64,
+        height_asl_m: f64,
+        temperature_k: f64,
+        rh_percent: f64,
+        model_cloud_fraction: f64,
+    ) -> Level {
+        Level {
+            pressure_hpa,
+            height_asl_m,
+            temperature_k: Some(temperature_k),
+            rh_percent: Some(rh_percent),
+            model_cloud_fraction: Some(model_cloud_fraction),
+        }
     }
 
     #[test]
@@ -948,6 +1050,140 @@ mod tests {
         assert_eq!(surface_temperature(&sample.prior), Some(282.0));
         sample.prior.surface_temperature_k = Some(f64::NAN);
         assert!(retrieve(&sample, time, "hsd", "high").is_err());
+    }
+
+    #[test]
+    fn advected_ir_uses_observation_sun_time_and_keeps_target_valid_time() {
+        let observation_time = time_contract::parse_utc("2026-12-07T08:00:00Z").unwrap();
+        let target_time = time_contract::parse_utc("2026-12-07T12:00:00Z").unwrap();
+        let observer = crate::astronomy::Point {
+            lat: 30.0,
+            lon: 120.0,
+            elevation_m: 0.0,
+        };
+        assert!(crate::astronomy::position(observer, observation_time)[0] > 0.0);
+        assert!(crate::astronomy::position(observer, target_time)[0] < 0.0);
+
+        let mut sample = inversion_sample();
+        sample.prior.valid_time_utc = time_contract::iso(target_time);
+        sample.observation_time_utc = Some(time_contract::iso(observation_time));
+        let columns = retrieve(&sample, target_time, "hsd", "high").unwrap();
+        assert!(!columns.is_empty());
+        assert_eq!(columns[0].valid_time_utc, time_contract::iso(target_time));
+        assert_eq!(
+            columns[0].observation_time_utc.as_deref(),
+            Some(time_contract::iso(observation_time).as_str())
+        );
+        assert!(columns[0]
+            .horizontal_cloud_probability
+            .is_some_and(|probability| probability >= 0.20));
+
+        sample.observation_time_utc = None;
+        let target_as_observation = retrieve(&sample, target_time, "hsd", "high").unwrap();
+        assert_eq!(target_as_observation[0].low_cloud_state, "unknown");
+        assert_eq!(target_as_observation[0].horizontal_cloud_probability, None);
+    }
+
+    #[test]
+    fn cirrus_rescue_does_not_mark_a_nocturnal_low_cloud_as_detected() {
+        let mut sample = inversion_sample();
+        sample.b07 = Some(282.0);
+        sample.b13 = Some(282.0);
+        sample.b15 = Some(270.0);
+        sample.prior.levels = vec![
+            level(925, 750.0, 300.0, 70.0, 0.0),
+            level(850, 1500.0, 282.0, 70.0, 0.0),
+            level(700, 3000.0, 270.0, 50.0, 0.0),
+        ];
+        let valid_time = time_contract::parse_utc(&sample.prior.valid_time_utc).unwrap();
+
+        let columns = retrieve(&sample, valid_time, "hsd", "high").unwrap();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].low_cloud_state, "unknown");
+        assert_eq!(columns[0].cloud_type, "high_thin_cirrus_proxy");
+        assert!(columns[0].horizontal_cloud_probability.unwrap() > 0.9);
+    }
+
+    #[test]
+    fn candidate_layers_excludes_subterranean_cloud_evidence() {
+        let mut prior = inversion_sample().prior;
+        prior.terrain_asl_m = 2000.0;
+        prior.levels = vec![
+            level(925, 1500.0, 285.0, 99.0, 0.99),
+            level(850, 2600.0, 278.0, 80.0, 0.80),
+        ];
+
+        let candidates = candidate_layers(&prior, 2600.0, 0.9);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].pressure_hpa, 850);
+    }
+
+    #[test]
+    fn inversion_support_ignores_subterranean_cloud_fraction() {
+        let mut prior = inversion_sample().prior;
+        prior.terrain_asl_m = 2000.0;
+        prior.levels = vec![
+            level(925, 1500.0, 285.0, 99.0, 0.99),
+            level(850, 2600.0, 278.0, 70.0, 0.20),
+            level(700, 6000.0, 268.0, 99.0, 1.00),
+        ];
+
+        assert_eq!(low_level_model_cloud_support(&prior), 0.20);
+    }
+
+    #[test]
+    fn low_cloud_detection_accumulates_probability_across_split_layers() {
+        let mut sample = inversion_sample();
+        sample.b07 = Some(290.0);
+        sample.b13 = Some(270.0);
+        sample.b15 = Some(268.0);
+        sample.prior.surface_temperature_k = Some(290.0);
+        sample.prior.levels = vec![
+            level(925, 800.0, 290.0, 80.0, 0.80),
+            level(700, 2600.0, 270.0, 80.0, 0.80),
+            level(600, 3000.0, 260.0, 50.0, 0.00),
+        ];
+        let valid_time = time_contract::parse_utc(&sample.prior.valid_time_utc).unwrap();
+
+        let columns = retrieve(&sample, valid_time, "hsd", "high").unwrap();
+        assert_eq!(columns.len(), 2);
+        assert!(columns
+            .iter()
+            .all(|column| column.low_cloud_state == "detected"));
+        assert!(columns
+            .iter()
+            .all(|column| column.schema_version == CLOUD_COLUMN_SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn weak_low_cloud_probability_does_not_accumulate_gaussian_overlap_above_detection_gate() {
+        let levels = vec![
+            level(925, 760.0, 288.0, 85.0, 0.25),
+            level(850, 1460.0, 284.0, 85.0, 0.25),
+            level(800, 1950.0, 281.0, 85.0, 0.25),
+            level(750, 2470.0, 278.0, 85.0, 0.25),
+            level(700, 3010.0, 274.0, 85.0, 0.25),
+        ];
+        let mut profile = BTreeMap::new();
+        for lvl in &levels {
+            let w = (-0.5 * ((lvl.height_asl_m - 1950.0) / 950.0).powi(2)).exp();
+            profile.insert(lvl.height_asl_m.to_string(), 0.23 * w);
+        }
+        let weak = cumulative_low_cloud_probability(&[profile], &[levels[2].clone()], 3100.0);
+        assert!(
+            weak < 0.25,
+            "single weak 0.23 cloud probability inflated across vertical grid to {weak}"
+        );
+
+        let split_a = BTreeMap::from([("1500".into(), 0.45), ("1600".into(), 0.40)]);
+        let split_b = BTreeMap::from([("1500".into(), 0.45), ("1600".into(), 0.40)]);
+        let split_levels = vec![
+            level(850, 1500.0, 284.0, 90.0, 0.8),
+            level(825, 1600.0, 283.0, 90.0, 0.8),
+        ];
+        let recombined =
+            cumulative_low_cloud_probability(&[split_a, split_b], &split_levels, 3100.0);
+        assert!((recombined - 0.90).abs() < 1e-12);
     }
 }
 
@@ -1093,8 +1329,12 @@ pub fn execute(params: Params) -> Result<Value, String> {
     let mut output_columns: Vec<Vec<OutputColumn>> = Vec::with_capacity(params.samples.len());
     let mut samples = Vec::with_capacity(params.samples.len());
     for sample in &params.samples {
+        let mut sample = sample.clone();
+        sample
+            .observation_time_utc
+            .get_or_insert_with(|| time_contract::iso(contract.observation_time));
         let columns = retrieve(
-            sample,
+            &sample,
             contract.valid_time,
             &contract.source,
             &contract.quality,
@@ -1116,16 +1356,17 @@ pub fn execute(params: Params) -> Result<Value, String> {
         }
     }
     let contract_name = if params.metrics {
-        "rust-desktop-nowcast-hsd-retrieval-v3"
+        "rust-desktop-nowcast-hsd-retrieval-v6"
     } else if params.compact {
-        "rust-desktop-nowcast-hsd-retrieval-v2"
+        "rust-desktop-nowcast-hsd-retrieval-v5"
     } else {
-        "rust-desktop-nowcast-hsd-retrieval-v1"
+        "rust-desktop-nowcast-hsd-retrieval-v4"
     };
     let mut response = json!({
         "contract": contract_name,
         "runtime_python_used": false,
         "valid_time_utc": time_contract::iso(contract.valid_time),
+        "observation_time_utc": time_contract::iso(contract.observation_time),
         "source": contract.source,
         "samples": samples,
     });

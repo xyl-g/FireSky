@@ -35,6 +35,12 @@ pub fn interpolate_aod(points: &[(f64, f64)], wavelength: f64) -> Result<f64, St
         return Err("AOD wavelengths must be finite and positive".into());
     }
     usable.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    for pair in usable.windows(2) {
+        if pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1 {
+            return Err("conflicting AOD values for duplicate wavelength".into());
+        }
+    }
+    usable.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
     if usable.len() < 2 || wavelength < usable[0].0 || wavelength > usable[usable.len() - 1].0 {
         return Err("wavelength is outside the positive CAMS AOD range".into());
     }
@@ -64,18 +70,26 @@ pub fn angstrom(
     wavelength_a: f64,
     wavelength_b: f64,
 ) -> Result<f64, String> {
-    if first <= 0.0 || second <= 0.0 || !(first + second).is_finite() {
+    if !first.is_finite()
+        || !second.is_finite()
+        || first <= 0.0
+        || second <= 0.0
+        || !wavelength_a.is_finite()
+        || !wavelength_b.is_finite()
+        || wavelength_a <= 0.0
+        || wavelength_b <= 0.0
+    {
         return Err("AOD values must be finite and positive".into());
     }
-    if wavelength_b == 0.0 {
-        return Err("Angstrom reference wavelength cannot be zero".into());
-    }
-    let ratio = first / second;
-    let wave_ratio = wavelength_a / wavelength_b;
-    if ratio <= 0.0 || wave_ratio <= 0.0 || wave_ratio.is_nan() || wave_ratio == 1.0 {
+    let log_wave_ratio = wavelength_a.ln() - wavelength_b.ln();
+    if log_wave_ratio == 0.0 || !log_wave_ratio.is_finite() {
         return Err("invalid Angstrom logarithm or wavelength separation".into());
     }
-    Ok(-ratio.ln() / wave_ratio.ln())
+    let exponent = -(first.ln() - second.ln()) / log_wave_ratio;
+    if !exponent.is_finite() {
+        return Err("Angstrom exponent is not finite".into());
+    }
+    Ok(exponent)
 }
 
 fn sorted_profile(values: &[f64], levels: &[f64]) -> Result<Vec<(f64, f64)>, String> {
@@ -160,10 +174,14 @@ pub fn middle_layer(
         }
     }
     integration.push((upper, interpolate_profile(&profile, upper)));
+    let peak_km_inv = integration
+        .iter()
+        .map(|point| point.1 * 1000.0)
+        .fold(0.0, f64::max);
     let km_values: Vec<_> = selected.iter().map(|p| p.1 * 1000.0).collect();
     Ok(MiddleLayer {
         count: selected.len(),
-        peak_km_inv: km_values.iter().copied().fold(0.0, f64::max),
+        peak_km_inv,
         optical_depth: trapezoid(&integration),
         seasoning_fraction: km_values
             .iter()
@@ -182,7 +200,7 @@ pub fn relative_airmass(elevation: f64) -> f64 {
         return f64::INFINITY;
     }
     let e = elevation.min(90.0);
-    1.0 / (e.to_radians().sin() + 0.50572 * (e + 6.079).powf(-1.6364))
+    1.0 / (e.to_radians().sin() + 0.50572 * (e + 6.07995).powf(-1.6364))
 }
 
 pub fn direct_transmission(aod: f64, elevation: f64) -> f64 {
@@ -195,8 +213,8 @@ pub fn direct_transmission(aod: f64, elevation: f64) -> f64 {
 }
 
 pub fn hg_phase(g: f64, angle: f64) -> Result<f64, String> {
-    if angle.is_infinite() {
-        return Err("scattering angle cannot be infinite".into());
+    if !angle.is_finite() {
+        return Err("scattering angle must be finite".into());
     }
     // Python min(0.999, NaN) retains its first operand.
     let g = if g < 0.999 { g } else { 0.999 };
@@ -399,6 +417,33 @@ mod tests {
         assert_eq!(direct_transmission(f64::NAN, 20.), 1.);
         assert_eq!(relative_airmass(f64::NAN), f64::INFINITY);
     }
+
+    #[test]
+    fn angstrom_rejects_two_negative_wavelengths() {
+        assert!(angstrom(0.4, 0.2, -400.0, -800.0).is_err());
+    }
+
+    #[test]
+    fn angstrom_avoids_overflowing_the_aod_ratio() {
+        let exponent = angstrom(1e308, 1e-308, 400.0, 800.0).unwrap();
+        assert!(exponent.is_finite());
+        assert!(exponent > 2000.0);
+    }
+
+    #[test]
+    fn hg_phase_rejects_nan_scattering_angle() {
+        assert!(hg_phase(0.5, f64::NAN).is_err());
+    }
+
+    #[test]
+    fn middle_layer_peak_includes_interpolated_height_bounds() {
+        let levels = LEVELS.map(f64::from);
+        let mut values = [0.00002; 8];
+        values[2] = 0.0002;
+        let layer = middle_layer(&values, &levels, 2000.0, 8000.0).unwrap();
+        assert!(layer.peak_km_inv > 0.02);
+    }
+
     #[test]
     fn profile_boundaries_are_interpolated_not_clipped_to_levels() {
         let levels = LEVELS.map(f64::from);

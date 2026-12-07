@@ -326,6 +326,7 @@ fn model_candidates(
         }
     };
     let all = cache_retention::walk(root)?;
+    let sidecar_index = cache_retention::SidecarIndex::build(&all);
     let mut out = Vec::new();
     for grib in gribs {
         check(cancel)?;
@@ -337,7 +338,7 @@ fn model_candidates(
         }
         let rel = relative_path(root, &grib)?;
         let mut sidecars = Vec::new();
-        for path in cache_retention::related_files(&grib, scope.model_source(), &all) {
+        for path in sidecar_index.related_files(&grib, scope.model_source()) {
             if path == grib {
                 continue;
             }

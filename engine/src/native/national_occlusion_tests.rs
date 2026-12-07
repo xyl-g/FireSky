@@ -1269,10 +1269,11 @@ fn saturated_all_sky_area_does_not_apply_a_second_incoming_cloud_penalty() {
         assert_eq!(out[VIEW_DIAGNOSTIC_OFFSET], 1.0);
         assert!(out[VIEW_DIAGNOSTIC_OFFSET + 1] > 0.5);
         let row = crate::quality::ledger_row(&out, &samples, 0.0);
-        let capped = crate::native::quality::score_instant(&row, true, true);
-        let uncapped = crate::native::quality::score_instant(&row, true, false);
-        assert!((capped[6] - f64::from(out[44])).abs() < 1e-6);
-        assert!((capped[0] - uncapped[0]).abs() < 1e-6);
+        let raytraced = crate::native::quality::score_instant(&row, true, false);
+        let proxy_capped = crate::native::quality::score_instant(&row, true, true);
+        assert!((raytraced[6] - f64::from(out[44])).abs() < 1e-6);
+        assert!(proxy_capped[6] <= raytraced[6] + 1e-6);
+        assert!(proxy_capped[0] <= raytraced[0] + 1e-6);
         let mut audit = PathAuditSummary::default();
         batch.assess_observer_sky_v2_with_audit(0, &mut out, &mut buffers, &mut audit);
         assert!(

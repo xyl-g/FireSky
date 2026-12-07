@@ -714,9 +714,31 @@ fn load_index(
     rebuild_locked(root, &path)
 }
 
+fn refresh_directory_stamps(
+    root: &Path,
+    existing: &[Stamp],
+    target_dir: &Path,
+) -> Result<Vec<Stamp>, String> {
+    let mut updated = existing.to_vec();
+    let mut current = Some(target_dir);
+    while let Some(dir) = current {
+        let stamp = Stamp::new(root, dir)?;
+        match updated.binary_search_by(|s| s.path.cmp(&stamp.path)) {
+            Ok(pos) => updated[pos] = stamp,
+            Err(pos) => updated.insert(pos, stamp),
+        }
+        if dir == root {
+            break;
+        }
+        current = dir.parent();
+    }
+    Ok(updated)
+}
+
 pub struct GfsClient {
     config: Config,
     cancel: Option<Arc<AtomicBool>>,
+    http_client: OnceLock<Client>,
 }
 impl GfsClient {
     pub fn new(config: Config) -> Result<Self, String> {
@@ -724,6 +746,7 @@ impl GfsClient {
         Ok(Self {
             config,
             cancel: None,
+            http_client: OnceLock::new(),
         })
     }
     /// Interactive variant: the flag is checked inside transfer read loops so
@@ -736,7 +759,23 @@ impl GfsClient {
         Ok(Self {
             config,
             cancel: Some(cancel),
+            http_client: OnceLock::new(),
         })
+    }
+    fn http_client(&self) -> Result<&Client, String> {
+        if let Some(client) = self.http_client.get() {
+            return Ok(client);
+        }
+        let client = crate::http_client::builder()
+            .timeout(Duration::from_secs_f64(self.config.timeout_seconds))
+            .connect_timeout(Duration::from_secs_f64(self.config.timeout_seconds))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .referer(false)
+            .retry(reqwest::retry::never())
+            .user_agent("firesky/0.1 burning-sunset-engine")
+            .build()
+            .map_err(|e| e.without_url().to_string())?;
+        Ok(self.http_client.get_or_init(|| client))
     }
     fn check_cancelled(&self) -> Result<(), String> {
         if self
@@ -1011,7 +1050,17 @@ impl GfsClient {
                 if entries.len() > MAX_ENTRIES {
                     return Err("GFS metadata index exceeds 100000 entries".into());
                 }
-                let (_, directories) = walk(root, false)?;
+                let directories = if let Some(parent) = metadata_path.parent() {
+                    refresh_directory_stamps(root, &previous.directories, parent)
+                        .unwrap_or_else(|_| Vec::new())
+                } else {
+                    Vec::new()
+                };
+                let directories = if directories.iter().any(|s| s.path == Path::new(".")) {
+                    directories
+                } else {
+                    walk(root, false)?.1
+                };
                 let index = Arc::new(Index {
                     format: INDEX_FORMAT.into(),
                     cache_root: previous.cache_root.clone(),
@@ -1065,15 +1114,7 @@ impl GfsClient {
         if fs::symlink_metadata(&target).is_ok_and(|m| !m.file_type().is_file()) {
             return Err("GFS destination is not a regular file".into());
         }
-        let client = crate::http_client::builder()
-            .timeout(Duration::from_secs_f64(self.config.timeout_seconds))
-            .connect_timeout(Duration::from_secs_f64(self.config.timeout_seconds))
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .referer(false)
-            .retry(reqwest::retry::never())
-            .user_agent("firesky/0.1 burning-sunset-engine")
-            .build()
-            .map_err(|e| e.without_url().to_string())?;
+        let client = self.http_client()?;
         let mut last_error = String::new();
         for attempt in 1..=self.config.download_attempts {
             self.check_cancelled()?;

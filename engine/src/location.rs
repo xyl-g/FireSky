@@ -952,7 +952,7 @@ impl Config {
     /// overestimates by the ocean fraction — an honest upper bound, never a
     /// fabricated exact size.
     fn estimate_bulk_bytes(&self, candidates: &[String]) -> Option<u64> {
-        if candidates.len() < 12 {
+        if candidates.len() < 12 || self.check_cancelled().is_err() {
             return None;
         }
         // 12 spread positions proportional to the candidate length — the
@@ -960,18 +960,31 @@ impl Config {
         // the global set, so fixed global indices would go out of bounds.
         let len = candidates.len();
         let indices: Vec<usize> = (0..12).map(|k| len * k / 12).collect();
-        let mut sampled = 0usize;
-        let mut total = 0u64;
-        for index in indices {
-            match self.head_tile_size(&candidates[index]) {
-                Some(size) => {
-                    sampled += 1;
-                    total += size;
-                }
-                None => {}
+        let cursor = AtomicUsize::new(0);
+        let sampled = AtomicUsize::new(0);
+        let total = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| loop {
+                    if self.check_cancelled().is_err() {
+                        return;
+                    }
+                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                    if pos >= indices.len() {
+                        return;
+                    }
+                    if let Some(size) = self.head_tile_size(&candidates[indices[pos]]) {
+                        sampled.fetch_add(1, Ordering::Relaxed);
+                        total.fetch_add(size, Ordering::Relaxed);
+                    }
+                });
             }
+        });
+        if self.check_cancelled().is_err() {
+            return None;
         }
-        (sampled > 0).then(|| total / sampled as u64 * candidates.len() as u64)
+        let count = sampled.load(Ordering::Relaxed);
+        (count > 0).then(|| total.load(Ordering::Relaxed) / count as u64 * candidates.len() as u64)
     }
 
     fn head_tile_size(&self, name: &str) -> Option<u64> {
@@ -1073,6 +1086,7 @@ impl Config {
         let received = AtomicU64::new(0);
         let cancelled = AtomicBool::new(false);
         let disk_stopped = AtomicBool::new(false);
+        let progress_gate: Mutex<(Option<Instant>, usize)> = Mutex::new((None, 0));
         let total = candidates.len();
         let workers = total.min(4).max(1);
         std::thread::scope(|scope| {
@@ -1156,18 +1170,36 @@ impl Config {
                         + downloaded.load(Ordering::Relaxed)
                         + absent.load(Ordering::Relaxed)
                         + failed.load(Ordering::Relaxed);
-                    let _ = progress(json!({"terrain": {
-                        "stage": "global",
-                        "candidates": total,
-                        "resolved": resolved,
-                        "existing": existing.load(Ordering::Relaxed),
-                        "downloaded": downloaded.load(Ordering::Relaxed),
-                        "absent": absent.load(Ordering::Relaxed),
-                        "failed": failed.load(Ordering::Relaxed),
-                        "received_bytes": received.load(Ordering::Relaxed),
-                        "percent": (resolved as f64 / total as f64 * 100.0).min(100.0),
-                        "current_tile": name,
-                    }}));
+                    let should_emit = if resolved >= total {
+                        true
+                    } else if let Ok(mut gate) = progress_gate.try_lock() {
+                        let now = Instant::now();
+                        let step_bucket = (resolved * 200) / total.max(1);
+                        let due = gate.0.is_none_or(|last| {
+                            now.duration_since(last) >= Duration::from_millis(100)
+                        }) || step_bucket > gate.1;
+                        if due {
+                            gate.0 = Some(now);
+                            gate.1 = step_bucket;
+                        }
+                        due
+                    } else {
+                        false
+                    };
+                    if should_emit {
+                        let _ = progress(json!({"terrain": {
+                            "stage": "global",
+                            "candidates": total,
+                            "resolved": resolved,
+                            "existing": existing.load(Ordering::Relaxed),
+                            "downloaded": downloaded.load(Ordering::Relaxed),
+                            "absent": absent.load(Ordering::Relaxed),
+                            "failed": failed.load(Ordering::Relaxed),
+                            "received_bytes": received.load(Ordering::Relaxed),
+                            "percent": (resolved as f64 / total as f64 * 100.0).min(100.0),
+                            "current_tile": name,
+                        }}));
+                    }
                 });
             }
         });
@@ -1367,6 +1399,39 @@ fn read_srtm(path: &Path, lat: f64, lon: f64) -> Result<f64, String> {
     };
     elevation(value)
 }
+fn cached_manifest_identity(path: &Path) -> Option<crate::tensor_bundle::SourceIdentity> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())?;
+
+    type ManifestCache =
+        std::collections::BTreeMap<PathBuf, (u64, u128, crate::tensor_bundle::SourceIdentity)>;
+    static CACHE: OnceLock<Mutex<ManifestCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_len, cached_mtime, id)) = guard.get(path) {
+            if *cached_len == len && *cached_mtime == mtime_ns {
+                return Some(id.clone());
+            }
+        }
+    }
+    let (_, identity) = request_file::read::<Value>(path, 128 * 1024).ok()?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 16 && !guard.contains_key(path) {
+        guard.clear();
+    }
+    guard.insert(path.to_path_buf(), (len, mtime_ns, identity.clone()));
+    Some(identity)
+}
+
 type Memo = VecDeque<(String, Value)>;
 pub fn execute(mut params: Params) -> Result<Value, String> {
     params.config.check_cancelled()?;
@@ -1461,7 +1526,7 @@ pub fn execute(mut params: Params) -> Result<Value, String> {
         "timeout":timeout_seconds,"allow_download":params.allow_download,
         "elevation_source":params.elevation_source,
         "timezone_manifest_identity":params.config.timezone_manifest.as_deref().and_then(
-            |p|request_file::read::<Value>(p,128*1024).ok().map(|(_,identity)|identity))}))
+            cached_manifest_identity)}))
         .map_err(|e| e.to_string())?
     } else {
         String::new()

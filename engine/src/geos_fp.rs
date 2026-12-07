@@ -35,7 +35,7 @@ pub const DEFAULT_BASE_URL: &str = "https://opendap.nccs.nasa.gov/dods/GEOS-5/fp
 pub const COL_2D_AOD: &str = "inst1_2d_hwl_Nx";
 pub const COL_3D_EXT: &str = "inst3_3d_ext_Np";
 pub const FSOPT_MAGIC: &[u8; 8] = b"FSOPT001";
-const FSOPT_CONTRACT: &str = "firesky-optics-v1";
+const FSOPT_CONTRACT: &str = "firesky-optics-v2";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_FSOPT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DODS_BYTES: usize = 256 * 1024 * 1024;
@@ -1284,7 +1284,7 @@ fn target_path(root: &Path, area_key: &str, run_time: DateTime<Utc>, lead: u32) 
     root.join(run_time.date_naive().to_string())
         .join(format!("{:02}Z", run_time.hour()))
         .join(format!(
-            "geosfp-optics-v1-{}-{:02}00-{lead:03}-{area_key}.fsopt",
+            "geosfp-optics-v2-{}-{:02}00-{lead:03}-{area_key}.fsopt",
             run_time.date_naive(),
             run_time.hour()
         ))
@@ -1326,6 +1326,20 @@ fn clean_ext_value(v: f32) -> f32 {
     }
 }
 
+fn preserve_positive_aod_profile_support(aod: &[f32], extinction: &mut [f32]) {
+    let cells = aod.len();
+    debug_assert_eq!(extinction.len(), LEVELS.len() * cells);
+    for (cell, &column_aod) in aod.iter().enumerate() {
+        if column_aod > 0.0
+            && (0..LEVELS.len()).all(|level| extinction[level * cells + cell] <= 0.0)
+        {
+            for level in 0..LEVELS.len() {
+                extinction[level * cells + cell] = 1e-9;
+            }
+        }
+    }
+}
+
 pub fn assemble_step_tensors(
     subset: &SubsetSpec,
     grid_2d: &DodsGrid,
@@ -1333,6 +1347,9 @@ pub fn assemble_step_tensors(
     grids_3d: &[DodsGrid],
     grids_3d_seam: Option<&[DodsGrid]>,
 ) -> Result<(Vec<f64>, Vec<f64>, Vec<f32>, Vec<f32>), String> {
+    if subset.seam != grid_2d_seam.is_some() || subset.seam != grids_3d_seam.is_some() {
+        return Err("GEOS-FP 2D/3D seam grids do not match the requested subset".into());
+    }
     if grid_2d.maps.len() != 3 || grids_3d.len() != EXT_SPECIES.len() {
         return Err("GEOS-FP .dods grid rank mismatch".into());
     }
@@ -1421,12 +1438,10 @@ pub fn assemble_step_tensors(
         }
     }
 
-    // Preserve downstream normalization invariant: positive AOD cannot pair with an all-zero profile.
-    for cell in 0..cells {
-        if aod[cell] > 0.0 && (0..LEVELS.len()).all(|l| extinction[l * cells + cell] <= 0.0) {
-            extinction[cell] = 1e-9;
-        }
-    }
+    // Preserve a vertically supported profile when an otherwise valid AOD has
+    // no usable 3D extinction. A bottom-level-only fallback disappears above
+    // modest terrain elevations during column normalization.
+    preserve_positive_aod_profile_support(&aod, &mut extinction);
 
     Ok((lat_axis.clone(), lon_axis, aod, extinction))
 }
@@ -1438,7 +1453,7 @@ fn fetch_step_to_fsopt(
     area_key: &str,
     step: &ChosenStep,
     cancel: &AtomicBool,
-    on_bytes: &impl Fn(usize) -> Result<(), String>,
+    on_bytes: &(impl Fn(usize) -> Result<(), String> + Sync),
 ) -> Result<(PathBuf, bool), String> {
     let path = target_path(root, area_key, step.axes.cycle, step.lead_hours);
     if let Ok(m) = fs::symlink_metadata(&path) {
@@ -2292,6 +2307,48 @@ mod tests {
     }
 
     #[test]
+    fn positive_aod_with_empty_extinction_gets_vertical_support_only_for_that_cell() {
+        let cells = 2;
+        let aod = [0.3, 0.0];
+        let mut extinction = vec![0.0; LEVELS.len() * cells];
+        extinction[4 * cells + 1] = 2e-5;
+
+        super::preserve_positive_aod_profile_support(&aod, &mut extinction);
+
+        for level in 0..LEVELS.len() {
+            assert_eq!(extinction[level * cells], 1e-9);
+            assert_eq!(
+                extinction[level * cells + 1],
+                if level == 4 { 2e-5 } else { 0.0 }
+            );
+        }
+    }
+
+    #[test]
+    fn assembly_rejects_seam_grids_that_do_not_match_the_subset() {
+        let main_only = SubsetSpec {
+            lat_start: 0,
+            lat_end: 1,
+            lon_start: 0,
+            lon_end: 1,
+            stride: 1,
+            seam: false,
+        };
+        let with_seam = SubsetSpec {
+            seam: true,
+            ..main_only
+        };
+        let empty = DodsGrid {
+            values: Vec::new(),
+            maps: Vec::new(),
+        };
+
+        assert!(assemble_step_tensors(&main_only, &empty, Some(&empty), &[], None).is_err());
+        assert!(assemble_step_tensors(&main_only, &empty, None, &[], Some(&[])).is_err());
+        assert!(assemble_step_tensors(&with_seam, &empty, None, &[], None).is_err());
+    }
+
+    #[test]
     fn parses_dods_binary_and_handles_underground_fill_and_seam() {
         let subset = compute_subset([31.0, 178.5, 29.5, 180.0]).unwrap();
         assert!(subset.seam);
@@ -2388,14 +2445,13 @@ mod tests {
             Some(&zero_seam),
         )
         .unwrap();
-        assert!(fallback_extinction[..cells].iter().all(|&v| v > 0.0));
-        assert!(fallback_extinction[cells..].iter().all(|&v| v == 0.0));
+        assert!(fallback_extinction.iter().all(|&v| v > 0.0));
 
         // Roundtrip FSOPT + SHA-256 tamper check
         let dir = tempfile::tempdir().unwrap();
         let fsopt_path = dir
             .path()
-            .join("geosfp-optics-v1-2026-11-26-0000-003-test.fsopt");
+            .join("geosfp-optics-v2-2026-11-26-0000-003-test.fsopt");
         let header = FsoptHeader {
             contract: FSOPT_CONTRACT.into(),
             source: "geos-fp".into(),
@@ -2427,6 +2483,37 @@ mod tests {
         raw[last] ^= 0xff;
         fs::write(&fsopt_path, raw).unwrap();
         assert!(decode_fsopt(&fsopt_path).unwrap_err().contains("checksum"));
+    }
+
+    #[test]
+    fn old_fsopt_algorithm_contract_is_rejected_by_both_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("geosfp-optics-v1-2026-11-26-0000-003-testarea.fsopt");
+        let header = FsoptHeader {
+            contract: "firesky-optics-v1".into(),
+            source: "geos-fp".into(),
+            valid_time_utc: "2026-11-26T03:00:00Z".into(),
+            run_time_utc: "2026-11-26T00:00:00Z".into(),
+            lead_hours: 3,
+            n_lat: 2,
+            n_lon: 2,
+            pressure_levels: LEVELS.to_vec(),
+            bounds: [31.0, 120.0, 30.0, 121.0],
+        };
+        write_fsopt(
+            &path,
+            &header,
+            &[30.0, 31.0],
+            &[120.0, 121.0],
+            &[0.2; 4],
+            &[1e-5; 4 * LEVELS.len()],
+        )
+        .unwrap();
+
+        assert!(read_header(&path).is_err());
+        assert!(decode_fsopt(&path).is_err());
     }
 
     #[test]
@@ -2537,7 +2624,7 @@ mod tests {
         let path = &first[&target];
         assert!(path
             .to_string_lossy()
-            .ends_with("geosfp-optics-v1-2026-11-26-0000-003-testarea.fsopt"));
+            .ends_with("geosfp-optics-v2-2026-11-26-0000-003-testarea.fsopt"));
         let decoded = decode_fsopt(path).unwrap();
         assert_eq!(decoded.source, "geos-fp");
         assert_eq!(decoded.valid_time, target);

@@ -222,14 +222,17 @@ fn temperature(count: u16, header: &Header) -> f32 {
     (header.c0 + header.c1 * effective + header.c2 * effective.powi(2)).max(0.0) as f32
 }
 
-/// Inverse ellipsoidal geostationary projection, sweep=y (AHI full disk).
-fn pixel_lonlat(row: usize, col: usize) -> Result<(f32, f32), String> {
-    let pixel = 2.0 * EXTENT / 5500.0;
-    let x = (-EXTENT + (col as f64 + 0.5) * pixel) / HEIGHT;
-    let y = (EXTENT - (row as f64 + 0.5) * pixel) / HEIGHT;
-    let vx = x.cos() * y.cos();
-    let vy = x.sin() * y.cos();
-    let vz = y.sin();
+/// Inverse ellipsoidal geostationary projection from precomputed row/col trig.
+#[inline]
+fn pixel_lonlat_from_trig(
+    cos_x: f64,
+    sin_x: f64,
+    cos_y: f64,
+    sin_y: f64,
+) -> Result<(f32, f32), String> {
+    let vx = cos_x * cos_y;
+    let vy = sin_x * cos_y;
+    let vz = sin_y;
     let ratio = A * A / (B * B);
     let qa = vx * vx + vy * vy + ratio * vz * vz;
     let discriminant = H * H * vx * vx - qa * (H * H - A * A);
@@ -243,6 +246,15 @@ fn pixel_lonlat(row: usize, col: usize) -> Result<(f32, f32), String> {
     let lon = ey.atan2(ex).to_degrees() + 140.7;
     let lat = (ratio * ez / ex.hypot(ey)).atan().to_degrees();
     Ok((lat as f32, ((lon + 180.0).rem_euclid(360.0) - 180.0) as f32))
+}
+
+/// Inverse ellipsoidal geostationary projection, sweep=y (AHI full disk).
+#[cfg(test)]
+fn pixel_lonlat(row: usize, col: usize) -> Result<(f32, f32), String> {
+    let pixel = 2.0 * EXTENT / 5500.0;
+    let x = (-EXTENT + (col as f64 + 0.5) * pixel) / HEIGHT;
+    let y = (EXTENT - (row as f64 + 0.5) * pixel) / HEIGHT;
+    pixel_lonlat_from_trig(x.cos(), x.sin(), y.cos(), y.sin())
 }
 
 fn lonlat_pixel(lat: f64, lon: f64) -> Result<(usize, usize), String> {
@@ -399,15 +411,27 @@ pub fn execute(params: Params) -> Result<Value, String> {
         }
         let values = bands.get_mut(&header.band).unwrap();
         let coverage = covered.get_mut(&header.band).unwrap();
+        // Lazy u16 lookup table (u32::MAX sentinel; canonical f32::NAN is 0x7fc0_0000).
+        let mut temp_lut = vec![u32::MAX; 65_536];
         for row in start..end {
             if coverage[row - rows[0]] {
                 return Err("duplicate HSD band segment".into());
             }
             coverage[row - rows[0]] = true;
+            let row_offset_base = header.header_bytes + (row - first) * header.columns * 2;
+            let dst_row = (row - rows[0]) * ncols;
             for col in cols[0]..cols[1] {
-                let offset = header.header_bytes + ((row - first) * header.columns + col) * 2;
-                values[(row - rows[0]) * ncols + col - cols[0]] =
-                    temperature(u16_at(&data, offset)?, &header);
+                let offset = row_offset_base + col * 2;
+                let count_val = u16_at(&data, offset)?;
+                let slot = &mut temp_lut[count_val as usize];
+                let temp = if *slot != u32::MAX {
+                    f32::from_bits(*slot)
+                } else {
+                    let computed = temperature(count_val, &header);
+                    *slot = computed.to_bits();
+                    computed
+                };
+                values[dst_row + col - cols[0]] = temp;
             }
         }
         digest.update(header.band.to_le_bytes());
@@ -449,9 +473,18 @@ pub fn execute(params: Params) -> Result<Value, String> {
     }
     let mut latitudes = Vec::with_capacity(count);
     let mut longitudes = Vec::with_capacity(count);
+    let pixel = 2.0 * EXTENT / 5500.0;
+    let col_trig: Vec<(f64, f64)> = (cols[0]..cols[1])
+        .map(|col| {
+            let x = (-EXTENT + (col as f64 + 0.5) * pixel) / HEIGHT;
+            (x.cos(), x.sin())
+        })
+        .collect();
     for row in rows[0]..rows[1] {
-        for col in cols[0]..cols[1] {
-            let (lat, lon) = pixel_lonlat(row, col)?;
+        let y = (EXTENT - (row as f64 + 0.5) * pixel) / HEIGHT;
+        let (cos_y, sin_y) = (y.cos(), y.sin());
+        for &(cos_x, sin_x) in &col_trig {
+            let (lat, lon) = pixel_lonlat_from_trig(cos_x, sin_x, cos_y, sin_y)?;
             latitudes.push(lat);
             longitudes.push(lon);
         }

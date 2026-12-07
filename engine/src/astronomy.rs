@@ -149,22 +149,17 @@ fn event(
     zenith: f64,
     rising: bool,
 ) -> Result<DateTime<Utc>, String> {
-    let first = transit(point, date, zenith, rising)?;
-    let local_date = first.with_timezone(&tz).date_naive();
-    if local_date == date {
-        return Ok(first);
+    let candidates = [date.pred_opt(), Some(date), date.succ_opt()];
+    let mut best: Option<DateTime<Utc>> = None;
+    for candidate_date in candidates.into_iter().flatten() {
+        let Ok(candidate) = transit(point, candidate_date, zenith, rising) else {
+            continue;
+        };
+        if candidate.with_timezone(&tz).date_naive() == date {
+            best = Some(best.map_or(candidate, |prev| prev.min(candidate)));
+        }
     }
-    let adjacent = if local_date < date {
-        date.succ_opt()
-    } else {
-        date.pred_opt()
-    }
-    .ok_or("solar date arithmetic overflow")?;
-    let second = transit(point, adjacent, zenith, rising)?;
-    if second.with_timezone(&tz).date_naive() != date {
-        return Err("unable to find solar event on the specified local date".into());
-    }
-    Ok(second)
+    best.ok_or_else(|| "unable to find solar event on the specified local date".into())
 }
 
 fn light_window_json(
@@ -192,21 +187,27 @@ pub fn events(params: EventsParams) -> Result<Value, String> {
     let date = parse_date(&params.date)?;
     let tz = zone(&params.timezone_name)?;
     // The existing point API calls Astral sun(), not sunrise()/sunset() alone.
-    // All four crossings must exist even when the caller only needs one anchor.
-    let dawn = event(point, date, tz, 96.0, true)?;
-    let sunrise = event(point, date, tz, 90.0 + 32.0 / (60.0 * 2.0), true)?;
-    let sunset = event(point, date, tz, 90.0 + 32.0 / (60.0 * 2.0), false)?;
-    let dusk = event(point, date, tz, 96.0, false)?;
+    // Civil twilight can disappear before sunrise/sunset at high latitudes.
+    let dawn = event(point, date, tz, 96.0, true).ok();
+    let sunrise = match params.phenomenon {
+        Phenomenon::Dawn => Some(event(point, date, tz, 90.0 + 32.0 / (60.0 * 2.0), true)?),
+        Phenomenon::Dusk => event(point, date, tz, 90.0 + 32.0 / (60.0 * 2.0), true).ok(),
+    };
+    let sunset = match params.phenomenon {
+        Phenomenon::Dawn => event(point, date, tz, 90.0 + 32.0 / (60.0 * 2.0), false).ok(),
+        Phenomenon::Dusk => Some(event(point, date, tz, 90.0 + 32.0 / (60.0 * 2.0), false)?),
+    };
+    let dusk = event(point, date, tz, 96.0, false).ok();
     // Photography standard (Astral / PhotoPills): Blue Hour (-6° to -4°), Golden Hour (-4° to +6°).
     // Use .ok() so high-latitude edge cases degrade to null instead of failing solar events.
     let morning_blue_end = event(point, date, tz, 94.0, true).ok();
     let morning_golden_end = event(point, date, tz, 84.0, true).ok();
     let evening_golden_start = event(point, date, tz, 84.0, false).ok();
     let evening_blue_start = event(point, date, tz, 94.0, false).ok();
-    let morning_blue = light_window_json(Some(dawn), morning_blue_end, tz)?;
+    let morning_blue = light_window_json(dawn, morning_blue_end, tz)?;
     let morning_golden = light_window_json(morning_blue_end, morning_golden_end, tz)?;
     let evening_golden = light_window_json(evening_golden_start, evening_blue_start, tz)?;
-    let evening_blue = light_window_json(evening_blue_start, Some(dusk), tz)?;
+    let evening_blue = light_window_json(evening_blue_start, dusk, tz)?;
     let (blue_hour, golden_hour) = match params.phenomenon {
         Phenomenon::Dawn => (morning_blue.clone(), morning_golden.clone()),
         Phenomenon::Dusk => (evening_blue.clone(), evening_golden.clone()),
@@ -227,15 +228,19 @@ pub fn events(params: EventsParams) -> Result<Value, String> {
         return Err("unable to find solar noon on the specified local date".into());
     }
     let anchor = match params.phenomenon {
-        Phenomenon::Dawn => sunrise,
-        Phenomenon::Dusk => sunset,
+        Phenomenon::Dawn => sunrise.ok_or("unable to find sunrise on the specified local date")?,
+        Phenomenon::Dusk => sunset.ok_or("unable to find sunset on the specified local date")?,
     };
+    let dawn_local = dawn.map(|time| local_iso(time, tz)).transpose()?;
+    let sunrise_local = sunrise.map(|time| local_iso(time, tz)).transpose()?;
+    let sunset_local = sunset.map(|time| local_iso(time, tz)).transpose()?;
+    let dusk_local = dusk.map(|time| local_iso(time, tz)).transpose()?;
     Ok(
         json!({"backend": "rust-astronomy-v1", "anchor_time_utc": iso(anchor),
         "anchor_time_local": local_iso(anchor,tz)?,
         "events": {
-            "dawn": local_iso(dawn,tz)?, "sunrise": local_iso(sunrise,tz)?,
-            "noon": local_iso(noon,tz)?, "sunset": local_iso(sunset,tz)?, "dusk": local_iso(dusk,tz)?,
+            "dawn": dawn_local, "sunrise": sunrise_local,
+            "noon": local_iso(noon,tz)?, "sunset": sunset_local, "dusk": dusk_local,
         },
         "light_windows": {
             "blue_hour": blue_hour,
@@ -461,6 +466,30 @@ mod tests {
     }
 
     #[test]
+    fn missing_civil_twilight_does_not_block_an_existing_sunrise_anchor() {
+        let point = Point {
+            lat: 66.0,
+            lon: 0.0,
+            elevation_m: 0.0,
+        };
+        let date = parse_date("2026-05-15").unwrap();
+        let tz = zone("UTC").unwrap();
+        assert!(event(point, date, tz, 96.0, true).is_err());
+        assert!(event(point, date, tz, 90.0 + 32.0 / 120.0, true).is_ok());
+
+        let payload = events(EventsParams {
+            point,
+            date: "2026-05-15".into(),
+            timezone_name: "UTC".into(),
+            phenomenon: Phenomenon::Dawn,
+        })
+        .expect("sunrise remains available without civil twilight");
+        assert!(payload["events"]["dawn"].is_null());
+        assert!(payload["events"]["sunrise"].is_string());
+        assert_eq!(payload["anchor_time_local"], payload["events"]["sunrise"]);
+    }
+
+    #[test]
     fn mid_latitude_events_include_contiguous_blue_and_golden_hours() {
         let payload = events(EventsParams {
             point: Point {
@@ -488,5 +517,45 @@ mod tests {
             lw["morning"]["blue_hour"]["end_local"],
             lw["morning"]["golden_hour"]["start_local"]
         );
+    }
+
+    #[test]
+    fn high_latitude_events_survive_single_missing_crossing_and_adjacent_date_transitions() {
+        let reyk = events(EventsParams {
+            point: Point {
+                lat: 64.1466,
+                lon: -21.9426,
+                elevation_m: 0.0,
+            },
+            date: "2026-06-16".into(),
+            timezone_name: "Atlantic/Reykjavik".into(),
+            phenomenon: Phenomenon::Dawn,
+        })
+        .expect("dawn must succeed even if sunset skips local date");
+        assert!(reyk["events"]["sunrise"].is_string());
+
+        for (date, lat, lon, phen, field) in [
+            ("2026-05-31", 67.2804, 14.4049, Phenomenon::Dusk, "sunset"),
+            ("2026-05-18", 69.6492, 18.9553, Phenomenon::Dawn, "sunrise"),
+        ] {
+            let res = events(EventsParams {
+                point: Point {
+                    lat,
+                    lon,
+                    elevation_m: 0.0,
+                },
+                date: date.into(),
+                timezone_name: "Europe/Oslo".into(),
+                phenomenon: phen,
+            })
+            .unwrap_or_else(|e| panic!("{date} {field} should resolve via adjacent transit: {e}"));
+            assert!(
+                res["events"][field]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with(date)),
+                "{date} {field} landed on wrong local date: {:?}",
+                res["events"][field]
+            );
+        }
     }
 }

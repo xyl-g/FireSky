@@ -353,12 +353,12 @@ fn native_cache_rejects_newer_aerosol_while_old_inputs_are_unchanged() {
     let area_key = crate::cams_cache::area_key(area).unwrap();
     let write_optics = |clock: &str, lead: u32, aod: f32| {
         let path = runtime.inventory.cams_cache_dir.join(format!(
-            "geosfp-optics-v1-2026-11-11-{clock}00-{lead:03}-{area_key}.fsopt"
+            "geosfp-optics-v2-2026-11-11-{clock}00-{lead:03}-{area_key}.fsopt"
         ));
         crate::geos_fp::write_fsopt(
             &path,
             &crate::geos_fp::FsoptHeader {
-                contract: "firesky-optics-v1".into(),
+                contract: "firesky-optics-v2".into(),
                 source: "geos-fp".into(),
                 valid_time_utc: "2026-11-11T12:00:00Z".into(),
                 run_time_utc: format!("2026-11-11T{clock}:00:00Z"),
@@ -492,6 +492,18 @@ fn native_aerosol_catalog_ignores_non_inputs_and_separates_sources() {
             .inventory
             .cams_cache_dir
             .join("geosfp-optics-v1-2026-11-11-0000-012-area.fsopt"),
+        b"legacy-unreadable",
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.aerosol_catalog_identity(&geos, &cancel).unwrap(),
+        geos_before
+    );
+    fs::write(
+        runtime
+            .inventory
+            .cams_cache_dir
+            .join("geosfp-optics-v2-2026-11-11-0000-012-area.fsopt"),
         b"candidate",
     )
     .unwrap();
@@ -750,6 +762,7 @@ fn regional_temp_derived_cache_is_reused_by_cloned_city_request_and_cleaned_on_d
                 levels: vec![300],
                 columns: vec![[0.0; 36]; 4],
                 profiles: vec![[0.0; 24]; 4],
+                families: vec![0; 4],
             },
             boundary_semantics: "instantaneous".into(),
             ec_proxy_coverage: None,

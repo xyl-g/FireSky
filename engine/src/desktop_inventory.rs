@@ -290,10 +290,16 @@ struct AreaKey {
     modified_ns: u128,
 }
 type AreaMemo = VecDeque<(AreaKey, [f64; 4])>;
+type AreaSidecarState = Option<(PathBuf, Value, bool)>;
 #[derive(Default)]
 pub(crate) struct AreaReader {
-    sidecars: Option<(PathBuf, Value)>,
+    sidecars: AreaSidecarState,
     decoder: Option<Result<EcCodes, String>>,
+}
+impl Drop for AreaReader {
+    fn drop(&mut self) {
+        flush_area_sidecar(&mut self.sidecars);
+    }
 }
 impl AreaReader {
     pub(crate) fn read(&mut self, path: &Path, cancel: &AtomicBool) -> Option<[f64; 4]> {
@@ -317,7 +323,7 @@ impl AreaReader {
 }
 fn area(
     entry: &Entry,
-    sidecars: &mut Option<(PathBuf, Value)>,
+    sidecars: &mut AreaSidecarState,
     decoder: &mut Option<Result<EcCodes, String>>,
     cancel: &AtomicBool,
 ) -> Option<[f64; 4]> {
@@ -330,7 +336,7 @@ fn area(
     static MEMO: OnceLock<Mutex<AreaMemo>> = OnceLock::new();
     let memo = MEMO.get_or_init(|| Mutex::new(VecDeque::new()));
     {
-        let mut entries = memo.lock().ok()?;
+        let mut entries = memo.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = entries.iter().position(|(k, _)| k == &key) {
             let cached = entries.remove(i)?;
             let value = cached.1;
@@ -341,13 +347,15 @@ fn area(
     let parent = entry.path.parent()?;
     if sidecars
         .as_ref()
-        .is_none_or(|(directory, _)| directory != parent)
+        .is_none_or(|(directory, _, _)| directory != parent)
     {
+        flush_area_sidecar(sidecars);
         *sidecars = Some((
             parent.into(),
             request_file::read::<Value>(&parent.join(".cams-area-index-v1.json"), MAX_SIDECAR)
                 .map(|(v, _)| v)
                 .unwrap_or(Value::Null),
+            false,
         ));
     }
     let sidecar = &sidecars.as_ref()?.1;
@@ -396,7 +404,7 @@ fn area(
     {
         return None;
     }
-    let mut entries = memo.lock().ok()?;
+    let mut entries = memo.lock().unwrap_or_else(|e| e.into_inner());
     entries.retain(|(k, _)| k.path != key.path);
     entries.push_back((key.clone(), value));
     while entries.len() > 4096 {
@@ -404,19 +412,19 @@ fn area(
     }
     drop(entries);
     if cached.is_none() {
-        persist_area_sidecar(parent, entry, &key, value, sidecars);
+        stage_area_sidecar(parent, entry, &key, value, sidecars);
     }
     Some(value)
 }
 
-/// Best-effort atomic persistence of `.cams-area-index-v1.json` so cold starts
-/// and subsequent preflight/inventory checks skip ecCodes GRIB header decoding.
-fn persist_area_sidecar(
+/// Stage an area-index entry in memory so multiple files in the same directory
+/// share a single atomic `.cams-area-index-v1.json` write on flush.
+fn stage_area_sidecar(
     parent: &Path,
     entry: &Entry,
     key: &AreaKey,
     value: [f64; 4],
-    sidecars: &mut Option<(PathBuf, Value)>,
+    sidecars: &mut AreaSidecarState,
 ) {
     let Some(filename) = entry.path.file_name().and_then(|v| v.to_str()) else {
         return;
@@ -424,13 +432,9 @@ fn persist_area_sidecar(
     let Ok(modified) = u64::try_from(key.modified_ns) else {
         return;
     };
-    let index_path = parent.join(".cams-area-index-v1.json");
-    if fs::symlink_metadata(&index_path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return;
-    }
     let mut map = sidecars
         .as_ref()
-        .and_then(|(dir, val)| (dir == parent).then_some(val))
+        .and_then(|(dir, val, _)| (dir == parent).then_some(val))
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
@@ -441,17 +445,33 @@ fn persist_area_sidecar(
         filename.to_string(),
         json!({"m": modified, "s": entry.bytes, "a": value}),
     );
-    let updated = Value::Object(map);
-    if let Ok(bytes) = serde_json::to_vec(&updated) {
+    *sidecars = Some((parent.into(), Value::Object(map), true));
+}
+
+/// Best-effort atomic persistence of `.cams-area-index-v1.json` so cold starts
+/// and subsequent preflight/inventory checks skip ecCodes GRIB header decoding.
+fn flush_area_sidecar(sidecars: &mut AreaSidecarState) {
+    let Some((parent, updated, dirty)) = sidecars.as_mut() else {
+        return;
+    };
+    if !*dirty {
+        return;
+    }
+    *dirty = false;
+    let index_path = parent.join(".cams-area-index-v1.json");
+    if fs::symlink_metadata(&index_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(updated) {
         if bytes.len() as u64 <= MAX_SIDECAR {
             if let Ok(mut temp) = tempfile::Builder::new()
                 .prefix(".cams-area-index-")
-                .tempfile_in(parent)
+                .tempfile_in(&*parent)
             {
                 use std::io::Write;
-                if temp.write_all(&bytes).is_ok() && temp.persist(&index_path).is_ok() {
-                    *sidecars = Some((parent.into(), updated));
-                }
+                let _ = temp
+                    .write_all(&bytes)
+                    .and_then(|()| temp.persist(&index_path).map(|_| ()).map_err(|e| e.error));
             }
         }
     }
@@ -503,7 +523,7 @@ pub(crate) fn cycle_files(
     let cams = CAMS_KEY.get_or_init(||Regex::new(
         r"^cams-optics-v2-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.grib$").unwrap());
     let geos = GEOS_KEY.get_or_init(||Regex::new(
-        r"^geosfp-optics-v1-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.fsopt$").unwrap());
+        r"^geosfp-optics-v[12]-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.fsopt$").unwrap());
     let mut groups = BTreeMap::<String, Vec<PathBuf>>::new();
     for entry in files {
         let name = entry
@@ -540,7 +560,7 @@ fn aggregate(
     let mut cycles: BTreeMap<String, Cycle> = BTreeMap::new();
     let (mut indexed_files, mut indexed_mb) = (0usize, 0.0);
     let mut area_bounds = BTreeMap::<String, Option<[f64; 4]>>::new();
-    let mut sidecars = None;
+    let mut sidecars: AreaSidecarState = None;
     let mut decoder = None;
     static EC: OnceLock<Regex> = OnceLock::new();
     static CAMS: OnceLock<Regex> = OnceLock::new();
@@ -550,7 +570,7 @@ fn aggregate(
     let cams = CAMS.get_or_init(||Regex::new(
         r"^cams-optics-v2-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.grib$").unwrap());
     let geos = GEOS.get_or_init(||Regex::new(
-        r"^geosfp-optics-v1-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.fsopt$").unwrap());
+        r"^geosfp-optics-v2-([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{4})-([0-9]{3})-([a-z0-9]+)\.fsopt$").unwrap());
     for entry in files {
         check(cancel)?;
         let name = entry
@@ -646,6 +666,7 @@ fn aggregate(
             }
         }
     }
+    flush_area_sidecar(&mut sidecars);
     check(cancel)?;
     let grouped_count: usize = cycles.values().map(|c| c.files).sum();
     let latest = cycles
@@ -671,14 +692,21 @@ fn aggregate(
 }
 pub(crate) fn execute(config: &Config, cancel: Arc<AtomicBool>) -> Result<Value, String> {
     config.validate()?;
-    let datasets = [
-        (Source::Gfs, &config.gfs_cache_dir),
-        (Source::Ecmwf, &config.ecmwf_cache_dir),
-        (Source::Cams, &config.cams_cache_dir),
-    ]
-    .into_iter()
-    .map(|(source, root)| scan(source, root, &cancel))
-    .collect::<Result<Vec<_>, _>>()?;
+    check(&cancel)?;
+    let cancel_ref = cancel.as_ref();
+    let (gfs, ecmwf, cams) = std::thread::scope(|scope| {
+        let gfs_handle = scope.spawn(|| scan(Source::Gfs, &config.gfs_cache_dir, cancel_ref));
+        let ec_handle = scope.spawn(|| scan(Source::Ecmwf, &config.ecmwf_cache_dir, cancel_ref));
+        let cams = scan(Source::Cams, &config.cams_cache_dir, cancel_ref);
+        let gfs = gfs_handle
+            .join()
+            .unwrap_or_else(|_| Err("GFS inventory scan panicked".into()));
+        let ecmwf = ec_handle
+            .join()
+            .unwrap_or_else(|_| Err("ECMWF inventory scan panicked".into()));
+        (gfs, ecmwf, cams)
+    });
+    let datasets = vec![gfs?, ecmwf?, cams?];
     Ok(json!({"datasets":datasets}))
 }
 
@@ -754,11 +782,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cams = root.path().join("cams/2026-11-26/00Z");
         fs::create_dir_all(&cams).unwrap();
-        let fsopt = cams.join("geosfp-optics-v1-2026-11-26-0000-003-testarea.fsopt");
+        let fsopt = cams.join("geosfp-optics-v2-2026-11-26-0000-003-testarea.fsopt");
         crate::geos_fp::write_fsopt(
             &fsopt,
             &crate::geos_fp::FsoptHeader {
-                contract: "firesky-optics-v1".into(),
+                contract: "firesky-optics-v2".into(),
                 source: "geos-fp".into(),
                 valid_time_utc: "2026-11-26T03:00:00+00:00".into(),
                 run_time_utc: "2026-11-26T00:00:00+00:00".into(),
@@ -785,6 +813,45 @@ mod tests {
         let grouped =
             cycle_files("cams", &root.path().join("cams"), &AtomicBool::new(false)).unwrap();
         assert_eq!(grouped["2026-11-26 0000"], vec![fsopt]);
+    }
+
+    #[test]
+    fn aggregate_ignores_unreadable_geosfp_v1_so_area_bounds_stay_clean_for_v2() {
+        let root = tempfile::tempdir().unwrap();
+        let cams = root.path().join("cams/2026-11-26/00Z");
+        fs::create_dir_all(&cams).unwrap();
+        let old_v1 = cams.join("geosfp-optics-v1-2026-11-26-0000-000-deadbeefcafe.fsopt");
+        fs::write(&old_v1, b"legacy-v1-unreadable").unwrap();
+        let valid_v2 = cams.join("geosfp-optics-v2-2026-11-26-0000-003-deadbeefcafe.fsopt");
+        crate::geos_fp::write_fsopt(
+            &valid_v2,
+            &crate::geos_fp::FsoptHeader {
+                contract: "firesky-optics-v2".into(),
+                source: "geos-fp".into(),
+                valid_time_utc: "2026-11-26T03:00:00+00:00".into(),
+                run_time_utc: "2026-11-26T00:00:00+00:00".into(),
+                lead_hours: 3,
+                n_lat: 2,
+                n_lon: 2,
+                pressure_levels: crate::native::cams::LEVELS.to_vec(),
+                bounds: [32.0, 118.0, 28.0, 122.0],
+            },
+            &[28.0, 32.0],
+            &[118.0, 122.0],
+            &[0.2; 4],
+            &vec![1e-5; 4 * 11],
+        )
+        .unwrap();
+
+        let snapshot = scan(
+            Source::Cams,
+            &root.path().join("cams"),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(snapshot["total_file_count"], 2);
+        assert_eq!(snapshot["file_count"], 1);
+        assert!(snapshot["area_bounds"]["deadbeefcafe"].is_array());
     }
 
     #[cfg(unix)]

@@ -98,6 +98,7 @@ final class RemoteHttpTransport: EngineTransport {
     private var instanceID: String?
     private var statusTask: Task<String, Error>?
     private var inFlightTasks: [String: Task<Void, Never>] = [:]
+    private var releaseTasks: [UUID: Task<Void, Never>] = [:]
     private var cancelledIDs: Set<String> = []
 
     init(urlString: String, token: String, session: URLSession = .shared) throws {
@@ -193,6 +194,10 @@ final class RemoteHttpTransport: EngineTransport {
             task.cancel()
         }
         inFlightTasks.removeAll()
+        for task in releaseTasks.values {
+            task.cancel()
+        }
+        releaseTasks.removeAll()
         cancelledIDs.removeAll()
     }
 
@@ -241,6 +246,10 @@ final class RemoteHttpTransport: EngineTransport {
             task.cancel()
         }
         inFlightTasks.removeAll()
+        for task in releaseTasks.values {
+            task.cancel()
+        }
+        releaseTasks.removeAll()
         cancelledIDs.removeAll()
     }
 
@@ -291,7 +300,11 @@ final class RemoteHttpTransport: EngineTransport {
                 await sendCancel(requestID: id, instanceID: currentInstance)
             }
 
-            let streamOutcome = try await streamEventsUntilTerminal(id: id, instanceID: currentInstance)
+            let streamOutcome = try await streamEventsUntilTerminal(
+                id: id,
+                method: method,
+                instanceID: currentInstance
+            )
             if case .fallback(let lastSeq) = streamOutcome {
                 try await pollUntilTerminal(
                     id: id,
@@ -330,6 +343,7 @@ final class RemoteHttpTransport: EngineTransport {
     private enum SSEStreamOutcome {
         case terminal
         case fallback(lastSeq: UInt64)
+        case httpError(statusCode: Int, data: Data)
     }
 
     private func ensureInstanceID() async throws -> String {
@@ -402,138 +416,332 @@ final class RemoteHttpTransport: EngineTransport {
 
     // MARK: - SSE 实时流 + 自适应轮询回退
 
-    private static let maxSSELineBytes = 64 * 1024 * 1024
+    private nonisolated static let maxSSELineBytes = 64 * 1024 * 1024
+    private nonisolated static let maxSSEErrorBodyBytes = 64 * 1024
 
     private enum SSEStreamAction: Sendable {
-        case progress(seq: UInt64, data: Data)
-        case terminal(data: Data, progressSeq: UInt64?)
+        case progress(seq: UInt64, frameData: Data)
+        case terminal(frameData: Data, progressSeq: UInt64?, progressFrameData: Data?)
     }
 
-    private nonisolated static func parseSSEPayloadAction(_ payload: String) -> SSEStreamAction? {
+    private nonisolated static func encodeFrameData(_ frame: JSONObject) -> Data? {
+        guard var data = try? JSONSerialization.data(withJSONObject: frame) else { return nil }
+        data.append(10)
+        return data
+    }
+
+    /// 在后台线程完成单次 JSON 解析并直接构建可跨隔离域传递的 JSON-lines 帧，
+    /// 避免在 @MainActor 上对多 MB 区域结果进行二次解码与重新编码。
+    private nonisolated static func parseSSEPayloadAction(_ payload: String, id: String) -> SSEStreamAction? {
         guard let data = payload.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? JSONObject else {
             return nil
         }
         let jobStatus = (json["status"] as? String) ?? "running"
         if jobStatus == "done" || jobStatus == "failed" || jobStatus == "cancelled" {
-            let progressSeq = json["progress"] is JSONObject
-                ? (json["progress_seq"] as? NSNumber)?.uint64Value
-                : nil
-            return .terminal(data: data, progressSeq: progressSeq)
+            var progressSeq: UInt64?
+            var progressFrameData: Data?
+            if let seqNumber = json["progress_seq"] as? NSNumber,
+               let progress = json["progress"] as? JSONObject,
+               let encodedProgress = encodeFrameData(["id": id, "type": "progress", "event": progress]) {
+                progressSeq = seqNumber.uint64Value
+                progressFrameData = encodedProgress
+            }
+
+            let terminalFrame: JSONObject
+            if jobStatus == "done" {
+                let result = json["result"] as? JSONObject ?? [:]
+                terminalFrame = ["id": id, "type": "result", "result": result]
+            } else {
+                var errorPayload = json["error"] as? JSONObject ?? [:]
+                if errorPayload["message"] == nil {
+                    errorPayload["message"] = jobStatus == "cancelled"
+                        ? "desktop operation cancelled"
+                        : L10n.text("远程任务执行失败。", "Remote job failed.")
+                }
+                terminalFrame = ["id": id, "type": "error", "error": errorPayload]
+            }
+            guard let frameData = encodeFrameData(terminalFrame) else { return nil }
+            return .terminal(
+                frameData: frameData,
+                progressSeq: progressSeq,
+                progressFrameData: progressFrameData
+            )
         }
         if let seqNumber = json["progress_seq"] as? NSNumber,
-           json["progress"] is JSONObject {
-            return .progress(seq: seqNumber.uint64Value, data: data)
+           let progress = json["progress"] as? JSONObject,
+           let frameData = encodeFrameData(["id": id, "type": "progress", "event": progress]) {
+            return .progress(seq: seqNumber.uint64Value, frameData: frameData)
         }
         return nil
     }
 
+    /// 按底层网络原生 Data 块接收 SSE 字节流，消除 `URLSession.AsyncBytes` 逐字节 async hop。
+    private final class SSEChunkStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        enum ResponseResult: Sendable {
+            case stream
+            case fallback
+            case httpError(statusCode: Int, data: Data)
+            case failed
+        }
+
+        private let lock = NSLock()
+        private var responseContinuation: CheckedContinuation<ResponseResult, Never>?
+        private var pendingResponse: ResponseResult?
+        private var chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+        private var collectingErrorStatus: Int?
+        private var errorBody = Data()
+
+        private func registerResponseContinuation(_ continuation: CheckedContinuation<ResponseResult, Never>) {
+            lock.lock()
+            if let resolved = pendingResponse {
+                pendingResponse = nil
+                lock.unlock()
+                continuation.resume(returning: resolved)
+            } else {
+                responseContinuation = continuation
+                lock.unlock()
+            }
+        }
+
+        func setChunkContinuation(_ continuation: AsyncThrowingStream<Data, Error>.Continuation) {
+            lock.lock()
+            chunkContinuation = continuation
+            lock.unlock()
+        }
+
+        func waitForResponse() async -> ResponseResult {
+            await withCheckedContinuation { continuation in
+                registerResponseContinuation(continuation)
+            }
+        }
+
+        private func resolveResponseLocked(_ result: ResponseResult) {
+            if let continuation = responseContinuation {
+                responseContinuation = nil
+                continuation.resume(returning: result)
+            } else if pendingResponse == nil {
+                pendingResponse = result
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                lock.lock()
+                resolveResponseLocked(.fallback)
+                let chunks = chunkContinuation
+                chunkContinuation = nil
+                lock.unlock()
+                chunks?.finish()
+                completionHandler(.cancel)
+                return
+            }
+            if (200..<300).contains(http.statusCode) {
+                lock.lock()
+                resolveResponseLocked(.stream)
+                lock.unlock()
+                completionHandler(.allow)
+                return
+            }
+            if http.statusCode == 409 || http.statusCode == 401 || http.statusCode == 403 {
+                lock.lock()
+                collectingErrorStatus = http.statusCode
+                errorBody.removeAll(keepingCapacity: true)
+                lock.unlock()
+                completionHandler(.allow)
+                return
+            }
+            lock.lock()
+            resolveResponseLocked(.fallback)
+            let chunks = chunkContinuation
+            chunkContinuation = nil
+            lock.unlock()
+            chunks?.finish()
+            completionHandler(.cancel)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            if collectingErrorStatus != nil {
+                let remaining = RemoteHttpTransport.maxSSEErrorBodyBytes - errorBody.count
+                if remaining > 0 {
+                    errorBody.append(data.prefix(remaining))
+                }
+                lock.unlock()
+                return
+            }
+            let chunks = chunkContinuation
+            lock.unlock()
+            chunks?.yield(data)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            if let statusCode = collectingErrorStatus {
+                let body = errorBody
+                collectingErrorStatus = nil
+                resolveResponseLocked(.httpError(statusCode: statusCode, data: body))
+            } else {
+                resolveResponseLocked(.failed)
+            }
+            let chunks = chunkContinuation
+            chunkContinuation = nil
+            lock.unlock()
+            if let error {
+                chunks?.finish(throwing: error)
+            } else {
+                chunks?.finish()
+            }
+        }
+    }
+
     private nonisolated static func readSSEStream(
+        id: String,
         request: URLRequest,
         session: URLSession,
         onEvent: @Sendable @escaping (SSEStreamAction) async -> Bool
     ) async throws -> SSEStreamOutcome {
         var lastSeq: UInt64 = 0
-        do {
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode) else {
+        let delegate = SSEChunkStreamDelegate()
+        let streamSession = URLSession(configuration: session.configuration, delegate: delegate, delegateQueue: nil)
+        let chunkStream = AsyncThrowingStream<Data, Error> { continuation in
+            delegate.setChunkContinuation(continuation)
+        }
+        let dataTask = streamSession.dataTask(with: request)
+        defer {
+            dataTask.cancel()
+            streamSession.finishTasksAndInvalidate()
+        }
+
+        return try await withTaskCancellationHandler {
+            dataTask.resume()
+            switch await delegate.waitForResponse() {
+            case .fallback, .failed:
                 return .fallback(lastSeq: 0)
+            case .httpError(let statusCode, let data):
+                return .httpError(statusCode: statusCode, data: data)
+            case .stream:
+                break
             }
 
-            var lineBuffer = Data()
-            lineBuffer.reserveCapacity(4096)
-            var pendingDataLines: [String] = []
-            var pendingBytes = 0
-            var exceededFrameLimit = false
+            do {
+                var lineBuffer = Data()
+                lineBuffer.reserveCapacity(4096)
+                var pendingDataLines: [String] = []
+                var pendingBytes = 0
+                var exceededFrameLimit = false
 
-            func dispatchPayload(_ payload: String) async -> Bool {
-                guard let action = parseSSEPayloadAction(payload) else { return false }
-                switch action {
-                case .progress(let seq, _):
-                    if seq <= lastSeq { return false }
-                    lastSeq = seq
-                case .terminal(let data, let progressSeq):
-                    if let progressSeq, progressSeq > lastSeq {
-                        lastSeq = progressSeq
-                        if await onEvent(.progress(seq: progressSeq, data: data)) {
-                            return true
+                func dispatchPayload(_ payload: String) async -> Bool {
+                    guard let action = parseSSEPayloadAction(payload, id: id) else { return false }
+                    switch action {
+                    case .progress(let seq, _):
+                        if seq <= lastSeq { return false }
+                        lastSeq = seq
+                    case .terminal(_, let progressSeq, let progressFrameData):
+                        if let progressSeq, let progressFrameData, progressSeq > lastSeq {
+                            lastSeq = progressSeq
+                            if await onEvent(.progress(seq: progressSeq, frameData: progressFrameData)) {
+                                return true
+                            }
                         }
                     }
+                    return await onEvent(action)
                 }
-                return await onEvent(action)
-            }
 
-            func consumeLine(_ rawLine: String) async -> Bool {
-                let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
-                if line.isEmpty {
-                    guard !pendingDataLines.isEmpty else { return false }
-                    let joined = pendingDataLines.joined(separator: "\n")
-                    pendingDataLines.removeAll(keepingCapacity: true)
-                    pendingBytes = 0
-                    return await dispatchPayload(joined)
-                }
-                if line.hasPrefix(":") {
-                    return false
-                }
-                if line.hasPrefix("data:") {
-                    var value = String(line.dropFirst(5))
-                    if value.hasPrefix(" ") {
-                        value.removeFirst()
+                func consumeLine(_ rawLine: String) async -> Bool {
+                    let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+                    if line.isEmpty {
+                        guard !pendingDataLines.isEmpty else { return false }
+                        let joined = pendingDataLines.joined(separator: "\n")
+                        pendingDataLines.removeAll(keepingCapacity: true)
+                        pendingBytes = 0
+                        return await dispatchPayload(joined)
                     }
-                    pendingBytes += value.utf8.count + (pendingDataLines.isEmpty ? 0 : 1)
-                    if pendingBytes > maxSSELineBytes {
-                        exceededFrameLimit = true
+                    if line.hasPrefix(":") {
                         return false
                     }
-                    pendingDataLines.append(value)
+                    if line.hasPrefix("data:") {
+                        var value = String(line.dropFirst(5))
+                        if value.hasPrefix(" ") {
+                            value.removeFirst()
+                        }
+                        pendingBytes += value.utf8.count + (pendingDataLines.isEmpty ? 0 : 1)
+                        if pendingBytes > maxSSELineBytes {
+                            exceededFrameLimit = true
+                            return false
+                        }
+                        pendingDataLines.append(value)
+                    }
+                    return false
                 }
-                return false
-            }
 
-            for try await byte in bytes {
-                try Task.checkCancellation()
-                if byte == 0x0A { // '\n'
-                    let line = String(data: lineBuffer, encoding: .utf8) ?? ""
-                    lineBuffer.removeAll(keepingCapacity: true)
-                    if await consumeLine(line) {
+                for try await chunk in chunkStream {
+                    try Task.checkCancellation()
+                    var cursor = chunk.startIndex
+                    while let newlineIndex = chunk[cursor...].firstIndex(of: 0x0A) {
+                        let segmentLen = chunk.distance(from: cursor, to: newlineIndex)
+                        if lineBuffer.count + segmentLen > maxSSELineBytes {
+                            return .fallback(lastSeq: lastSeq)
+                        }
+                        if segmentLen > 0 {
+                            lineBuffer.append(chunk[cursor..<newlineIndex])
+                        }
+                        let line = String(data: lineBuffer, encoding: .utf8) ?? ""
+                        lineBuffer.removeAll(keepingCapacity: true)
+                        cursor = chunk.index(after: newlineIndex)
+                        if await consumeLine(line) {
+                            return .terminal
+                        }
+                        if exceededFrameLimit {
+                            return .fallback(lastSeq: lastSeq)
+                        }
+                    }
+                    if cursor < chunk.endIndex {
+                        let remainingLen = chunk.distance(from: cursor, to: chunk.endIndex)
+                        if lineBuffer.count + remainingLen > maxSSELineBytes {
+                            return .fallback(lastSeq: lastSeq)
+                        }
+                        lineBuffer.append(chunk[cursor..<chunk.endIndex])
+                    }
+                }
+
+                if !lineBuffer.isEmpty, let trailing = String(data: lineBuffer, encoding: .utf8) {
+                    if await consumeLine(trailing) {
                         return .terminal
                     }
                     if exceededFrameLimit {
                         return .fallback(lastSeq: lastSeq)
                     }
-                } else {
-                    if lineBuffer.count >= maxSSELineBytes {
-                        return .fallback(lastSeq: lastSeq)
+                }
+                if !pendingDataLines.isEmpty {
+                    let joined = pendingDataLines.joined(separator: "\n")
+                    pendingDataLines.removeAll()
+                    if await dispatchPayload(joined) {
+                        return .terminal
                     }
-                    lineBuffer.append(byte)
                 }
+                return .fallback(lastSeq: lastSeq)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return .fallback(lastSeq: lastSeq)
             }
-
-            if !lineBuffer.isEmpty, let trailing = String(data: lineBuffer, encoding: .utf8) {
-                if await consumeLine(trailing) {
-                    return .terminal
-                }
-                if exceededFrameLimit {
-                    return .fallback(lastSeq: lastSeq)
-                }
-            }
-            if !pendingDataLines.isEmpty {
-                let joined = pendingDataLines.joined(separator: "\n")
-                pendingDataLines.removeAll()
-                if await dispatchPayload(joined) {
-                    return .terminal
-                }
-            }
-            return .fallback(lastSeq: lastSeq)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return .fallback(lastSeq: lastSeq)
+        } onCancel: {
+            dataTask.cancel()
+            streamSession.invalidateAndCancel()
         }
     }
 
-    private func streamEventsUntilTerminal(id: String, instanceID: String) async throws -> SSEStreamOutcome {
+    private func streamEventsUntilTerminal(
+        id: String,
+        method: String,
+        instanceID: String
+    ) async throws -> SSEStreamOutcome {
         let request = Self.makeRequest(
             baseURL: baseURL,
             relativePath: "api/v1/firesky/desktop/jobs/\(id)/events",
@@ -542,10 +750,23 @@ final class RemoteHttpTransport: EngineTransport {
             token: token,
             accept: "text/event-stream"
         )
-        return try await Self.readSSEStream(request: request, session: session) { [weak self] action in
+        let outcome = try await Self.readSSEStream(id: id, request: request, session: session) { [weak self] action in
             guard let self else { return true }
             return await self.handleSSEAction(action, id: id, instanceID: instanceID)
         }
+        if case .httpError(let statusCode, let data) = outcome {
+            if statusCode == 409, Self.parseErrorCode(from: data) == "engine_exited" {
+                if self.instanceID == instanceID {
+                    self.instanceID = nil
+                }
+                throw EngineError(message: L10n.text(
+                    "服务端实例已重启，请重试。",
+                    "Server instance restarted; please retry."
+                ))
+            }
+            throw Self.mapHTTPError(statusCode: statusCode, data: data, method: method)
+        }
+        return outcome
     }
 
     private func handleSSEAction(
@@ -555,36 +776,13 @@ final class RemoteHttpTransport: EngineTransport {
     ) async -> Bool {
         guard started else { return true }
         switch action {
-        case .progress(_, let data):
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? JSONObject,
-                  let progress = json["progress"] as? JSONObject else {
-                return false
-            }
-            emit(["id": id, "type": "progress", "event": progress])
+        case .progress(_, let frameData):
+            emitRaw(frameData)
             return false
-        case .terminal(let data, _):
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? JSONObject else {
-                return false
-            }
-            let jobStatus = (json["status"] as? String) ?? ""
-            if jobStatus == "done" {
-                await releaseJob(requestID: id, instanceID: instanceID)
-                let result = json["result"] as? JSONObject ?? [:]
-                emit(["id": id, "type": "result", "result": result])
-                return true
-            }
-            if jobStatus == "failed" || jobStatus == "cancelled" {
-                await releaseJob(requestID: id, instanceID: instanceID)
-                var errorPayload = json["error"] as? JSONObject ?? [:]
-                if errorPayload["message"] == nil {
-                    errorPayload["message"] = jobStatus == "cancelled"
-                        ? "desktop operation cancelled"
-                        : L10n.text("远程任务执行失败。", "Remote job failed.")
-                }
-                emit(["id": id, "type": "error", "error": errorPayload])
-                return true
-            }
-            return false
+        case .terminal(let frameData, _, _):
+            emitRaw(frameData)
+            scheduleReleaseJob(requestID: id, instanceID: instanceID)
+            return true
         }
     }
 
@@ -645,12 +843,11 @@ final class RemoteHttpTransport: EngineTransport {
             case "running":
                 continue
             case "done":
-                await releaseJob(requestID: id, instanceID: instanceID)
                 let result = json["result"] as? JSONObject ?? [:]
                 emit(["id": id, "type": "result", "result": result])
+                scheduleReleaseJob(requestID: id, instanceID: instanceID)
                 return
             case "failed", "cancelled":
-                await releaseJob(requestID: id, instanceID: instanceID)
                 var errorPayload = json["error"] as? JSONObject ?? [:]
                 if errorPayload["message"] == nil {
                     errorPayload["message"] = jobStatus == "cancelled"
@@ -658,6 +855,7 @@ final class RemoteHttpTransport: EngineTransport {
                         : L10n.text("远程任务执行失败。", "Remote job failed.")
                 }
                 emit(["id": id, "type": "error", "error": errorPayload])
+                scheduleReleaseJob(requestID: id, instanceID: instanceID)
                 return
             default:
                 throw EngineError(message: L10n.text(
@@ -682,25 +880,58 @@ final class RemoteHttpTransport: EngineTransport {
         _ = try? await Self.performData(request, session: session)
     }
 
-    private func releaseJob(requestID: String, instanceID: String) async {
+    private func scheduleReleaseJob(requestID: String, instanceID: String) {
+        let baseURL = self.baseURL
+        let token = self.token
+        let session = self.session
+        let taskID = UUID()
+        let task = Task.detached(priority: .utility) { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.releaseTasks.removeValue(forKey: taskID)
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await Self.releaseJob(
+                baseURL: baseURL,
+                token: token,
+                session: session,
+                requestID: requestID,
+                instanceID: instanceID
+            )
+        }
+        releaseTasks[taskID] = task
+    }
+
+    private nonisolated static func releaseJob(
+        baseURL: URL,
+        token: String,
+        session: URLSession,
+        requestID: String,
+        instanceID: String
+    ) async {
         guard let body = try? JSONSerialization.data(withJSONObject: ["instance_id": instanceID]) else {
             return
         }
-        let request = Self.makeRequest(
+        let request = makeRequest(
             baseURL: baseURL,
             relativePath: "api/v1/firesky/desktop/jobs/\(requestID)/release",
             method: "POST",
             token: token,
             body: body
         )
-        _ = try? await Self.performData(request, session: session)
+        _ = try? await performData(request, session: session)
     }
 
     // MARK: - 帧输出
 
+    private func emitRaw(_ frameData: Data) {
+        guard started else { return }
+        onFrame?(frameData)
+    }
+
     private func emit(_ frame: JSONObject) {
-        guard started, var data = try? JSONSerialization.data(withJSONObject: frame) else { return }
-        data.append(10)
+        guard started, let data = Self.encodeFrameData(frame) else { return }
         onFrame?(data)
     }
 

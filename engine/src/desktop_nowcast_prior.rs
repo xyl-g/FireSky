@@ -470,6 +470,15 @@ pub(crate) fn interpolate_optional_value(
     }
 }
 
+fn interpolate_surface_temperature(
+    left: Option<f64>,
+    right: Option<f64>,
+    same_frame: bool,
+    fraction: f64,
+) -> Option<f64> {
+    interpolate_optional_value(left, if same_frame { left } else { right }, fraction)
+}
+
 fn field<'a>(
     grid: &'a DecodedGrid,
     level_type: &str,
@@ -517,7 +526,10 @@ pub(crate) fn features_at(grid: &DecodedGrid, geometry: &Geometry) -> Result<Vec
         let temperature = field(grid, "isobaricInhPa", level, &["t"]);
         let cloud = field(grid, "isobaricInhPa", level, &["tcc", "tcdc"]);
         for (&index, _) in geometry.indices.iter().zip(&geometry.distance_km) {
-            let mut cloud_value = cloud.map(|values| f64::from(values[index]));
+            let mut cloud_value = cloud.and_then(|values| {
+                let value = f64::from(values[index]);
+                value.is_finite().then_some(value)
+            });
             if level == 300
                 && high_cloud.is_some_and(|values| values[index].is_finite())
                 && cloud_value.is_none_or(|value| !value.is_finite())
@@ -535,7 +547,10 @@ pub(crate) fn features_at(grid: &DecodedGrid, geometry: &Geometry) -> Result<Vec
                 } else {
                     rh
                 },
-                temperature_k: temperature.map(|values| f64::from(values[index])),
+                temperature_k: temperature.and_then(|values| {
+                    let value = f64::from(values[index]);
+                    value.is_finite().then_some(value)
+                }),
                 cloud_fraction_percent: cloud_value,
             });
         }
@@ -1040,7 +1055,12 @@ pub fn execute_decoded_batch(params: DecodedBatchParams) -> Result<Value, String
         let b = right
             .as_ref()
             .and_then(|grid| surface_temperature_at(grid, &left_geometry));
-        prior["surface_temperature_k"] = json!(interpolate_optional_value(a, b, params.fraction));
+        prior["surface_temperature_k"] = json!(interpolate_surface_temperature(
+            a,
+            b,
+            right.is_none(),
+            params.fraction
+        ));
         results.push(prior);
     }
     Ok(json!({
@@ -1087,6 +1107,42 @@ mod tests {
             interpolate_optional_value(Some(280.0), None, 0.5),
             Some(280.0)
         );
+    }
+
+    #[test]
+    fn same_frame_surface_temperature_is_preserved_at_the_right_endpoint() {
+        assert_eq!(
+            interpolate_surface_temperature(Some(285.0), None, true, 1.0),
+            Some(285.0)
+        );
+        assert_eq!(
+            interpolate_surface_temperature(Some(285.0), None, false, 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn features_at_treats_nonfinite_optional_fields_as_missing() {
+        let grid = DecodedGrid {
+            latitudes: vec![30.0],
+            longitudes: vec![120.0],
+            fields: vec![vec![1_500.0], vec![75.0], vec![f32::NAN], vec![f32::NAN]],
+            keys: BTreeMap::from([
+                (("isobaricInhPa".into(), 850, "gh".into()), 0),
+                (("isobaricInhPa".into(), 850, "r".into()), 1),
+                (("isobaricInhPa".into(), 850, "t".into()), 2),
+                (("isobaricInhPa".into(), 850, "tcc".into()), 3),
+            ]),
+        };
+        let geometry = Geometry {
+            indices: vec![0],
+            distance_km: vec![0.0],
+        };
+
+        let features = features_at(&grid, &geometry).unwrap();
+        assert_eq!(features.len(), 1);
+        assert_eq!(features[0].temperature_k, None);
+        assert_eq!(features[0].cloud_fraction_percent, None);
     }
 
     #[test]

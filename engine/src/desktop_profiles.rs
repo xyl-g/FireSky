@@ -317,7 +317,7 @@ pub(crate) fn retain_model(
     let source_path = output.join("cross_section_source.json");
     let (source, identity): (Value, _) = request_file::read(&source_path, MAX_RECEIPT_BYTES)?;
     if serde_json::to_value(&identity).map_err(|e| e.to_string())? != source_descriptor["identity"]
-        || source["contract"] != "rust-cross-section-source-v1"
+        || source["contract"] != "rust-cross-section-source-v2"
     {
         return Err("profile source descriptor differs from frozen source".into());
     }
@@ -644,7 +644,7 @@ mod tests {
         for (index, hour) in [0.0, 24.0, 48.0, 72.0].into_iter().enumerate() {
             let path = output.join(format!("profiles_{index:03}"));
             let mut writer = tensor_bundle::BundleWriter::create(
-                &path, "regional-profiles-v1", seed_identity.clone(),
+                &path, "regional-profiles-v2", seed_identity.clone(),
                 json!({"frame_index":index,"hour":hour,"pressure_levels":[300.0],"profile_fields":24}),
             ).unwrap();
             let mut cell = [0.0_f32; 24];
@@ -660,6 +660,9 @@ mod tests {
             writer
                 .f32("profiles", &[63, 1, 24], (0..63).flat_map(|_| cell))
                 .unwrap();
+            writer
+                .f32("families", &[63, 1], (0..63).map(|_| 0.0_f32))
+                .unwrap();
             let manifest = writer.commit(&seed).unwrap();
             frames.push(
                 json!({"manifest":format!("profiles_{index:03}/manifest.json"),
@@ -667,7 +670,7 @@ mod tests {
             );
         }
         let source = json!({
-            "contract":"rust-cross-section-source-v1","model_source":model,
+            "contract":"rust-cross-section-source-v2","model_source":model,
             "terrain_source":"frozen-terrain","target_date":"2026-11-09","phenomenon":"dusk",
             "cycle_utc":"2026-11-09T00:00:00Z","hours":[0,24,48,72],
             "pressure_levels":[300.0],"geometry":{"rows":7,"cols":9,"lat0":-10.0,"lon0":90.0,"spacing":3.0},

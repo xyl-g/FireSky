@@ -84,7 +84,8 @@ fn index_entry_bytes(records: &std::sync::Arc<Vec<IndexRecord>>, url: &str) -> u
         + url.len()
 }
 const PRESSURE: [&str; 6] = ["gh", "r", "t", "w", "u", "v"];
-const SURFACE: [&str; 3] = ["z", "2t", "2d"];
+const SURFACE: [&str; 4] = ["z", "2t", "2d", "sp"];
+const LEGACY_SURFACE: [&str; 3] = ["z", "2t", "2d"];
 const CLOUD_PARAMS: [&str; 4] = ["tcc", "hcc", "mcc", "lcc"];
 const LEGACY_CLOUD_PARAMS: [&str; 1] = ["tcc"];
 
@@ -230,11 +231,21 @@ fn sidecar(path: &Path) -> PathBuf {
         path.file_name().unwrap().to_string_lossy()
     ))
 }
+#[cfg(test)]
 fn metadata_with_cloud_params(
     config: &Config,
     cycle: DateTime<Utc>,
     hour: i64,
     cloud_params: &[&str],
+) -> Value {
+    metadata_with_params(config, cycle, hour, cloud_params, &SURFACE)
+}
+fn metadata_with_params(
+    config: &Config,
+    cycle: DateTime<Utc>,
+    hour: i64,
+    cloud_params: &[&str],
+    surface_params: &[&str],
 ) -> Value {
     json!({"schema":"firesky-ecmwf-ifs-basic-v2","schema_version":2,
         "contract":"public-open-data/basic","model":"ifs","member":"ecmwf-ifs-basic",
@@ -242,7 +253,7 @@ fn metadata_with_cloud_params(
         "cycle_utc":cycle.to_rfc3339_opts(chrono::SecondsFormat::Secs,true),"forecast_hour":hour,
         "valid_time_utc":(cycle+Duration::hours(hour)).to_rfc3339_opts(chrono::SecondsFormat::Secs,true),
         "pressure_levels_hpa":ecmwf::LEVELS,"pressure_params":PRESSURE,
-        "cloud_params":cloud_params,"surface_params":SURFACE,"terrain_step_hour":0})
+        "cloud_params":cloud_params,"surface_params":surface_params,"terrain_step_hour":0})
 }
 #[cfg(test)]
 fn metadata(config: &Config, cycle: DateTime<Utc>, hour: i64) -> Value {
@@ -269,8 +280,16 @@ fn metadata_matches(stored: &Value, config: &Config, cycle: DateTime<Utc>, hour:
     if let Some(obj) = normalized.as_object_mut() {
         obj.insert("source".into(), json!(config.source));
     }
-    normalized == metadata_with_cloud_params(config, cycle, hour, &CLOUD_PARAMS)
-        || normalized == metadata_with_cloud_params(config, cycle, hour, &LEGACY_CLOUD_PARAMS)
+    [CLOUD_PARAMS.as_slice(), LEGACY_CLOUD_PARAMS.as_slice()]
+        .iter()
+        .any(|cloud_params| {
+            [SURFACE.as_slice(), LEGACY_SURFACE.as_slice()]
+                .iter()
+                .any(|surface_params| {
+                    normalized
+                        == metadata_with_params(config, cycle, hour, cloud_params, surface_params)
+                })
+        })
 }
 fn regular(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
@@ -373,6 +392,28 @@ fn retain_index(
     *retained += entry.bytes;
     entries.push_back(entry);
 }
+static EC_HTTP_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+
+fn shared_http_client() -> Result<Client, String> {
+    if let Some(client) = EC_HTTP_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = crate::http_client::builder()
+        .retry(reqwest::retry::never())
+        .referer(false)
+        .user_agent("firesky-rust/0.1")
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 || safe_url(attempt.url().as_str()).is_err() {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|_| "cannot initialize EC HTTP client")?;
+    Ok(EC_HTTP_CLIENT.get_or_init(|| client).clone())
+}
+
 struct Transfer {
     cancel: Option<Arc<AtomicBool>>,
     client: Client,
@@ -385,22 +426,11 @@ struct Transfer {
     index_ms: f64,
     range_ms: f64,
     header_probe_ms: f64,
+    copy_buffer: Vec<u8>,
 }
 impl Transfer {
     fn new(config: Config, cancel: Option<Arc<AtomicBool>>) -> Result<Self, String> {
-        let client = crate::http_client::builder()
-            .retry(reqwest::retry::never())
-            .referer(false)
-            .user_agent("firesky-rust/0.1")
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 || safe_url(attempt.url().as_str()).is_err() {
-                    attempt.stop()
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .build()
-            .map_err(|_| "cannot initialize EC HTTP client")?;
+        let client = shared_http_client()?;
         Ok(Self {
             cancel,
             client,
@@ -413,6 +443,7 @@ impl Transfer {
             index_ms: 0.0,
             range_ms: 0.0,
             header_probe_ms: 0.0,
+            copy_buffer: Vec::new(),
         })
     }
     fn check_cancelled(&self) -> Result<(), String> {
@@ -600,6 +631,7 @@ impl Transfer {
         let mut has_hcc = false;
         let mut has_mcc = false;
         let mut has_lcc = false;
+        let mut has_sp = false;
         let hour_text = hour.to_string();
         for row in rows.iter() {
             if row.request_type.as_deref() != Some("fc") || row.step.as_deref() != Some(&hour_text)
@@ -631,7 +663,14 @@ impl Transfer {
                     }
                     matched
                 }
-                "surface" => row.levtype.as_deref() == Some("sfc") && ["2t", "2d"].contains(&name),
+                "surface" => {
+                    let matched =
+                        row.levtype.as_deref() == Some("sfc") && ["2t", "2d", "sp"].contains(&name);
+                    if matched && name == "sp" {
+                        has_sp = true;
+                    }
+                    matched
+                }
                 "terrain" => row.levtype.as_deref() == Some("sfc") && name == "z",
                 _ => false,
             };
@@ -668,16 +707,63 @@ impl Transfer {
             }
             merged.push((start, len));
         }
-        let cloud_params = if kind == "cloud" {
+        let selected_params = if kind == "cloud" {
             if has_hcc && has_mcc && has_lcc {
                 CLOUD_PARAMS.to_vec()
             } else {
                 LEGACY_CLOUD_PARAMS.to_vec()
             }
+        } else if kind == "surface" {
+            if has_sp {
+                SURFACE.to_vec()
+            } else {
+                LEGACY_SURFACE.to_vec()
+            }
         } else {
             Vec::new()
         };
-        Ok((merged, cloud_params))
+        Ok((merged, selected_params))
+    }
+
+    fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Result<Vec<(u64, u64)>, String> {
+        ranges.sort_unstable();
+        let mut merged = Vec::<(u64, u64)>::new();
+        for (start, len) in ranges {
+            if let Some((a, n)) = merged.last_mut() {
+                if start < *a + *n {
+                    return Err("EC index contains overlapping selected ranges".into());
+                }
+                if start == *a + *n {
+                    *n = n
+                        .checked_add(len)
+                        .filter(|n| *n <= MAX_FILE)
+                        .ok_or("EC selected part exceeds 512 MiB")?;
+                    continue;
+                }
+            }
+            merged.push((start, len));
+        }
+        Ok(merged)
+    }
+
+    fn copy_merged_ranges(
+        &mut self,
+        url: &Url,
+        merged: Vec<(u64, u64)>,
+        out: &mut File,
+    ) -> Result<(), String> {
+        for (start, len) in merged {
+            if out
+                .stream_position()
+                .map_err(|e| e.to_string())?
+                .checked_add(len)
+                .is_none_or(|n| n > MAX_FILE)
+            {
+                return Err("EC combined bundle exceeds 512 MiB".into());
+            }
+            self.copy_range(url, start, len, out)?;
+        }
+        Ok(())
     }
 
     fn part(
@@ -690,18 +776,31 @@ impl Transfer {
         let rows = self.index(cycle, hour)?;
         let (merged, cloud_params) = Self::select_part_ranges(&rows, hour, kind)?;
         let url = self.config.url(cycle, hour, "grib2")?;
-        for (start, len) in merged {
-            if out
-                .stream_position()
-                .map_err(|e| e.to_string())?
-                .checked_add(len)
-                .is_none_or(|n| n > MAX_FILE)
-            {
-                return Err("EC combined bundle exceeds 512 MiB".into());
-            }
-            self.copy_range(&url, start, len, out)?;
-        }
+        self.copy_merged_ranges(&url, merged, out)?;
         Ok(cloud_params)
+    }
+
+    /// Download `pl`, `cloud`, and `surface` from the same forecast-hour GRIB2
+    /// file in one coalesced set of byte ranges to cut HTTP Range round trips.
+    fn hour_parts(
+        &mut self,
+        cycle: DateTime<Utc>,
+        hour: i64,
+        out: &mut File,
+    ) -> Result<(Vec<&'static str>, Vec<&'static str>), String> {
+        let rows = self.index(cycle, hour)?;
+        let (pl_ranges, _) = Self::select_part_ranges(&rows, hour, "pl")?;
+        let (cloud_ranges, cloud_params) = Self::select_part_ranges(&rows, hour, "cloud")?;
+        let (surface_ranges, surface_params) = Self::select_part_ranges(&rows, hour, "surface")?;
+        let mut combined =
+            Vec::with_capacity(pl_ranges.len() + cloud_ranges.len() + surface_ranges.len());
+        combined.extend(pl_ranges);
+        combined.extend(cloud_ranges);
+        combined.extend(surface_ranges);
+        let merged = Self::merge_ranges(combined)?;
+        let url = self.config.url(cycle, hour, "grib2")?;
+        self.copy_merged_ranges(&url, merged, out)?;
+        Ok((cloud_params, surface_params))
     }
     fn copy_range(
         &mut self,
@@ -723,6 +822,9 @@ impl Transfer {
         out: &mut File,
     ) -> Result<(), String> {
         let offset = out.stream_position().map_err(|e| e.to_string())?;
+        if self.copy_buffer.len() < 1024 * 1024 {
+            self.copy_buffer.resize(1024 * 1024, 0);
+        }
         // Retry body failures from the same output offset, never append a partial range.
         for attempt in 1..=self.config.request_attempts {
             out.set_len(offset).map_err(|e| e.to_string())?;
@@ -758,12 +860,11 @@ impl Transfer {
                 {
                     return Err("EC ranged response boundaries/encoding disagree with index".into());
                 }
-                let mut buffer = vec![0; 1024 * 1024];
                 let mut copied = 0;
                 loop {
                     self.check_cancelled()?;
                     let count = response
-                        .read(&mut buffer)
+                        .read(&mut self.copy_buffer)
                         .map_err(|_| "EC range response read failed")?;
                     if count == 0 {
                         break;
@@ -772,7 +873,8 @@ impl Transfer {
                     if copied > len {
                         return Err("EC ranged response exceeds index length".into());
                     }
-                    out.write_all(&buffer[..count]).map_err(|e| e.to_string())?;
+                    out.write_all(&self.copy_buffer[..count])
+                        .map_err(|e| e.to_string())?;
                 }
                 if copied != len {
                     return Err("EC ranged response is truncated".into());
@@ -848,9 +950,8 @@ fn download(
             .prefix(".firesky-ec-bundle-")
             .tempfile_in(parent)
             .map_err(|e| e.to_string())?;
-        transfer.part(cycle, hour, "pl", temporary.as_file_mut())?;
-        let cloud_params = transfer.part(cycle, hour, "cloud", temporary.as_file_mut())?;
-        transfer.part(cycle, hour, "surface", temporary.as_file_mut())?;
+        let (cloud_params, surface_params) =
+            transfer.hour_parts(cycle, hour, temporary.as_file_mut())?;
         transfer.part(cycle, 0, "terrain", temporary.as_file_mut())?;
         let started = Instant::now();
         let probe = ecmwf::probe_basic(codes, temporary.path(), cycle, hour)?;
@@ -862,7 +963,13 @@ fn download(
             .map_err(|e| e.to_string())?;
         serde_json::to_writer(
             &mut meta,
-            &metadata_with_cloud_params(&transfer.config, cycle, hour, &cloud_params),
+            &metadata_with_params(
+                &transfer.config,
+                cycle,
+                hour,
+                &cloud_params,
+                &surface_params,
+            ),
         )
         .map_err(|e| e.to_string())?;
         meta.as_file().sync_all().map_err(|e| e.to_string())?;
@@ -871,10 +978,9 @@ fn download(
         }
         let meta_path = sidecar(&target);
         regular(&meta_path)?;
-        if meta_path.exists() {
-            fs::remove_file(&meta_path)
-                .map_err(|e| format!("ec: remove old metadata sidecar: {e}"))?;
-        }
+        // Persist bundle first so a failed persist never strips an existing
+        // valid bundle's metadata sidecar; tempfile::persist atomically replaces
+        // existing destinations on both Unix and Windows.
         temporary
             .persist(&target)
             .map_err(|e| format!("ec: persist bundle: {}", e.error.to_string()))?;
@@ -1234,6 +1340,8 @@ mod tests {
         assert!(metadata_matches(&legacy, &ecmwf, cycle, 9));
         assert!(metadata_has_layer_clouds(&upgraded));
         assert!(!metadata_has_layer_clouds(&legacy));
+        let old_surface = metadata_with_params(&ecmwf, cycle, 9, &CLOUD_PARAMS, &LEGACY_SURFACE);
+        assert!(metadata_matches(&old_surface, &ecmwf, cycle, 9));
     }
 
     #[test]
@@ -1311,6 +1419,33 @@ mod tests {
                 .unwrap()
                 .0,
             vec![(300, 50)]
+        );
+    }
+
+    #[test]
+    fn surface_pressure_is_selected_when_available_and_remains_optional() {
+        let row = |param: &str, offset: u64| IndexRecord {
+            param: Some(param.into()),
+            request_type: Some("fc".into()),
+            step: Some("9".into()),
+            levtype: Some("sfc".into()),
+            levelist: None,
+            offset: Some(offset),
+            length: Some(32),
+        };
+        let with_sp = [row("2t", 100), row("2d", 132), row("sp", 164)];
+        assert_eq!(
+            Transfer::select_part_ranges(&with_sp, 9, "surface")
+                .unwrap()
+                .0,
+            vec![(100, 96)]
+        );
+        let without_sp = [row("2t", 100), row("2d", 132)];
+        assert_eq!(
+            Transfer::select_part_ranges(&without_sp, 9, "surface")
+                .unwrap()
+                .0,
+            vec![(100, 64)]
         );
     }
 

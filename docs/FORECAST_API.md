@@ -527,6 +527,7 @@ Content-Type: application/json
 | --- | --- | --- |
 | 卫星身份 | `source`、`image_valid_time_utc`、`image_channel`、`image_area` | 来源、扫描时间、通道与区域；不是图片下载 URL |
 | 算法 | `nowcast_algorithm`、`cloud_column_schema_version` | 核对当前实况合同 |
+| 云柱时刻 | `cloud_column_sets[].valid_time_utc`、`cloud_column_sets[].observation_time_utc` | 分别表示外推后的有效时刻与原始 HSD 扫描时刻；无外推时两者相同 |
 | 云量位置 | `near_cloud_ratio`、`far_cloud_ratio`、`local_cloud_ratio`、`horizon_cloud_ratio` | 近处、远处、本地和地平线方向云量诊断 |
 | 云幕结构 | `thin_cloud_ratio`、`thick_cloud_ratio`、`cloud_texture_score`、`cloud_uniformity_score`、`cloud_blanket_score` | 薄云 / 厚云、纹理、均匀性和铺满程度 |
 | 观赏方向 | `horizon_clearance_score`、`composition_score`、`geometric_path_blocking_risk`、`geometric_path_samples` | 地平线通透与光路遮挡诊断 |
@@ -547,7 +548,7 @@ Content-Type: application/json
 
 ### 6.3 云柱集合与云底不确定性
 
-`cloud_column_sets[]` 每项含 `schema_version`、`valid_time_utc`、`source`、`vertical_prior_identity`、`retrieval_quality`、`low_cloud_state`、运动分量及 `columns`。
+`cloud_column_sets[]` 每项含 `schema_version`、`valid_time_utc`、`observation_time_utc`、`source`、`vertical_prior_identity`、`retrieval_quality`、`low_cloud_state`、运动分量及 `columns`。
 
 每根云柱的核心数据：
 
@@ -564,7 +565,7 @@ Content-Type: application/json
 | `low_cloud_state` | `detected` / `clear` / `unknown`，未知不等于无低云 |
 | `retrieval_quality` | `high` / `medium` / `low` / `unknown` |
 | `source`、`vertical_prior_identity`、`vertical_prior_source`、`base_source` | 反演、先验和云底来源 |
-| `algorithm`、`schema_version`、`valid_time_utc` | 云柱算法和时刻身份 |
+| `algorithm`、`schema_version`、`valid_time_utc`、`observation_time_utc` | 云柱算法和有效/观测时刻身份（外推后 `valid_time_utc` 与 `observation_time_utc` 分开保留） |
 
 分位数是反演结果的不确定性表达，不是当地激光测云仪观测到的精确云底。
 

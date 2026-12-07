@@ -1488,10 +1488,10 @@ mod tests {
         let east_key = cams_cache::area_key(parts[1]).unwrap();
         let target = Utc.with_ymd_and_hms(2026, 11, 26, 12, 0, 0).unwrap();
         let older = root.join("2026-11-26/00Z").join(format!(
-            "geosfp-optics-v1-2026-11-26-0000-012-{east_key}.fsopt"
+            "geosfp-optics-v2-2026-11-26-0000-012-{east_key}.fsopt"
         ));
         let newer = root.join("2026-11-26/06Z").join(format!(
-            "geosfp-optics-v1-2026-11-26-0600-006-{east_key}.fsopt"
+            "geosfp-optics-v2-2026-11-26-0600-006-{east_key}.fsopt"
         ));
         fs::create_dir_all(older.parent().unwrap()).unwrap();
         fs::create_dir_all(newer.parent().unwrap()).unwrap();
