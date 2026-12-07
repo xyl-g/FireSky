@@ -98,6 +98,7 @@ final class RemoteHttpTransport: EngineTransport {
     private var instanceID: String?
     private var statusTask: Task<String, Error>?
     private var inFlightTasks: [String: Task<Void, Never>] = [:]
+    private var releaseTasks: [UUID: Task<Void, Never>] = [:]
     private var cancelledIDs: Set<String> = []
 
     init(urlString: String, token: String, session: URLSession = .shared) throws {
@@ -193,6 +194,10 @@ final class RemoteHttpTransport: EngineTransport {
             task.cancel()
         }
         inFlightTasks.removeAll()
+        for task in releaseTasks.values {
+            task.cancel()
+        }
+        releaseTasks.removeAll()
         cancelledIDs.removeAll()
     }
 
@@ -241,6 +246,10 @@ final class RemoteHttpTransport: EngineTransport {
             task.cancel()
         }
         inFlightTasks.removeAll()
+        for task in releaseTasks.values {
+            task.cancel()
+        }
+        releaseTasks.removeAll()
         cancelledIDs.removeAll()
     }
 
@@ -483,6 +492,18 @@ final class RemoteHttpTransport: EngineTransport {
         private var collectingErrorStatus: Int?
         private var errorBody = Data()
 
+        private func registerResponseContinuation(_ continuation: CheckedContinuation<ResponseResult, Never>) {
+            lock.lock()
+            if let resolved = pendingResponse {
+                pendingResponse = nil
+                lock.unlock()
+                continuation.resume(returning: resolved)
+            } else {
+                responseContinuation = continuation
+                lock.unlock()
+            }
+        }
+
         func setChunkContinuation(_ continuation: AsyncThrowingStream<Data, Error>.Continuation) {
             lock.lock()
             chunkContinuation = continuation
@@ -491,15 +512,7 @@ final class RemoteHttpTransport: EngineTransport {
 
         func waitForResponse() async -> ResponseResult {
             await withCheckedContinuation { continuation in
-                lock.lock()
-                if let resolved = pendingResponse {
-                    pendingResponse = nil
-                    lock.unlock()
-                    continuation.resume(returning: resolved)
-                } else {
-                    responseContinuation = continuation
-                    lock.unlock()
-                }
+                registerResponseContinuation(continuation)
             }
         }
 
@@ -871,7 +884,14 @@ final class RemoteHttpTransport: EngineTransport {
         let baseURL = self.baseURL
         let token = self.token
         let session = self.session
-        Task.detached(priority: .utility) {
+        let taskID = UUID()
+        let task = Task.detached(priority: .utility) { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.releaseTasks.removeValue(forKey: taskID)
+                }
+            }
+            guard !Task.isCancelled else { return }
             await Self.releaseJob(
                 baseURL: baseURL,
                 token: token,
@@ -880,6 +900,7 @@ final class RemoteHttpTransport: EngineTransport {
                 instanceID: instanceID
             )
         }
+        releaseTasks[taskID] = task
     }
 
     private nonisolated static func releaseJob(

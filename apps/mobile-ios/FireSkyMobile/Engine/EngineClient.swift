@@ -34,7 +34,11 @@ final class EngineClient: ObservableObject {
             }
         }
         transport.onFrame = { [weak self] data in
-            Task { @MainActor in self?.receive(data) }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.receive(data) }
+            } else {
+                Task { @MainActor in self?.receive(data) }
+            }
         }
         try transport.start(workspace: workspace)
         self.transport = transport

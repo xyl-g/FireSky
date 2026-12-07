@@ -32,6 +32,18 @@ private final class MockURLProtocol: URLProtocol {
         handler = nil
     }
 
+    static func recordedRequestCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedRequests.count
+    }
+
+    static func recordedRequestSnapshots() -> [(method: String, url: URL, headers: [String: String], body: Data?)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedRequests
+    }
+
     override class func canInit(with request: URLRequest) -> Bool {
         true
     }
@@ -238,6 +250,7 @@ final class RemoteHttpTransportTests: XCTestCase {
             session: makeSession()
         )
         let client = EngineClient { transport }
+        defer { client.stop() }
         try client.start(workspace: "/ignored", transport: transport)
 
         var progressEvents: [JSONObject] = []
@@ -252,14 +265,15 @@ final class RemoteHttpTransportTests: XCTestCase {
         XCTAssertEqual(progressEvents[1]["percent"] as? Double, 80.0)
 
         await waitForRecordedRequests(atLeast: 4)
-        let paths = MockURLProtocol.recordedRequests.map { "\($0.method) \($0.url.path)" }
+        let snapshots = MockURLProtocol.recordedRequestSnapshots()
+        let paths = snapshots.map { "\($0.method) \($0.url.path)" }
         XCTAssertEqual(paths.count, 4)
         XCTAssertEqual(paths[0], "GET /api/v1/firesky/desktop/status")
         XCTAssertEqual(paths[1], "POST /api/v1/firesky/desktop/jobs")
         XCTAssertTrue(paths[2].hasPrefix("GET /api/v1/firesky/desktop/jobs/") && paths[2].hasSuffix("/events"))
         XCTAssertTrue(paths[3].hasPrefix("POST /api/v1/firesky/desktop/jobs/") && paths[3].hasSuffix("/release"))
-        XCTAssertEqual(MockURLProtocol.recordedRequests[2].headers["Accept"], "text/event-stream")
-        XCTAssertEqual(MockURLProtocol.recordedRequests[2].headers["Authorization"], "Bearer \(token)")
+        XCTAssertEqual(snapshots[2].headers["Accept"], "text/event-stream")
+        XCTAssertEqual(snapshots[2].headers["Authorization"], "Bearer \(token)")
     }
 
     func testSSE404FallsBackCleanlyToAdaptivePolling() async throws {
@@ -327,6 +341,7 @@ final class RemoteHttpTransportTests: XCTestCase {
             session: makeSession()
         )
         let client = EngineClient { transport }
+        defer { client.stop() }
         try client.start(workspace: "/nonexistent/local/path/ignored-for-remote", transport: transport)
 
         var progressEvents: [JSONObject] = []
@@ -339,7 +354,8 @@ final class RemoteHttpTransportTests: XCTestCase {
         XCTAssertEqual(progressEvents.first?["percent"] as? Double, 42.0)
 
         await waitForRecordedRequests(atLeast: 6)
-        let paths = MockURLProtocol.recordedRequests.map { "\($0.method) \($0.url.path)" }
+        let snapshots = MockURLProtocol.recordedRequestSnapshots()
+        let paths = snapshots.map { "\($0.method) \($0.url.path)" }
         XCTAssertEqual(paths.count, 6)
         XCTAssertEqual(paths[0], "GET /api/v1/firesky/desktop/status")
         XCTAssertEqual(paths[1], "POST /api/v1/firesky/desktop/jobs")
@@ -348,7 +364,7 @@ final class RemoteHttpTransportTests: XCTestCase {
         XCTAssertTrue(paths[4].hasPrefix("GET /api/v1/firesky/desktop/jobs/") && !paths[4].hasSuffix("/events"))
         XCTAssertTrue(paths[5].hasPrefix("POST /api/v1/firesky/desktop/jobs/") && paths[5].hasSuffix("/release"))
 
-        for recorded in MockURLProtocol.recordedRequests {
+        for recorded in snapshots {
             XCTAssertEqual(recorded.headers["Authorization"], "Bearer \(token)")
             let expectedAccept = recorded.url.path.hasSuffix("/events") ? "text/event-stream" : "application/json"
             XCTAssertEqual(recorded.headers["Accept"], expectedAccept)
@@ -466,12 +482,14 @@ final class RemoteHttpTransportTests: XCTestCase {
             session: makeSession()
         )
         let client = EngineClient { transport }
+        defer { client.stop() }
         try client.start(workspace: "/ignored", transport: transport)
 
         let result = try await client.call("hello")
         XCTAssertEqual(result["protocol"] as? Int, 1)
         XCTAssertEqual(statusCalls, 2)
         XCTAssertEqual(startCalls, 2)
+        await waitForRecordedRequests(atLeast: 7)
     }
 
     func test404SaveCamsKeyReturnsFriendlySecurityMessage() async throws {
@@ -561,10 +579,7 @@ final class RemoteHttpTransportTests: XCTestCase {
     private func waitForRecordedRequests(atLeast count: Int, timeoutNanoseconds: UInt64 = 2_000_000_000) async {
         let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
         while DispatchTime.now().uptimeNanoseconds < deadline {
-            MockURLProtocol.lock.lock()
-            let current = MockURLProtocol.recordedRequests.count
-            MockURLProtocol.lock.unlock()
-            if current >= count {
+            if MockURLProtocol.recordedRequestCount() >= count {
                 return
             }
             try? await Task.sleep(nanoseconds: 10_000_000)
