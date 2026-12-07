@@ -1139,7 +1139,11 @@ fn prepare_frame(
     }
     .to_owned();
     let raw = derivation::RawGrid::from_gfs(&decoded)?;
-    let derived = derivation::derive(&raw)?;
+    let rh_reference = match input.model {
+        Model::EcmwfBasic => crate::native::cloud::RhReference::MixedOrIce,
+        Model::Gfs => crate::native::cloud::RhReference::Water,
+    };
+    let derived = derivation::derive_with_rh_reference(&raw, rh_reference)?;
     let derive_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok((
         crate::derived_cache::Data {

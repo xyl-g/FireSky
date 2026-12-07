@@ -1891,8 +1891,79 @@ fn solar_rayleigh_reddening_factor(local_solar_elevation_deg: f32) -> f32 {
     1.0 - 0.75 * smooth_gate(local_solar_elevation_deg, 2.0, 8.0)
 }
 
+/// Default Ångström exponent used when CAMS 440/865 nm channels are absent.
+#[cfg_attr(not(test), allow(dead_code))]
+const DEFAULT_AEROSOL_ANGSTROM_ALPHA: f32 = 1.3;
 /// Ångström 550 nm -> 630 nm red-glow wavelength scaling factor `(550 / 630)^1.3`.
 const SOLAR_GLOW_ANGSTROM_550_TO_630_SCALE: f32 = 0.838_232_5;
+
+/// Computes measured Ångström exponent `alpha = -ln(aod440 / aod865) / ln(440 / 865)`
+/// when both CAMS 440 nm and 865 nm AOD channels are valid and positive.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn angstrom_from_aod_440_865(aod440: f32, aod865: f32) -> Option<f32> {
+    if !aod440.is_finite() || !aod865.is_finite() || aod440 <= 1e-5 || aod865 <= 1e-5 {
+        return None;
+    }
+    let alpha = -(aod440 / aod865).ln() / (440.0_f32 / 865.0_f32).ln();
+    alpha.is_finite().then(|| alpha.clamp(0.0, 2.5))
+}
+
+/// Scales 550 nm aerosol optical depth to 630 nm red twilight illumination using
+/// measured Ångström `alpha` when available, defaulting to `1.3`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn angstrom_550_to_630_scale(alpha: Option<f32>) -> f32 {
+    match alpha.filter(|a| a.is_finite()) {
+        Some(a) => (550.0_f32 / 630.0_f32).powf(a.clamp(0.0, 2.5)),
+        None => (550.0_f32 / 630.0_f32).powf(DEFAULT_AEROSOL_ANGSTROM_ALPHA),
+    }
+}
+
+/// Resolves the 11 aerosol profile pressure-level heights (m ASL), preferring
+/// NWP geopotential heights `Z(p)` when finite and strictly ascending, and
+/// falling back to the standard-atmosphere profile `AEROSOL_PROFILE_HEIGHTS_M`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn aerosol_level_heights_from_geopotential(
+    z_levels_m: Option<&[f32; AEROSOL_PROFILE_LEVELS]>,
+) -> [f32; AEROSOL_PROFILE_LEVELS] {
+    let standard = *AEROSOL_PROFILE_HEIGHTS_M;
+    let Some(z) = z_levels_m else {
+        return standard;
+    };
+    if z.iter().all(|v| v.is_finite()) && z.windows(2).all(|w| w[1] > w[0]) {
+        *z
+    } else {
+        standard
+    }
+}
+
+/// Opt-in cloud-top / cloud-side illumination contribution for elevated observers
+/// (e.g., mountain peaks overlooking a sunlit sea of clouds whose base is shadowed
+/// or below station elevation). Disabled by default to preserve base-glow calibration.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn cloud_top_side_illumination_fraction(
+    solar_elev_deg: f32,
+    cloud_base_m: f32,
+    cloud_top_m: f32,
+    observer_elev_m: f32,
+    base_burnable: f32,
+) -> f32 {
+    if !solar_elev_deg.is_finite()
+        || !cloud_base_m.is_finite()
+        || !cloud_top_m.is_finite()
+        || !observer_elev_m.is_finite()
+        || cloud_top_m <= cloud_base_m
+    {
+        return clamp01(base_burnable);
+    }
+    let thickness_m = cloud_top_m - cloud_base_m;
+    let observer_above_top = observer_elev_m >= cloud_top_m - 0.25 * thickness_m;
+    if !observer_above_top || solar_elev_deg < -3.0 || solar_elev_deg > 8.0 {
+        return clamp01(base_burnable);
+    }
+    let top_lit = smooth_gate(solar_elev_deg, -2.5, 0.5);
+    let side_weight = 0.55 * top_lit * smooth_gate(thickness_m, 200.0, 1_500.0);
+    clamp01(base_burnable.max(side_weight))
+}
 
 fn fire_cloud_illumination_from_aerosol_tau(optical_depth: f32) -> f32 {
     if !optical_depth.is_finite() {
@@ -4207,6 +4278,66 @@ impl<'a> PhaseProgress<'a> {
                 total,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod phase5_tail_tests {
+    use super::{
+        aerosol_level_heights_from_geopotential, angstrom_550_to_630_scale,
+        angstrom_from_aod_440_865, cloud_top_side_illumination_fraction, AEROSOL_PROFILE_HEIGHTS_M,
+        AEROSOL_PROFILE_LEVELS, SOLAR_GLOW_ANGSTROM_550_TO_630_SCALE,
+    };
+
+    #[test]
+    fn angstrom_from_440_865_and_550_to_630_scale_behave_physically() {
+        // Fine-mode urban aerosol (alpha ~ 1.5): AOD440 > AOD865.
+        let alpha = angstrom_from_aod_440_865(0.60, 0.217).unwrap();
+        assert!((alpha - 1.5).abs() < 0.03, "alpha={alpha}");
+        let scale_fine = angstrom_550_to_630_scale(Some(alpha));
+        let scale_default = angstrom_550_to_630_scale(None);
+        assert!((scale_default - SOLAR_GLOW_ANGSTROM_550_TO_630_SCALE).abs() < 1e-4);
+        assert!(scale_fine < scale_default);
+        // Coarse-mode dust (alpha ~ 0.2): red wavelength retains more extinction.
+        let scale_dust = angstrom_550_to_630_scale(Some(0.2));
+        assert!(scale_dust > scale_default && scale_dust < 1.0);
+        // Invalid inputs return None.
+        assert!(angstrom_from_aod_440_865(0.0, 0.2).is_none());
+        assert!(angstrom_from_aod_440_865(f32::NAN, 0.2).is_none());
+    }
+
+    #[test]
+    fn aerosol_level_heights_prefer_valid_geopotential_and_fallback_otherwise() {
+        let custom: [f32; AEROSOL_PROFILE_LEVELS] = [
+            150.0, 560.0, 800.0, 1020.0, 1500.0, 2000.0, 3100.0, 4350.0, 5800.0, 7500.0, 9600.0,
+        ];
+        assert_eq!(
+            aerosol_level_heights_from_geopotential(Some(&custom)),
+            custom
+        );
+        assert_eq!(
+            aerosol_level_heights_from_geopotential(None),
+            *AEROSOL_PROFILE_HEIGHTS_M
+        );
+        let mut non_monotonic = custom;
+        non_monotonic[4] = non_monotonic[3] - 10.0;
+        assert_eq!(
+            aerosol_level_heights_from_geopotential(Some(&non_monotonic)),
+            *AEROSOL_PROFILE_HEIGHTS_M
+        );
+    }
+
+    #[test]
+    fn cloud_top_side_illumination_only_boosts_elevated_observers() {
+        // Lowland observer below cloud base gets unchanged base_burnable.
+        let lowland = cloud_top_side_illumination_fraction(0.0, 2000.0, 3200.0, 100.0, 0.1);
+        assert!((lowland - 0.1).abs() < 1e-6);
+        // Mountain observer overlooking a sunlit sea of clouds gets top/side boost.
+        let highland = cloud_top_side_illumination_fraction(0.0, 2000.0, 3200.0, 3400.0, 0.1);
+        assert!(highland > 0.35, "expected top/side boost, got {highland}");
+        // Deep night (solar_elev = -5 deg) gets no boost.
+        let night = cloud_top_side_illumination_fraction(-5.0, 2000.0, 3200.0, 3400.0, 0.0);
+        assert_eq!(night, 0.0);
     }
 }
 

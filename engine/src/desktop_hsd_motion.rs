@@ -68,6 +68,7 @@ struct Frame {
     valid_time: chrono::DateTime<chrono::Utc>,
     shape: [usize; 2],
     values: Vec<f64>,
+    center_lat_lon: Option<(f64, f64)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -187,10 +188,22 @@ fn frame(path: &Path) -> Result<Frame, String> {
     let rows = bundle.rows::<1>("band_b13", shape)?;
     bundle.revalidate()?;
     let values = rows.into_iter().map(|[value]| f64::from(value)).collect();
+    let center_lat = metadata
+        .get("center_lat")
+        .or_else(|| metadata.get("observer_lat"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let center_lon = metadata
+        .get("center_lon")
+        .or_else(|| metadata.get("observer_lon"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    let center_lat_lon = center_lat.zip(center_lon);
     Ok(Frame {
         valid_time,
         shape: [height, width],
         values,
+        center_lat_lon,
     })
 }
 
@@ -360,24 +373,28 @@ pub fn execute(params: Params) -> Result<Value, String> {
         .iter()
         .map(|path| manifest_version(path))
         .collect::<Result<Vec<_>, _>>()?;
-    if let Some(result) = cached_motion(
-        &previous_version,
-        &latest_version,
-        &earlier_versions,
-        params.min_overlap,
-        params.min_correlation,
-    ) {
-        return Ok(result);
+    if params.lookup_time_utc.is_none() {
+        if let Some(result) = cached_motion(
+            &previous_version,
+            &latest_version,
+            &earlier_versions,
+            params.min_overlap,
+            params.min_correlation,
+        ) {
+            return Ok(result);
+        }
     }
     let result = execute_uncached(&params)?;
-    remember_motion(
-        previous_version,
-        latest_version,
-        earlier_versions,
-        params.min_overlap,
-        params.min_correlation,
-        &result,
-    );
+    if params.lookup_time_utc.is_none() {
+        remember_motion(
+            previous_version,
+            latest_version,
+            earlier_versions,
+            params.min_overlap,
+            params.min_correlation,
+            &result,
+        );
+    }
     Ok(result)
 }
 
@@ -467,14 +484,60 @@ fn pair_motion(
     let column_forward = planner.plan_fft_forward(height);
     let row_inverse = planner.plan_fft_inverse(width);
     let column_inverse = planner.plan_fft_inverse(height);
+    // Soft thermal cloud-mask weighting for FFT cross-correlation: when the frame
+    // contains both warm surface/coastline (p90 >= 278 K) and cold cloud tops
+    // (p90 - p10 >= 15 K), attenuate stationary warm-ground gradients using each
+    // frame's own thermal mask (so the mask advects with the clouds instead of
+    // pinning the correlation peak halfway toward zero).
+    let cloud_mask_threshold = {
+        let mut sample_temps: Vec<f64> = previous
+            .values
+            .iter()
+            .zip(&latest.values)
+            .zip(&finite)
+            .filter_map(|((l, r), valid)| valid.then_some(0.5 * (l + r)))
+            .collect();
+        if sample_temps.len() >= 20 {
+            sample_temps.sort_by(|a, b| a.total_cmp(b));
+            let p05 = sample_temps[sample_temps.len() / 20];
+            let p90 = sample_temps[(sample_temps.len() * 9) / 10];
+            (p90 >= 278.0 && p90 - p05 >= 15.0).then(|| (p90 - 14.0).min(276.0))
+        } else {
+            None
+        }
+    };
+    let mask_for = |temp_k: f64, valid: bool| -> f64 {
+        let Some(threshold) = cloud_mask_threshold else {
+            return 1.0;
+        };
+        if !valid {
+            return 0.0;
+        }
+        let cold_signal = ((threshold - temp_k) / 3.0).clamp(-10.0, 10.0);
+        0.02 + 0.98 / (1.0 + (-cold_signal).exp())
+    };
     let mut previous_fft = Vec::with_capacity(previous_work.len());
     let mut latest_fft = Vec::with_capacity(latest_work.len());
     for y in 0..height {
         let wy = hann_weight(y, height);
         for x in 0..width {
-            let window = wy * hann_weight(x, width);
-            previous_fft.push(Complex::new(previous_work[y * width + x] * window, 0.0));
-            latest_fft.push(Complex::new(latest_work[y * width + x] * window, 0.0));
+            let idx = y * width + x;
+            let hann = wy * hann_weight(x, width);
+            let prev_mask = mask_for(previous.values[idx], finite[idx]);
+            let latest_mask = mask_for(latest.values[idx], finite[idx]);
+            previous_fft.push(Complex::new(previous_work[idx] * prev_mask * hann, 0.0));
+            latest_fft.push(Complex::new(latest_work[idx] * latest_mask * hann, 0.0));
+        }
+    }
+    // Remove DC after windowing when thermal cloud masking is active so masked
+    // clear-sky pixels stay flat at zero instead of forming a stationary Hann hill.
+    if cloud_mask_threshold.is_some() {
+        let n = previous_fft.len() as f64;
+        let prev_dc = previous_fft.iter().map(|c| c.re).sum::<f64>() / n;
+        let latest_dc = latest_fft.iter().map(|c| c.re).sum::<f64>() / n;
+        for (p, l) in previous_fft.iter_mut().zip(&mut latest_fft) {
+            p.re -= prev_dc;
+            l.re -= latest_dc;
         }
     }
     fft2(
@@ -1347,7 +1410,7 @@ fn execute_uncached(params: &Params) -> Result<Value, String> {
         params.min_correlation,
     );
     let lagrangian_trend = lagrangian_b13_trend(&frames, &pairs, &consistent_indices, dx, dy);
-    Ok(json!({
+    let mut payload = json!({
         "contract": "rust-desktop-nowcast-hsd-motion-v1",
         "runtime_python_used": false,
         "dx_px_per_hour": dx,
@@ -1361,7 +1424,17 @@ fn execute_uncached(params: &Params) -> Result<Value, String> {
         "motion_field": motion_field,
         "previous_time_utc": time_contract::iso(previous.valid_time),
         "latest_time_utc": time_contract::iso(latest.valid_time),
-    }))
+    });
+    if let Some((lat, lon)) = latest.center_lat_lon {
+        let (scale_x_km, scale_y_km) =
+            crate::desktop_hsd_retrieval::himawari_pixel_scale_km(lat, lon);
+        let speed_km_per_hour = (dx * scale_x_km).hypot(dy * scale_y_km);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("pixel_scale_km".into(), json!([scale_x_km, scale_y_km]));
+            obj.insert("speed_km_per_hour".into(), json!(speed_km_per_hour));
+        }
+    }
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -1990,5 +2063,113 @@ mod tests {
             "expected warming rate near +9.0 K/h, got {warm_rate}"
         );
         fs::remove_dir_all(warm_dir).unwrap();
+    }
+
+    #[test]
+    fn pixel_scale_speed_and_lookup_age_are_reported_when_metadata_present() {
+        let directory = directory();
+        fs::create_dir_all(&directory).unwrap();
+        let field = cloud_field();
+        let shifted = shifted_bilinear(&field, SHAPE, 3.0, -4.0);
+        let write_geo = |name: &str, valid_time_utc: &str, values: Vec<f32>| -> PathBuf {
+            let source = directory.join(format!("{name}.source"));
+            fs::write(&source, name.as_bytes()).unwrap();
+            let mut writer = BundleWriter::create(
+                &directory.join(name),
+                "hsd-compact-frame-v1",
+                source_identity(&source).unwrap(),
+                json!({
+                    "valid_time_utc": valid_time_utc,
+                    "center_lat": 35.0,
+                    "center_lon": 120.0,
+                }),
+            )
+            .unwrap();
+            writer
+                .f32("band_b13", &[SHAPE[0] as u64, SHAPE[1] as u64], values)
+                .unwrap();
+            writer.commit(&source).unwrap()
+        };
+        let previous = write_geo(
+            "previous",
+            "2026-11-12T00:00:00+00:00",
+            field.into_iter().map(|v| v as f32).collect(),
+        );
+        let latest = write_geo(
+            "latest",
+            "2026-11-12T00:10:00+00:00",
+            shifted.into_iter().map(|v| v as f32).collect(),
+        );
+        let result = execute(Params {
+            previous_manifest: previous,
+            latest_manifest: latest,
+            earlier_manifests: Vec::new(),
+            min_overlap: DEFAULT_MIN_OVERLAP,
+            min_correlation: DEFAULT_MIN_CORRELATION,
+            lookup_time_utc: Some("2026-11-12T00:25:00+00:00".into()),
+        })
+        .unwrap();
+        assert_eq!(result["quality"], "strong");
+        assert!((result["age_minutes"].as_f64().unwrap() - 15.0).abs() < 1e-6);
+        let scale = result["pixel_scale_km"].as_array().unwrap();
+        let scale_x = scale[0].as_f64().unwrap();
+        let scale_y = scale[1].as_f64().unwrap();
+        let speed = result["speed_km_per_hour"].as_f64().unwrap();
+        // At (35N, 120E) oblique Himawari-9 view stretches pixel scale > 2.0 km nadir.
+        assert!(
+            scale_x > 2.0 && scale_x < 3.5,
+            "unexpected scale_x {scale_x}"
+        );
+        assert!(
+            scale_y > 2.2 && scale_y < 4.0,
+            "unexpected scale_y {scale_y}"
+        );
+        // Shift is (3, -4) px / 10 min = (18, -24) px/h -> speed ~ hypot(18*sx, 24*sy).
+        let expected_speed = (18.0 * scale_x).hypot(24.0 * scale_y);
+        assert!(
+            (speed - expected_speed).abs() < 6.0,
+            "unexpected speed {speed} vs {expected_speed}"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn thermal_cloud_mask_tracks_moving_cold_clouds_over_stationary_warm_coastline() {
+        let [height, width] = SHAPE;
+        let make_scene = |cloud_shift_x: f64, cloud_shift_y: f64| -> Vec<f64> {
+            let mut values = Vec::with_capacity(height * width);
+            for y in 0..height {
+                for x in 0..width {
+                    // Stationary warm land/sea coastline (296 K vs 284 K) with sharp gradient.
+                    let surface_k = if x < width / 2 { 296.0 } else { 284.0 };
+                    // Moving textured cold cloud deck (225..245 K) overlaid on top.
+                    let sx = x as f64 - cloud_shift_x;
+                    let sy = y as f64 - cloud_shift_y;
+                    let mut cloud_weight = 0.0_f64;
+                    for (cx, cy, sigma) in [
+                        (0.32, 0.38, 12.0),
+                        (0.50, 0.52, 14.0),
+                        (0.66, 0.44, 11.0),
+                        (0.45, 0.66, 13.0),
+                    ] {
+                        let dx = (sx - cx * width as f64) / sigma;
+                        let dy = (sy - cy * height as f64) / sigma;
+                        cloud_weight = cloud_weight.max((-0.5 * (dx * dx + dy * dy)).exp());
+                    }
+                    let cloud_top_k =
+                        232.0 + 8.0 * (2.0 * std::f64::consts::PI * (sx / 24.0 + sy / 32.0)).sin();
+                    values.push(surface_k * (1.0 - cloud_weight) + cloud_top_k * cloud_weight);
+                }
+            }
+            values
+        };
+        let prev = make_scene(0.0, 0.0);
+        let next = make_scene(3.0, -2.0);
+        let (result, directory) = estimate(prev, next);
+        let (dx, dy) = shift_estimate(&result);
+        assert_eq!(result["quality"], "strong");
+        assert!((dx - 3.0).abs() < 0.4, "cloud mask failed to track dx={dx}");
+        assert!((dy + 2.0).abs() < 0.4, "cloud mask failed to track dy={dy}");
+        fs::remove_dir_all(directory).unwrap();
     }
 }

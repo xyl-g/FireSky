@@ -737,7 +737,6 @@ fn cumulative_low_cloud_probability(
 const HIMAWARI_SUB_SAT_LON_DEG: f64 = 140.7;
 const HIMAWARI_ORBIT_RADIUS_KM: f64 = 42_164.16;
 const HIMAWARI_EARTH_RADIUS_KM: f64 = 6_371.0;
-#[cfg(test)]
 const HIMAWARI_NADIR_PIXEL_KM: f64 = 2.0;
 
 /// Geostationary viewing zenith angle (degrees, 0 at nadir `0N, 140.7E`) for Himawari-8/9.
@@ -761,7 +760,6 @@ pub(crate) fn himawari_viewing_zenith_deg(lat_deg: f64, lon_deg: f64) -> f64 {
 }
 
 /// Geostationary Jacobian ground pixel scale `(dx_km, dy_km)` for a 2 km nadir AHI IR pixel.
-#[cfg(test)]
 pub(crate) fn himawari_pixel_scale_km(lat_deg: f64, lon_deg: f64) -> (f64, f64) {
     let vza_deg = himawari_viewing_zenith_deg(lat_deg, lon_deg);
     let vza = vza_deg.min(75.0).to_radians();
