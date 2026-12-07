@@ -2305,57 +2305,35 @@ fn run_input_detailed(
             total: cells.max(1),
         },
     ));
-    if let Some(cache) = shared_cache.as_deref_mut() {
-        crate::native::assess_batch_with_cancel_detailed_progress_and_cache(
-            grid.as_slice().as_flattened(),
-            aerosol.as_slice().as_flattened(),
-            11,
-            input.frames.len(),
-            cells,
-            observers.as_slice().as_flattened(),
-            points.len(),
-            &trimmed,
-            points.len() * span,
-            span,
-            geom.rows,
-            geom.cols,
-            geom.lat0,
-            geom.lon0,
-            geom.spacing,
-            input.radius_km as f32,
-            &mut result[..points.len() * span * NATIONAL_OUTPUT_FIELDS],
-            // AtomicBool::load only needs a shared borrow, so the batch can
-            // observe the desktop cancel flag without taking ownership.
-            &crate::native::BatchCancel::from_ref(cancel),
-            &|update| progress(AssessmentProgress::Batch(update)),
-            grid_token,
-            &mut cache.native_caches,
-        )
-    } else {
-        crate::native::assess_batch_with_cancel_detailed_progress(
-            grid.as_slice().as_flattened(),
-            aerosol.as_slice().as_flattened(),
-            11,
-            input.frames.len(),
-            cells,
-            observers.as_slice().as_flattened(),
-            points.len(),
-            &trimmed,
-            points.len() * span,
-            span,
-            geom.rows,
-            geom.cols,
-            geom.lat0,
-            geom.lon0,
-            geom.spacing,
-            input.radius_km as f32,
-            &mut result[..points.len() * span * NATIONAL_OUTPUT_FIELDS],
-            // AtomicBool::load only needs a shared borrow, so the batch can
-            // observe the desktop cancel flag without taking ownership.
-            &crate::native::BatchCancel::from_ref(cancel),
-            &|update| progress(AssessmentProgress::Batch(update)),
-        )
-    }
+    let skip_veto_ledger =
+        input.compact_results && std::env::var_os("FIRESKY_NATIVE_KEEP_VETO_LEDGER").is_none();
+    crate::native::assess_batch_with_cancel_detailed_progress_and_options(
+        grid.as_slice().as_flattened(),
+        aerosol.as_slice().as_flattened(),
+        11,
+        input.frames.len(),
+        cells,
+        observers.as_slice().as_flattened(),
+        points.len(),
+        &trimmed,
+        points.len() * span,
+        span,
+        geom.rows,
+        geom.cols,
+        geom.lat0,
+        geom.lon0,
+        geom.spacing,
+        input.radius_km as f32,
+        &mut result[..points.len() * span * NATIONAL_OUTPUT_FIELDS],
+        // AtomicBool::load only needs a shared borrow, so the batch can
+        // observe the desktop cancel flag without taking ownership.
+        &crate::native::BatchCancel::from_ref(cancel),
+        &|update| progress(AssessmentProgress::Batch(update)),
+        crate::native::BatchExecutionOptions { skip_veto_ledger },
+        shared_cache
+            .as_deref_mut()
+            .map(|cache| (grid_token, &mut cache.native_caches)),
+    )
     .map_err(|e| match e {
         crate::native::NationalAssessmentError::Cancelled => "assessment cancelled".to_string(),
         other => format!("native regional assessment failed: {other:?}"),

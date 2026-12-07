@@ -1,6 +1,7 @@
 //! Front-to-back cloud alpha compositing with exact sub-bin footprint overlap.
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub(super) struct AngularRect {
     pub x0: f32,
     pub x1: f32,
@@ -20,6 +21,7 @@ impl AngularRect {
         (self.x1 - self.x0).max(0.0) * (self.y1 - self.y0).max(0.0)
     }
 
+    #[inline]
     fn intersection(self, other: Self) -> Option<Self> {
         let rect = Self {
             x0: self.x0.max(other.x0),
@@ -29,6 +31,37 @@ impl AngularRect {
         };
         (rect.x1 > rect.x0 && rect.y1 > rect.y0).then_some(rect)
     }
+
+    #[inline]
+    fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            x1: self.x1.max(other.x1),
+            y0: self.y0.min(other.y0),
+            y1: self.y1.max(other.y1),
+        }
+    }
+}
+
+#[inline]
+fn try_merge_adjacent(a: AngularRect, b: AngularRect) -> Option<AngularRect> {
+    if a.y0 == b.y0 && a.y1 == b.y1 && (a.x1 == b.x0 || b.x1 == a.x0) {
+        return Some(AngularRect {
+            x0: a.x0.min(b.x0),
+            x1: a.x1.max(b.x1),
+            y0: a.y0,
+            y1: a.y1,
+        });
+    }
+    if a.x0 == b.x0 && a.x1 == b.x1 && (a.y1 == b.y0 || b.y1 == a.y0) {
+        return Some(AngularRect {
+            x0: a.x0,
+            x1: a.x1,
+            y0: a.y0.min(b.y0),
+            y1: a.y1.max(b.y1),
+        });
+    }
+    None
 }
 
 /// Within a contiguous cloud deck (`delta_km <= ADJACENT_DECK_CORRELATION_KM`),
@@ -101,6 +134,27 @@ impl CloudState {
         }
         visible
     }
+
+    #[inline]
+    fn eq_bits(&self, other: &Self) -> bool {
+        if self.dist_mask != other.dist_mask
+            || self.transmission.to_bits() != other.transmission.to_bits()
+            || self.family_coverage[0].to_bits() != other.family_coverage[0].to_bits()
+            || self.family_coverage[1].to_bits() != other.family_coverage[1].to_bits()
+            || self.family_coverage[2].to_bits() != other.family_coverage[2].to_bits()
+        {
+            return false;
+        }
+        for i in 0..3 {
+            if (self.dist_mask & (1 << i)) != 0
+                && self.family_last_distance_km[i].to_bits()
+                    != other.family_last_distance_km[i].to_bits()
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[inline]
@@ -125,15 +179,106 @@ fn record_distance(
     }
 }
 
+fn coalesce_axis(
+    rects: &mut Vec<AngularRect>,
+    states: &mut Vec<CloudState>,
+    order: &mut Vec<usize>,
+    scratch_rects: &mut Vec<AngularRect>,
+    scratch_states: &mut Vec<CloudState>,
+    horizontal: bool,
+) -> bool {
+    let len = rects.len();
+    if len < 2 {
+        return false;
+    }
+    order.clear();
+    order.extend(0..len);
+    order.sort_unstable_by(|&a, &b| {
+        let ra = rects[a];
+        let rb = rects[b];
+        if horizontal {
+            ra.y0
+                .total_cmp(&rb.y0)
+                .then_with(|| ra.y1.total_cmp(&rb.y1))
+                .then_with(|| ra.x0.total_cmp(&rb.x0))
+        } else {
+            ra.x0
+                .total_cmp(&rb.x0)
+                .then_with(|| ra.x1.total_cmp(&rb.x1))
+                .then_with(|| ra.y0.total_cmp(&rb.y0))
+        }
+    });
+    scratch_rects.clear();
+    scratch_states.clear();
+    for &idx in order.iter() {
+        let cur_r = rects[idx];
+        let cur_s = states[idx];
+        if let (Some(prev_r), Some(prev_s)) = (scratch_rects.last_mut(), scratch_states.last()) {
+            let can_merge = if horizontal {
+                prev_r.y0 == cur_r.y0 && prev_r.y1 == cur_r.y1 && prev_r.x1 == cur_r.x0
+            } else {
+                prev_r.x0 == cur_r.x0 && prev_r.x1 == cur_r.x1 && prev_r.y1 == cur_r.y0
+            };
+            if can_merge && prev_s.eq_bits(&cur_s) {
+                if horizontal {
+                    prev_r.x1 = cur_r.x1;
+                } else {
+                    prev_r.y1 = cur_r.y1;
+                }
+                continue;
+            }
+        }
+        scratch_rects.push(cur_r);
+        scratch_states.push(cur_s);
+    }
+    let merged = scratch_rects.len() < len;
+    if merged {
+        std::mem::swap(rects, scratch_rects);
+        std::mem::swap(states, scratch_states);
+    }
+    merged
+}
+
+fn coalesce_exact_rects(
+    rects: &mut Vec<AngularRect>,
+    states: &mut Vec<CloudState>,
+    order: &mut Vec<usize>,
+    scratch_rects: &mut Vec<AngularRect>,
+    scratch_states: &mut Vec<CloudState>,
+) {
+    for _ in 0..8 {
+        let merged_h = coalesce_axis(rects, states, order, scratch_rects, scratch_states, true);
+        let merged_v = coalesce_axis(rects, states, order, scratch_rects, scratch_states, false);
+        let _ = merged_h;
+        if !merged_v || rects.len() < 2 {
+            break;
+        }
+    }
+}
+
+#[inline]
+fn recompute_open_bounds(rects: &[AngularRect]) -> AngularRect {
+    let Some((&first, rest)) = rects.split_first() else {
+        return AngularRect::UNIT;
+    };
+    let mut bounds = first;
+    for &r in rest {
+        bounds = bounds.union(r);
+    }
+    bounds
+}
+
 struct AngularCell {
     uniform: CloudState,
     rects: Vec<AngularRect>,
     states: Vec<CloudState>,
+    open_bounds: AngularRect,
     minimum_coverage: [f32; 3],
     min_last_distance_km: [f32; 3],
     max_last_distance_km: [f32; 3],
     dist_mask: u8,
     has_open_transmission: bool,
+    coalesce_threshold: u16,
 }
 
 impl Default for AngularCell {
@@ -142,11 +287,13 @@ impl Default for AngularCell {
             uniform: CloudState::default(),
             rects: Vec::new(),
             states: Vec::new(),
+            open_bounds: AngularRect::UNIT,
             minimum_coverage: [0.0; 3],
             min_last_distance_km: [0.0; 3],
             max_last_distance_km: [0.0; 3],
             dist_mask: 0,
             has_open_transmission: true,
+            coalesce_threshold: 32,
         }
     }
 }
@@ -155,6 +302,7 @@ pub(super) struct CloudCompositor {
     cells: Vec<AngularCell>,
     scratch_rects: Vec<AngularRect>,
     scratch_states: Vec<CloudState>,
+    scratch_order: Vec<usize>,
     generation: u32,
     cell_generations: Vec<u32>,
 }
@@ -165,6 +313,7 @@ impl CloudCompositor {
             cells: (0..cell_count).map(|_| AngularCell::default()).collect(),
             scratch_rects: Vec::with_capacity(32),
             scratch_states: Vec::with_capacity(32),
+            scratch_order: Vec::with_capacity(64),
             generation: 1,
             cell_generations: vec![0; cell_count],
         }
@@ -214,6 +363,7 @@ impl CloudCompositor {
             self.cell_generations[index] = self.generation;
             cell.rects.clear();
             cell.states.clear();
+            cell.coalesce_threshold = 32;
             let mut first_state = CloudState {
                 family_coverage: [0.0; 3],
                 family_last_distance_km: [0.0; 3],
@@ -227,6 +377,7 @@ impl CloudCompositor {
             }
             if is_full {
                 cell.uniform = first_state;
+                cell.open_bounds = AngularRect::UNIT;
                 cell.minimum_coverage = first_state.family_coverage;
                 cell.min_last_distance_km = first_state.family_last_distance_km;
                 cell.max_last_distance_km = first_state.family_last_distance_km;
@@ -236,44 +387,60 @@ impl CloudCompositor {
             }
             let uniform_state = CloudState::default();
             cell.uniform = uniform_state;
-            if rect.x0 > 0.0 {
-                cell.rects.push(AngularRect {
-                    x1: rect.x0,
-                    ..AngularRect::UNIT
+            let mut open_bounds: Option<AngularRect> = None;
+            let mut push_first = |r: AngularRect, s: CloudState| {
+                open_bounds = Some(match open_bounds {
+                    Some(b) => b.union(r),
+                    None => r,
                 });
-                cell.states.push(uniform_state);
+                cell.rects.push(r);
+                cell.states.push(s);
+            };
+            if rect.x0 > 0.0 {
+                push_first(
+                    AngularRect {
+                        x1: rect.x0,
+                        ..AngularRect::UNIT
+                    },
+                    uniform_state,
+                );
             }
             if rect.x1 < 1.0 {
-                cell.rects.push(AngularRect {
-                    x0: rect.x1,
-                    ..AngularRect::UNIT
-                });
-                cell.states.push(uniform_state);
+                push_first(
+                    AngularRect {
+                        x0: rect.x1,
+                        ..AngularRect::UNIT
+                    },
+                    uniform_state,
+                );
             }
             if rect.y0 > 0.0 {
-                cell.rects.push(AngularRect {
-                    x0: rect.x0,
-                    x1: rect.x1,
-                    y1: rect.y0,
-                    ..AngularRect::UNIT
-                });
-                cell.states.push(uniform_state);
+                push_first(
+                    AngularRect {
+                        x0: rect.x0,
+                        x1: rect.x1,
+                        y1: rect.y0,
+                        ..AngularRect::UNIT
+                    },
+                    uniform_state,
+                );
             }
             if rect.y1 < 1.0 {
-                cell.rects.push(AngularRect {
-                    x0: rect.x0,
-                    x1: rect.x1,
-                    y0: rect.y1,
-                    ..AngularRect::UNIT
-                });
-                cell.states.push(uniform_state);
+                push_first(
+                    AngularRect {
+                        x0: rect.x0,
+                        x1: rect.x1,
+                        y0: rect.y1,
+                        ..AngularRect::UNIT
+                    },
+                    uniform_state,
+                );
             }
             cell.minimum_coverage = [0.0; 3];
             cell.min_last_distance_km = [0.0; 3];
             cell.max_last_distance_km = [0.0; 3];
             if first_state.transmission > 0.0 {
-                cell.rects.push(rect);
-                cell.states.push(first_state);
+                push_first(rect, first_state);
                 if first_state.dist_mask != 0 {
                     cell.min_last_distance_km[layer] = distance_km;
                     cell.max_last_distance_km[layer] = distance_km;
@@ -285,6 +452,7 @@ impl CloudCompositor {
                 cell.dist_mask = 0;
             }
             cell.has_open_transmission = !cell.rects.is_empty();
+            cell.open_bounds = open_bounds.unwrap_or(AngularRect::UNIT);
             return rect.area() * coverage;
         }
 
@@ -328,6 +496,7 @@ impl CloudCompositor {
             let mut has_d = false;
             let mut min_d = 0.0f32;
             let mut max_d = 0.0f32;
+            let mut open_bounds: Option<AngularRect> = None;
             let mut push_region = |region_rect: AngularRect, region_state: CloudState| {
                 if region_state.transmission > 0.0 {
                     minimum = minimum.min(region_state.family_coverage[layer]);
@@ -339,6 +508,10 @@ impl CloudCompositor {
                         layer,
                         bit,
                     );
+                    open_bounds = Some(match open_bounds {
+                        Some(b) => b.union(region_rect),
+                        None => region_rect,
+                    });
                     cell.rects.push(region_rect);
                     cell.states.push(region_state);
                 }
@@ -385,6 +558,7 @@ impl CloudCompositor {
             }
             push_region(rect, next_state);
             cell.has_open_transmission = !cell.rects.is_empty();
+            cell.open_bounds = open_bounds.unwrap_or(AngularRect::UNIT);
             if cell.has_open_transmission {
                 cell.minimum_coverage[layer] = minimum;
                 if has_d {
@@ -444,6 +618,9 @@ impl CloudCompositor {
             cell.states.truncate(write_idx);
             cell.has_open_transmission = write_idx > 0;
             if cell.has_open_transmission {
+                if write_idx < orig_len {
+                    cell.open_bounds = recompute_open_bounds(&cell.rects);
+                }
                 cell.minimum_coverage[layer] = minimum;
                 if has_d {
                     cell.min_last_distance_km[layer] = min_d;
@@ -453,6 +630,7 @@ impl CloudCompositor {
                     cell.dist_mask &= !bit;
                 }
             } else {
+                cell.open_bounds = AngularRect::UNIT;
                 cell.minimum_coverage = [1.0; 3];
                 cell.min_last_distance_km = [0.0; 3];
                 cell.max_last_distance_km = [0.0; 3];
@@ -461,6 +639,9 @@ impl CloudCompositor {
             return visible;
         }
 
+        if rect.intersection(cell.open_bounds).is_none() {
+            return 0.0;
+        }
         self.scratch_rects.clear();
         self.scratch_states.clear();
         let mut visible = 0.0f32;
@@ -469,9 +650,159 @@ impl CloudCompositor {
         let mut any_closed = false;
         let mut any_updated = false;
         let mut write_idx = 0usize;
+        let mut read_idx = 0usize;
         let rects_ptr = cell.rects.as_mut_ptr();
         let states_ptr = cell.states.as_mut_ptr();
-        for read_idx in 0..orig_len {
+
+        macro_rules! process_overlapping_rect {
+            ($r:expr, $cur_idx:expr, $overlap:expr) => {{
+                let r = $r;
+                let cur_idx = $cur_idx;
+                let overlap = $overlap;
+                let s = unsafe { *states_ptr.add(cur_idx) };
+                if s.transmission == 0.0 {
+                    any_closed = true;
+                } else {
+                    let previous = s.family_coverage[layer];
+                    if previous >= 1.0 - 1e-6
+                        || (!distance_km.is_finite() && coverage <= previous + 1e-6)
+                    {
+                        if write_idx != cur_idx {
+                            unsafe {
+                                *rects_ptr.add(write_idx) = r;
+                                *states_ptr.add(write_idx) = s;
+                            }
+                        }
+                        write_idx += 1;
+                    } else {
+                        let mut next_state = s;
+                        let delta_vis =
+                            next_state.composite_with_distance(layer, coverage, distance_km);
+                        if next_state.family_coverage[layer] == previous {
+                            if write_idx != cur_idx {
+                                unsafe {
+                                    *rects_ptr.add(write_idx) = r;
+                                    *states_ptr.add(write_idx) = s;
+                                }
+                            }
+                            write_idx += 1;
+                        } else {
+                            any_updated = true;
+                            if previous <= old_min + 1e-6 {
+                                touched_min = true;
+                            }
+                            if overlap.x0 > r.x0 {
+                                self.scratch_rects.push(AngularRect {
+                                    x1: overlap.x0,
+                                    ..r
+                                });
+                                self.scratch_states.push(s);
+                            }
+                            if overlap.x1 < r.x1 {
+                                self.scratch_rects.push(AngularRect {
+                                    x0: overlap.x1,
+                                    ..r
+                                });
+                                self.scratch_states.push(s);
+                            }
+                            if overlap.y0 > r.y0 {
+                                self.scratch_rects.push(AngularRect {
+                                    x0: overlap.x0,
+                                    x1: overlap.x1,
+                                    y1: overlap.y0,
+                                    ..r
+                                });
+                                self.scratch_states.push(s);
+                            }
+                            if overlap.y1 < r.y1 {
+                                self.scratch_rects.push(AngularRect {
+                                    x0: overlap.x0,
+                                    x1: overlap.x1,
+                                    y0: overlap.y1,
+                                    ..r
+                                });
+                                self.scratch_states.push(s);
+                            }
+                            visible += overlap.area() * delta_vis;
+                            if next_state.transmission > 0.0 {
+                                let merged_prev = if write_idx > 0
+                                    && unsafe {
+                                        (*states_ptr.add(write_idx - 1)).eq_bits(&next_state)
+                                    } {
+                                    let prev_rect = unsafe { *rects_ptr.add(write_idx - 1) };
+                                    try_merge_adjacent(prev_rect, overlap)
+                                } else {
+                                    None
+                                };
+                                if let Some(merged) = merged_prev {
+                                    unsafe {
+                                        *rects_ptr.add(write_idx - 1) = merged;
+                                    }
+                                } else {
+                                    unsafe {
+                                        *rects_ptr.add(write_idx) = overlap;
+                                        *states_ptr.add(write_idx) = next_state;
+                                    }
+                                    write_idx += 1;
+                                }
+                            } else {
+                                any_closed = true;
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        while read_idx + 4 <= orig_len {
+            let hit_mask: [u32; 4] = unsafe {
+                use std::arch::aarch64::*;
+                let r4 = vld4q_f32(rects_ptr.add(read_idx) as *const f32);
+                let rx0 = vdupq_n_f32(rect.x0);
+                let rx1 = vdupq_n_f32(rect.x1);
+                let ry0 = vdupq_n_f32(rect.y0);
+                let ry1 = vdupq_n_f32(rect.y1);
+                let hx = vandq_u32(vcgtq_f32(r4.1, rx0), vcltq_f32(r4.0, rx1));
+                let hy = vandq_u32(vcgtq_f32(r4.3, ry0), vcltq_f32(r4.2, ry1));
+                let hit = vandq_u32(hx, hy);
+                if vmaxvq_u32(hit) == 0 {
+                    if write_idx != read_idx {
+                        std::ptr::copy(rects_ptr.add(read_idx), rects_ptr.add(write_idx), 4);
+                        std::ptr::copy(states_ptr.add(read_idx), states_ptr.add(write_idx), 4);
+                    }
+                    read_idx += 4;
+                    write_idx += 4;
+                    continue;
+                }
+                std::mem::transmute(hit)
+            };
+            for (lane, &lane_hit) in hit_mask.iter().enumerate() {
+                let cur_idx = read_idx + lane;
+                // SAFETY: `write_idx <= cur_idx < orig_len <= cell.rects.len() == cell.states.len()`.
+                let r = unsafe { *rects_ptr.add(cur_idx) };
+                if lane_hit == 0 {
+                    if write_idx != cur_idx {
+                        unsafe {
+                            *rects_ptr.add(write_idx) = r;
+                            *states_ptr.add(write_idx) = *states_ptr.add(cur_idx);
+                        }
+                    }
+                    write_idx += 1;
+                    continue;
+                }
+                let overlap = AngularRect {
+                    x0: r.x0.max(rect.x0),
+                    x1: r.x1.min(rect.x1),
+                    y0: r.y0.max(rect.y0),
+                    y1: r.y1.min(rect.y1),
+                };
+                process_overlapping_rect!(r, cur_idx, overlap);
+            }
+            read_idx += 4;
+        }
+
+        while read_idx < orig_len {
             // Inspect compact 16-byte `AngularRect` before loading 32-byte `CloudState`.
             // SAFETY: `write_idx <= read_idx < orig_len <= cell.rects.len() == cell.states.len()`.
             let r = unsafe { *rects_ptr.add(read_idx) };
@@ -483,82 +814,11 @@ impl CloudCompositor {
                     }
                 }
                 write_idx += 1;
+                read_idx += 1;
                 continue;
             };
-            let s = unsafe { *states_ptr.add(read_idx) };
-            if s.transmission == 0.0 {
-                any_closed = true;
-                continue;
-            }
-            let previous = s.family_coverage[layer];
-            if previous >= 1.0 - 1e-6 || (!distance_km.is_finite() && coverage <= previous + 1e-6) {
-                if write_idx != read_idx {
-                    unsafe {
-                        *rects_ptr.add(write_idx) = r;
-                        *states_ptr.add(write_idx) = s;
-                    }
-                }
-                write_idx += 1;
-                continue;
-            }
-            let mut next_state = s;
-            let delta_vis = next_state.composite_with_distance(layer, coverage, distance_km);
-            if next_state.family_coverage[layer] == previous {
-                if write_idx != read_idx {
-                    unsafe {
-                        *rects_ptr.add(write_idx) = r;
-                        *states_ptr.add(write_idx) = s;
-                    }
-                }
-                write_idx += 1;
-                continue;
-            }
-            any_updated = true;
-            if previous <= old_min + 1e-6 {
-                touched_min = true;
-            }
-            if overlap.x0 > r.x0 {
-                self.scratch_rects.push(AngularRect {
-                    x1: overlap.x0,
-                    ..r
-                });
-                self.scratch_states.push(s);
-            }
-            if overlap.x1 < r.x1 {
-                self.scratch_rects.push(AngularRect {
-                    x0: overlap.x1,
-                    ..r
-                });
-                self.scratch_states.push(s);
-            }
-            if overlap.y0 > r.y0 {
-                self.scratch_rects.push(AngularRect {
-                    x0: overlap.x0,
-                    x1: overlap.x1,
-                    y1: overlap.y0,
-                    ..r
-                });
-                self.scratch_states.push(s);
-            }
-            if overlap.y1 < r.y1 {
-                self.scratch_rects.push(AngularRect {
-                    x0: overlap.x0,
-                    x1: overlap.x1,
-                    y0: overlap.y1,
-                    ..r
-                });
-                self.scratch_states.push(s);
-            }
-            visible += overlap.area() * delta_vis;
-            if next_state.transmission > 0.0 {
-                unsafe {
-                    *rects_ptr.add(write_idx) = overlap;
-                    *states_ptr.add(write_idx) = next_state;
-                }
-                write_idx += 1;
-            } else {
-                any_closed = true;
-            }
+            process_overlapping_rect!(r, read_idx, overlap);
+            read_idx += 1;
         }
         cell.rects.truncate(write_idx);
         cell.states.truncate(write_idx);
@@ -566,39 +826,56 @@ impl CloudCompositor {
             cell.rects.extend_from_slice(&self.scratch_rects);
             cell.states.extend_from_slice(&self.scratch_states);
         }
+        if any_updated && cell.rects.len() >= cell.coalesce_threshold as usize {
+            coalesce_exact_rects(
+                &mut cell.rects,
+                &mut cell.states,
+                &mut self.scratch_order,
+                &mut self.scratch_rects,
+                &mut self.scratch_states,
+            );
+            cell.coalesce_threshold =
+                (cell.rects.len().saturating_add(16)).clamp(32, u16::MAX as usize) as u16;
+        }
         cell.has_open_transmission = !cell.rects.is_empty();
         if !cell.has_open_transmission {
+            cell.open_bounds = AngularRect::UNIT;
             cell.minimum_coverage = [1.0; 3];
             cell.min_last_distance_km = [0.0; 3];
             cell.max_last_distance_km = [0.0; 3];
             cell.dist_mask = 0;
-        } else if touched_min || any_closed {
-            let mut minimum = 1.0f32;
-            let mut has_d = false;
-            let mut min_d = 0.0f32;
-            let mut max_d = 0.0f32;
-            for state in &cell.states {
-                minimum = minimum.min(state.family_coverage[layer]);
-                record_distance(&mut has_d, &mut min_d, &mut max_d, state, layer, bit);
+        } else {
+            if any_closed {
+                cell.open_bounds = recompute_open_bounds(&cell.rects);
             }
-            cell.minimum_coverage[layer] = minimum;
-            if has_d {
-                cell.min_last_distance_km[layer] = min_d;
-                cell.max_last_distance_km[layer] = max_d;
-                cell.dist_mask |= bit;
-            } else {
-                cell.dist_mask &= !bit;
-            }
-        } else if any_updated && distance_km.is_finite() {
-            if (cell.dist_mask & bit) == 0 {
-                cell.min_last_distance_km[layer] = distance_km;
-                cell.max_last_distance_km[layer] = distance_km;
-                cell.dist_mask |= bit;
-            } else {
-                cell.min_last_distance_km[layer] =
-                    cell.min_last_distance_km[layer].min(distance_km);
-                cell.max_last_distance_km[layer] =
-                    cell.max_last_distance_km[layer].max(distance_km);
+            if touched_min || any_closed {
+                let mut minimum = 1.0f32;
+                let mut has_d = false;
+                let mut min_d = 0.0f32;
+                let mut max_d = 0.0f32;
+                for state in &cell.states {
+                    minimum = minimum.min(state.family_coverage[layer]);
+                    record_distance(&mut has_d, &mut min_d, &mut max_d, state, layer, bit);
+                }
+                cell.minimum_coverage[layer] = minimum;
+                if has_d {
+                    cell.min_last_distance_km[layer] = min_d;
+                    cell.max_last_distance_km[layer] = max_d;
+                    cell.dist_mask |= bit;
+                } else {
+                    cell.dist_mask &= !bit;
+                }
+            } else if any_updated && distance_km.is_finite() {
+                if (cell.dist_mask & bit) == 0 {
+                    cell.min_last_distance_km[layer] = distance_km;
+                    cell.max_last_distance_km[layer] = distance_km;
+                    cell.dist_mask |= bit;
+                } else {
+                    cell.min_last_distance_km[layer] =
+                        cell.min_last_distance_km[layer].min(distance_km);
+                    cell.max_last_distance_km[layer] =
+                        cell.max_last_distance_km[layer].max(distance_km);
+                }
             }
         }
         visible
@@ -1031,5 +1308,190 @@ mod tests {
         assert!((v1 + v2 + v3 + v4 - 1.0).abs() < 1e-6);
         assert!(!compositor.cells[0].has_open_transmission);
         assert!(compositor.cells[0].rects.is_empty());
+    }
+
+    #[test]
+    fn exact_neon_open_bounds_and_coalescing_match_scalar_reference() {
+        #[derive(Clone, Copy)]
+        struct RefPiece {
+            rect: AngularRect,
+            state: CloudState,
+        }
+        fn ref_composite(
+            cell: &mut Vec<RefPiece>,
+            rect: AngularRect,
+            layer: usize,
+            coverage: f32,
+            distance_km: f32,
+        ) -> f32 {
+            let coverage = coverage.clamp(0.0, 1.0);
+            if coverage <= 1e-6 {
+                return 0.0;
+            }
+            let Some(rect) = rect.intersection(AngularRect::UNIT) else {
+                return 0.0;
+            };
+            let mut next = Vec::with_capacity(cell.len() + 8);
+            let mut visible = 0.0f32;
+            for piece in cell.iter() {
+                let Some(overlap) = piece.rect.intersection(rect) else {
+                    next.push(*piece);
+                    continue;
+                };
+                if piece.rect.x0 < overlap.x0 {
+                    next.push(RefPiece {
+                        rect: AngularRect {
+                            x1: overlap.x0,
+                            ..piece.rect
+                        },
+                        state: piece.state,
+                    });
+                }
+                if overlap.x1 < piece.rect.x1 {
+                    next.push(RefPiece {
+                        rect: AngularRect {
+                            x0: overlap.x1,
+                            ..piece.rect
+                        },
+                        state: piece.state,
+                    });
+                }
+                if piece.rect.y0 < overlap.y0 {
+                    next.push(RefPiece {
+                        rect: AngularRect {
+                            x0: overlap.x0,
+                            x1: overlap.x1,
+                            y1: overlap.y0,
+                            ..piece.rect
+                        },
+                        state: piece.state,
+                    });
+                }
+                if overlap.y1 < piece.rect.y1 {
+                    next.push(RefPiece {
+                        rect: AngularRect {
+                            x0: overlap.x0,
+                            x1: overlap.x1,
+                            y0: overlap.y1,
+                            ..piece.rect
+                        },
+                        state: piece.state,
+                    });
+                }
+                let mut updated = piece.state;
+                let delta = updated.composite_with_distance(layer, coverage, distance_km);
+                visible += overlap.area() * delta;
+                if updated.transmission > 0.0 {
+                    next.push(RefPiece {
+                        rect: overlap,
+                        state: updated,
+                    });
+                }
+            }
+            *cell = next;
+            visible
+        }
+
+        let mut fast = CloudCompositor::new(2);
+        let mut refs = vec![
+            vec![RefPiece {
+                rect: AngularRect::UNIT,
+                state: CloudState::default(),
+            }],
+            vec![RefPiece {
+                rect: AngularRect::UNIT,
+                state: CloudState::default(),
+            }],
+        ];
+        // Build many tiny fragments (> 32 threshold) to exercise both NEON 4-wide path and coalescing.
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 16
+        };
+        for step in 0..800 {
+            if step == 400 {
+                fast.reset();
+                for r in &mut refs {
+                    *r = vec![RefPiece {
+                        rect: AngularRect::UNIT,
+                        state: CloudState::default(),
+                    }];
+                }
+            }
+            let idx = (step % 2) as usize;
+            let x0 = (next() % 16) as f32 / 16.0;
+            let x1 = ((next() % 16) as f32 / 16.0).max(x0);
+            let y0 = (next() % 16) as f32 / 16.0;
+            let y1 = ((next() % 16) as f32 / 16.0).max(y0);
+            let rect = AngularRect { x0, x1, y0, y1 };
+            let layer = (next() % 3) as usize;
+            let cov = (next() % 102) as f32 / 100.0;
+            let dist = if step % 3 == 0 {
+                f32::NAN
+            } else {
+                10.0 + (next() % 380) as f32
+            };
+            let v_fast = fast.composite_with_distance(idx, rect, layer, cov, dist);
+            let v_ref = ref_composite(&mut refs[idx], rect, layer, cov, dist);
+            assert!(
+                (v_fast - v_ref).abs() <= 1e-5,
+                "step={step} idx={idx} v_fast={v_fast} v_ref={v_ref}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_bounds_fast_rejects_and_coalescing_collapses_identical_tiles() {
+        let mut compositor = CloudCompositor::new(1);
+        let left_closed = AngularRect {
+            x0: 0.0,
+            x1: 0.5,
+            y0: 0.0,
+            y1: 1.0,
+        };
+        assert!((compositor.composite(0, left_closed, 0, 1.0) - 0.5).abs() < 1e-6);
+        assert!(compositor.cells[0].open_bounds.x0 >= 0.5);
+        // Query completely inside closed half returns 0 via open_bounds.
+        let query_closed = AngularRect {
+            x0: 0.1,
+            x1: 0.4,
+            y0: 0.2,
+            y1: 0.8,
+        };
+        assert_eq!(compositor.composite(0, query_closed, 1, 0.5), 0.0);
+
+        // Fragment a fresh cell with an 8x6 grid of identical layer-0 coverage -> exceeds threshold 32 and collapses to 1 rect.
+        compositor.reset();
+        let mut total = 0.0f32;
+        for gx in 0..8 {
+            for gy in 0..6 {
+                let r = AngularRect {
+                    x0: gx as f32 / 8.0,
+                    x1: (gx + 1) as f32 / 8.0,
+                    y0: gy as f32 / 6.0,
+                    y1: (gy + 1) as f32 / 6.0,
+                };
+                total += compositor.composite(0, r, 0, 0.4);
+            }
+        }
+        assert!((total - 0.4).abs() < 1e-5);
+        assert!(compositor.cells[0].rects.len() < 32);
+        let cell0 = &mut compositor.cells[0];
+        coalesce_exact_rects(
+            &mut cell0.rects,
+            &mut cell0.states,
+            &mut compositor.scratch_order,
+            &mut compositor.scratch_rects,
+            &mut compositor.scratch_states,
+        );
+        assert_eq!(compositor.cells[0].rects.len(), 1);
+        let collapsed = compositor.cells[0].rects[0];
+        assert_eq!(
+            (collapsed.x0, collapsed.x1, collapsed.y0, collapsed.y1),
+            (0.0, 1.0, 0.0, 1.0)
+        );
+        // Subsequent full hit on layer 1 yields 0.6 * 0.6 = 0.36.
+        assert!((compositor.composite(0, AngularRect::UNIT, 1, 0.6) - 0.36).abs() < 1e-6);
     }
 }
