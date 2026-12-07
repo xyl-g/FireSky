@@ -339,6 +339,73 @@ fn native_registry_verifies_report_checksum_and_scope() {
 }
 
 #[test]
+fn native_cache_persists_beyond_300s_while_rejecting_future_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = Runtime::new(dir.path()).unwrap();
+    runtime.report_dir = dir.path().join("reports");
+    runtime.point_cache_dir = dir.path().join("point-cache");
+    runtime.regional_cache_dir = dir.path().join("regional-cache");
+    runtime.map_cache_dir = dir.path().join("map-cache");
+    runtime.inventory.cams_cache_dir = dir.path().join("cams");
+    let cycle = "2026-11-11T00:00:00Z";
+    let payload =
+        json!({"model_source":"gfs","target_date":"2026-11-11","gfs_cycle_override":cycle});
+    let source = dir.path().join("input.grib");
+    fs::write(&source, b"native-fixture").unwrap();
+    let identity = tensor_bundle::regular_identity(&source).unwrap();
+    let html = b"<html>native-cache-ttl-fixture</html>";
+    let html_id = format!(
+        "{}.html",
+        Sha256::digest(html)
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect::<String>()
+    );
+    fs::create_dir_all(runtime.report_dir.join("native-html")).unwrap();
+    fs::write(runtime.report_dir.join("native-html").join(&html_id), html).unwrap();
+    let key = cache_key(&payload, false).unwrap();
+    let catalog = runtime
+        .aerosol_catalog_identity(&payload, &AtomicBool::new(false))
+        .unwrap();
+    runtime
+        .publish_cache(
+            &payload,
+            false,
+            &key,
+            json!({"model_results":{"gfs":{"forecast_mode":"model","cycle_time_utc":cycle,
+                "html_report_url":format!("/api/v1/firesky/reports/{html_id}"),
+                "input_manifest":{"sources":[{"path":source,"identity":identity}]}}},"model_errors":{}}),
+            Some(&catalog),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+    let record_path = runtime
+        .point_cache_dir
+        .join("rust-runtime-v1")
+        .join(format!("{key}.json"));
+    let mut record: Value =
+        serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+    record["generated_at_utc"] = json!(time_contract::iso(
+        chrono::DateTime::<Utc>::from(std::time::SystemTime::now()) - chrono::Duration::hours(2)
+    ));
+    fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let cached = runtime.read_cache(json!({"key":key})).unwrap();
+    assert_eq!(cached["model_results"]["gfs"]["cache"]["status"], "hit");
+    assert_eq!(cached["cache"]["max_age_seconds"], Value::Null);
+
+    record["generated_at_utc"] = json!(time_contract::iso(
+        chrono::DateTime::<Utc>::from(std::time::SystemTime::now()) + chrono::Duration::minutes(5)
+    ));
+    fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(runtime
+        .read_cache(json!({"key":key}))
+        .unwrap_err()
+        .contains("invalid or expired"));
+}
+
+#[test]
 fn native_cache_rejects_newer_aerosol_while_old_inputs_are_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::new(dir.path()).unwrap();

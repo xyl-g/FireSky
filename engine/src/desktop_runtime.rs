@@ -1326,7 +1326,7 @@ impl Runtime {
             || record["key"] != key
             || record["source_id"] != env!("FIRESKY_ENGINE_SOURCE_ID")
             || record["regional"] != regional
-            || !(0..=300).contains(&age)
+            || age < 0
             || cache_key(&record["request"], regional)? != key
         {
             return Err("native cache identity is invalid or expired".into());
@@ -1450,7 +1450,7 @@ impl Runtime {
         );
         result["cache"] = json!({
             "contract":"rust-native-runtime-cache-v1","status":"refresh","key":key,
-            "generated_at_utc":generated,"max_age_seconds":300,"source_id":env!("FIRESKY_ENGINE_SOURCE_ID"),
+            "generated_at_utc":generated,"max_age_seconds":Value::Null,"source_id":env!("FIRESKY_ENGINE_SOURCE_ID"),
             "report_file":report_name,"regional":regional,"legacy_cache_compatible":false,
         });
         let cache = result["cache"].clone();
