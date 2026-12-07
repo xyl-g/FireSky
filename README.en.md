@@ -7,9 +7,9 @@ native desktop clients**. The physics follows the methodology of the
 
 > 中文文档：[README.md](README.md)
 
-> v2.6.9 fixes forecast scoring time axes, highland low-cloud classification, family-aware profile advection and aerosol paths, and improves high-latitude solar events and satellite retrievals. It also adds concurrent cross-source sync, hardens desktop updaters and remote transport, and optimizes regional heatmaps and HSD processing. See [CHANGELOG.md](CHANGELOG.md).
+> v2.6.10 completes the Phase 5 physical modeling upgrades (US76 spherical Snell grazing refraction, exact spherical bearings & ECEF target-local solar angles, physical cloud microphysics optical depth & unified EC/GFS RH reference, primary-path Ångström 550→630 nm aerosol scaling, elevated negative-elevation horizon & distance-decorrelated cloud compositing, ozone Chappuis + log-Reinhard spectral rendering, azimuth radar horizon/shadow/terrain clipping, and Himawari HSD VZA, Planck radiance interpolation & thermal-masked motion), delivers five waves of zero-approximation national raytracing optimizations (`1061.88 s → 378.06 s`, **2.81×** on the 12-07 national GFS benchmark), adds unified tiered cache memory limits (`FIRESKY_NATIVE_MEMORY_LIMIT`, plus opt-in experimental `FIRESKY_NATIVE_EXPERIMENTAL_SOLAR_LIGHT_CACHE` off by default), and removes the fixed `300 s` desktop cache TTL in favor of profile-source expiration validation. See [CHANGELOG.md](CHANGELOG.md).
 >
-> Current release **v2.6.9** (see [Download & install](#download--install-releases)):
+> Current release **v2.6.10** (see [Download & install](#download--install-releases)):
 > macOS DMGs (dual arch), Windows zip + installer (x64/ARM64), universal Android
 > APK, and unsigned sideloadable iOS `.ipa` are all built and attached to GitHub
 > Releases automatically on `v*` tags (with independent `mobile-v*` mobile releases).
@@ -105,7 +105,7 @@ native desktop clients**. The physics follows the methodology of the
 
 Official builds are published on
 [GitHub Releases](https://github.com/xyl-g/FireSky/releases) (current:
-**v2.6.9**). Verify integrity after downloading (`SHA256SUMS.txt` uses bare
+**v2.6.10**). Verify integrity after downloading (`SHA256SUMS.txt` uses bare
 file names; run it in the directory holding the assets):
 
 ```bash

@@ -734,6 +734,70 @@ fn cumulative_low_cloud_probability(
         .clamp(0.0, 1.0)
 }
 
+const HIMAWARI_SUB_SAT_LON_DEG: f64 = 140.7;
+const HIMAWARI_ORBIT_RADIUS_KM: f64 = 42_164.16;
+const HIMAWARI_EARTH_RADIUS_KM: f64 = 6_371.0;
+const HIMAWARI_NADIR_PIXEL_KM: f64 = 2.0;
+
+/// Geostationary viewing zenith angle (degrees, 0 at nadir `0N, 140.7E`) for Himawari-8/9.
+pub(crate) fn himawari_viewing_zenith_deg(lat_deg: f64, lon_deg: f64) -> f64 {
+    if !lat_deg.is_finite() || !lon_deg.is_finite() {
+        return 0.0;
+    }
+    let lat = lat_deg.clamp(-81.0, 81.0).to_radians();
+    let dlon = (lon_deg - HIMAWARI_SUB_SAT_LON_DEG).to_radians();
+    let cos_gamma = (lat.cos() * dlon.cos()).clamp(-1.0, 1.0);
+    let gamma = cos_gamma.acos();
+    if gamma < 1e-9 {
+        return 0.0;
+    }
+    let denom = HIMAWARI_ORBIT_RADIUS_KM * cos_gamma - HIMAWARI_EARTH_RADIUS_KM;
+    if denom <= 0.0 {
+        return 89.0;
+    }
+    let vza = (HIMAWARI_ORBIT_RADIUS_KM * gamma.sin()).atan2(denom);
+    vza.to_degrees().clamp(0.0, 89.0)
+}
+
+/// Geostationary Jacobian ground pixel scale `(dx_km, dy_km)` for a 2 km nadir AHI IR pixel.
+pub(crate) fn himawari_pixel_scale_km(lat_deg: f64, lon_deg: f64) -> (f64, f64) {
+    let vza_deg = himawari_viewing_zenith_deg(lat_deg, lon_deg);
+    let vza = vza_deg.min(75.0).to_radians();
+    let lat = lat_deg.clamp(-81.0, 81.0).to_radians();
+    let dlon = (lon_deg - HIMAWARI_SUB_SAT_LON_DEG).to_radians();
+    let cos_gamma = (lat.cos() * dlon.cos()).clamp(0.1, 1.0);
+    let slant_km = (HIMAWARI_ORBIT_RADIUS_KM * HIMAWARI_ORBIT_RADIUS_KM
+        + HIMAWARI_EARTH_RADIUS_KM * HIMAWARI_EARTH_RADIUS_KM
+        - 2.0 * HIMAWARI_ORBIT_RADIUS_KM * HIMAWARI_EARTH_RADIUS_KM * cos_gamma)
+        .sqrt();
+    let range_ratio = slant_km / (HIMAWARI_ORBIT_RADIUS_KM - HIMAWARI_EARTH_RADIUS_KM);
+    let foreshorten = 1.0 / vza.cos().max(0.25);
+    let dlat_proj = lat.sin().abs();
+    let dlon_proj = (lat.cos() * dlon.sin()).abs();
+    let norm = dlat_proj.hypot(dlon_proj).max(1e-6);
+    let east_weight = dlon_proj / norm;
+    let north_weight = dlat_proj / norm;
+    let dx_km = HIMAWARI_NADIR_PIXEL_KM
+        * range_ratio
+        * (1.0 + (foreshorten - 1.0) * east_weight * east_weight);
+    let dy_km = HIMAWARI_NADIR_PIXEL_KM
+        * range_ratio
+        * (1.0 + (foreshorten - 1.0) * north_weight * north_weight);
+    (dx_km, dy_km)
+}
+
+/// Limb-darkening / water-vapor continuum brightness-temperature correction (K) for B13.
+/// Zero at nadir (`VZA = 0`) and increases with `(sec(VZA) - 1)` proportional to the
+/// positive split-window water-vapor signature `B13 - B15`.
+fn vza_limb_darkening_correction_k(b13: f64, b15: f64, vza_deg: f64) -> f64 {
+    if !b13.is_finite() || !b15.is_finite() || !vza_deg.is_finite() || vza_deg <= 0.5 {
+        return 0.0;
+    }
+    let split = (b13 - b15).clamp(0.0, 6.0);
+    let sec_minus_one = (1.0 / vza_deg.min(72.0).to_radians().cos()) - 1.0;
+    (0.45 * split * sec_minus_one).clamp(0.0, 4.5)
+}
+
 fn clear_evidence(source: &str, prior: &Prior, b07: f64, b13: f64, b15: f64) -> bool {
     if !source.starts_with("noaa-himawari9-hsd-calibrated:") {
         return false;
@@ -851,7 +915,13 @@ pub(crate) fn retrieve(
     let Some(surface_temperature) = surface_temperature(&sample.prior) else {
         return Ok(Vec::new());
     };
-    let mut cloud_probability = sigmoid((surface_temperature - b13 - 0.8) / 1.5);
+    // Viewing zenith angle (VZA) limb-darkening / water-vapor continuum correction
+    // for Himawari-8/9 (sub-satellite 140.7 E): at oblique VZA, split-window B13-B15
+    // water-vapor absorption cools clear B13; correcting this avoids false low-cloud
+    // detections over western/northern China while staying zero at nadir.
+    let vza_deg = himawari_viewing_zenith_deg(sample.lat, sample.lon);
+    let b13_limb_corrected = b13 + vza_limb_darkening_correction_k(b13, b15, vza_deg);
+    let mut cloud_probability = sigmoid((surface_temperature - b13_limb_corrected - 0.8) / 1.5);
     let sun_elevation = crate::astronomy::position(
         crate::astronomy::Point {
             lat: sample.lat,
@@ -1374,4 +1444,37 @@ pub fn execute(params: Params) -> Result<Value, String> {
         response["metrics"] = json!(horizontal_metrics(&output_columns, params.azimuth_deg));
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod vza_physics_tests {
+    use super::*;
+
+    #[test]
+    fn himawari_vza_limb_correction_and_pixel_scale_behave_physically() {
+        assert!(himawari_viewing_zenith_deg(0.0, 140.7) < 1e-6);
+        let shanghai_vza = himawari_viewing_zenith_deg(31.2, 121.5);
+        let urumqi_vza = himawari_viewing_zenith_deg(43.8, 87.6);
+        assert!(
+            shanghai_vza > 35.0 && shanghai_vza < 45.0,
+            "shanghai_vza={shanghai_vza}"
+        );
+        assert!(
+            urumqi_vza > 65.0 && urumqi_vza < 76.0,
+            "urumqi_vza={urumqi_vza}"
+        );
+
+        assert_eq!(vza_limb_darkening_correction_k(290.0, 287.0, 0.0), 0.0);
+        let corr_sh = vza_limb_darkening_correction_k(290.0, 287.0, shanghai_vza);
+        let corr_ur = vza_limb_darkening_correction_k(290.0, 287.0, urumqi_vza);
+        assert!(
+            corr_ur > corr_sh && corr_sh > 0.2,
+            "corr_sh={corr_sh} corr_ur={corr_ur}"
+        );
+
+        let (dx_nadir, dy_nadir) = himawari_pixel_scale_km(0.0, 140.7);
+        assert!((dx_nadir - 2.0).abs() < 1e-4 && (dy_nadir - 2.0).abs() < 1e-4);
+        let (dx_ur, dy_ur) = himawari_pixel_scale_km(43.8, 87.6);
+        assert!(dx_ur > 3.0 && dy_ur > 3.0, "dx_ur={dx_ur} dy_ur={dy_ur}");
+    }
 }

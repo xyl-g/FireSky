@@ -18,7 +18,91 @@ const RAYLEIGH_TAU_550: f64 = 0.098;
 const AEROSOL_ANGSTROM: f64 = 1.3;
 const AEROSOL_SCALE_HEIGHT_KM: f64 = 1.4;
 const RAYLEIGH_SCALE_HEIGHT_KM: f64 = 7.5;
+const OZONE_DU: f64 = 300.0;
+const OZONE_PEAK_KM: f64 = 22.0;
+const OZONE_WIDTH_KM: f64 = 5.5;
+/// Vertical column integral of `exp(-0.5 * ((z - 22) / 5.5)^2)` over `z >= 0` (km).
+const OZONE_VERTICAL_INTEGRAL_KM: f64 = 13.786_0;
 const SUN_TEMP_K: f64 = 5778.0;
+
+/// US76 standard-atmosphere one-way grazing refraction table (sea level, 1013.25 hPa, 288.15 K).
+/// Pairs of `(geometric_elevation_deg, refraction_deg)`.
+const US76_REFRACTION_TABLE: [(f64, f64); 14] = [
+    (-5.0, 0.5667),
+    (-2.0, 0.5667),
+    (-1.0, 0.5667),
+    (-0.5, 0.5667),
+    (0.0, 0.5667),
+    (0.5, 0.4800),
+    (1.0, 0.4080),
+    (2.0, 0.3050),
+    (3.0, 0.2390),
+    (5.0, 0.1650),
+    (10.0, 0.0920),
+    (20.0, 0.0450),
+    (45.0, 0.0167),
+    (90.0, 0.0),
+];
+
+/// Ozone Chappuis-band absorption cross-section (1e-21 cm^2/molecule) across 400..700 nm.
+const OZONE_CHAPPUIS_TABLE: [(f64, f64); 17] = [
+    (400.0, 0.01),
+    (440.0, 0.12),
+    (460.0, 0.36),
+    (480.0, 0.72),
+    (500.0, 1.35),
+    (520.0, 2.05),
+    (540.0, 2.95),
+    (555.0, 3.60),
+    (575.0, 4.78),
+    (590.0, 4.65),
+    (602.0, 5.18),
+    (620.0, 4.10),
+    (640.0, 2.95),
+    (660.0, 2.05),
+    (680.0, 1.35),
+    (700.0, 0.90),
+    (720.0, 0.55),
+];
+
+fn interp_table(table: &[(f64, f64)], x: f64) -> f64 {
+    if x <= table[0].0 {
+        return table[0].1;
+    }
+    if x >= table[table.len() - 1].0 {
+        return table[table.len() - 1].1;
+    }
+    for w in table.windows(2) {
+        if x >= w[0].0 && x <= w[1].0 {
+            let t = (x - w[0].0) / (w[1].0 - w[0].0);
+            return w[0].1 + t * (w[1].1 - w[0].1);
+        }
+    }
+    table[table.len() - 1].1
+}
+
+/// US76 grazing refraction boost (degrees) for a ray arriving at `cloud_base_km`.
+fn us76_refraction_deg(sun_elev_deg: f64, cloud_base_km: f64) -> f64 {
+    let sea_refraction = interp_table(&US76_REFRACTION_TABLE, sun_elev_deg);
+    let h = cloud_base_km.clamp(0.0, 18.0);
+    // Scale by density at the lowest point of the ray (cloud base for positive
+    // elevation, or geometric tangent altitude for negative elevation).
+    let eff_alt_km = if sun_elev_deg >= 0.0 {
+        h
+    } else {
+        let radius = R_EARTH_KM + h;
+        let tangent_alt = radius * sun_elev_deg.to_radians().cos() - R_EARTH_KM;
+        tangent_alt.max(0.0)
+    };
+    sea_refraction * (-eff_alt_km / RAYLEIGH_SCALE_HEIGHT_KM).exp()
+}
+
+/// Vertical ozone optical depth at `lam_nm` for `OZONE_DU` (300 DU) in the Chappuis band.
+fn ozone_tau_vertical(lam_nm: f64) -> f64 {
+    let sigma_1e21 = interp_table(&OZONE_CHAPPUIS_TABLE, lam_nm);
+    // 1 DU = 2.6867e16 molecules/cm^2 -> 300 DU * 1e-21 = 0.0080601
+    sigma_1e21 * (OZONE_DU * 2.6867e-5)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SpectralSample {
@@ -73,23 +157,31 @@ fn gamma_srgb(c: f64) -> u8 {
     (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn airmass(sun_elev_deg: f64, cloud_base_km: f64) -> (f64, f64) {
+fn ozone_shell_density(altitude_km: f64) -> f64 {
+    let z = (altitude_km - OZONE_PEAK_KM) / OZONE_WIDTH_KM;
+    (-0.5 * z * z).exp()
+}
+
+/// Returns `(m_rayleigh, m_aerosol, m_ozone)` along the US76-refracted spherical incoming ray.
+fn airmass(sun_elev_deg: f64, cloud_base_km: f64) -> (f64, f64, f64) {
     if !sun_elev_deg.is_finite() || !cloud_base_km.is_finite() {
-        return (f64::INFINITY, f64::INFINITY);
+        return (f64::INFINITY, f64::INFINITY, f64::INFINITY);
     }
     let h = cloud_base_km.clamp(0.0, 18.0);
     let radius = R_EARTH_KM + h;
-    let elevation = sun_elev_deg.clamp(-90.0, 90.0).to_radians();
+    let refracted_deg = (sun_elev_deg + us76_refraction_deg(sun_elev_deg, h)).clamp(-90.0, 90.0);
+    let elevation = refracted_deg.to_radians();
     if elevation < 0.0 && radius * elevation.cos() <= R_EARTH_KM {
-        return (f64::INFINITY, f64::INFINITY);
+        return (f64::INFINITY, f64::INFINITY, f64::INFINITY);
     }
-    // Integrate exponential density along the spherical incoming ray. Each
-    // integral is normalized by its vertical sea-level column scale height.
-    let mut mass = [0.0; 2];
+    // Integrate Rayleigh, aerosol, and stratospheric ozone density along the spherical
+    // refracted incoming ray. Each integral is normalized by its vertical sea-level column.
+    let mut mass = [0.0; 3];
     let mut previous_distance = 0.0;
     let mut previous_density = [
         (-h / RAYLEIGH_SCALE_HEIGHT_KM).exp(),
         (-h / AEROSOL_SCALE_HEIGHT_KM).exp(),
+        ozone_shell_density(h),
     ];
     for i in 1..=512 {
         let distance = 2000.0 * (i as f64 / 512.0).powi(2);
@@ -98,18 +190,24 @@ fn airmass(sun_elev_deg: f64, cloud_base_km: f64) -> (f64, f64) {
                 .sqrt();
         let altitude =
             h + distance * (distance + 2.0 * radius * elevation.sin()) / (path_radius + radius);
-        for (j, scale) in [RAYLEIGH_SCALE_HEIGHT_KM, AEROSOL_SCALE_HEIGHT_KM]
-            .into_iter()
-            .enumerate()
-        {
-            let density = (-altitude / scale).exp();
-            mass[j] +=
-                0.5 * (previous_density[j] + density) * (distance - previous_distance) / scale;
-            previous_density[j] = density;
+        let ds = distance - previous_distance;
+        let densities = [
+            (-altitude / RAYLEIGH_SCALE_HEIGHT_KM).exp(),
+            (-altitude / AEROSOL_SCALE_HEIGHT_KM).exp(),
+            ozone_shell_density(altitude),
+        ];
+        let norms = [
+            RAYLEIGH_SCALE_HEIGHT_KM,
+            AEROSOL_SCALE_HEIGHT_KM,
+            OZONE_VERTICAL_INTEGRAL_KM,
+        ];
+        for j in 0..3 {
+            mass[j] += 0.5 * (previous_density[j] + densities[j]) * ds / norms[j];
+            previous_density[j] = densities[j];
         }
         previous_distance = distance;
     }
-    (mass[0], mass[1])
+    (mass[0], mass[1], mass[2])
 }
 
 fn classify_glow(r: u8, g: u8, b: u8, sun_elev_deg: f64) -> (&'static str, &'static str) {
@@ -165,7 +263,7 @@ pub(crate) fn compute_color(sun_elev_deg: f64, aod550: f64, cloud_base_km: f64) 
     } else {
         0.15
     };
-    let (m_ray, m_aer) = airmass(sun_elev_deg, cloud_base_km);
+    let (m_ray, m_aer, m_o3) = airmass(sun_elev_deg, cloud_base_km);
 
     let mut x_sum = 0.0_f64;
     let mut y_sum = 0.0_f64;
@@ -177,13 +275,52 @@ pub(crate) fn compute_color(sun_elev_deg: f64, aod550: f64, cloud_base_km: f64) 
         let radiance = planck(lam);
         let tau_ray = RAYLEIGH_TAU_550 * (550.0 / lam).powi(4);
         let tau_aer = aod * (550.0 / lam).powf(AEROSOL_ANGSTROM);
-        let transmittance = (-(tau_ray * m_ray + tau_aer * m_aer)).exp();
+        let tau_o3 = ozone_tau_vertical(lam);
+        let transmittance = (-(tau_ray * m_ray + tau_aer * m_aer + tau_o3 * m_o3)).exp();
         let (cx, cy, cz) = cie_xyz(lam);
         let weight = radiance * transmittance;
         x_sum += weight * cx;
         y_sum += weight * cy;
         z_sum += weight * cz;
         white_y += radiance * cy;
+    }
+
+    let direct_lum = if white_y > 0.0 {
+        (y_sum / white_y).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // During civil twilight (e < 1.5 deg) in clean air, high-altitude Rayleigh-scattered
+    // twilight sky light (filtered by stratospheric ozone's Chappuis band) blends with the
+    // reddened direct solar beam, producing magenta/purple twilight ("紫红余晖") without
+    // overriding direct illumination or fabricating light inside Earth shadow.
+    if direct_lum > 0.0 && m_ray.is_finite() && sun_elev_deg < 1.5 {
+        let twilight_factor = ((1.5 - sun_elev_deg) / 4.5).clamp(0.0, 1.0);
+        let clean_air = (-aod * 2.4).exp();
+        let altitude_factor = (cloud_base_km.clamp(0.0, 18.0) / 10.0).clamp(0.2, 1.2);
+        let diffuse_ratio = 0.48 * twilight_factor * clean_air * altitude_factor;
+        let mut dx = 0.0_f64;
+        let mut dy = 0.0_f64;
+        let mut dz = 0.0_f64;
+        for i in 0..=60 {
+            let lam = 400.0 + f64::from(i * 5);
+            let radiance = planck(lam);
+            let tau_o3 = ozone_tau_vertical(lam);
+            let rayleigh_blue = (550.0 / lam).powi(4);
+            let chappuis_filter = (-(tau_o3 * (m_o3 * 0.7).min(24.0))).exp();
+            let (cx, cy, cz) = cie_xyz(lam);
+            let w = radiance * rayleigh_blue * chappuis_filter;
+            dx += w * cx;
+            dy += w * cy;
+            dz += w * cz;
+        }
+        if dy > 0.0 {
+            let scale = (y_sum * diffuse_ratio) / dy;
+            x_sum += dx * scale;
+            y_sum += dy * scale;
+            z_sum += dz * scale;
+        }
     }
 
     let lum = if white_y > 0.0 {
@@ -197,7 +334,15 @@ pub(crate) fn compute_color(sun_elev_deg: f64, aod550: f64, cloud_base_km: f64) 
     let lin_b = (0.0557 * x_sum - 0.2040 * y_sum + 1.0570 * z_sum).max(0.0);
 
     let max_chan = lin_r.max(lin_g).max(lin_b).max(1e-12);
-    let brightness = lum.sqrt();
+    // Photographic 5-decade log-Reinhard adaptive exposure: preserves exact 0.0 in
+    // Earth shadow while lifting deep twilight (lum ~ 1e-5..1e-2) so e = -2°..-3°
+    // retains legible twilight color instead of collapsing to pure black.
+    let brightness = if lum <= 0.0 {
+        0.0
+    } else {
+        let log_norm = (1.0 + lum * 1.0e5).ln() / (1.0 + 1.0e5_f64).ln();
+        ((log_norm * 1.65) / (1.0 + log_norm * 0.65)).clamp(0.0, 1.0)
+    };
     let r = gamma_srgb(lin_r / max_chan * brightness);
     let g = gamma_srgb(lin_g / max_chan * brightness);
     let b = gamma_srgb(lin_b / max_chan * brightness);
@@ -422,12 +567,60 @@ mod tests {
     #[test]
     fn earth_shadow_removes_direct_illumination_and_altitude_reduces_airmass() {
         let overhead = airmass(90., 0.);
-        assert!((overhead.0 - 1.).abs() < 0.01 && (overhead.1 - 1.).abs() < 0.01);
-        assert_eq!(airmass(-5., 2.), (f64::INFINITY, f64::INFINITY));
+        assert!(
+            (overhead.0 - 1.).abs() < 0.01
+                && (overhead.1 - 1.).abs() < 0.01
+                && (overhead.2 - 1.).abs() < 0.02
+        );
+        assert_eq!(
+            airmass(-5., 2.),
+            (f64::INFINITY, f64::INFINITY, f64::INFINITY)
+        );
         let dark = compute_color(-5., 0.2, 2.);
         assert_eq!(dark.luminance, 0.);
         assert_eq!((dark.r, dark.g, dark.b), (0, 0, 0));
         assert!(airmass(30., 9.).0 < airmass(30., 1.).0 * 0.5);
+    }
+
+    #[test]
+    fn us76_refraction_and_log_exposure_keep_deep_twilight_legible() {
+        // Without refraction, 5 km cloud base falls into Earth shadow at -2.27 deg.
+        // With US76 grazing refraction, -2.5 deg remains lit and visually legible.
+        let lit = compute_color(-2.5, 0.12, 5.0);
+        assert!(
+            lit.luminance > 0.0,
+            "expected refracted light at -2.5 deg: {lit:?}"
+        );
+        assert!(
+            lit.r >= 100,
+            "expected non-black deep twilight RGB: {lit:?}"
+        );
+        // High cirrus at -2.8 deg with clean air stays visibly warm instead of collapsing to black.
+        let cirrus = compute_color(-2.8, 0.15, 9.5);
+        assert!(cirrus.luminance > 0.0);
+        assert!(
+            cirrus.r >= 110,
+            "expected legible cirrus twilight: {cirrus:?}"
+        );
+    }
+
+    #[test]
+    fn chappuis_ozone_band_makes_magenta_twilight_reachable() {
+        // High cloud base + clean air + grazing twilight maximizes Chappuis yellow-green
+        // absorption relative to Rayleigh blue + deep red, making Magenta Twilight reachable.
+        let mut reached_magenta = false;
+        for elev_tenths in -36..=0 {
+            let elev = f64::from(elev_tenths) * 0.1;
+            let sample = compute_color(elev, 0.03, 12.0);
+            if sample.label_zh == "紫红余晖" {
+                reached_magenta = true;
+                break;
+            }
+        }
+        assert!(
+            reached_magenta,
+            "expected Ozone Chappuis absorption to make 紫红余晖 reachable in clean high-cloud twilight"
+        );
     }
 
     #[test]

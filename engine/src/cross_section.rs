@@ -511,26 +511,47 @@ fn profile_wind(profile: &[[f32; 24]], families: &[u8], cloud_family: usize) -> 
     }
 }
 
+fn displaced_point_at_cos_lat(
+    point: [f32; 2],
+    cos_lat_deg: f32,
+    wind: [f32; 2],
+    seconds: f32,
+) -> [f32; 2] {
+    let lat = (point[0] + (wind[1] * seconds / (RADIUS_KM as f32 * 1000.)).to_degrees())
+        .clamp(-89.9, 89.9);
+    let raw_lon = point[1]
+        + (wind[0] * seconds
+            / (RADIUS_KM as f32 * 1000. * cos_lat_deg.to_radians().cos().abs().max(0.2)))
+        .to_degrees();
+    let lon = (raw_lon + 180.0).rem_euclid(360.0) - 180.0;
+    [lat, lon]
+}
+
+fn displaced_stencil_at_cos_lat(
+    geometry: &Geometry,
+    point: [f32; 2],
+    cos_lat_deg: f32,
+    wind: [f32; 2],
+    seconds: f32,
+) -> Result<Stencil, String> {
+    let displaced = displaced_point_at_cos_lat(point, cos_lat_deg, wind, seconds);
+    Stencil::new_bounded(
+        displaced,
+        [geometry.lat0, geometry.lon0],
+        geometry.spacing,
+        geometry.rows,
+        geometry.cols,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn displaced_stencil(
     geometry: &Geometry,
     point: [f32; 2],
     wind: [f32; 2],
     seconds: f32,
 ) -> Result<Stencil, String> {
-    let lat = (point[0] + (wind[1] * seconds / (RADIUS_KM as f32 * 1000.)).to_degrees())
-        .clamp(-89.9, 89.9);
-    let raw_lon = point[1]
-        + (wind[0] * seconds
-            / (RADIUS_KM as f32 * 1000. * point[0].to_radians().cos().abs().max(0.2)))
-        .to_degrees();
-    let lon = (raw_lon + 180.0).rem_euclid(360.0) - 180.0;
-    Stencil::new_bounded(
-        [lat, lon],
-        [geometry.lat0, geometry.lon0],
-        geometry.spacing,
-        geometry.rows,
-        geometry.cols,
-    )
+    displaced_stencil_at_cos_lat(geometry, point, point[0], wind, seconds)
 }
 
 fn sample_family_column(
@@ -715,13 +736,18 @@ fn advected_profiles(
         return Ok((stationary, stationary_families));
     }
     let mut midpoints = Vec::with_capacity(points.len() * 3);
+    let mut half_lats = Vec::with_capacity(points.len() * 3);
     for ((point, profile), families) in points.iter().zip(&stationary).zip(&stationary_families) {
         for cloud_family in 0..3 {
-            midpoints.push(displaced_stencil(
-                geometry,
-                *point,
-                profile_wind(profile, families, cloud_family),
-                seconds * 0.5,
+            let wind = profile_wind(profile, families, cloud_family);
+            let mid = displaced_point_at_cos_lat(*point, point[0], wind, seconds * 0.5);
+            half_lats.push(mid[0]);
+            midpoints.push(Stencil::new_bounded(
+                mid,
+                [geometry.lat0, geometry.lon0],
+                geometry.spacing,
+                geometry.rows,
+                geometry.cols,
             )?);
         }
     }
@@ -729,12 +755,14 @@ fn advected_profiles(
     let mut departures = Vec::with_capacity(midpoints.len());
     for (i, point) in points.iter().enumerate() {
         for cloud_family in 0..3 {
-            departures.push(displaced_stencil(
+            let slot = i * 3 + cloud_family;
+            departures.push(displaced_stencil_at_cos_lat(
                 geometry,
                 *point,
+                half_lats[slot],
                 profile_wind(
-                    &midpoint_profiles[i * 3 + cloud_family],
-                    &midpoint_families[i * 3 + cloud_family],
+                    &midpoint_profiles[slot],
+                    &midpoint_families[slot],
                     cloud_family,
                 ),
                 seconds,
@@ -1662,9 +1690,87 @@ fn sight_height(observer: f64, target: f64, distance: f64, sample: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        cloud_path_diagnostics, nearest_evaluation_index, observer_cloud_transmission,
-        sight_height, sight_height_range, ObserverCloudDeck,
+        cloud_path_diagnostics, displaced_point_at_cos_lat, nearest_evaluation_index,
+        observer_cloud_transmission, radar_clip_context,
+        radar_profile_metrics_with_families_clipped, sight_height, sight_height_range,
+        ObserverCloudDeck,
     };
+
+    #[test]
+    fn radar_clip_context_clips_earth_shadow_and_inner_terrain_while_preserving_low_blocker() {
+        let levels = [300.0_f32, 850.0_f32];
+        let mut high_row = [0.0_f32; 24];
+        high_row[1] = 6_000.0;
+        high_row[6] = 80.0; // cloud cover 80%
+        high_row[11] = f32::NAN;
+        high_row[12] = f32::NAN;
+        high_row[14] = 300.0;
+        high_row[23] = 100.0;
+
+        let mut low_row = [0.0_f32; 24];
+        low_row[1] = 1_800.0;
+        low_row[6] = 70.0;
+        low_row[11] = f32::NAN;
+        low_row[12] = f32::NAN;
+        low_row[14] = 850.0;
+        low_row[23] = 100.0;
+
+        let profile = [high_row, low_row];
+        let families = [0u8, 2u8];
+
+        // Sunlit sunward ring at 60 km, solar elevation +1 deg -> both mid/high and low survive.
+        let lit_clip = radar_clip_context(50.0, 60.0, &[], 1.0, 0.0);
+        let (mid_lit, low_lit) = radar_profile_metrics_with_families_clipped(
+            &levels,
+            &profile,
+            Some(&families),
+            Some(lit_clip),
+        )
+        .expect("lit ring should have full support");
+        assert!(mid_lit > 0.5, "expected lit mid/high canvas: {mid_lit}");
+        assert!(low_lit > 0.1, "expected visible low blocker: {low_lit}");
+
+        // Anti-solar ring at 240 km, solar elevation -3 deg -> 6 km cloud is deep in Earth shadow,
+        // so mid/high canvas is clipped to 0 while support remains intact (not None).
+        let shadow_clip = radar_clip_context(50.0, 240.0, &[], -3.0, 180.0);
+        assert!(shadow_clip.min_lit_asl_m > 6_000.0);
+        let (mid_shadow, _low_shadow) = radar_profile_metrics_with_families_clipped(
+            &levels,
+            &profile,
+            Some(&families),
+            Some(shadow_clip),
+        )
+        .expect("shadowed ring should report 0 canvas rather than missing support");
+        assert_eq!(mid_shadow, 0.0);
+
+        // Tall mountain ridge (3500 m) at 60 km blocks 6000 m clouds at 140 km behind it.
+        let terrain_clip = radar_clip_context(100.0, 140.0, &[(60.0, 3_500.0)], 2.0, 0.0);
+        assert!(terrain_clip.min_visible_asl_m > 6_000.0);
+        let (mid_blocked, low_blocked) = radar_profile_metrics_with_families_clipped(
+            &levels,
+            &profile,
+            Some(&families),
+            Some(terrain_clip),
+        )
+        .expect("terrain-blocked ring should retain support");
+        assert_eq!(mid_blocked, 0.0);
+        assert_eq!(low_blocked, 0.0);
+    }
+
+    #[test]
+    fn displaced_point_at_cos_lat_uses_midpoint_meridian_convergence() {
+        let start = [60.0_f32, 120.0_f32];
+        let wind = [25.0_f32, 25.0_f32];
+        let seconds = 3_600.0_f32;
+        let mid = displaced_point_at_cos_lat(start, start[0], wind, seconds * 0.5);
+        let with_start_lat = displaced_point_at_cos_lat(start, start[0], wind, seconds);
+        let with_half_lat = displaced_point_at_cos_lat(start, mid[0], wind, seconds);
+        assert!(mid[0] > start[0]);
+        assert!(
+            with_half_lat[1] > with_start_lat[1],
+            "poleward motion should widen longitudinal displacement via cos(half_lat)"
+        );
+    }
 
     #[test]
     fn profile_advection_moves_each_family_and_keeps_local_terrain() {
@@ -3201,6 +3307,8 @@ pub(crate) fn azimuth_radar(
             side_profiles[side] = Some(advected);
             side_families[side] = Some(advected_families);
         }
+        let mut bearing_inner_terrains: [Vec<(f32, f32)>; 16] =
+            std::array::from_fn(|_| Vec::with_capacity(4));
         for (idx, (bearing_idx, ring_idx, _, _)) in valid_stencils.into_iter().enumerate() {
             let (profile, families) = if weight <= 0.0 {
                 (
@@ -3242,8 +3350,28 @@ pub(crate) fn azimuth_radar(
                     blend_profile_families(lp, lf, rp, rf, weight),
                 )
             };
-            ring_metrics[bearing_idx * 4 + ring_idx] =
-                radar_profile_metrics_with_families(levels, &profile, Some(&families));
+            let terrain_m = profile
+                .iter()
+                .find_map(|p| p[23].is_finite().then_some(p[23]))
+                .unwrap_or(0.0);
+            let dist_km = RADAR_RINGS_KM[ring_idx];
+            let bearing_deg = bearing_idx as f64 * 22.5;
+            let solar_elev_deg = f64::from(sample[0]);
+            let az_delta = (bearing_deg - solar_azimuth_deg).abs();
+            let clip = radar_clip_context(
+                point.elevation_m as f32,
+                dist_km as f32,
+                &bearing_inner_terrains[bearing_idx],
+                solar_elev_deg,
+                az_delta,
+            );
+            bearing_inner_terrains[bearing_idx].push((dist_km as f32, terrain_m));
+            ring_metrics[bearing_idx * 4 + ring_idx] = radar_profile_metrics_with_families_clipped(
+                levels,
+                &profile,
+                Some(&families),
+                Some(clip),
+            );
         }
         if let Some(first) = first {
             first.revalidate()?;
@@ -3308,10 +3436,72 @@ fn radar_profile_metrics(levels: &[f32], profile: &[[f32; 24]]) -> Option<(f32, 
     radar_profile_metrics_with_families(levels, profile, None)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RadarClipContext {
+    min_visible_asl_m: f32,
+    min_lit_asl_m: f32,
+}
+
+fn radar_clip_context(
+    observer_elevation_m: f32,
+    dist_km: f32,
+    inner_terrains: &[(f32, f32)],
+    solar_elev_deg: f64,
+    az_delta_deg: f64,
+) -> RadarClipContext {
+    // Unified refracted effective Earth radius (7/6 R_E) shared across national.rs and cross_section.rs.
+    let eff_radius_m = (crate::native::EFFECTIVE_VISUAL_EARTH_RADIUS_KM * 1000.0) as f32;
+    let h_obs = if observer_elevation_m.is_finite() {
+        observer_elevation_m.max(0.0)
+    } else {
+        0.0
+    };
+    let d_m = dist_km.max(0.0) * 1000.0;
+    let d_hor_m = (2.0 * eff_radius_m * h_obs).sqrt();
+    let mut min_visible_asl_m = if d_m > d_hor_m {
+        let excess = d_m - d_hor_m;
+        (excess * excess) / (2.0 * eff_radius_m)
+    } else {
+        0.0
+    };
+    for &(inner_km, inner_terrain_m) in inner_terrains {
+        if !inner_terrain_m.is_finite() || inner_km <= 0.0 || inner_km >= dist_km {
+            continue;
+        }
+        let d_in = inner_km * 1000.0;
+        let slope = (inner_terrain_m - h_obs - (d_in * d_in) / (2.0 * eff_radius_m)) / d_in;
+        let blocked_asl = h_obs + slope * d_m + (d_m * d_m) / (2.0 * eff_radius_m);
+        min_visible_asl_m = min_visible_asl_m.max(blocked_asl);
+    }
+    let min_lit_asl_m = crate::native::required_illumination_height_m(
+        f64::from(dist_km),
+        solar_elev_deg,
+        az_delta_deg,
+    ) as f32;
+    RadarClipContext {
+        min_visible_asl_m: min_visible_asl_m.max(0.0),
+        min_lit_asl_m: if min_lit_asl_m.is_finite() {
+            min_lit_asl_m.max(0.0)
+        } else {
+            0.0
+        },
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn radar_profile_metrics_with_families(
     levels: &[f32],
     profile: &[[f32; 24]],
     families: Option<&[u8]>,
+) -> Option<(f32, f32)> {
+    radar_profile_metrics_with_families_clipped(levels, profile, families, None)
+}
+
+fn radar_profile_metrics_with_families_clipped(
+    levels: &[f32],
+    profile: &[[f32; 24]],
+    families: Option<&[u8]>,
+    clip: Option<RadarClipContext>,
 ) -> Option<(f32, f32)> {
     let mut mid_high = 0.0_f32;
     let mut low = 0.0_f32;
@@ -3338,16 +3528,24 @@ fn radar_profile_metrics_with_families(
         }
         if !is_low {
             has_mid_high_support = true;
-            mid_high = mid_high.max(amount);
+            let visible_and_lit = clip.map_or(true, |c| {
+                p[1] >= c.min_visible_asl_m && p[1] >= c.min_lit_asl_m
+            });
+            if visible_and_lit {
+                mid_high = mid_high.max(amount);
+            }
         } else {
             has_low_support = true;
-            let opacity = optics[2];
-            let effective_low = if opacity.is_finite() {
-                (amount * opacity).clamp(0.0, 1.0)
-            } else {
-                amount
-            };
-            low = low.max(effective_low);
+            let visible = clip.map_or(true, |c| p[1] >= c.min_visible_asl_m);
+            if visible {
+                let opacity = optics[2];
+                let effective_low = if opacity.is_finite() {
+                    (amount * opacity).clamp(0.0, 1.0)
+                } else {
+                    amount
+                };
+                low = low.max(effective_low);
+            }
         }
     }
     if !has_low_support && low_pressure_rows > 0 && below_terrain_low_rows == low_pressure_rows {

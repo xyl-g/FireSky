@@ -1,0 +1,55 @@
+name: Windows ecCodes bundle
+description: Build the pinned ecCodes runtime using an ABI-checked vcpkg binary cache
+inputs:
+  triplet:
+    description: Target vcpkg triplet (x64-windows or arm64-windows)
+    required: true
+  warm-only:
+    description: Skip installation on an exact cache hit when only warming dependencies
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Identify ecCodes cache
+      id: identity
+      shell: pwsh
+      env:
+        VCPKG_TRIPLET: ${{ inputs.triplet }}
+      run: |
+        if ($env:VCPKG_TRIPLET -notin @('x64-windows', 'arm64-windows')) {
+          throw "Unsupported vcpkg triplet: $env:VCPKG_TRIPLET"
+        }
+        "revision=2ec0f1747d8186a5c9babe276e2ad57cd2b12d2a" >> $env:GITHUB_OUTPUT
+        "image=$env:ImageVersion" >> $env:GITHUB_OUTPUT
+        New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/vcpkg-binary-cache" | Out-Null
+    - name: Restore vcpkg binaries
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/vcpkg-binary-cache
+        key: vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.triplet }}-${{ steps.identity.outputs.revision }}-${{ steps.identity.outputs.image }}-${{ hashFiles('.github/actions/windows-eccodes/action.yml') }}
+        # vcpkg checks compiler/SDK/port ABI hashes before restoring binaries.
+        restore-keys: |
+          vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.triplet }}-${{ steps.identity.outputs.revision }}-
+    - name: Install and bundle ecCodes
+      if: inputs.warm-only != 'true' || steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        VCPKG_TRIPLET: ${{ inputs.triplet }}
+        VCPKG_REVISION: ${{ steps.identity.outputs.revision }}
+        VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite
+      run: |
+        git clone --filter=blob:none --no-checkout https://github.com/microsoft/vcpkg.git "$env:RUNNER_TEMP/vcpkg"
+        if ($LASTEXITCODE -ne 0) { throw "vcpkg clone failed" }
+        git -C "$env:RUNNER_TEMP/vcpkg" checkout $env:VCPKG_REVISION
+        if ($LASTEXITCODE -ne 0) { throw "vcpkg checkout failed" }
+        & "$env:RUNNER_TEMP/vcpkg/bootstrap-vcpkg.bat" -disableMetrics
+        if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed" }
+        & "$env:RUNNER_TEMP/vcpkg/vcpkg.exe" install "eccodes[aec,png]:$env:VCPKG_TRIPLET" --classic
+        if ($LASTEXITCODE -ne 0) { throw "ecCodes build failed" }
+        node apps/shared-web/scripts/bundle-vcpkg-eccodes.mjs `
+          "$env:RUNNER_TEMP/vcpkg/installed" `
+          "$env:RUNNER_TEMP/vcpkg/ports" `
+          "$env:VCPKG_TRIPLET" `
+          "$env:RUNNER_TEMP/eccodes-bundle"
+        if ($LASTEXITCODE -ne 0) { throw "ecCodes bundle failed" }

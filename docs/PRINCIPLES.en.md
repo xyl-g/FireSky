@@ -1,8 +1,8 @@
 # Firesky Prediction Principles
 
 > How the engine gets from numerical-model fields to a level label. Every number
-> and formula below is taken from the source code; the `file:line` anchors refer
-> to algorithm version `2026.11.04.87`.
+> and formula below is taken from the Rust engine source (`engine/src/`, synced
+> to `v2.6.10` / Phase 5).
 >
 > Formulas are written in LaTeX and render directly on GitHub, in VS Code,
 > Obsidian and Typora. 中文版：[PRINCIPLES.md](PRINCIPLES.md)
@@ -96,18 +96,22 @@ $$z_b=\min\left(\min_{i\in\mathcal M}z^{\rm lower}_{i}, z_b^{\rm model}\right), 
    liquid/ice condensate are quantified separately as $r_{\rm deep}$ for the
    "sun cannot get through" penalty (`national_batch.py:1760-1830`).
 
-Single-level opacity is itself a blend of RH and condensate proxies
-(`national_batch.py:1673-1705`):
+Single-level opacity uses physical microphysics optical depth when pressure,
+temperature, layer thickness $\Delta z$, and liquid/ice condensate are available
+(`cloud::optics_with_microphysics`):
 
-$$o=\mathrm{clamp}_{01}\left(0.22 u_{\rm rh}+0.78 u_{\rm op}\right),\qquad u_{\rm rh}=\mathrm{clamp}_{01}\left(\frac{{\rm RH}-82}{16}\right)$$
+$$\beta_{\rm ext}=\frac{3}{2}\rho(p,T)\left(\frac{q_{w,\rm in}}{\rho_w r_{{\rm eff},w}}+\frac{q_{i,\rm in}}{\rho_i r_{{\rm eff},i}}\right),\qquad \tau=\beta_{\rm ext}\Delta z$$
+
+with $\rho(p,T)=p/(R_d T)$, $r_{{\rm eff},w}=10\,\mu\text{m}$,
+$r_{{\rm eff},i}=30\,\mu\text{m}$, and a fixed in-cloud enhancement factor so
+opacity stays monotonic in cloud fraction. ECMWF IFS mixed/ice RH below 0 °C is
+converted via `RhReference` to the unified GFS over-water RH reference to remove
+high-cirrus EC-vs-GFS bias. When condensate is absent, opacity falls back to the
+RH + fraction proxy:
+
+$$o=\mathrm{clamp}_{01}\left(0.22 u_{\rm rh}+0.78 u_{\rm op}\right),\qquad u_{\rm rh}=\mathrm{clamp}_{01}\left(\frac{{\rm RH}_w-82}{16}\right)$$
 
 $$u_{\rm op}=\mathrm{clamp}_{01}\left(0.35+0.65 u_{\rm cond}\right),\qquad u_{\rm cond}=\mathrm{clamp}_{01}\left(\frac{\log_{10}q_{c}+7}{3.5}\right)$$
-
-$q_c$ is liquid plus ice mixing ratio (kg/kg). Relative humidity always keeps a
-22 % weight (it separates a hazy background from a cloud that can actually
-occupy the sky); the leading $0.35$ applies only when the model provides a cloud
-fraction, condensate alone degrades to plain $u_{\rm cond}$, and with neither the
-level opacity is 0.
 
 ### 3.2 Cloud-base geometry: layer midpoints + model boundaries
 
@@ -239,14 +243,24 @@ The exemption requires a connected deck that is neither thick nor dense:
 
 $$z_t-z_b\le6.5\ {\rm km},\qquad o\le0.60,\qquad r_{\rm deep} \lt 0.20$$
 
-Use the refracted incoming solar angle at the target, including its displacement
-toward the sun along the Earth's surface. In target-local coordinates the ray's
-height above the cloud base is $h(x)=sx+x^2/(2R)$, with $s$ the incoming slope.
-Intersect this ray with $0\le h(x)\le z_t-z_b$ to obtain its in-cloud path
-fraction $f$. Target-body transmission is $T_{\rm body}=\exp(-2.4of)$ over the
-existing integration length of twice the cell radius. Unresolved deep-cloud
-self shielding enters the same incoming optical depth, shared by scoring and
-audit output.
+Local solar elevation and azimuth at each target cell `(target_lat, target_lon)`
+are projected from the 3D Earth-centered (ECEF) solar unit vector into the
+target's local ENU frame (eliminating mid/high-latitude meridian-convergence
+drift), and grazing refraction is evaluated at the target's local geometric
+elevation via the smooth **US76 spherical Snell lookup table** (`-15°..90°`,
+unified upper-limb sea-level `-0.8333°`, eliminating the NOAA `85°` step jump
+and `92 m` derivative kink). Observer-to-target horizontal distance and initial
+bearing use exact spherical Haversine formulas.
+
+In target-local coordinates the ray's height above the cloud base is
+$h(x)=sx+x^2/(2R)$, with $s$ the incoming slope. Intersect this ray with
+$0\le h(x)\le z_t-z_b$ to obtain its in-cloud path fraction $f$. Target-body
+transmission is $T_{\rm body}=\exp(-2.4of)$ over a fixed **25 km physical
+reference chord** (`TARGET_SELF_REFERENCE_LENGTH_KM`), eliminating
+grid-resolution dependence. Primary solar-path 550 nm aerosol optical depth is
+scaled to 630 nm red glow via Ångström $\alpha=1.3$
+($(550/630)^{1.3}\approx 0.8382$). Unresolved deep-cloud self shielding enters
+the same incoming optical depth, shared by scoring and audit output.
 
 For connected deck extensions, compute the corresponding fraction $f_d$ over
 distance $d$ and use $\sigma_{\rm eff}(d)=\sigma(d)+(1-\sigma(d))f_d$.
@@ -254,26 +268,25 @@ A ray crossing the cloud body restores full blocking; illumination from below
 gradually gains the exemption. Neither term switches at an observer solar
 elevation of zero.
 
-The connection latch carries a **3-cell hysteresis**
-(`national.rs:417-423, 9306-9320`):
+The connection latch carries a **3-cell hysteresis** (`national.rs`):
 
 $$\text{connected}\leftarrow \begin{cases} \text{false}, & A \lt 0.02\ \text{(hard clear, breaks immediately)}\\\\[2pt] \text{false}, & 3\ \text{consecutive disconnected cells}\\\\[2pt] \text{true}, & \text{otherwise} \end{cases}$$
 
 A single marginal cell never flips the state, preventing one bilinear wobble from
 jumping the deck transmission by a factor of ~2.6.
 
-#### 4.1.2 Wind advection (semi-Lagrangian + RK2 midpoint wind)
+#### 4.1.2 Wind advection (semi-Lagrangian + RK2 midpoint wind & latitude)
 
 Where did the cloud at the target instant come from? Both bracketing model times
-are sampled with a wind displacement (`national.rs:5929-5956`):
+are sampled with a wind displacement (`national.rs`, `cross_section.rs`):
 
 $$\mathbf{x}_{1/2}=\mathbf{x}+\tfrac{1}{2}\Delta t \mathbf{u}\left(\mathbf{x}\right), \qquad \mathbf{x}'=\mathbf{x}+\Delta t \mathbf{u}\left(\mathbf{x}_{1/2}\right)$$
 
-Sampling the wind at the half-step position and then taking the full step with it
-is exactly RK2; it corrects roughly 70 km of trajectory bending under strong
-shear. Out-of-grid displacements clamp to the grid edge
-(`national.rs:5847-5854, 5961-5975`), so an advected inflow wall stays visible
-instead of silently clearing the sky.
+Sampling the wind at the half-step position and then taking the full zonal step
+with midpoint latitude $\cos\phi_{1/2}$ is spherical RK2, reducing trajectory
+error under strong shear and at high latitudes. Out-of-grid displacements clamp
+to the grid edge so an advected inflow wall stays visible instead of silently
+clearing the sky.
 
 When only one bracket side holds a deck, linear blending would dilute it into a
 permanent half-wall ($e^{-\tau/2}\ne\frac{1}{2}e^{-\tau}+\frac{1}{2}$) and erase
@@ -342,28 +355,25 @@ Any view field $X_{a,e}$ reduces to "azimuth average + elevation weighting"
 
 $$F=\frac{1}{36}\sum_{a=0}^{35}\sum_{e=0}^{89}w_e \mathrm{clamp}_{01}\left(X_{a,e}\right)$$
 
-Visible-sky bin 0 covers exactly **0° to 1°**. Footprint geometry may retain a
-sub-horizon apron down to -1.5°, but negative elevations neither enter the sky
-integral nor fold into bin 0 to occlude clouds above the horizon. A crossing
-footprint contributes only its above-horizon portion. Solar refraction and
-incoming occlusion are handled by the independent solar ray.
+Visible-sky bin 0 covers exactly **0° to 1°**. Elevated stations use the
+tangent horizon distance $d_{\rm hor}=\sqrt{2 R_{\rm eff} z_o}$ to keep
+negative-elevation sea-of-clouds decks visible; footprint geometry retains a
+sub-horizon apron down to -1.5° without folding negative elevations into bin 0.
 
-**Near-to-far, family-deduplicated optical visible share** (`cloud_compositor.rs`).
-Effective coverage is $\alpha_k=\mathrm{clamp}_{01}(A_k o_k)$, where $A_k$ is cloud
-amount and $o_k$ is in-cloud opacity. Boundary cells are partitioned at actual
-azimuth and elevation edges: disjoint footprints in one bin do not occlude each
-other. Each subregion keeps total occupancy $V$ and a per-family maximum
-$C^{\rm fam}$:
+**Near-to-far, family- and distance-decorrelated optical visible share**
+(`cloud_compositor.rs`). Effective coverage is
+$\alpha_k=\mathrm{clamp}_{01}(A_k o_k)$, where $A_k$ is cloud amount and $o_k$
+is in-cloud opacity. Boundary cells are partitioned at actual azimuth and
+elevation edges. Within a contiguous deck ($\Delta d\le 90$ km), same-family
+clouds use maximum overlap; beyond 90 km along the sightline, coverage
+transitions exponentially over $L_0=80$ km toward random overlap:
 
-$$C^{\rm fam}\leftarrow\max\left(C^{\rm fam}_{\rm prev},\alpha_k\right)$$
+$$C^{\rm fam}_{\rm next}=\gamma C_{\max}+(1-\gamma)C_{\rm rand},\qquad \gamma=\exp\!\left(-\frac{\max(\Delta d-90, 0)}{80}\right)$$
 
-$$\kappa_k=\frac{C^{\rm fam}-C^{\rm fam}_{\rm prev}}{1-C^{\rm fam}_{\rm prev}},\qquad \Delta V_k=\left(1-V_{ \lt k}\right)\kappa_k,\qquad V_{ \lt k+1}=V_{ \lt k}+\Delta V_k$$
-
-An already saturated family contributes zero. The cell's visible share is
-$v_k=\sum_r\omega_r\Delta V_{k,r}$, integrated over subregion area fractions
-$\omega_r$. Projections of a continuous deck still use the same-family maximum.
-Visible amount therefore means optical effective coverage; a thin cloud's own
-visible amount and associated scores also vary with opacity.
+where $C_{\max}=\max(C^{\rm fam}_{\rm prev},\alpha_k)$ and
+$C_{\rm rand}=1-(1-C^{\rm fam}_{\rm prev})(1-\alpha_k)$. An already saturated
+family contributes zero, and $v_k=\sum_r\omega_r\Delta V_{k,r}$ integrates over
+subregion area fractions $\omega_r$.
 
 Foreground cloud extinction is applied only here. The cloud-to-observer path
 separately accounts for terrain and aerosol extinction, without multiplying
@@ -484,17 +494,20 @@ Level thresholds (`forecast_characteristics.py:12-27`):
 | $\lt 2.00$ | premium large burn (优质大烧) |
 | $\ge2.00$ | once-in-a-lifetime burn (世纪大烧) |
 
-Additional diagnostics: **colour diagnosis** (golden / orange_red / deep_red /
-muted, from solar elevation + the CAMS AOD 0.32 gate + cloud phase;
-`forecast_characteristics.py:225-231`), **timing window** (active start/end
-interpolated at coverage 0.003), and **trend** (forming / steady / dissipating).
+Additional diagnostics: **physical spectral glow color** (`glow_spectrum.rs`:
+5778 K Planck spectrum + US76 grazing refraction + Rayleigh/aerosol + 300 DU
+stratospheric ozone Chappuis 500–700 nm absorption + clean-air twilight diffuse
+sky + 5-decade log-Reinhard adaptive exposure, making Magenta Twilight reachable
+and keeping $-2°\ldots-3°$ legible), **16-direction azimuth cloud radar**
+(`cross_section.rs`: $R_{\rm eff}$ visual horizon, radial inner-ring terrain
+blockage, and Earth-shadow clipping), **timing window**, and **trend**.
 
 ## 6. Nowcast principles
 
 | Input | Retrieval | How it enters the score |
 |---|---|---|
-| Himawari-9 HSD (B07/B13/B15 segments) | multispectral phase + ice-probability heuristics; GFS vertical prior + satellite top → column base posterior | the local column scores directly; low-cloud detection threshold $t_{\rm low}$ (formula below the table); aggregation needs $\ge34\\%$ of known columns detected (`satellite_cloud_column.py:3571, 3920`) |
-| Satellite motion | whole-frame FFT phase correlation → displacement | `strong` gate: $r\ge0.35$ **and** motion age $\le40$ min; full weight $0$ – $2$ h, linear decay $s=\frac{4-t}{2}$ for $2$ – $4$ h, diagnostic-only beyond (`satellite_cloud_column.py:2811, 2899-2926`) |
+| Himawari-9 HSD (B07/B13/B15 segments) | geostationary VZA limb-darkening / water-vapor continuum correction (`140.7°E`) and Jacobian pixel scale; Planck radiance-space bilinear advection for B07/B13/B15; multispectral phase + GFS vertical prior → column base posterior | the local column scores directly; low-cloud detection threshold $t_{\rm low}$ (formula below the table); aggregation needs $\ge34\\%$ of known columns detected |
+| Satellite motion | whole-frame / block FFT energy-weighted cross-correlation → displacement (supports `age_minutes` relative to `lookup_time_utc`) | `strong` gate: $r\ge0.35$ **and** motion age $\le40$ min; full weight $0$ – $2$ h, linear decay $s=\frac{4-t}{2}$ for $2$ – $4$ h, diagnostic-only beyond |
 | Weather radar (RainViewer) | 65 km neighbourhood + light-path sampling | sample weight $\max\left(0.25,\frac{220-d}{100}\right)$ (1 for $d\le120$ km); convective ceiling below |
 
 **Low-cloud detection threshold** (`satellite_cloud_column.py:3571`):
@@ -522,17 +535,19 @@ A missing satellite source fails closed — there is no fallback to model scorin
 
 - 0.25° model resolution (~27 km): sub-grid cloud walls and gaps are only
   approximated;
-- CAMS level heights use the standard atmosphere, not the actual temperature
-  profile (~100 m per-level offsets);
+- CAMS level heights currently default to standard-atmosphere mapping (~100 m
+  per-level offsets relative to actual temperature profiles);
 - Bilinear sampling dilutes duty cycles in space; partially corrected
   (dither / edge clamping) but inherent to the model grid;
-- Opacity $o$ is a relative CLWMR/ICMR + RH proxy, not an absolute optical depth
-  or effective radius — see the explicit declaration in
-  `national_batch.py:128-136`;
-- The inflow-leg curvature uses pure geometry $R=6371$ km; refraction shows up
-  only in the illumination elevation $\theta_{\rm ill}$ and the sight-line
-  elevation ($R_{\rm eff}$). They are not the same radius and must be changed
-  separately;
+- `cloud::optics_with_microphysics` computes physical optical depth via
+  $\beta_{\mathrm{ext}}\Delta z$ and unified over-water RH when condensates
+  are present, falling back to the cloud-fraction + RH proxy for legacy
+  fraction-only fields;
+- The inflow-leg curvature uses pure geometry $R=6371$ km; US76 grazing
+  refraction enters $\theta_{\rm ill}$ at each target cloud's local geometric
+  elevation, while visual sight-line elevation and horizon tangency share
+  $R_{\rm eff}=\tfrac{7}{6}R$ (`EFFECTIVE_VISUAL_EARTH_RADIUS_KM`). They are not
+  the same radius and must be changed separately;
 - The load factors are weighted means over angular cells, and the ledger
   reassembles them as a product. That approximates "mean of products" by "product
   of means" — a deliberate smoothing when material/aerosol conditions vary a lot

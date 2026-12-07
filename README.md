@@ -7,9 +7,9 @@ A burning-sunset prediction stack: **native Rust prediction engine and HTTP serv
 
 > English documentation: [README.en.md](README.en.md)
 
-> v2.6.9 修复预测评分时间轴、高原低云识别、剖面分云族平流和气溶胶光路一致性，完善高纬度天文时刻与卫星实况反演；同时支持多数据源并发同步下载，加固桌面更新器与远程传输，并优化区域热力图和 HSD 热路径，详见 [CHANGELOG.md](CHANGELOG.md)。
+> v2.6.10 完成 Phase 5 全量物理模型升级（US76 球面 Snell 掠地折射、精确球面方位与 ECEF 目标局部太阳角、云微物理光学厚度与 EC/GFS 湿度基准统一、主光路 Ångström 550→630 nm 缩放、高海拔负仰角视界与远距去相关云合成、光谱臭氧 Chappuis 带与对数曝光自适应、方位雷达地影/地形裁剪及 Himawari HSD VZA/Planck 插值与热红外掩膜运动升级），落地五轮全国原生光追零近似优化（12-07 GFS 全国基准 `1061.88 s → 378.06 s`，提速 **2.81×**）、`FIRESKY_NATIVE_MEMORY_LIMIT` 统一分级内存预算（含默认关闭的实验性太阳光缓存 `FIRESKY_NATIVE_EXPERIMENTAL_SOLAR_LIGHT_CACHE`），并移除桌面缓存固定 `300 s` TTL（改为随剖面源失效），详见 [CHANGELOG.md](CHANGELOG.md)。
 >
-> 当前版本 **v2.6.9**（见[下载安装](#下载安装releases)）：macOS DMG（双架构）、
+> 当前版本 **v2.6.10**（见[下载安装](#下载安装releases)）：macOS DMG（双架构）、
 > Windows zip + 安装器（x64/ARM64）、Android 通用 APK 与 iOS 未签名 IPA
 > 全部随 CI `v*` tag 自动直发 Release（移动端亦支持 `mobile-v*` 独立热修）。v2.3.0 完成全栈稳定性与边界缺陷专项修复（引擎取消/锁安全/Windows 原子写/GEOS-FP 与 EC 镜像缓存复用/同步源实时生效，及桌面/移动端历史与交互修复）；v2.2.0 以 macOS/iOS 为桌面与移动基准，完成 Windows/Android 原生 UI 对齐，并扩展大气剖面诊断展示；v2.1.1 修复区域预测
 > （GEOS-FP）预检与准备时间窗对齐、准备阶段周期升级与核验保留，并启用 GitHub Actions Android
@@ -88,7 +88,7 @@ A burning-sunset prediction stack: **native Rust prediction engine and HTTP serv
 ## 下载安装（Releases）
 
 正式版统一从 [GitHub Releases](https://github.com/xyl-g/FireSky/releases) 下载
-（当前 **v2.6.9**）。下载后先校验完整性（`SHA256SUMS.txt` 为裸文件名格式，
+（当前 **v2.6.10**）。下载后先校验完整性（`SHA256SUMS.txt` 为裸文件名格式，
 与各资产放在同一目录执行）：
 
 ```bash

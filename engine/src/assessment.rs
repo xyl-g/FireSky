@@ -15,7 +15,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -617,9 +617,12 @@ impl<'a> SharedDecoder<'a> {
 
 /// Cross-pass in-memory cache shared between a regional grid forecast and its
 /// follow-up `city_ranking` pass on the same frozen domain/cycle. Reuses
-/// mapped aerosol profiles and written `profiles_XXX` manifests so the ranking
-/// pass avoids re-decoding CAMS/GEOS-FP files and re-writing gigabytes of
-/// profile tensors while staying bit-for-bit identical.
+static NEXT_PREPARED_GRID_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Reuses mapped optical profiles, written `profiles_XXX` manifests,
+/// prepared atmospheric grids, and native spatial/temporal caches across
+/// repeated evaluations sharing the same model domain within one request
+/// (e.g., regional grid followed by the 694-city ranking pass).
 #[derive(Default)]
 pub(crate) struct SharedRegionalCache {
     grid_hash: Option<[u8; 32]>,
@@ -629,6 +632,30 @@ pub(crate) struct SharedRegionalCache {
     profile_cycle: Option<DateTime<Utc>>,
     profile_hours: Vec<u32>,
     profile_manifests: Vec<CachedProfileManifest>,
+    prepared: Option<CachedPreparedGrid>,
+    native_caches: Option<crate::native::ReusableBatchCaches>,
+}
+
+struct CachedPreparedGrid {
+    cache_token: u64,
+    model: Model,
+    cycle: DateTime<Utc>,
+    frame_hours: Vec<u32>,
+    bbox: Option<[f64; 4]>,
+    frame_input_identities: Vec<Vec<SourceIdentity>>,
+    grid_hash: [u8; 32],
+    levels: Vec<i32>,
+    geometry: Geometry,
+    latitudes: Vec<f32>,
+    longitudes: Vec<f32>,
+    surface: Vec<f32>,
+    proxy_coverage: Vec<f64>,
+    boundary_semantics: Option<String>,
+    derived_cache_frames: Vec<serde_json::Value>,
+    cams_identities: BTreeMap<DateTime<Utc>, Vec<SourceIdentity>>,
+    populated_time_indices: BTreeSet<usize>,
+    grid: Arc<Vec<[f32; 36]>>,
+    aerosol: Arc<Vec<[f32; 11]>>,
 }
 
 #[derive(Clone)]
@@ -1139,7 +1166,11 @@ fn prepare_frame(
     }
     .to_owned();
     let raw = derivation::RawGrid::from_gfs(&decoded)?;
-    let derived = derivation::derive(&raw)?;
+    let rh_reference = match input.model {
+        Model::EcmwfBasic => crate::native::cloud::RhReference::MixedOrIce,
+        Model::Gfs => crate::native::cloud::RhReference::Water,
+    };
+    let derived = derivation::derive_with_rh_reference(&raw, rh_reference)?;
     let derive_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok((
         crate::derived_cache::Data {
@@ -1360,6 +1391,7 @@ fn run_input_detailed(
     let mut profiles = Vec::new();
     let mut profile_sources = Vec::new();
     let mut current_profile_manifests = Vec::with_capacity(input.frames.len());
+    let mut frame_input_identities = Vec::with_capacity(input.frames.len());
     let mut grid_hash: Option<[u8; 32]> = None;
     let mut reusing_profile_manifests = false;
     let mut boundary_semantics = "unknown".to_owned();
@@ -1411,156 +1443,320 @@ fn run_input_detailed(
         .map_or(1, usize::from)
         .clamp(1, FRAME_DECODE_BATCH_MAX);
     let total_frames = input.frames.len();
-    for chunk_start in (0..total_frames).step_by(frame_batch_size) {
-        cancelled(cancel)?;
-        let chunk_end = (chunk_start + frame_batch_size).min(total_frames);
-        let chunk = &input.frames[chunk_start..chunk_end];
-        progress(AssessmentProgress::DecodeFrames {
-            completed: chunk_start,
-            total: total_frames,
-        });
-        let captured = chunk
-            .par_iter()
-            .map(|frame| {
+    type PreparedGridReuse = (
+        u64,
+        BTreeMap<DateTime<Utc>, Vec<SourceIdentity>>,
+        BTreeSet<usize>,
+        Arc<Vec<[f32; 36]>>,
+        Arc<Vec<[f32; 11]>>,
+    );
+    let mut prepared_reuse: Option<PreparedGridReuse> = None;
+    if options.ranking_only && !with_service {
+        if let Some(cache) = shared_cache.as_deref() {
+            if let Some(cached) = cache.prepared.as_ref().filter(|p| {
+                p.model == input.model
+                    && p.cycle == cycle
+                    && p.frame_hours == frame_hours
+                    && p.bbox == input.bbox
+                    && p.frame_input_identities.len() == total_frames
+                    && (!with_profiles || p.boundary_semantics.is_some())
+            }) {
                 cancelled(cancel)?;
-                let phase = Instant::now();
-                let source = Source::capture(
-                    resolve(base, &frame.path),
-                    format!("model:f{:03}", frame.hour),
-                )?;
-                let mut extra_sources = Vec::with_capacity(frame.paths.len());
-                for (part_index, extra) in frame.paths.iter().enumerate() {
-                    cancelled(cancel)?;
-                    extra_sources.push(Source::capture(
-                        resolve(base, extra),
-                        format!("model:f{:03}:part{}", frame.hour, part_index + 1),
-                    )?);
+                progress(AssessmentProgress::DecodeFrames {
+                    completed: 0,
+                    total: total_frames,
+                });
+                let captured = input
+                    .frames
+                    .par_iter()
+                    .map(|frame| {
+                        cancelled(cancel)?;
+                        let phase = Instant::now();
+                        let source = Source::capture(
+                            resolve(base, &frame.path),
+                            format!("model:f{:03}", frame.hour),
+                        )?;
+                        let mut extra_sources = Vec::with_capacity(frame.paths.len());
+                        for (part_index, extra) in frame.paths.iter().enumerate() {
+                            cancelled(cancel)?;
+                            extra_sources.push(Source::capture(
+                                resolve(base, extra),
+                                format!("model:f{:03}:part{}", frame.hour, part_index + 1),
+                            )?);
+                        }
+                        Ok((
+                            source,
+                            extra_sources,
+                            phase.elapsed().as_secs_f64() * 1000.0,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                cancelled(cancel)?;
+                let mut captured_identities = Vec::with_capacity(total_frames);
+                for (source, extra_sources, _) in &captured {
+                    let ids: Vec<_> = std::iter::once(source.identity.clone())
+                        .chain(extra_sources.iter().map(|extra| extra.identity.clone()))
+                        .collect();
+                    captured_identities.push(ids);
                 }
-                Ok((
-                    source,
-                    extra_sources,
-                    phase.elapsed().as_secs_f64() * 1000.0,
-                ))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        cancelled(cancel)?;
-        let mut prepared: Vec<Option<(crate::derived_cache::Data, f64, f64, bool)>> =
-            (0..chunk.len()).map(|_| None).collect();
-        let mut missed_offsets = Vec::new();
-        if input.derived_cache.is_some() {
-            for (offset, (frame, (source, extra_sources, _))) in
-                chunk.iter().zip(&captured).enumerate()
+                let manifests_valid = if with_profile_bundles {
+                    profile_cache_header_matches(
+                        cache,
+                        cached.grid_hash,
+                        &cached.levels,
+                        input.model,
+                        cycle,
+                        &frame_hours,
+                    ) && input
+                        .frames
+                        .iter()
+                        .zip(&captured_identities)
+                        .enumerate()
+                        .all(|(idx, (frame, ids))| {
+                            cache.profile_manifests.get(idx).is_some_and(|manifest| {
+                                profile_manifest_matches(manifest, frame.hour, ids)
+                                    && manifest.manifest.is_file()
+                            })
+                        })
+                } else {
+                    true
+                };
+                if captured_identities == cached.frame_input_identities && manifests_valid {
+                    let observers_u128 = input.points.len() as u128;
+                    let cells_u128 = cached.latitudes.len() as u128;
+                    let main_bytes = estimate_main_bundle_bytes(
+                        cells_u128,
+                        total_frames as u128,
+                        observers_u128,
+                        with_quality,
+                        with_diagnostics,
+                        with_profiles,
+                        input.compact_results,
+                    );
+                    if main_bytes > u128::from(MAX_BUNDLE_BYTES) {
+                        return Err("assessment main bundle exceeds bounded output size".into());
+                    }
+                    for (idx, (source, extra_sources, capture_ms)) in
+                        captured.into_iter().enumerate()
+                    {
+                        decode_ms += capture_ms;
+                        if with_profile_bundles {
+                            let phase = Instant::now();
+                            source.revalidate()?;
+                            for extra in &extra_sources {
+                                extra.revalidate()?;
+                            }
+                            let manifest_entry = &cache.profile_manifests[idx];
+                            if with_profiles {
+                                profile_sources.push(ProfileTensor::open(
+                                    &manifest_entry.manifest,
+                                    manifest_entry.manifest_identity.clone(),
+                                    cached.latitudes.len(),
+                                    cached.levels.len(),
+                                )?);
+                            }
+                            let manifest_ref = manifest_entry
+                                .manifest
+                                .strip_prefix(output)
+                                .map(|rel| rel.to_string_lossy().into_owned())
+                                .unwrap_or_else(|_| manifest_entry.manifest.display().to_string());
+                            profiles.push(json!({
+                                "manifest": manifest_ref,
+                                "identity": manifest_entry.manifest_identity,
+                            }));
+                            current_profile_manifests.push(manifest_entry.clone());
+                            profile_write_ms += phase.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        sources.push(source);
+                        sources.extend(extra_sources);
+                    }
+                    geometry = Some(cached.geometry.clone());
+                    latitudes = cached.latitudes.clone();
+                    longitudes = cached.longitudes.clone();
+                    surface = cached.surface.clone();
+                    levels = cached.levels.clone();
+                    grid_hash = Some(cached.grid_hash);
+                    proxy_coverage = cached.proxy_coverage.clone();
+                    if with_profiles {
+                        boundary_semantics = cached
+                            .boundary_semantics
+                            .clone()
+                            .expect("prepared cache boundary_semantics checked above");
+                    }
+                    derived_cache.frames = cached.derived_cache_frames.clone();
+                    frame_input_identities = captured_identities;
+                    prepared_reuse = Some((
+                        cached.cache_token,
+                        cached.cams_identities.clone(),
+                        cached.populated_time_indices.clone(),
+                        Arc::clone(&cached.grid),
+                        Arc::clone(&cached.aerosol),
+                    ));
+                    progress(AssessmentProgress::DecodeFrames {
+                        completed: total_frames,
+                        total: total_frames,
+                    });
+                }
+            }
+        }
+    }
+    if prepared_reuse.is_none() {
+        if let Some(cache) = shared_cache.as_deref_mut() {
+            cache.prepared = None;
+            cache.native_caches = None;
+        }
+        for chunk_start in (0..total_frames).step_by(frame_batch_size) {
+            cancelled(cancel)?;
+            let chunk_end = (chunk_start + frame_batch_size).min(total_frames);
+            let chunk = &input.frames[chunk_start..chunk_end];
+            progress(AssessmentProgress::DecodeFrames {
+                completed: chunk_start,
+                total: total_frames,
+            });
+            let captured = chunk
+                .par_iter()
+                .map(|frame| {
+                    cancelled(cancel)?;
+                    let phase = Instant::now();
+                    let source = Source::capture(
+                        resolve(base, &frame.path),
+                        format!("model:f{:03}", frame.hour),
+                    )?;
+                    let mut extra_sources = Vec::with_capacity(frame.paths.len());
+                    for (part_index, extra) in frame.paths.iter().enumerate() {
+                        cancelled(cancel)?;
+                        extra_sources.push(Source::capture(
+                            resolve(base, extra),
+                            format!("model:f{:03}:part{}", frame.hour, part_index + 1),
+                        )?);
+                    }
+                    Ok((
+                        source,
+                        extra_sources,
+                        phase.elapsed().as_secs_f64() * 1000.0,
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            cancelled(cancel)?;
+            let mut prepared: Vec<Option<(crate::derived_cache::Data, f64, f64, bool)>> =
+                (0..chunk.len()).map(|_| None).collect();
+            let mut missed_offsets = Vec::new();
+            if input.derived_cache.is_some() {
+                for (offset, (frame, (source, extra_sources, _))) in
+                    chunk.iter().zip(&captured).enumerate()
+                {
+                    cancelled(cancel)?;
+                    // Multi-segment wrapped frames combine multiple GRIB files;
+                    // bypass the single-file derived cache key to prevent stale hits.
+                    if !extra_sources.is_empty() {
+                        missed_offsets.push(offset);
+                        continue;
+                    }
+                    match derived_cache.frame_cancellable(
+                        &source.path,
+                        &source.identity,
+                        input.model,
+                        &iso_cycle,
+                        frame.hour,
+                        input.bbox,
+                        Some(cancel),
+                        || Err(DERIVED_CACHE_PROBE_MISS.into()),
+                    ) {
+                        Ok(data) => prepared[offset] = Some((data, 0.0, 0.0, true)),
+                        Err(error) if error == DERIVED_CACHE_PROBE_MISS => {
+                            missed_offsets.push(offset)
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            } else {
+                missed_offsets.extend(0..chunk.len());
+            }
+            if !missed_offsets.is_empty() {
+                cancelled(cancel)?;
+                let decoded_misses = if missed_offsets.len() == 1 {
+                    let offset = missed_offsets[0];
+                    let frame = &chunk[offset];
+                    let (source, extra_sources, _) = &captured[offset];
+                    let extra_paths: Vec<PathBuf> =
+                        extra_sources.iter().map(|s| s.path.clone()).collect();
+                    let (data, frame_decode_ms, frame_derive_ms) = prepare_frame(
+                        &decoder,
+                        &source.path,
+                        &extra_paths,
+                        &input,
+                        frame.hour,
+                        cycle,
+                        cancel,
+                    )?;
+                    vec![(offset, data, frame_decode_ms, frame_derive_ms)]
+                } else {
+                    missed_offsets
+                        .par_iter()
+                        .map(|&offset| {
+                            cancelled(cancel)?;
+                            let frame = &chunk[offset];
+                            let (source, extra_sources, _) = &captured[offset];
+                            let extra_paths: Vec<PathBuf> =
+                                extra_sources.iter().map(|s| s.path.clone()).collect();
+                            let (data, frame_decode_ms, frame_derive_ms) = prepare_frame(
+                                &decoder,
+                                &source.path,
+                                &extra_paths,
+                                &input,
+                                frame.hour,
+                                cycle,
+                                cancel,
+                            )?;
+                            Ok((offset, data, frame_decode_ms, frame_derive_ms))
+                        })
+                        .collect::<Result<Vec<_>, String>>()?
+                };
+                for (offset, data, frame_decode_ms, frame_derive_ms) in decoded_misses {
+                    prepared[offset] = Some((data, frame_decode_ms, frame_derive_ms, false));
+                }
+            }
+            for (offset, ((frame, (source, extra_sources, capture_ms)), entry)) in chunk
+                .iter()
+                .zip(captured.into_iter())
+                .zip(prepared.into_iter())
+                .enumerate()
             {
                 cancelled(cancel)?;
-                // Multi-segment wrapped frames combine multiple GRIB files;
-                // bypass the single-file derived cache key to prevent stale hits.
-                if !extra_sources.is_empty() {
-                    missed_offsets.push(offset);
-                    continue;
+                let index = chunk_start + offset;
+                let (data, frame_decode_ms, frame_derive_ms, was_hit) =
+                    entry.ok_or("missing prepared model frame")?;
+                decode_ms += capture_ms + frame_decode_ms;
+                derive_ms += frame_derive_ms;
+                let data = if was_hit || !extra_sources.is_empty() {
+                    data
+                } else {
+                    derived_cache.frame_cancellable(
+                        &source.path,
+                        &source.identity,
+                        input.model,
+                        &iso_cycle,
+                        frame.hour,
+                        input.bbox,
+                        Some(cancel),
+                        || Ok(data),
+                    )?
+                };
+                let mut coordinates = gfs::GfsGrid {
+                    latitudes: data.latitudes.clone(),
+                    longitudes: data.longitudes.clone(),
+                    fields: Default::default(),
+                };
+                let geom = Geometry::canonicalize(&mut coordinates)?;
+                if let Some(coverage) = data.ec_proxy_coverage {
+                    proxy_coverage.push(coverage);
                 }
-                match derived_cache.frame_cancellable(
-                    &source.path,
-                    &source.identity,
-                    input.model,
-                    &iso_cycle,
-                    frame.hour,
-                    input.bbox,
-                    Some(cancel),
-                    || Err(DERIVED_CACHE_PROBE_MISS.into()),
-                ) {
-                    Ok(data) => prepared[offset] = Some((data, 0.0, 0.0, true)),
-                    Err(error) if error == DERIVED_CACHE_PROBE_MISS => missed_offsets.push(offset),
-                    Err(error) => return Err(error),
-                }
-            }
-        } else {
-            missed_offsets.extend(0..chunk.len());
-        }
-        if !missed_offsets.is_empty() {
-            cancelled(cancel)?;
-            let decoded_misses = if missed_offsets.len() == 1 {
-                let offset = missed_offsets[0];
-                let frame = &chunk[offset];
-                let (source, extra_sources, _) = &captured[offset];
-                let extra_paths: Vec<PathBuf> =
-                    extra_sources.iter().map(|s| s.path.clone()).collect();
-                let (data, frame_decode_ms, frame_derive_ms) = prepare_frame(
-                    &decoder,
-                    &source.path,
-                    &extra_paths,
-                    &input,
-                    frame.hour,
-                    cycle,
-                    cancel,
-                )?;
-                vec![(offset, data, frame_decode_ms, frame_derive_ms)]
-            } else {
-                missed_offsets
-                    .par_iter()
-                    .map(|&offset| {
-                        cancelled(cancel)?;
-                        let frame = &chunk[offset];
-                        let (source, extra_sources, _) = &captured[offset];
-                        let extra_paths: Vec<PathBuf> =
-                            extra_sources.iter().map(|s| s.path.clone()).collect();
-                        let (data, frame_decode_ms, frame_derive_ms) = prepare_frame(
-                            &decoder,
-                            &source.path,
-                            &extra_paths,
-                            &input,
-                            frame.hour,
-                            cycle,
-                            cancel,
-                        )?;
-                        Ok((offset, data, frame_decode_ms, frame_derive_ms))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?
-            };
-            for (offset, data, frame_decode_ms, frame_derive_ms) in decoded_misses {
-                prepared[offset] = Some((data, frame_decode_ms, frame_derive_ms, false));
-            }
-        }
-        for (offset, ((frame, (source, extra_sources, capture_ms)), entry)) in chunk
-            .iter()
-            .zip(captured.into_iter())
-            .zip(prepared.into_iter())
-            .enumerate()
-        {
-            cancelled(cancel)?;
-            let index = chunk_start + offset;
-            let (data, frame_decode_ms, frame_derive_ms, was_hit) =
-                entry.ok_or("missing prepared model frame")?;
-            decode_ms += capture_ms + frame_decode_ms;
-            derive_ms += frame_derive_ms;
-            let data = if was_hit || !extra_sources.is_empty() {
-                data
-            } else {
-                derived_cache.frame_cancellable(
-                    &source.path,
-                    &source.identity,
-                    input.model,
-                    &iso_cycle,
-                    frame.hour,
-                    input.bbox,
-                    Some(cancel),
-                    || Ok(data),
-                )?
-            };
-            let mut coordinates = gfs::GfsGrid {
-                latitudes: data.latitudes.clone(),
-                longitudes: data.longitudes.clone(),
-                fields: Default::default(),
-            };
-            let geom = Geometry::canonicalize(&mut coordinates)?;
-            if let Some(coverage) = data.ec_proxy_coverage {
-                proxy_coverage.push(coverage);
-            }
-            if with_service {
-                let layer_cloud_cover_available =
-                    data.derived.profiles.first().is_some_and(|p| {
-                        p[7].is_finite() && p[15].is_finite() && p[16].is_finite()
-                    });
-                ec_source_metadata.push(json!({
+                if with_service {
+                    let layer_cloud_cover_available =
+                        data.derived.profiles.first().is_some_and(|p| {
+                            p[7].is_finite() && p[15].is_finite() && p[16].is_finite()
+                        });
+                    ec_source_metadata.push(json!({
                     "file":source.path.canonicalize().map_err(|e|e.to_string())?,
                     "valid_time_utc":(cycle+chrono::Duration::hours(i64::from(frame.hour))).to_rfc3339_opts(chrono::SecondsFormat::Secs,true),
                     "forecast_hour":frame.hour,"native_grid_shape":data.ec_native_grid_shape,
@@ -1569,171 +1765,177 @@ fn run_input_detailed(
                     "layer_cloud_cover_available":layer_cloud_cover_available,
                     "model_level_cloud_fields":"unavailable_in_public_basic_contract",
                 }));
-            }
-            let terrain = &data.surface;
-            if index == 0 {
-                geometry = Some(geom);
-                latitudes = data.latitudes.clone();
-                longitudes = data.longitudes.clone();
-                surface = terrain.clone();
-                let cells = latitudes.len() as u128;
-                let observers = input.points.len() as u128;
-                // Profiles live in independently bounded children; no temporal
-                // chunk is dropped merely to fit the main tensor-bundle limit.
-                let main_bytes = estimate_main_bundle_bytes(
-                    cells,
-                    input.frames.len() as u128,
-                    observers,
-                    with_quality,
-                    with_diagnostics,
-                    with_profiles,
-                    input.compact_results,
-                );
-                if main_bytes > u128::from(MAX_BUNDLE_BYTES) {
-                    return Err("assessment main bundle exceeds bounded output size".into());
                 }
-            } else if latitudes.len() != data.latitudes.len()
-                || longitudes.len() != data.longitudes.len()
-                || latitudes
-                    .iter()
-                    .zip(&data.latitudes)
-                    .chain(longitudes.iter().zip(&data.longitudes))
-                    .any(|(a, b)| {
+                let terrain = &data.surface;
+                if index == 0 {
+                    geometry = Some(geom);
+                    latitudes = data.latitudes.clone();
+                    longitudes = data.longitudes.clone();
+                    surface = terrain.clone();
+                    let cells = latitudes.len() as u128;
+                    let observers = input.points.len() as u128;
+                    // Profiles live in independently bounded children; no temporal
+                    // chunk is dropped merely to fit the main tensor-bundle limit.
+                    let main_bytes = estimate_main_bundle_bytes(
+                        cells,
+                        input.frames.len() as u128,
+                        observers,
+                        with_quality,
+                        with_diagnostics,
+                        with_profiles,
+                        input.compact_results,
+                    );
+                    if main_bytes > u128::from(MAX_BUNDLE_BYTES) {
+                        return Err("assessment main bundle exceeds bounded output size".into());
+                    }
+                } else if latitudes.len() != data.latitudes.len()
+                    || longitudes.len() != data.longitudes.len()
+                    || latitudes
+                        .iter()
+                        .zip(&data.latitudes)
+                        .chain(longitudes.iter().zip(&data.longitudes))
+                        .any(|(a, b)| {
+                            (a - b).abs()
+                                > if matches!(input.model, Model::EcmwfBasic) {
+                                    1e-6
+                                } else {
+                                    0.0
+                                }
+                        })
+                    || surface.iter().zip(terrain).any(|(a, b)| {
                         (a - b).abs()
                             > if matches!(input.model, Model::EcmwfBasic) {
-                                1e-6
+                                2.0
                             } else {
-                                0.0
+                                1e-4
                             }
                     })
-                || surface.iter().zip(terrain).any(|(a, b)| {
-                    (a - b).abs()
-                        > if matches!(input.model, Model::EcmwfBasic) {
-                            2.0
-                        } else {
-                            1e-4
-                        }
-                })
-            {
-                return Err("model frames do not share coordinates and surface orography".into());
-            }
-            if index == 0 && with_profiles {
-                boundary_semantics = data.boundary_semantics;
-            }
-            let derived = data.derived;
-            if index == 0 {
-                levels = derived.levels.clone();
-                let computed_hash = coordinate_grid_hash(&latitudes, &longitudes);
-                grid_hash = Some(computed_hash);
-                if options.ranking_only {
-                    if let Some(cache) = shared_cache.as_deref() {
-                        reusing_profile_manifests = profile_cache_header_matches(
-                            cache,
-                            computed_hash,
-                            &levels,
-                            input.model,
-                            cycle,
-                            &frame_hours,
-                        );
-                    }
+                {
+                    return Err(
+                        "model frames do not share coordinates and surface orography".into(),
+                    );
                 }
-            } else if levels != derived.levels {
-                return Err("model frames do not share pressure levels".into());
-            }
-            if with_profile_bundles {
-                let phase = Instant::now();
+                if index == 0 && with_profiles {
+                    boundary_semantics = data.boundary_semantics;
+                }
+                let derived = data.derived;
+                if index == 0 {
+                    levels = derived.levels.clone();
+                    let computed_hash = coordinate_grid_hash(&latitudes, &longitudes);
+                    grid_hash = Some(computed_hash);
+                    if options.ranking_only {
+                        if let Some(cache) = shared_cache.as_deref() {
+                            reusing_profile_manifests = profile_cache_header_matches(
+                                cache,
+                                computed_hash,
+                                &levels,
+                                input.model,
+                                cycle,
+                                &frame_hours,
+                            );
+                        }
+                    }
+                } else if levels != derived.levels {
+                    return Err("model frames do not share pressure levels".into());
+                }
                 let input_identities: Vec<_> = std::iter::once(source.identity.clone())
                     .chain(extra_sources.iter().map(|extra| extra.identity.clone()))
                     .collect();
-                let cached_profile = reusing_profile_manifests
-                    .then(|| {
-                        shared_cache
-                            .as_deref()
-                            .expect("reusing_profile_manifests requires shared_cache")
-                            .profile_manifests
-                            .get(index)
-                    })
-                    .flatten()
-                    .filter(|cached| {
-                        profile_manifest_matches(cached, frame.hour, &input_identities)
-                            && cached.manifest.is_file()
-                    });
-                if let Some(cached) = cached_profile {
-                    source.revalidate()?;
-                    for extra in &extra_sources {
-                        extra.revalidate()?;
-                    }
-                    if with_profiles {
-                        profile_sources.push(ProfileTensor::open(
-                            &cached.manifest,
-                            cached.manifest_identity.clone(),
-                            latitudes.len(),
-                            levels.len(),
-                        )?);
-                    }
-                    let manifest_ref = cached
-                        .manifest
-                        .strip_prefix(output)
-                        .map(|rel| rel.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| cached.manifest.display().to_string());
-                    profiles.push(
-                        json!({"manifest": manifest_ref, "identity": cached.manifest_identity}),
-                    );
-                    current_profile_manifests.push(cached.clone());
-                } else {
-                    let child = output.join(format!("profiles_{index:03}"));
-                    let mut profile = BundleWriter::create(
-                        &child,
-                        "regional-profiles-v2",
-                        source.identity.clone(),
-                        json!({"frame_index":index,"hour":frame.hour,"pressure_levels":levels,"profile_fields":24}),
-                    )?;
-                    profile.f32(
-                        "profiles",
-                        &[latitudes.len() as u64, levels.len() as u64, 24],
-                        derived.profiles.iter().flatten().copied(),
-                    )?;
-                    profile.f32(
-                        "families",
-                        &[latitudes.len() as u64, levels.len() as u64],
-                        derived.families.iter().map(|&f| f32::from(f)),
-                    )?;
-                    source.revalidate()?;
-                    for extra in &extra_sources {
-                        extra.revalidate()?;
-                    }
-                    let manifest = profile.commit(&source.path)?;
-                    children.owned.push(child);
-                    let identity = source_identity(&manifest)?;
-                    if with_profiles {
-                        profile_sources.push(ProfileTensor::open(
-                            &manifest,
-                            identity.clone(),
-                            latitudes.len(),
-                            levels.len(),
-                        )?);
-                    }
-                    if shared_cache.is_some() {
-                        current_profile_manifests.push(CachedProfileManifest {
-                            hour: frame.hour,
-                            input_identities,
-                            manifest,
-                            manifest_identity: identity.clone(),
+                if with_profile_bundles {
+                    let phase = Instant::now();
+                    let cached_profile = reusing_profile_manifests
+                        .then(|| {
+                            shared_cache
+                                .as_deref()
+                                .expect("reusing_profile_manifests requires shared_cache")
+                                .profile_manifests
+                                .get(index)
+                        })
+                        .flatten()
+                        .filter(|cached| {
+                            profile_manifest_matches(cached, frame.hour, &input_identities)
+                                && cached.manifest.is_file()
                         });
-                    }
-                    profiles.push(
+                    if let Some(cached) = cached_profile {
+                        source.revalidate()?;
+                        for extra in &extra_sources {
+                            extra.revalidate()?;
+                        }
+                        if with_profiles {
+                            profile_sources.push(ProfileTensor::open(
+                                &cached.manifest,
+                                cached.manifest_identity.clone(),
+                                latitudes.len(),
+                                levels.len(),
+                            )?);
+                        }
+                        let manifest_ref = cached
+                            .manifest
+                            .strip_prefix(output)
+                            .map(|rel| rel.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| cached.manifest.display().to_string());
+                        profiles.push(
+                            json!({"manifest": manifest_ref, "identity": cached.manifest_identity}),
+                        );
+                        current_profile_manifests.push(cached.clone());
+                    } else {
+                        let child = output.join(format!("profiles_{index:03}"));
+                        let mut profile = BundleWriter::create(
+                            &child,
+                            "regional-profiles-v2",
+                            source.identity.clone(),
+                            json!({"frame_index":index,"hour":frame.hour,"pressure_levels":levels,"profile_fields":24}),
+                        )?;
+                        profile.f32(
+                            "profiles",
+                            &[latitudes.len() as u64, levels.len() as u64, 24],
+                            derived.profiles.iter().flatten().copied(),
+                        )?;
+                        profile.f32(
+                            "families",
+                            &[latitudes.len() as u64, levels.len() as u64],
+                            derived.families.iter().map(|&f| f32::from(f)),
+                        )?;
+                        source.revalidate()?;
+                        for extra in &extra_sources {
+                            extra.revalidate()?;
+                        }
+                        let manifest = profile.commit(&source.path)?;
+                        children.owned.push(child);
+                        let identity = source_identity(&manifest)?;
+                        if with_profiles {
+                            profile_sources.push(ProfileTensor::open(
+                                &manifest,
+                                identity.clone(),
+                                latitudes.len(),
+                                levels.len(),
+                            )?);
+                        }
+                        if shared_cache.is_some() {
+                            current_profile_manifests.push(CachedProfileManifest {
+                                hour: frame.hour,
+                                input_identities: input_identities.clone(),
+                                manifest,
+                                manifest_identity: identity.clone(),
+                            });
+                        }
+                        profiles.push(
                         json!({"manifest":format!("profiles_{index:03}/manifest.json"),"identity":identity}),
                     );
+                    }
+                    profile_write_ms += phase.elapsed().as_secs_f64() * 1000.0;
                 }
-                profile_write_ms += phase.elapsed().as_secs_f64() * 1000.0;
+                if shared_cache.is_some() {
+                    frame_input_identities.push(input_identities);
+                }
+                grid.extend(derived.columns);
+                sources.push(source);
+                sources.extend(extra_sources);
+                progress(AssessmentProgress::DecodeFrames {
+                    completed: index + 1,
+                    total: total_frames,
+                });
             }
-            grid.extend(derived.columns);
-            sources.push(source);
-            sources.extend(extra_sources);
-            progress(AssessmentProgress::DecodeFrames {
-                completed: index + 1,
-                total: total_frames,
-            });
         }
     }
     if let (Some(cache), Some(computed_hash)) = (shared_cache.as_deref_mut(), grid_hash) {
@@ -1814,11 +2016,15 @@ fn run_input_detailed(
     }
     let lats: Vec<_> = latitudes.iter().copied().map(f64::from).collect();
     let lons: Vec<_> = longitudes.iter().copied().map(f64::from).collect();
-    let mut aerosol = vec![[0.0; 11]; input.frames.len() * cells];
-    for row in &mut grid {
-        row[25] = 0.0;
-        row[26] = f32::NAN;
-    }
+    let mut aerosol = if prepared_reuse.is_none() {
+        for row in &mut grid {
+            row[25] = 0.0;
+            row[26] = f32::NAN;
+        }
+        vec![[0.0; 11]; input.frames.len() * cells]
+    } else {
+        Vec::new()
+    };
     let mut required_cams_times = Vec::new();
     let mut seen_cams_times = BTreeSet::new();
     for &index in &time_indices {
@@ -1919,24 +2125,115 @@ fn run_input_detailed(
             return Err("cached aerosol profiles are missing source provenance".into());
         }
     }
-    for index in time_indices {
-        cancelled(cancel)?;
-        let target = cycle
-            .checked_add_signed(Duration::hours(i64::from(input.frames[index].hour)))
-            .ok_or("forecast time overflow")?;
-        let (left, right, w) = bracket(target)?;
-        catalog.load(left, &codes, &lats, &lons, &mut sources)?;
-        catalog.load(right, &codes, &lats, &lons, &mut sources)?;
-        let a = &catalog.mapped[&left];
-        let b = &catalog.mapped[&right];
-        for cell in 0..cells {
-            grid[index * cells + cell][25] = a.aod[cell] + (b.aod[cell] - a.aod[cell]) * w;
-            for (level, value) in aerosol[index * cells + cell].iter_mut().enumerate() {
-                *value = a.profiles[cell][level]
-                    + (b.profiles[cell][level] - a.profiles[cell][level]) * w;
+    let (grid, aerosol, grid_token) = if let Some((
+        cached_token,
+        cached_cams_ids,
+        cached_pop_times,
+        mut grid_arc,
+        mut aerosol_arc,
+    )) = prepared_reuse
+    {
+        let mut all_matched = time_indices.is_subset(&cached_pop_times);
+        if all_matched {
+            for &index in &time_indices {
+                let target = cycle
+                    .checked_add_signed(Duration::hours(i64::from(input.frames[index].hour)))
+                    .ok_or("forecast time overflow")?;
+                let (left, right, _) = bracket(target)?;
+                if catalog.mapped_identities.get(&left) != cached_cams_ids.get(&left)
+                    || catalog.mapped_identities.get(&right) != cached_cams_ids.get(&right)
+                {
+                    all_matched = false;
+                    break;
+                }
             }
         }
-    }
+        if all_matched {
+            (grid_arc, aerosol_arc, cached_token)
+        } else {
+            if let Some(cache) = shared_cache.as_deref_mut() {
+                cache.prepared = None;
+                cache.native_caches = None;
+            }
+            let grid_mut = Arc::make_mut(&mut grid_arc);
+            let aerosol_mut = Arc::make_mut(&mut aerosol_arc);
+            for &index in &time_indices {
+                cancelled(cancel)?;
+                let target = cycle
+                    .checked_add_signed(Duration::hours(i64::from(input.frames[index].hour)))
+                    .ok_or("forecast time overflow")?;
+                let (left, right, w) = bracket(target)?;
+                if cached_pop_times.contains(&index)
+                    && catalog.mapped_identities.get(&left) == cached_cams_ids.get(&left)
+                    && catalog.mapped_identities.get(&right) == cached_cams_ids.get(&right)
+                {
+                    continue;
+                }
+                catalog.load(left, &codes, &lats, &lons, &mut sources)?;
+                catalog.load(right, &codes, &lats, &lons, &mut sources)?;
+                let a = &catalog.mapped[&left];
+                let b = &catalog.mapped[&right];
+                for cell in 0..cells {
+                    grid_mut[index * cells + cell][25] =
+                        a.aod[cell] + (b.aod[cell] - a.aod[cell]) * w;
+                    for (level, value) in aerosol_mut[index * cells + cell].iter_mut().enumerate() {
+                        *value = a.profiles[cell][level]
+                            + (b.profiles[cell][level] - a.profiles[cell][level]) * w;
+                    }
+                }
+            }
+            let fresh_token = NEXT_PREPARED_GRID_TOKEN.fetch_add(1, Ordering::Relaxed);
+            (grid_arc, aerosol_arc, fresh_token)
+        }
+    } else {
+        for &index in &time_indices {
+            cancelled(cancel)?;
+            let target = cycle
+                .checked_add_signed(Duration::hours(i64::from(input.frames[index].hour)))
+                .ok_or("forecast time overflow")?;
+            let (left, right, w) = bracket(target)?;
+            catalog.load(left, &codes, &lats, &lons, &mut sources)?;
+            catalog.load(right, &codes, &lats, &lons, &mut sources)?;
+            let a = &catalog.mapped[&left];
+            let b = &catalog.mapped[&right];
+            for cell in 0..cells {
+                grid[index * cells + cell][25] = a.aod[cell] + (b.aod[cell] - a.aod[cell]) * w;
+                for (level, value) in aerosol[index * cells + cell].iter_mut().enumerate() {
+                    *value = a.profiles[cell][level]
+                        + (b.profiles[cell][level] - a.profiles[cell][level]) * w;
+                }
+            }
+        }
+        let grid_arc = Arc::new(grid);
+        let aerosol_arc = Arc::new(aerosol);
+        let fresh_token = NEXT_PREPARED_GRID_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if let (Some(cache), Some(computed_hash)) = (shared_cache.as_deref_mut(), grid_hash) {
+            if frame_input_identities.len() == total_frames {
+                cache.prepared = Some(CachedPreparedGrid {
+                    cache_token: fresh_token,
+                    model: input.model,
+                    cycle,
+                    frame_hours: frame_hours.clone(),
+                    bbox: input.bbox,
+                    frame_input_identities,
+                    grid_hash: computed_hash,
+                    levels: levels.clone(),
+                    geometry: geom.clone(),
+                    latitudes: latitudes.clone(),
+                    longitudes: longitudes.clone(),
+                    surface: surface.clone(),
+                    proxy_coverage: proxy_coverage.clone(),
+                    boundary_semantics: with_profiles.then(|| boundary_semantics.clone()),
+                    derived_cache_frames: derived_cache.frames.clone(),
+                    cams_identities: catalog.mapped_identities.clone(),
+                    populated_time_indices: time_indices,
+                    grid: Arc::clone(&grid_arc),
+                    aerosol: Arc::clone(&aerosol_arc),
+                });
+            }
+        }
+        (grid_arc, aerosol_arc, fresh_token)
+    };
     let mut anchor_brackets = Vec::with_capacity(points.len());
     progress(AssessmentProgress::AlignAnchors);
     for (row, sample_row) in solar.rows.iter().zip(samples.iter_mut()) {
@@ -2008,7 +2305,9 @@ fn run_input_detailed(
             total: cells.max(1),
         },
     ));
-    crate::native::assess_batch_with_cancel_detailed_progress(
+    let skip_veto_ledger =
+        input.compact_results && std::env::var_os("FIRESKY_NATIVE_KEEP_VETO_LEDGER").is_none();
+    crate::native::assess_batch_with_cancel_detailed_progress_and_options(
         grid.as_slice().as_flattened(),
         aerosol.as_slice().as_flattened(),
         11,
@@ -2030,6 +2329,10 @@ fn run_input_detailed(
         // observe the desktop cancel flag without taking ownership.
         &crate::native::BatchCancel::from_ref(cancel),
         &|update| progress(AssessmentProgress::Batch(update)),
+        crate::native::BatchExecutionOptions { skip_veto_ledger },
+        shared_cache
+            .as_deref_mut()
+            .map(|cache| (grid_token, &mut cache.native_caches)),
     )
     .map_err(|e| match e {
         crate::native::NationalAssessmentError::Cancelled => "assessment cancelled".to_string(),

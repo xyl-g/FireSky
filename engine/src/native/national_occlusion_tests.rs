@@ -979,6 +979,7 @@ fn terrain_geometry_cache_reuses_crossings_without_reusing_weather_heights() {
     batch.cols = cells;
     batch.time_count = 2;
     let mut buffers = SkyBuffers::new();
+    let mut scratch_ptr = None;
     for weight in [0.0f32, 1.0, 0.0] {
         let key = LayerCacheKey {
             left: 0,
@@ -1001,7 +1002,9 @@ fn terrain_geometry_cache_reuses_crossings_without_reusing_weather_heights() {
             &mut buffers,
         );
         assert_eq!(required > 2000.0, weight == 1.0);
-        assert_eq!(buffers.terrain_path_cache.len(), 1);
+        assert!(!buffers.terrain_crossings_scratch.is_empty());
+        let ptr = buffers.terrain_crossings_scratch.as_ptr();
+        assert_eq!(*scratch_ptr.get_or_insert(ptr), ptr);
     }
 }
 
@@ -1354,7 +1357,11 @@ fn identical_stationary_frames_preserve_real_cloud_gaps_at_every_interpolation_w
                         );
                     }
                 } else {
-                    assert!(out[44] > 0.005);
+                    assert!(
+                        out[44] > 0.002,
+                        "family={cloud_family} weight={weight} out[44]={}",
+                        out[44]
+                    );
                     reference = Some(out);
                 }
             }

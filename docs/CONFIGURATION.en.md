@@ -77,18 +77,31 @@ All optional; defaults are production values. The authoritative list:
 
 | Group | Representative variables | Purpose |
 |---|---|---|
-| Temporal cache mode | `FIRESKY_NATIVE_EXACT_TEMPORAL_KEYS` (exact bit-level keys), `FIRESKY_NATIVE_CONSISTENT_TEMPORAL_KEYS` (self-consistent 120 s buckets, guarantees left+right==span); default `Quantized120` when neither is set | temporal-key quantization for the shared motion / layer caches. Default and consistent are explicit approximations (<=60 s per side); exact keys auto-disable the shared dense table when the key count exceeds its budget. See the performance roadmap "11-14 follow-up" section |
-| Shared path caches | `FIRESKY_NATIVE_SHARED_SOLAR_PATH_SAMPLE_MIN_OBSERVERS` (2048), `..._MAX_BYTES` (8 GiB cap), `DISABLE_SHARED_SOLAR_PATH_SAMPLE_CACHE` | solar-path templates shared above the observer threshold; use DISABLE_* to shed memory |
-| Shared geometry caches | `DISABLE_SHARED_MOTION_CACHE` / `DISABLE_SHARED_TERRAIN_CACHE` / `DISABLE_SHARED_WIND_CACHE` / `DISABLE_SHARED_AEROSOL_COLUMN_CACHE` + `*_MAX_BYTES` | cross-observer advection wind / terrain / aerosol columns |
-| Multi-bearing legs | `DISABLE_MULTI_BEARING_PATH_CACHE` / `ENABLE_MULTI_BEARING_PATH_AEROSOL_SAMPLE_CACHE` / `MULTI_BEARING_PATH_MIN_OBSERVERS` | observer-return multi-bearing expansion |
+| Tiered memory limit | `FIRESKY_NATIVE_MEMORY_LIMIT` (`M`/`G` size or `auto`/`system`; unset defaults by host RAM and caps at `6 GiB` above `12 GiB` RAM; minimum `512 MiB`), `FIRESKY_NATIVE_DIAG_MEMORY_POLICY` | sets the active `Minimal / Low / Balanced / High / Ultra` tier (table below); `auto`/`system` scales to 45% of host RAM clamped to `2–24 GiB` |
+| Temporal cache mode | `FIRESKY_NATIVE_EXACT_TEMPORAL_KEYS` (exact bit-level keys), `FIRESKY_NATIVE_LEGACY_QUANTIZED_TEMPORAL_KEYS` (legacy `Quantized120`); defaults to `Consistent120` when unset | temporal-key quantization for the shared motion / layer caches. `Consistent120` uses self-consistent 120 s buckets (`left+right == span`); `Exact` bounds/retains hot keys under the motion cap |
+| Shared path caches | `FIRESKY_NATIVE_SHARED_SOLAR_PATH_SAMPLE_MIN_OBSERVERS` (2048), `FIRESKY_NATIVE_SHARED_SOLAR_PATH_*_MAX_BYTES` (tier-bounded, no longer an independent 8 GiB), `DISABLE_SHARED_SOLAR_PATH_SAMPLE_CACHE` | solar-path templates shared above the observer threshold; `*_MAX_BYTES` accepts raw bytes or `M`/`G` suffixes, and `DISABLE_*` sheds caches |
+| Shared geometry caches | `FIRESKY_NATIVE_SHARED_MOTION_MAX_BYTES` / `DISABLE_SHARED_MOTION_CACHE` / `DISABLE_SHARED_TERRAIN_CACHE` / `DISABLE_SHARED_WIND_CACHE` / `DISABLE_SHARED_AEROSOL_COLUMN_CACHE` | cross-observer advection clouds / wind / terrain / aerosol columns; motion cap scales from `512 MiB` to `4 GiB` by tier |
+| Multi-bearing legs | `DISABLE_MULTI_BEARING_PATH_CACHE` / `ENABLE_MULTI_BEARING_PATH_AEROSOL_SAMPLE_CACHE` / `MULTI_BEARING_PATH_MIN_OBSERVERS` / `FIRESKY_NATIVE_SHARED_SOLAR_PATH_MULTI_*_MAX_BYTES` | observer-return multi-bearing expansion |
+| Experimental solar light cache | `FIRESKY_NATIVE_EXPERIMENTAL_SOLAR_LIGHT_CACHE` (default off; `off|auto|consistent120|q<deg>`), `FIRESKY_NATIVE_SOLAR_LIGHT_CACHE_MAX_BYTES` (accepts `M`/`G` or `0` to disable) | opt-in lossy solar-leg reuse cache (`< 2048` observers capped at `256 MiB` by default); enforces `1.6×` `hashbrown` backing-table atomic budget |
+| Compact veto ledger | `FIRESKY_NATIVE_KEEP_VETO_LEDGER` (computed only when `compact_results=false` unless set) | skips unused veto-ledger compositor passes in `compact_results=true` with bitwise-identical `out[0..77]`; set to restore `out[77..82]` |
 | GPU (optional feature) | `FIRESKY_GPU_REDUCTION_MIN_TARGETS` (2048), `GPU_MIN_FEATURES`, `DISABLE_NATIONAL_GPU_*`, `NATIONAL_GPU_*_MAX_BYTES`, `ENABLE_NATIONAL_PROFILE_GPU` | only meaningful with `--features gpu`; ignore in the CPU minimal set |
-| NEON | `FIRESKY_NATIVE_DISABLE_NEON_BLOCKING` (NEON on by default) | aarch64 blocking vectorisation switch |
-| Diagnostics | `FIRESKY_NATIVE_GPU_TIMING` / `GPU_PARITY_DUMP` / `CANONICAL_PATH_DIAG` / `DISABLE_ANGULAR_FOOTPRINT_CACHE` … | debugging / validation |
+| NEON | `FIRESKY_NATIVE_DISABLE_NEON_BLOCKING` (NEON on by default) | aarch64 blocking and intersection vectorisation switch |
+| Diagnostics | `FIRESKY_NATIVE_DIAG_MEMORY_POLICY` / `FIRESKY_NATIVE_DIAG_SHARED_MOTION_KEYS` / `FIRESKY_NATIVE_DIAG_SOLAR_RAY_BUNDLES` / `CANONICAL_PATH_DIAG` … | debugging / validation |
 
-> Note: the `*_MAX_BYTES` caps above (e.g. shared path 8 GiB, shared motion 3 GiB) bound a
-> **single cache structure**, not total process memory. The accepted process peak physical
-> footprint is ~4 GiB including worker caches and outputs; acceptance must measure physical
-> footprint, not a single cache cap or RSS.
+**Unified tiered memory policy (`NativeCacheMemoryPolicy`)**
+
+- Default process limit when `FIRESKY_NATIVE_MEMORY_LIMIT` is unset: `<= 6 GiB RAM → 2.5 GiB`, `<= 8 GiB → 3.5 GiB`, `<= 12 GiB → 4.5 GiB`, `> 12 GiB → 6.0 GiB` (fallback `6.0 GiB` if RAM detection is unavailable).
+- Tier table and per-cache default caps:
+
+| Tier | `limit_bytes` range | `motion_cache` | `path_single` | `path_multi` | `path_sample` | `path_multi_sample` | `solar_light` | `experimental=auto` solar mode |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `Minimal` | `<= 3 GiB` | 512 MiB | 256 MiB | 256 MiB | 256 MiB | 256 MiB | 0 | off |
+| `Low` | `3 < limit <= 4.5 GiB` | 1,536 MiB | 512 MiB | 512 MiB | 512 MiB | 512 MiB | 0 | off |
+| `Balanced` (desktop default) | `4.5 < limit <= 7 GiB` | 3,072 MiB | 1,536 MiB | 1,024 MiB | 2,048 MiB | 1,024 MiB | 512 MiB | `consistent120` |
+| `High` | `7 < limit <= 10 GiB` | 3,072 MiB | 2,048 MiB | 1,536 MiB | 4,096 MiB | 1,536 MiB | 2,048 MiB | `q0.100` |
+| `Ultra` | `> 10 GiB` | 4,096 MiB | 2,048 MiB | 1,536 MiB | 8,192 MiB | 2,048 MiB | 4,096 MiB | `q0.050` |
+
+> Note: unless explicitly overridden via per-cache `*_MAX_BYTES`, every shared cache inherits the active tier limit above (rather than defaulting independently to 8 GiB). Under the default `6.0 GiB` `Balanced` tier on the 12-07 national GFS benchmark (36,685 observers + 694 cities), peak RSS is `5.12 GiB` (`5.22 GiB` with experimental `q0.10` enabled). Acceptance still measures real process RSS and physical footprint including worker buffers and outputs.
 
 ## 4. `pyproject.toml` extras
 

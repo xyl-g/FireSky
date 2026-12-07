@@ -1,11 +1,22 @@
 # syntax=docker/dockerfile:1.7
 
 # ── Stage 1: independent Rust runtime (engine + merged scoring core) ───────
-FROM rust:1.91-bookworm AS engine-builder
-WORKDIR /build
-COPY engine/Cargo.toml engine/Cargo.lock engine/build.rs ./engine/
-COPY engine/src ./engine/src
-RUN cargo build --manifest-path engine/Cargo.toml --release --locked
+FROM rust:1.91-bookworm AS engine-chef
+RUN cargo install cargo-chef --version 0.1.74 --locked
+WORKDIR /build/engine
+
+FROM engine-chef AS engine-planner
+COPY engine/Cargo.toml engine/Cargo.lock engine/build.rs ./
+COPY engine/src ./src
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM engine-chef AS engine-builder
+COPY --from=engine-planner /build/engine/recipe.json recipe.json
+# Export the dependency layer itself: GHA does not persist cache mounts.
+RUN cargo chef cook --release --locked --recipe-path recipe.json
+COPY engine/Cargo.toml engine/Cargo.lock engine/build.rs ./
+COPY engine/src ./src
+RUN cargo build --release --locked
 
 # ── Stage 2: shared browser web frontend ────────────────────────────────────
 FROM node:22-bookworm AS frontend-builder

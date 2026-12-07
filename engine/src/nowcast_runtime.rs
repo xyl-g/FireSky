@@ -574,6 +574,7 @@ fn ordinary_payload(
                 "previous_manifest":frames[frames.len()-2]["manifest_path"],
                 "latest_manifest":latest["manifest_path"],
                 "earlier_manifests":earlier,
+                "lookup_time_utc":context["lookup"],
             }))
             .map_err(|e| e.to_string())?,
         )?
@@ -736,6 +737,16 @@ fn ordinary_payload(
         "motion_correlation":motion.get("correlation").cloned().unwrap_or(json!(0.0)),
         "motion_quality":motion.get("quality").cloned().unwrap_or(json!("unknown")),
         "motion_age_minutes":motion.get("age_minutes").cloned().unwrap_or(Value::Null),
+        "motion_speed_km_per_hour":if strong {
+            motion.get("speed_km_per_hour").cloned().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+        "motion_pixel_scale_km":if strong {
+            motion.get("pixel_scale_km").cloned().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
         "lagrangian_b13_trend_k_per_hour":if strong {
             motion.get("lagrangian_b13_trend_k_per_hour").cloned().unwrap_or(Value::Null)
         } else {

@@ -64,6 +64,10 @@ struct AdjustmentRequest {
     motion_quality: String,
     motion_age_minutes: Option<f64>,
     #[serde(default)]
+    motion_speed_km_per_hour: Option<f64>,
+    #[serde(default)]
+    motion_pixel_scale_km: Option<[f64; 2]>,
+    #[serde(default)]
     lagrangian_b13_trend_k_per_hour: Option<f64>,
     advection: Option<AdvectionPlan>,
     single_historical_observation: bool,
@@ -93,6 +97,10 @@ struct AdjustmentOutput {
     projection_hours: f64,
     satellite_source_times_utc: Vec<String>,
     satellite_motion_age_minutes: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    satellite_motion_speed_km_per_hour: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    satellite_motion_pixel_scale_km: Option<[f64; 2]>,
     satellite_motion_quality: String,
     satellite_advection_horizon_hours: f64,
     infrared_near_cloud_ratio: Option<f64>,
@@ -1491,7 +1499,13 @@ fn build_result(request: AdjustmentRequest) -> Result<Value, String> {
         || !matches!(request.motion_quality.as_str(), "strong" | "unknown")
         || request
             .motion_age_minutes
-            .is_some_and(|value| !value.is_finite() || value <= 0.0)
+            .is_some_and(|value| !value.is_finite() || value < 0.0)
+        || request
+            .motion_speed_km_per_hour
+            .is_some_and(|value| !value.is_finite() || value < 0.0)
+        || request
+            .motion_pixel_scale_km
+            .is_some_and(|scale| scale.iter().any(|v| !v.is_finite() || *v <= 0.0))
         || request
             .lagrangian_b13_trend_k_per_hour
             .is_some_and(|value| !value.is_finite())
@@ -1507,7 +1521,7 @@ fn build_result(request: AdjustmentRequest) -> Result<Value, String> {
                 )
                 || plan
                     .motion_age_minutes
-                    .is_some_and(|value| !value.is_finite() || value <= 0.0)
+                    .is_some_and(|value| !value.is_finite() || value < 0.0)
         })
     {
         return Err("nowcast adjustment request is invalid".into());
@@ -1774,6 +1788,8 @@ fn assemble_result(
             .map(|value| time_contract::iso(*value))
             .collect(),
         satellite_motion_age_minutes: request.motion_age_minutes,
+        satellite_motion_speed_km_per_hour: request.motion_speed_km_per_hour,
+        satellite_motion_pixel_scale_km: request.motion_pixel_scale_km,
         satellite_motion_quality: advection_quality,
         satellite_advection_horizon_hours: request
             .advection
@@ -1866,6 +1882,8 @@ mod tests {
             motion_correlation: 0.8,
             motion_quality: "strong".into(),
             motion_age_minutes: Some(10.0),
+            motion_speed_km_per_hour: None,
+            motion_pixel_scale_km: None,
             lagrangian_b13_trend_k_per_hour: None,
             advection: Some(AdvectionPlan {
                 horizon_hours: 0.25,

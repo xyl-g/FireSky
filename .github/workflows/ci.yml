@@ -41,8 +41,17 @@ jobs:
               - 'apps/windows/**'
               - 'apps/shared/**'
               - 'apps/shared-web/**'
+              - 'apps/mobile-ios/project.yml'
+              - 'apps/mobile-ios/FireSkyMobile.xcodeproj/project.pbxproj'
+              - 'apps/mobile-android/app/build.gradle.kts'
+              - 'engine/Cargo.toml'
+              - 'engine/Cargo.lock'
+              - 'engine-mobile/Cargo.toml'
+              - 'engine-mobile/Cargo.lock'
+              - 'CHANGELOG.md'
               - 'scripts/**'
               - '.github/workflows/**'
+              - '.github/actions/**'
             engine:
               - 'engine/**'
               - 'engine-mobile/**'
@@ -112,6 +121,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends ripgrep
       - name: Verify immutable application resources
         run: python3 scripts/build_app_resources.py --root resources/app-data --check
+      - name: Verify release version & lockfile consistency
+        run: python3 scripts/check_release_versions.py
       - name: Verify Docker runtime contract
         run: bash scripts/test_docker_contract.sh
       - name: Verify Windows FFI adapter contract
@@ -144,6 +155,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ubuntu-release
+          workspaces: engine
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
@@ -168,8 +183,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: ubuntu-tests
           workspaces: |
             engine
+            engine-mobile
       # GRIB 解码单测（cams_cache / desktop_context 地形 / ecmwf 日界线 /
       # desktop_preflight）需要真实的 ecCodes 库与定义表；ubuntu runner 默认
       # 不带，缺库时这些测试会 panic。definitions 在独立的 libeccodes-data 包。
@@ -241,6 +258,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-macos-${{ runner.arch }}
+          workspaces: engine
       - name: Native application bundle
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -270,8 +291,39 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
       - name: 构建镜像（不推送）
-        run: docker build -f docker/Dockerfile -t firesky:ci .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: firesky:ci
+          cache-from: type=gha,scope=firesky-docker-amd64
+          cache-to: type=gha,mode=max,scope=firesky-docker-amd64,ignore-error=true
+
+  windows-dependency-cache:
+    # Tag runs can restore main's caches, but cannot restore a previous tag's.
+    name: Warm Windows ecCodes cache (${{ matrix.triplet }})
+    needs: changes
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.engine == 'true' || needs.changes.outputs.contracts == 'true')
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        triplet: [x64-windows, arm64-windows]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: ./.github/actions/windows-eccodes
+        with:
+          triplet: ${{ matrix.triplet }}
+          warm-only: 'true'
 
   android-native:
     name: Android Compose（thin-client 编译与单元测试）

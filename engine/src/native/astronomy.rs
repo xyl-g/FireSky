@@ -147,13 +147,16 @@ pub fn regional_transit_minutes(
 }
 
 pub fn apparent_event_zenith(elevation_m: f64) -> f64 {
-    let horizon = if elevation_m > 0.0 {
-        (6356900.0 / (6356900.0 + elevation_m)).acos().to_degrees()
+    let horizon_dip_deg = if elevation_m.is_finite() && elevation_m > 0.0 {
+        let r_m = super::EARTH_RADIUS_KM * 1000.0;
+        (r_m / (r_m + elevation_m)).acos().to_degrees()
     } else {
         0.0
     };
-    let zenith = 90.0 + 16.0 / 60.0 + horizon;
-    zenith + super::solar_refraction_deg(90.0 - zenith)
+    // Unified upper-limb definition: geometric elevation where
+    // solar_illumination_elevation_deg(e) == -horizon_dip_deg
+    // (at sea level: e == -0.8333 deg, zenith == 90.8333 deg).
+    90.0 - geometric_elevation(-horizon_dip_deg)
 }
 
 fn transit(
@@ -309,5 +312,31 @@ mod tests {
         let sunset_west = transit_minutes(jd, 0.0, -179.0, 0.0, 90.266_666_7, false).unwrap();
         assert!((-720.0..0.0).contains(&sunrise_east));
         assert!(sunset_west > 1440.0);
+    }
+
+    #[test]
+    fn apparent_event_zenith_matches_upper_limb_and_is_smooth_across_92m() {
+        let sea_level = apparent_event_zenith(0.0);
+        assert!(
+            (sea_level - (90.0 + 50.0 / 60.0)).abs() < 1e-3,
+            "sea_level zenith={sea_level}"
+        );
+        // Check smoothness of d(zenith)/dh around 92 m (no NOAA -0.575 deg kink).
+        let z80 = apparent_event_zenith(80.0);
+        let z92 = apparent_event_zenith(92.0);
+        let z104 = apparent_event_zenith(104.0);
+        let slope_left = (z92 - z80) / 12.0;
+        let slope_right = (z104 - z92) / 12.0;
+        assert!(
+            slope_left > 0.0 && slope_right > 0.0 && (slope_left / slope_right - 1.0).abs() < 0.25,
+            "expected smooth derivative across 92 m: left={slope_left} right={slope_right}"
+        );
+        // Check continuity across 85 deg (no NOAA 85 deg step jump).
+        let r84 = super::super::solar_refraction_deg(84.9);
+        let r85 = super::super::solar_refraction_deg(85.1);
+        assert!(
+            (r84 - r85).abs() < 1e-4,
+            "expected continuous refraction across 85 deg: r84={r84} r85={r85}"
+        );
     }
 }

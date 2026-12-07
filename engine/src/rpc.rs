@@ -681,7 +681,10 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
                 }
                 let (grid, spacing) = tensor.native_grid()?;
                 let raw = derivation::RawGrid::from_gfs(&grid)?;
-                let derived = derivation::derive(&raw)?;
+                let derived = derivation::derive_with_rh_reference(
+                    &raw,
+                    crate::native::cloud::RhReference::MixedOrIce,
+                )?;
                 let mut metadata = tensor.metadata();
                 metadata["pressure_levels"] = json!(derived.levels);
                 metadata["column_fields"] = json!(derivation::COLUMN_FIELDS);

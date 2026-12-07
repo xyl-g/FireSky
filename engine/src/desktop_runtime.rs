@@ -1326,7 +1326,7 @@ impl Runtime {
             || record["key"] != key
             || record["source_id"] != env!("FIRESKY_ENGINE_SOURCE_ID")
             || record["regional"] != regional
-            || !(0..=300).contains(&age)
+            || age < 0
             || cache_key(&record["request"], regional)? != key
         {
             return Err("native cache identity is invalid or expired".into());
@@ -1352,6 +1352,16 @@ impl Runtime {
                     .ok_or("cached point HTML report identity missing")?;
                 crate::report_publication::read(&self.report_dir, id)?;
             }
+            // Forecast results can outlive the bounded, evictable profile store.
+            crate::desktop_profiles::verify_cached_source(
+                &self.workspace,
+                &result["profile_source"],
+                model,
+                result["cycle_time_utc"]
+                    .as_str()
+                    .ok_or("cached cycle missing")?,
+            )
+            .map_err(|error| format!("native cache profile source is unavailable: {error}"))?;
             let sources = result["input_manifest"]["sources"]
                 .as_array()
                 .filter(|v| !v.is_empty())
@@ -1450,7 +1460,7 @@ impl Runtime {
         );
         result["cache"] = json!({
             "contract":"rust-native-runtime-cache-v1","status":"refresh","key":key,
-            "generated_at_utc":generated,"max_age_seconds":300,"source_id":env!("FIRESKY_ENGINE_SOURCE_ID"),
+            "generated_at_utc":generated,"max_age_seconds":Value::Null,"source_id":env!("FIRESKY_ENGINE_SOURCE_ID"),
             "report_file":report_name,"regional":regional,"legacy_cache_compatible":false,
         });
         let cache = result["cache"].clone();
@@ -1937,16 +1947,9 @@ impl Runtime {
         if files.source != tensor_bundle::regular_identity(&path)?
             || files.metadata["frame_payload"]["contract"] != "rust-regional-frames-v1"
             || files.metadata["frame_payload"]["public_forecast_complete"] != false
-        {
-            return Err("regional frame artifact source/contract is invalid".into());
-        }
-        let document = artifact(&output, &files.metadata["frame_payload"], "forecast.json")?;
-        if document["point_core"] != Value::Null
-            || document["results"].as_array().map(Vec::len) != Some(points.len())
-            || !document["frames"]["precision"].is_object()
             || files.metadata["frame_payload"]["compact_results"] != true
         {
-            return Err("regional frame artifact payload identity is invalid".into());
+            return Err("regional frame artifact source/contract is invalid".into());
         }
         let coverage = coverage(payload)?;
         let city_ranking = match self.city_ranking(
@@ -1971,7 +1974,15 @@ impl Runtime {
                 "items":[],
             }),
         };
+        drop(shared_cache);
         check(cancel)?;
+        let mut document = artifact(&output, &files.metadata["frame_payload"], "forecast.json")?;
+        if document["point_core"] != Value::Null
+            || document["results"].as_array().map(Vec::len) != Some(points.len())
+            || !document["frames"]["precision"].is_object()
+        {
+            return Err("regional frame artifact payload identity is invalid".into());
+        }
         let profile_source = if files.metadata["cross_section_source"].is_object() {
             let rows = document["results"]
                 .as_array()
@@ -2003,10 +2014,20 @@ impl Runtime {
         } else {
             json!({"available":false,"reason":"This regional result has no frozen model profile source"})
         };
-        let mut point_results = document["results"]
-            .as_array()
-            .cloned()
+        let mut point_results = document
+            .get_mut("results")
+            .map(Value::take)
+            .and_then(|value| match value {
+                Value::Array(items) => Some(items),
+                _ => None,
+            })
             .ok_or("regional result points missing")?;
+        let frame_data = document
+            .get_mut("frames")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        let precision = frame_data.get("precision").cloned().unwrap_or(Value::Null);
+        drop(document);
         for (point, report) in points.iter().zip(&mut point_results) {
             if !report.is_object() {
                 return Err("regional point result is not an object".into());
@@ -2021,9 +2042,9 @@ impl Runtime {
             "coverage":coverage,"target_date":payload["target_date"],"phenomenon":payload["phenomenon"],
             "model_source":model,"forecast_mode":"model","compute_backend":"cpu",
             "compute_backend_requested":request["compute_backend_requested"],
-            "precision":document["frames"]["precision"],"cycle_time_utc":context["cycle"],
+            "precision":precision,"cycle_time_utc":context["cycle"],
             "point_count":points.len(),"success_count":points.len(),"error_count":0,
-            "points":point_results,"frame_data":document["frames"],"errors":[],
+            "points":point_results,"frame_data":frame_data,"errors":[],
             "city_ranking":city_ranking,
             "profile_source":profile_source,
             "timing":{"prefetch_seconds":prepared["elapsed_ms"].as_f64().unwrap_or(0.0)/1000.0,

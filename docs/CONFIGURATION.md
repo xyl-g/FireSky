@@ -78,17 +78,31 @@ logging:
 
 | 组 | 代表变量 | 作用 |
 |---|---|---|
-| 时间缓存模式 | `FIRESKY_NATIVE_EXACT_TEMPORAL_KEYS`（精确位级键）、`FIRESKY_NATIVE_CONSISTENT_TEMPORAL_KEYS`（自洽 120s 桶，保证 left+right==span）；均不设时默认 `Quantized120` | 共享 motion/各层缓存的时间键量化策略。默认与 consistent 均为显式近似（每侧 ≤60s）；exact 键数爆炸时共享稠密表按预算自动关闭。详见性能路线图「11-14 续轮」 |
-| 共享路径缓存 | `FIRESKY_NATIVE_SHARED_SOLAR_PATH_SAMPLE_MIN_OBSERVERS`（默认 2048）、`..._MAX_BYTES`（8 GiB 上限）、`FIRESKY_NATIVE_DISABLE_SHARED_SOLAR_PATH_SAMPLE_CACHE` | 观测点 ≥ 阈值时共享太阳路径模板；内存紧张时用 DISABLE_* 逐个关 |
-| 共享几何缓存 | `DISABLE_SHARED_MOTION_CACHE` / `DISABLE_SHARED_TERRAIN_CACHE` / `DISABLE_SHARED_WIND_CACHE` / `DISABLE_SHARED_AEROSOL_COLUMN_CACHE` + 对应 `*_MAX_BYTES` | 平流风/地形/气溶胶列的跨观测点共享 |
-| 多方位路径 | `DISABLE_MULTI_BEARING_PATH_CACHE` / `ENABLE_MULTI_BEARING_PATH_AEROSOL_SAMPLE_CACHE` / `MULTI_BEARING_PATH_MIN_OBSERVERS` | 观测者返程多方位扩展 |
+| 分级内存上限 | `FIRESKY_NATIVE_MEMORY_LIMIT`（支持 `M`/`G` 或 `auto`/`system`；不设时按宿主机物理内存分档，> 12 GiB 封顶 `6 GiB`；最低 `512 MiB`）、`FIRESKY_NATIVE_DIAG_MEMORY_POLICY` | 按 `Minimal / Low / Balanced / High / Ultra` 五档统一控制共享缓存预算（见下表）；`auto` 按宿主机 RAM 的 45% 缩放并钳位在 `2–24 GiB` |
+| 时间缓存模式 | `FIRESKY_NATIVE_EXACT_TEMPORAL_KEYS`（精确位级键）、`FIRESKY_NATIVE_LEGACY_QUANTIZED_TEMPORAL_KEYS`（旧版 `Quantized120` 量化）；均不设时默认 `Consistent120` | 共享 motion/各层缓存的时间键量化策略。`Consistent120` 为自洽 120 s 桶（`left+right == span`）；`Exact` 键数超预算时共享稠密表按频率截断或退回无共享 |
+| 共享路径缓存 | `FIRESKY_NATIVE_SHARED_SOLAR_PATH_SAMPLE_MIN_OBSERVERS`（默认 2048）、`FIRESKY_NATIVE_SHARED_SOLAR_PATH_*_MAX_BYTES`（按档位默认，不再独立 8 GiB）、`FIRESKY_NATIVE_DISABLE_SHARED_SOLAR_PATH_SAMPLE_CACHE` | 观测点 ≥ 阈值时共享太阳路径模板；`*_MAX_BYTES` 均支持裸字节或 `M`/`G` 后缀，内存紧张时用 `DISABLE_*` 逐个关闭 |
+| 共享几何缓存 | `FIRESKY_NATIVE_SHARED_MOTION_MAX_BYTES` / `DISABLE_SHARED_MOTION_CACHE` / `DISABLE_SHARED_TERRAIN_CACHE` / `DISABLE_SHARED_WIND_CACHE` / `DISABLE_SHARED_AEROSOL_COLUMN_CACHE` | 平流云场/风/地形/气溶胶列的跨观测点共享；motion 默认上限随档位取 `512 MiB – 4 GiB` |
+| 多方位路径 | `DISABLE_MULTI_BEARING_PATH_CACHE` / `ENABLE_MULTI_BEARING_PATH_AEROSOL_SAMPLE_CACHE` / `MULTI_BEARING_PATH_MIN_OBSERVERS` / `FIRESKY_NATIVE_SHARED_SOLAR_PATH_MULTI_*_MAX_BYTES` | 观测者返程多方位扩展 |
+| 实验太阳光缓存 | `FIRESKY_NATIVE_EXPERIMENTAL_SOLAR_LIGHT_CACHE`（默认关闭，`off|auto|consistent120|q<deg>`）、`FIRESKY_NATIVE_SOLAR_LIGHT_CACHE_MAX_BYTES`（支持 `M`/`G` 或 `0` 禁用） | 显式开启的可选近似加速：复用太阳照度腿（有损，小批 `< 2048` 观测点默认封顶 `256 MiB`）；计入 `hashbrown` 桶表 1.6× RSS 原子预算 |
+| 紧凑输出账本 | `FIRESKY_NATIVE_KEEP_VETO_LEDGER`（默认仅在非紧凑输出保留） | 默认 `compact_results=true` 时跳过未导出的 veto 账本光追以保无损提速；设置此变量可恢复计算 `out[77..82]` |
 | GPU（可选 feature） | `FIRESKY_GPU_REDUCTION_MIN_TARGETS`（2048）、`GPU_MIN_FEATURES`、`DISABLE_NATIONAL_GPU_*`、`NATIONAL_GPU_*_MAX_BYTES`、`ENABLE_NATIONAL_PROFILE_GPU` | 仅 `--features gpu` 编译时有意义；CPU 最小集可忽略 |
-| NEON | `FIRESKY_NATIVE_DISABLE_NEON_BLOCKING`（默认开 NEON） | aarch64 阻挡向量化开关 |
-| 诊断 | `FIRESKY_NATIVE_GPU_TIMING` / `GPU_PARITY_DUMP` / `CANONICAL_PATH_DIAG` / `DISABLE_ANGULAR_FOOTPRINT_CACHE` 等 | 排查/校验用 |
+| NEON | `FIRESKY_NATIVE_DISABLE_NEON_BLOCKING`（默认开 NEON） | aarch64 阻挡与相交向量化开关 |
+| 诊断 | `FIRESKY_NATIVE_DIAG_MEMORY_POLICY` / `FIRESKY_NATIVE_DIAG_SHARED_MOTION_KEYS` / `FIRESKY_NATIVE_DIAG_SOLAR_RAY_BUNDLES` / `CANONICAL_PATH_DIAG` 等 | 排查/校验用 |
 
-> 注：上表 `*_MAX_BYTES`（如共享路径 8 GiB、共享 motion 3 GiB）是**单个缓存结构**的
-> 估算上限，不是进程总内存预算。用户接受的进程峰值 physical footprint 上限约 4 GiB，
-> 含 worker 缓存与输出；验收须测 physical footprint，不能只看单缓存上限或 RSS。
+**统一分级内存策略（`NativeCacheMemoryPolicy`）**
+
+- 默认总上限（未设 `FIRESKY_NATIVE_MEMORY_LIMIT` 时）：`<= 6 GiB RAM → 2.5 GiB`、`<= 8 GiB → 3.5 GiB`、`<= 12 GiB → 4.5 GiB`、`> 12 GiB → 6.0 GiB`（探测失败按 `6.0 GiB`）。
+- 档位分档与各共享缓存默认上限：
+
+| 档位 | `limit_bytes` 区间 | `motion_cache` | `path_single` | `path_multi` | `path_sample` | `path_multi_sample` | `solar_light` | `experimental=auto` 太阳光模式 |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `Minimal` | `<= 3 GiB` | 512 MiB | 256 MiB | 256 MiB | 256 MiB | 256 MiB | 0 | 关闭 |
+| `Low` | `3 < limit <= 4.5 GiB` | 1,536 MiB | 512 MiB | 512 MiB | 512 MiB | 512 MiB | 0 | 关闭 |
+| `Balanced`（桌面默认） | `4.5 < limit <= 7 GiB` | 3,072 MiB | 1,536 MiB | 1,024 MiB | 2,048 MiB | 1,024 MiB | 512 MiB | `consistent120` |
+| `High` | `7 < limit <= 10 GiB` | 3,072 MiB | 2,048 MiB | 1,536 MiB | 4,096 MiB | 1,536 MiB | 2,048 MiB | `q0.100` |
+| `Ultra` | `> 10 GiB` | 4,096 MiB | 2,048 MiB | 1,536 MiB | 8,192 MiB | 2,048 MiB | 4,096 MiB | `q0.050` |
+
+> 注：`*_MAX_BYTES` 未显式覆盖时直接继承当前档位上限（不再独立放行 8 GiB 太阳路径样本表）；默认 `6.0 GiB` `Balanced` 档实测全国 GFS（36,685 点 + 694 城）峰值 RSS 为 `5.12 GiB`（开启 `q0.10` 实验缓存时为 `5.22 GiB`）。验收仍需测量含 worker 缓存与输出在内的真实进程峰值 RSS / physical footprint。
 
 ## 4. `pyproject.toml` 依赖组
 
