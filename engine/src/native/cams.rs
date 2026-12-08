@@ -148,9 +148,9 @@ pub fn map(grid: &Grid<'_>, target_lats: &[f64], target_lons: &[f64]) -> Result<
             // target is evaluated against both spellings and keeps the first
             // covered sample. Non-seam targets are unchanged.
             let seam = lon == -180.0;
-            let lon_candidates: [f64; 2] = if seam { [-180.0, 180.0] } else { [lon, lon] };
+            let lon_candidates: &[f64] = if seam { &[-180.0, 180.0] } else { &[lon] };
             let mut best: Option<(f32, [f32; 11], bool)> = None;
-            for &lon in &lon_candidates {
+            for &lon in lon_candidates {
                 let (c, d, x) = bounds(&lon_axis, lon);
                 let inside = lat >= lat_axis[0]
                     && lat <= lat_axis[lat_axis.len() - 1]
@@ -164,6 +164,12 @@ pub fn map(grid: &Grid<'_>, target_lats: &[f64], target_lons: &[f64]) -> Result<
                 ];
                 let nearest = indices
                     [if y <= 0.5 { a } else { b } * lon_axis.len() + if x <= 0.5 { c } else { d }];
+                let (w00, w01, w10, w11) = (
+                    (1.0 - y) * (1.0 - x),
+                    (1.0 - y) * x,
+                    y * (1.0 - x),
+                    y * x,
+                );
                 let mut covered = inside;
                 let mut mapped = [0.0f32; 12];
                 for (channel, result) in mapped.iter_mut().enumerate() {
@@ -174,10 +180,7 @@ pub fn map(grid: &Grid<'_>, target_lats: &[f64], target_lons: &[f64]) -> Result<
                     };
                     let value = |i| if i == usize::MAX { f64::NAN } else { values[i] };
                     let q = corners.map(value);
-                    let bilinear = q[0] * (1.0 - y) * (1.0 - x)
-                        + q[1] * (1.0 - y) * x
-                        + q[2] * y * (1.0 - x)
-                        + q[3] * y * x;
+                    let bilinear = q[0] * w00 + q[1] * w01 + q[2] * w10 + q[3] * w11;
                     let sampled = if bilinear.is_finite() {
                         bilinear
                     } else {

@@ -610,14 +610,14 @@ pub(crate) fn model_grid_covers_group_opt(
             let lon = norm_lon(raw_lon);
             // The +/-180 model columns normalize to the same meridian; a
             // part may serve either signed edge, so try both spellings.
-            let candidates: [f64; 2] = if lon == -180.0 {
-                [-180.0, 180.0]
+            let candidates: &[f64] = if lon == -180.0 {
+                &[-180.0, 180.0]
             } else {
-                [lon, lon]
+                &[lon]
             };
             let mut covered = false;
             'axes: for (grid_slot, axes) in axes.iter().enumerate() {
-                for &lon in &candidates {
+                for &lon in candidates {
                     // `native::cams::map` marks targets outside the source
                     // envelope uncovered even when the clamped sample is finite.
                     if lat < axes.lats[0]
@@ -637,13 +637,16 @@ pub(crate) fn model_grid_covers_group_opt(
                     ];
                     let nearest = axes.indices[if y <= 0.5 { a } else { b } * axes.lons.len()
                         + if x <= 0.5 { c } else { d }];
+                    let (w00, w01, w10, w11) = (
+                        (1.0 - y) * (1.0 - x),
+                        (1.0 - y) * x,
+                        y * (1.0 - x),
+                        y * x,
+                    );
                     let mut cell_ok = true;
                     for channel in 0..12 {
                         let q = corners.map(|i| value(grid_slot, channel, i));
-                        let bilinear = q[0] * (1.0 - y) * (1.0 - x)
-                            + q[1] * (1.0 - y) * x
-                            + q[2] * y * (1.0 - x)
-                            + q[3] * y * x;
+                        let bilinear = q[0] * w00 + q[1] * w01 + q[2] * w10 + q[3] * w11;
                         let sampled = if bilinear.is_finite() {
                             bilinear
                         } else {

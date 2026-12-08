@@ -294,7 +294,8 @@ fn unit(v: f32) -> f32 {
     clean(v).clamp(0.0, 1.0)
 }
 fn encode(values: impl Iterator<Item = f32>, mode: u8, scale: f32) -> String {
-    let mut bytes = Vec::new();
+    let elem_bytes = if mode == 1 || mode == 2 { 2 } else { 1 };
+    let mut bytes = Vec::with_capacity(values.size_hint().0.saturating_mul(elem_bytes));
     for value in values {
         match mode {
             0 => bytes.push((unit(value) * 255.0).round_ties_even() as u8),
@@ -1212,24 +1213,33 @@ impl<'a> Payload<'a> {
         let (family, _) = best.map_or((None, [0.0; 3]), |s| self.geometry(i, s));
         let peak = best.map_or(0.0, |s| self.input.marks[i * 20 + s].index as f32 as f64);
         let score = &self.input.scores[i];
-        let components = quality::render(
-            score,
-            score.values[scoring::FIELDS
-                .iter()
-                .position(|&s| s == "forward_field_radius_km")
-                .unwrap()],
-        );
-        let components = components["components"].as_object().unwrap();
+        static COMPACT_COMPONENT_INDICES: std::sync::OnceLock<[(&'static str, Option<usize>); 5]> =
+            std::sync::OnceLock::new();
+        let component_indices = COMPACT_COMPONENT_INDICES.get_or_init(|| {
+            [
+                "burnable_cloud_coverage_effective",
+                "duration_minutes",
+                "quality_aod550",
+                "incoming_aod_adjustment",
+                "observer_aod_adjustment",
+            ]
+            .map(|key| {
+                (
+                    key,
+                    scoring::FIELDS
+                        .iter()
+                        .skip(1)
+                        .position(|&name| name == key)
+                        .map(|pos| pos + 1),
+                )
+            })
+        });
         let mut retained = Map::new();
-        for key in [
-            "burnable_cloud_coverage_effective",
-            "duration_minutes",
-            "quality_aod550",
-            "incoming_aod_adjustment",
-            "observer_aod_adjustment",
-        ] {
-            if let Some(value) = components.get(key) {
-                retained.insert(key.into(), value.clone());
+        if score.has_samples {
+            for &(key, idx) in component_indices {
+                if let Some(idx) = idx {
+                    retained.insert(key.into(), json!(score.values[idx]));
+                }
             }
         }
         let geometry_confidence = self.geometry_confidence(i, best, first)?;
@@ -1288,12 +1298,13 @@ impl Serialize for FrameEnvelope<'_, '_> {
             map.serialize_entry(key, value)?;
         }
         let elapsed = self.0.started.elapsed().as_secs_f64();
+        let rate_elapsed = elapsed.max(1e-9);
         map.serialize_entry("performance",&json!({
             "instant_scoring_seconds":0.0,
             "assembly_seconds":(elapsed*1000.0).round_ties_even()/1000.0,
             "total_seconds":(elapsed*1000.0).round_ties_even()/1000.0,
-            "points_per_second":(self.0.input.points.len() as f64/elapsed*10.0).round_ties_even()/10.0,
-            "samples_per_second":(self.0.processed() as f64/elapsed*10.0).round_ties_even()/10.0,
+            "points_per_second":(self.0.input.points.len() as f64/rate_elapsed*10.0).round_ties_even()/10.0,
+            "samples_per_second":(self.0.processed() as f64/rate_elapsed*10.0).round_ties_even()/10.0,
         }))?;
         map.end()
     }

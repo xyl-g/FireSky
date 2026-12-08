@@ -679,7 +679,8 @@ impl Runtime {
                 "protocol":1,"engine":"firesky-rust","workspace":self.workspace,
                 "source_id":env!("FIRESKY_ENGINE_SOURCE_ID"),
                 "runtime_python_used":false,"production_desktop_complete":false,
-                "capabilities":["point","regional","nowcast","inventory","search","metadata","network_probe","data_sync","cancel","profile_query","task_history","task_events","result_restore","data_delete","terrain_inventory","terrain_download","data_layout"],
+                "solar_cloud_model":crate::native::solar_cloud_model_name(),
+                "capabilities":["point","regional","nowcast","inventory","search","metadata","network_probe","data_sync","cancel","profile_query","task_history","task_events","result_restore","data_delete","terrain_inventory","terrain_download","data_layout","solar_cloud_model"],
                 "profile_capabilities":{
                     "dynamic_model_cross_section":true,"regional_result_points":true,
                     "satellite_step_solar_path":true,"dynamic_satellite_vertical":false,
@@ -688,6 +689,20 @@ impl Runtime {
                 "unsupported":[],
                 "regions":regions(),"cams_credentials":desktop_credentials::status(),
             })),
+            "set_solar_cloud_model" => {
+                let _operation = self
+                    .operation
+                    .try_lock()
+                    .map_err(|_| "another prepare/forecast is active")?;
+                let raw = params["model"]
+                    .as_str()
+                    .ok_or("model must be legacy or er_markov")?;
+                let model = crate::native::parse_solar_cloud_model(raw)?;
+                crate::native::set_solar_cloud_model(model);
+                Ok(json!({
+                    "solar_cloud_model": crate::native::solar_cloud_model_name(),
+                }))
+            }
             "cams_credentials" => Ok(desktop_credentials::status()),
             "retention_settings" => crate::retention_settings::status(&self.workspace),
             "save_retention_settings" => crate::retention_settings::save(&self.workspace, params),
@@ -1198,6 +1213,7 @@ impl Runtime {
         cancel: &AtomicBool,
         progress: &(dyn Fn(Value) -> Result<(), String> + Sync),
     ) -> Result<Value, String> {
+        let solar_cloud_model = crate::native::solar_cloud_model_name();
         let key = cache_key(payload, regional)?;
         if payload["force_refresh"] != true {
             if let Ok(value) = self.read_cache(json!({"key":key,"regional":regional})) {
@@ -1244,7 +1260,7 @@ impl Runtime {
                 Value::Object(errors)
             ));
         }
-        let result = json!({"model_results":results,"model_errors":errors});
+        let result = json!({"model_results":results,"model_errors":errors,"solar_cloud_model":solar_cloud_model});
         self.publish_cache(
             payload,
             regional,
@@ -1747,6 +1763,7 @@ impl Runtime {
             result["cross_section"] = Value::Null;
             result["azimuth_radar"] = Value::Null;
         }
+        crate::probe::enrich_point_report(&mut result);
         crate::glow_spectrum::enrich_point_report(&mut result);
         result["profile_source"] = if cross.is_object() {
             crate::desktop_profiles::retain_model(
@@ -2317,6 +2334,8 @@ fn cache_key(payload: &Value, regional: bool) -> Result<String, String> {
     let bytes = serde_json::to_vec(&json!({
         "contract":"rust-native-runtime-cache-v1","source_id":env!("FIRESKY_ENGINE_SOURCE_ID"),
         "regional":regional,"request":request,
+        "solar_cloud_model":crate::native::solar_cloud_model_name(),
+        "include_sounding_levels":crate::sounding::enabled(None,!regional),
     }))
     .map_err(|e| e.to_string())?;
     Ok(Sha256::digest(bytes)

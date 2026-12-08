@@ -98,21 +98,27 @@ export class ForecastGridLayer extends L.Layer {
       ctx.drawImage(this.raster, nw.x, nw.y, se.x - nw.x, se.y - nw.y);
     }
     this.painted = 0;
+    if (interpolated && !this.style.outlines && !this.style.samples) {
+      ctx.globalAlpha = 1;
+      return;
+    }
+    const mercatorLat = (value: number) => Math.max(-85.05, Math.min(85.05, value));
     for (const cell of this.cells) {
       const [lat, lon, value] = cell;
       if (lat + half < bounds.getSouth() || lat - half > bounds.getNorth() ||
           lon + half < bounds.getWest() || lon - half > bounds.getEast()) continue;
-      const mercatorLat = (value: number) => Math.max(-85.05, Math.min(85.05, value));
       const nw = map.latLngToContainerPoint([mercatorLat(lat + half), lon - half]);
       const se = map.latLngToContainerPoint([mercatorLat(lat - half), lon + half]);
       const width = Math.max(1, se.x - nw.x), height = Math.max(1, se.y - nw.y);
-      ctx.globalAlpha = value === null ? 0.25 : 0.65;
-      ctx.fillStyle = gridColor(value);
-      if (this.style.nativePalette && value !== null) {
-        const [r, g, b, alpha] = regionalFill(value);
-        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`; ctx.globalAlpha = alpha / 255;
+      if (!interpolated) {
+        ctx.globalAlpha = value === null ? 0.25 : 0.65;
+        ctx.fillStyle = gridColor(value);
+        if (this.style.nativePalette && value !== null) {
+          const [r, g, b, alpha] = regionalFill(value);
+          ctx.fillStyle = `rgb(${r}, ${g}, ${b})`; ctx.globalAlpha = alpha / 255;
+        }
+        ctx.fillRect(nw.x, nw.y, width, height);
       }
-      if (!interpolated) ctx.fillRect(nw.x, nw.y, width, height);
       if (this.style.outlines && width >= 5 && height >= 5) {
         ctx.globalAlpha = 0.5;
         ctx.strokeStyle = value === null ? "#f1f3f5" : "#ffffff";

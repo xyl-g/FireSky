@@ -618,6 +618,7 @@ pub fn fetch(workspace: &Path, payload: &Value, cancel: &AtomicBool) -> Result<V
                                     timeout_seconds: 90.0,
                                     lock_timeout_seconds: 300.0,
                                     download_attempts: 4,
+                                    include_sounding_levels: None,
                                 },
                                 shared,
                             )?;

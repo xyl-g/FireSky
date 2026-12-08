@@ -24,7 +24,7 @@ use std::fs::File;
 const CONTRACT: &str = "rust-ecmwf-response-cache-v1";
 const MAX_JSON: u64 = 16 * 1024 * 1024;
 const MAX_RECEIPT: u64 = 256 * 1024;
-const MAX_FILES: usize = 256;
+const MAX_FILES: usize = 512;
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 fn timeout() -> f64 {
     30.0
@@ -309,9 +309,27 @@ fn verify_bundle(
             &root.join(&folder).join("manifest.json"),
             "regional-profiles-v2",
         )?;
+        let sounding_shapes_valid = child.shapes.iter().all(|(name, shape)| match name.as_str() {
+            "profiles" | "families" => true,
+            "sounding_surface" => shape == &[cells, 5],
+            "sounding_extra_levels_hpa" => shape.len() == 1 && (1..=6).contains(&shape[0]),
+            "sounding_extra" => {
+                shape.len() == 3
+                    && shape[0] == cells
+                    && (1..=6).contains(&shape[1])
+                    && shape[2] == 5
+            }
+            _ => false,
+        }) && child.shapes.contains_key("sounding_extra")
+            == child.shapes.contains_key("sounding_extra_levels_hpa")
+            && child
+                .shapes
+                .get("sounding_extra")
+                .zip(child.shapes.get("sounding_extra_levels_hpa"))
+                .is_none_or(|(extra, extra_levels)| extra[1] == extra_levels[0]);
         require(
             identity(&descriptor["identity"])? == child.manifest
-                && child.shapes.len() == 2
+                && sounding_shapes_valid
                 && child.shapes.get("profiles") == Some(&vec![cells, levels.len() as u64, 24])
                 && child.shapes.get("families") == Some(&vec![cells, levels.len() as u64])
                 && child.metadata["frame_index"] == i

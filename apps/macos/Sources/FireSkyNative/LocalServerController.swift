@@ -84,6 +84,7 @@ final class LocalServerController: ObservableObject {
     private var stopping = false
     private var activeWorkspace: String = ""
     private var activeCustomEngineBinary: String = ""
+    private var cachedQR: (uri: String, size: CGFloat, image: NSImage)? = nil
 
     init() {
         let defaults = UserDefaults.standard
@@ -130,7 +131,11 @@ final class LocalServerController: ObservableObject {
     }
 
     func pairingQRImage(size: CGFloat = 156) -> NSImage? {
-        guard let data = pairingURI.data(using: .utf8),
+        let uri = pairingURI
+        if let cached = cachedQR, cached.uri == uri, cached.size == size {
+            return cached.image
+        }
+        guard let data = uri.data(using: .utf8),
               let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
         filter.setValue(data, forKey: "inputMessage")
         filter.setValue("M", forKey: "inputCorrectionLevel")
@@ -142,6 +147,7 @@ final class LocalServerController: ObservableObject {
         let rep = NSCIImageRep(ciImage: transformed)
         let image = NSImage(size: NSSize(width: size, height: size))
         image.addRepresentation(rep)
+        cachedQR = (uri: uri, size: size, image: image)
         return image
     }
 

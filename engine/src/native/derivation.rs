@@ -644,7 +644,7 @@ fn derive_cell_into(
     let log_levels = &ctx.log_levels[..n];
     let surface = clean(extra[0]);
     let bounds = boundaries(levels, log_levels, raw, extra, false);
-    let column_bounds = boundaries(levels, log_levels, raw, extra, true);
+    let column_bounds = bounds;
     let resolved_buf = resolve_fractions(levels, raw, extra, semantics, bounds);
     let resolved = &resolved_buf[..n];
     let mut amount = [0.0_f32; MAX_LEVELS];

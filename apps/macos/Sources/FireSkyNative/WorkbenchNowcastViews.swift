@@ -426,7 +426,7 @@ struct WorkNowcastHeroView: View {
     }
     private var observationTime: String {
         guard let value = nowcast["image_valid_time_utc"] as? String,
-              let date = ISO8601DateFormatter().date(from: value) else { return "—" }
+              let date = ForecastComparison.parseISO8601(value) else { return "—" }
         return ObservationDate.timeLabel(date, timezone: store.timezone)
     }
 
@@ -511,8 +511,12 @@ struct WorkNowcastResultsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .workSurface()
                     }
-                    .padding(.trailing, 2)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 2)
+                    .padding(.bottom, 8)
                 }
+                .padding(.horizontal, -6)
+                .padding(.top, -2)
                 .defaultScrollAnchor(.top)
                 .scrollIndicators(.hidden)
             } else {
@@ -525,8 +529,12 @@ struct WorkNowcastResultsView: View {
                             pinnedTabBar
                         }
                     }
-                    .padding(.trailing, 2)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 2)
+                    .padding(.bottom, 8)
                 }
+                .padding(.horizontal, -6)
+                .padding(.top, -2)
                 .defaultScrollAnchor(.top)
                 .scrollIndicators(.hidden)
             }
@@ -823,8 +831,148 @@ private final class SatelliteProfileViewState: ObservableObject {
     @Published var scale = 1.0
     @Published var showFrozenQuery = false
     @Published var showIsobars = true
-    @Published var hoverDistanceKM: Double? = nil
-    @Published var hoverHeightKM: Double? = nil
+}
+
+/// 卫星剖面悬停状态独立隔离在 overlay 中，鼠标移动不再触发主 Canvas 重绘与列分组重算。
+private final class SatelliteProfileHoverState: ObservableObject {
+    @Published var distanceKM: Double? = nil
+    @Published var heightKM: Double? = nil
+}
+
+/// 无 @Published 属性的稳定引用包装器，避免父视图随 hover 刷新主剖面 Canvas。
+private final class SatelliteProfileHoverBox: ObservableObject {
+    let state = SatelliteProfileHoverState()
+}
+
+private struct SatelliteProfileHoverTrackOverlay: View {
+    @ObservedObject var hover: SatelliteProfileHoverState
+    let plotWidth: CGFloat
+    let plotHeight: CGFloat
+    let plotLeftMargin: Double
+    let plotRightMargin: Double
+    let plotTopMargin: Double
+    let plotBottomOffset: Double
+    let maxDistanceKM: Double
+    let maxHeightKM: Double
+
+    var body: some View {
+        Canvas { context, size in
+            guard let hoverDistanceKM = hover.distanceKM, let hoverHeightKM = hover.heightKM else { return }
+            let left = plotLeftMargin
+            let right = size.width - plotRightMargin
+            let top = plotTopMargin
+            let bottom = size.height - plotBottomOffset
+            guard bottom > top + 20, right > left + 24 else { return }
+            let hx = left + Swift.min(Swift.max(hoverDistanceKM, 0), maxDistanceKM) / maxDistanceKM * (right - left)
+            let hy = top + (1.0 - Swift.min(Swift.max(hoverHeightKM, 0), maxHeightKM) / maxHeightKM) * (bottom - top)
+            var vLine = Path()
+            vLine.move(to: CGPoint(x: hx, y: top))
+            vLine.addLine(to: CGPoint(x: hx, y: bottom))
+            context.stroke(vLine, with: .color(Color.primary.opacity(0.42)),
+                           style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
+            var hLine = Path()
+            hLine.move(to: CGPoint(x: left, y: hy))
+            hLine.addLine(to: CGPoint(x: right, y: hy))
+            context.stroke(hLine, with: .color(Color.primary.opacity(0.30)),
+                           style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+        }
+        .allowsHitTesting(false)
+        .frame(width: plotWidth, height: plotHeight)
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let location):
+                let left = plotLeftMargin
+                let right = Double(plotWidth) - plotRightMargin
+                let top = plotTopMargin
+                let bottom = Double(plotHeight) - plotBottomOffset
+                guard right > left + 10, bottom > top + 10,
+                      Double(location.x) >= left, Double(location.x) <= right,
+                      Double(location.y) >= top, Double(location.y) <= bottom else {
+                    hover.distanceKM = nil
+                    hover.heightKM = nil
+                    return
+                }
+                let xRatio = Swift.min(1.0, Swift.max(0.0, (Double(location.x) - left) / (right - left)))
+                let yRatio = Swift.min(1.0, Swift.max(0.0, 1.0 - (Double(location.y) - top) / (bottom - top)))
+                hover.distanceKM = xRatio * maxDistanceKM
+                hover.heightKM = yRatio * maxHeightKM
+            case .ended:
+                hover.distanceKM = nil
+                hover.heightKM = nil
+            @unknown default:
+                hover.distanceKM = nil
+                hover.heightKM = nil
+            }
+        }
+    }
+}
+
+private struct SatelliteProfileHoverCardOverlay: View {
+    let cells: [NowcastProfileCell]
+    @ObservedObject var hover: SatelliteProfileHoverState
+    let plotLeftMargin: Double
+    let plotTopMargin: Double
+    let retrievedColor: Color
+    let unknownAmberColor: Color
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            if let hd = hover.distanceKM, let hh = hover.heightKM {
+                hoverReadoutCard(distanceKM: hd, heightKM: hh)
+                    .padding(.leading, plotLeftMargin + 8)
+                    .padding(.top, plotTopMargin + 8)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private func hoverReadoutCard(distanceKM: Double, heightKM: Double) -> some View {
+        let exact = cells.first {
+            distanceKM >= $0.startKM && distanceKM <= $0.endKM &&
+            heightKM >= $0.bottomKM && heightKM <= $0.topKM
+        }
+        let sameColumn = exact == nil
+            ? cells.filter { distanceKM >= $0.startKM && distanceKM <= $0.endKM }
+            : []
+        let columnUnknown = sameColumn.first(where: { $0.probability == nil }) != nil && sameColumn.allSatisfy { $0.probability == nil }
+
+        let statusText: String = {
+            if let exact {
+                if let prob = exact.probability {
+                    return L10n.text("后验概率 \(Int(prob.rounded()))%", "Posterior \(Int(prob.rounded()))%")
+                }
+                return L10n.text("未知/缺测", "Unknown / Missing")
+            }
+            if columnUnknown {
+                return L10n.text("未知/缺测", "Unknown / Missing")
+            }
+            return L10n.text("无采样层", "No sample level")
+        }()
+
+        let statusColor: Color = {
+            if let exact {
+                return exact.probability != nil ? retrievedColor : unknownAmberColor
+            }
+            return columnUnknown ? unknownAmberColor : .secondary
+        }()
+
+        HStack(spacing: 6) {
+            Circle().fill(statusColor).frame(width: 6, height: 6)
+            Text(L10n.text(
+                String(format: "距离 %.0f km · 高度 %.1f km · %@", distanceKM, heightKM, statusText),
+                String(format: "%.0f km · %.1f km · %@", distanceKM, heightKM, statusText)
+            ))
+            .font(.system(size: 10, weight: .medium))
+            .monospacedDigit()
+        }
+        .padding(.horizontal, 8.5)
+        .padding(.vertical, 5)
+        .fireSkySurface(role: .overlay, cornerRadius: 8)
+    }
 }
 
 /// Satellite posterior probability profile: atmospheric Canvas with smooth horizontal
@@ -835,6 +983,7 @@ private struct WorkSatelliteProfileView: View {
     @EnvironmentObject private var store: Store
     @Environment(\.colorScheme) private var scheme
     @StateObject private var state = SatelliteProfileViewState()
+    @StateObject private var hoverBox = SatelliteProfileHoverBox()
     let presentation: NowcastPresentation
 
     private var zoomScale: Double {
@@ -1040,103 +1189,45 @@ private struct WorkSatelliteProfileView: View {
         let maxDistanceKM = Swift.max(1.0, cells.map(\.endKM).max() ?? 100.0)
         let showRightAxis = state.showIsobars && !rows.isEmpty
 
+        let plotRightMargin = showRightAxis ? 46.0 : 14.0
         return GeometryReader { geometry in
             let plotWidth = geometry.size.width * CGFloat(zoomScale)
             let plotHeight = geometry.size.height
-            ZStack(alignment: .topLeading) {
-                ScrollView(.horizontal) {
-                    Canvas { context, size in
-                        drawProfile(context: context, size: size, cells: cells, rows: rows,
-                                    scale: zoomScale, showIsobars: showRightAxis,
-                                    hoverDistanceKM: state.hoverDistanceKM, hoverHeightKM: state.hoverHeightKM)
-                    }
-                    .frame(width: plotWidth, height: plotHeight)
-                    .contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case .active(let location):
-                            let left = plotLeftMargin
-                            let right = Double(plotWidth) - (showRightAxis ? 46.0 : 14.0)
-                            let top = plotTopMargin
-                            let bottom = Double(plotHeight) - plotBottomOffset
-                            guard right > left + 10, bottom > top + 10,
-                                  Double(location.x) >= left, Double(location.x) <= right,
-                                  Double(location.y) >= top, Double(location.y) <= bottom else {
-                                state.hoverDistanceKM = nil
-                                state.hoverHeightKM = nil
-                                return
-                            }
-                            let xRatio = Swift.min(1.0, Swift.max(0.0, (Double(location.x) - left) / (right - left)))
-                            let yRatio = Swift.min(1.0, Swift.max(0.0, 1.0 - (Double(location.y) - top) / (bottom - top)))
-                            state.hoverDistanceKM = xRatio * maxDistanceKM
-                            state.hoverHeightKM = yRatio * maxHeightKM
-                        case .ended:
-                            state.hoverDistanceKM = nil
-                            state.hoverHeightKM = nil
-                        @unknown default:
-                            state.hoverDistanceKM = nil
-                            state.hoverHeightKM = nil
-                        }
-                    }
+            ScrollView(.horizontal) {
+                Canvas { context, size in
+                    drawProfile(context: context, size: size, cells: cells, rows: rows,
+                                scale: zoomScale, showIsobars: showRightAxis)
                 }
-                .frame(height: plotHeight)
-                .scrollIndicators(zoomScale > 1 ? .automatic : .hidden)
-
-                if let hd = state.hoverDistanceKM, let hh = state.hoverHeightKM {
-                    hoverReadoutCard(cells: cells, distanceKM: hd, heightKM: hh)
-                        .padding(.leading, plotLeftMargin + 8)
-                        .padding(.top, plotTopMargin + 8)
-                        .allowsHitTesting(false)
+                .frame(width: plotWidth, height: plotHeight)
+                .overlay {
+                    SatelliteProfileHoverTrackOverlay(
+                        hover: hoverBox.state,
+                        plotWidth: plotWidth,
+                        plotHeight: plotHeight,
+                        plotLeftMargin: plotLeftMargin,
+                        plotRightMargin: plotRightMargin,
+                        plotTopMargin: plotTopMargin,
+                        plotBottomOffset: plotBottomOffset,
+                        maxDistanceKM: maxDistanceKM,
+                        maxHeightKM: maxHeightKM
+                    )
                 }
+            }
+            .frame(height: plotHeight)
+            .scrollIndicators(zoomScale > 1 ? .automatic : .hidden)
+            .overlay(alignment: .topLeading) {
+                SatelliteProfileHoverCardOverlay(
+                    cells: cells,
+                    hover: hoverBox.state,
+                    plotLeftMargin: plotLeftMargin,
+                    plotTopMargin: plotTopMargin,
+                    retrievedColor: Self.retrieved,
+                    unknownAmberColor: Self.unknownAmber
+                )
             }
         }
         .aspectRatio(2.45 / CGFloat(zoomScale), contentMode: .fit)
         .accessibilityLabel("沿太阳方向卫星后验概率剖面，右轴标注 GFS 先验压力层 hPa，未知样本以琥珀虚线幕墙标出，缺测不解释为晴空")
-    }
-
-    @ViewBuilder
-    private func hoverReadoutCard(cells: [NowcastProfileCell], distanceKM: Double, heightKM: Double) -> some View {
-        let exact = cells.first {
-            distanceKM >= $0.startKM && distanceKM <= $0.endKM &&
-            heightKM >= $0.bottomKM && heightKM <= $0.topKM
-        }
-        let sameColumn = exact == nil
-            ? cells.filter { distanceKM >= $0.startKM && distanceKM <= $0.endKM }
-            : []
-        let columnUnknown = sameColumn.first(where: { $0.probability == nil }) != nil && sameColumn.allSatisfy { $0.probability == nil }
-
-        let statusText: String = {
-            if let exact {
-                if let prob = exact.probability {
-                    return L10n.text("后验概率 \(Int(prob.rounded()))%", "Posterior \(Int(prob.rounded()))%")
-                }
-                return L10n.text("未知/缺测", "Unknown / Missing")
-            }
-            if columnUnknown {
-                return L10n.text("未知/缺测", "Unknown / Missing")
-            }
-            return L10n.text("无采样层", "No sample level")
-        }()
-
-        let statusColor: Color = {
-            if let exact {
-                return exact.probability != nil ? Self.retrieved : Self.unknownAmber
-            }
-            return columnUnknown ? Self.unknownAmber : .secondary
-        }()
-
-        HStack(spacing: 6) {
-            Circle().fill(statusColor).frame(width: 6, height: 6)
-            Text(L10n.text(
-                String(format: "距离 %.0f km · 高度 %.1f km · %@", distanceKM, heightKM, statusText),
-                String(format: "%.0f km · %.1f km · %@", distanceKM, heightKM, statusText)
-            ))
-            .font(.system(size: 10, weight: .medium))
-            .monospacedDigit()
-        }
-        .padding(.horizontal, 8.5)
-        .padding(.vertical, 5)
-        .fireSkySurface(role: .overlay, cornerRadius: 8)
     }
 
     private func buildColumns(from cells: [NowcastProfileCell]) -> [ColumnSlice] {
@@ -1173,8 +1264,7 @@ private struct WorkSatelliteProfileView: View {
     }
 
     private func drawProfile(context: GraphicsContext, size: CGSize, cells: [NowcastProfileCell],
-                             rows: [NowcastPressureRow], scale: Double, showIsobars: Bool,
-                             hoverDistanceKM: Double?, hoverHeightKM: Double?) {
+                             rows: [NowcastPressureRow], scale: Double, showIsobars: Bool) {
         let top = plotTopMargin
         let bottom = size.height - plotBottomOffset
         guard bottom > top + 20 else { return }
@@ -1472,21 +1562,6 @@ private struct WorkSatelliteProfileView: View {
                 anchor: .trailing
             )
 
-            // Hover crosshair
-            if let hoverDistanceKM, let hoverHeightKM {
-                let hx = x(hoverDistanceKM)
-                let hy = y(hoverHeightKM)
-                var vLine = Path()
-                vLine.move(to: CGPoint(x: hx, y: top))
-                vLine.addLine(to: CGPoint(x: hx, y: bottom))
-                layer.stroke(vLine, with: .color(Color.primary.opacity(0.42)),
-                             style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
-                var hLine = Path()
-                hLine.move(to: CGPoint(x: left, y: hy))
-                hLine.addLine(to: CGPoint(x: right, y: hy))
-                layer.stroke(hLine, with: .color(Color.primary.opacity(0.30)),
-                             style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
-            }
         }
 
         context.stroke(plotPath, with: .color(Color.secondary.opacity(scheme == .dark ? 0.28 : 0.22)), lineWidth: 0.9)
@@ -1675,7 +1750,7 @@ private struct WorkNowcastLedgerView: View {
     private func timestamp(_ step: JSONObject) -> String {
         if let local = step["valid_time_local"] as? String { return timeLabel(local) }
         guard let utc = step["valid_time_utc"] as? String,
-              let date = ISO8601DateFormatter().date(from: utc) else { return "—" }
+              let date = ForecastComparison.parseISO8601(utc) else { return "—" }
         return ObservationDate.timeLabel(date, timezone: timezone)
     }
 }

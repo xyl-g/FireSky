@@ -559,7 +559,8 @@ fn prepare(path: &Path, point_only: bool) -> Result<Prepared, String> {
         crate::ads::resolve_credentials_path(config, base);
         config.validate()?;
     }
-    let client = GfsClient::new(input.gfs.clone())?;
+    let client = GfsClient::new(input.gfs.clone())?
+        .with_sounding_levels(crate::sounding::enabled(input.gfs.include_sounding_levels, point_only));
     let date = time_contract::parse_date(&input.date)?;
     let mut elevations = Vec::with_capacity(input.points.len());
     let mut model_grid = Vec::new();

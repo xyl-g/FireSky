@@ -121,6 +121,9 @@ pub fn decode_many_paths(codes: Option<&EcCodes>, paths: &[PathBuf]) -> Result<O
     if paths.is_empty() {
         return Err("CAMS decode requires at least one path".into());
     }
+    if paths.len() == 1 {
+        return decode_path(codes, &paths[0]);
+    }
     let parts = paths
         .iter()
         .map(|path| decode_path(codes, path))

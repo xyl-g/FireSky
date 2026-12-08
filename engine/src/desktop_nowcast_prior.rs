@@ -349,21 +349,30 @@ pub(crate) fn select_geometry(
     radius_km: f64,
 ) -> Geometry {
     let (left, right, top, bottom) = bounding_box(target_lat, target_lon, radius_km);
+    let (left_f32, right_f32, top_f32, bottom_f32) =
+        (left as f32, right as f32, top as f32, bottom as f32);
     let observer_lat = target_lat.to_radians();
+    let observer_cos = observer_lat.cos();
     let observer_lon = target_lon.to_radians();
     let mut indices = Vec::new();
     let mut distance_km = Vec::new();
     for (index, (&lat, &lon)) in grid.latitudes.iter().zip(&grid.longitudes).enumerate() {
+        if !(lat <= top_f32 && lat >= bottom_f32) {
+            continue;
+        }
         let lat_f64 = f64::from(lat);
         let lon_f64 = f64::from(lon);
-        if !(lat <= top as f32
-            && lat >= bottom as f32
-            && if left <= right {
-                lon >= left as f32 && lon <= right as f32
-            } else {
-                lon >= left as f32 || lon <= right as f32
-            })
-        {
+        let norm_lon = if (-180.0..180.0).contains(&lon_f64) {
+            lon
+        } else {
+            ((lon_f64 + 180.0).rem_euclid(360.0) - 180.0) as f32
+        };
+        let in_lon = if left <= right {
+            norm_lon >= left_f32 && norm_lon <= right_f32
+        } else {
+            norm_lon >= left_f32 || norm_lon <= right_f32
+        };
+        if !in_lon {
             continue;
         }
         let target_lat_rad = lat_f64.to_radians();
@@ -373,7 +382,7 @@ pub(crate) fn select_geometry(
             .rem_euclid(2.0 * std::f64::consts::PI)
             - std::f64::consts::PI;
         let a = (delta_lat / 2.0).sin().powi(2)
-            + observer_lat.cos() * target_lat_rad.cos() * (delta_lon / 2.0).sin().powi(2);
+            + observer_cos * target_lat_rad.cos() * (delta_lon / 2.0).sin().powi(2);
         let distance = EARTH_RADIUS_KM * 2.0 * a.sqrt().atan2((1.0 - a).max(0.0).sqrt());
         indices.push(index);
         distance_km.push(distance);
@@ -1010,22 +1019,16 @@ pub fn execute_decoded_batch(params: DecodedBatchParams) -> Result<Value, String
             params.local_radius_km,
         );
         let left_features = features_at(&left, &left_geometry)?;
-        let (right_features, right_terrain) = match &right {
-            None => (left_features.clone(), terrain_at(&left, &left_geometry)?),
+        let left_terrain = terrain_at(&left, &left_geometry)?;
+        let (features, right_terrain) = match &right {
+            None => (left_features, left_terrain),
             Some(grid) => {
-                let geometry = select_geometry(
-                    grid,
-                    request.target_lat,
-                    request.target_lon,
-                    params.local_radius_km,
-                );
-                let features = features_at(grid, &geometry)?;
-                let terrain = terrain_at(grid, &geometry)?;
-                (features, terrain)
+                let right_features = features_at(grid, &left_geometry)?;
+                let right_terrain = terrain_at(grid, &left_geometry)?;
+                let features = interpolate(&left_features, &right_features, params.fraction)?;
+                (features, right_terrain)
             }
         };
-        let features = interpolate(&left_features, &right_features, params.fraction)?;
-        let left_terrain = terrain_at(&left, &left_geometry)?;
         let cycle_stamp = cycle_time.format("%Y%m%d%H");
         let identity = format!(
             "gfs-prior:{cycle_stamp}:f{:03}-{:03}:{}:domain={}:point={:+.5},{:+.5}",

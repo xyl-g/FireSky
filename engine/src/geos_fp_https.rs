@@ -233,6 +233,7 @@ pub(crate) fn grids(
                         ));
                     }
                     let attrs = ds.attrs().map_err(|e| e.to_string())?;
+                    validate_packing(&attrs)?;
                     let units = string_attr(&attrs, "units")?;
                     if (!profile && units != "1")
                         || (profile && !["m-1", "m^-1", "1/m"].contains(&units.as_str()))

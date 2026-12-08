@@ -137,7 +137,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var forceTerminate = false
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.activate(ignoringOtherApps: true)
-        UNUserNotificationCenter.current().delegate = self
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            UNUserNotificationCenter.current().delegate = self
+        }
         // Intel CI cold start: SwiftUI .onAppear can fail to fire on older
         // macOS runner images; schedule here too (idempotent via `scheduled`).
         scheduleSnapshot()

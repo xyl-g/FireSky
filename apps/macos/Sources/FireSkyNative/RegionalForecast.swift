@@ -248,8 +248,12 @@ struct RegionalModel: Sendable {
         var distance = Double.infinity
         // Manual bounds may start off the global quarter-degree lattice.
         for dy in -1...1 {
+            let latKey = y + Double(dy) * 0.25
             for dx in -1...1 {
-                guard let key = GridCoordinate(lat: y + Double(dy) * 0.25, lon: x + Double(dx) * 0.25) else { continue }
+                var lonKey = x + Double(dx) * 0.25
+                if lonKey > 180 { lonKey -= 360 }
+                else if lonKey < -180 { lonKey += 360 }
+                guard let key = GridCoordinate(lat: latKey, lon: lonKey) else { continue }
                 for candidate in hitBuckets[key] ?? [] {
                     let a = abs(candidate.lat - lat)
                     let directLongitudeDistance = abs(candidate.lon - lon)
@@ -299,7 +303,8 @@ struct GridBounds: Sendable {
 
     init?(_ area: [Double]) {
         guard area.count == 4, area.allSatisfy(\.isFinite),
-              area[0] >= -180, area[2] <= 180, area[1] >= -90, area[3] <= 90,
+              (-180...180).contains(area[0]), (-180...180).contains(area[2]),
+              (-90...90).contains(area[1]), (-90...90).contains(area[3]),
               area[2] != area[0], area[3] > area[1] else { return nil }
         let longitudeSpan = area[2] >= area[0] ? area[2] - area[0] : area[2] + 360 - area[0]
         guard longitudeSpan > 0 else { return nil }

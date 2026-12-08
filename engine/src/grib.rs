@@ -783,8 +783,7 @@ impl EcCodes {
                         if kept > max_points || total_points > GFS_RETAINED_DECODE_POINT_BUDGET {
                             return Err("GFS decoded point limit exceeded".into());
                         }
-                        let values = message.values(count)?;
-                        let selected: Vec<f32> = indices.iter().map(|&i| values[i]).collect();
+                        let selected = message.values_subset(count, indices)?;
                         return grid_ref.insert((level_type, level, name), selected);
                     }
                     return grid_ref.insert((level_type, level, name), message.values(count)?);
@@ -832,8 +831,7 @@ impl EcCodes {
                 if grid.latitudes != latitudes || grid.longitudes != longitudes {
                     return Err("GFS messages use different coordinate layouts".into());
                 }
-                let values = message.values(count)?;
-                let selected = sel(&values);
+                let selected = message.values_subset(count, &indices)?;
                 if is_first {
                     cached_sig = msg_sig;
                     if cached_sig.is_some() {
@@ -1028,6 +1026,11 @@ impl Message<'_> {
             .into_iter()
             .map(|v| v as f32)
             .collect())
+    }
+
+    pub(crate) fn values_subset(&self, count: usize, indices: &[usize]) -> Result<Vec<f32>, String> {
+        let values = self.values_f64(count)?;
+        Ok(indices.iter().map(|&i| values[i] as f32).collect())
     }
 
     pub(crate) fn values_f64(&self, count: usize) -> Result<Vec<f64>, String> {

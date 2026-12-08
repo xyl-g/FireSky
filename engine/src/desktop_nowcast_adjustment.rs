@@ -12,7 +12,6 @@ use crate::desktop_nowcast_retrieval::{
     execute_retrieval, ColumnSetRecord, FeatureRecord, Params as RetrievalParams,
 };
 use crate::request_file;
-use crate::tensor_bundle::{verify_files, F32Bundle};
 use crate::time_contract;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -21,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 128 * 1024 * 1024;
@@ -421,10 +420,10 @@ fn motion_reliability_factor(request: &AdjustmentRequest) -> f64 {
     MOTION_RELIABILITY_FLOOR + (1.0 - MOTION_RELIABILITY_FLOOR) * normalized
 }
 
-const PIXEL_TOLERANCE_KM: f64 = 25.0;
+#[cfg(test)]
 const EARTH_RADIUS_KM: f64 = 6371.0;
-const LATITUDE_BUCKET_DEG: f64 = 0.05;
 
+#[cfg(test)]
 fn haversine_km(left: PointValue, right: PointValue) -> f64 {
     let lat1 = left.lat.to_radians();
     let lon1 = left.lon.to_radians();
@@ -434,83 +433,6 @@ fn haversine_km(left: PointValue, right: PointValue) -> f64 {
     let sin_lon = ((lon2 - lon1) / 2.0).sin();
     let h = sin_lat.powi(2) + lat1.cos() * lat2.cos() * sin_lon.powi(2);
     2.0 * EARTH_RADIUS_KM * h.clamp(0.0, 1.0).sqrt().asin()
-}
-
-fn sample_hsd_bands(
-    manifest_path: &Path,
-    targets: &[(f64, f64, PointValue)],
-) -> Result<Vec<Option<[f64; 3]>>, String> {
-    let verified = verify_files(manifest_path, "hsd-compact-frame-v1")?;
-    let shape = verified
-        .shapes
-        .get("latitudes")
-        .ok_or("HSD band sampling missing latitudes shape")?;
-    if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
-        return Ok(vec![None; targets.len()]);
-    }
-    let bundle = F32Bundle::<Value>::open(manifest_path, "hsd-compact-frame-v1", &verified.source)?;
-    let read_rows = |name: &str| -> Result<Vec<f32>, String> {
-        bundle
-            .rows::<1>(name, shape)
-            .map(|rows| rows.into_iter().map(|[value]| value).collect())
-    };
-    let latitudes = read_rows("latitudes")?;
-    let longitudes = read_rows("longitudes")?;
-    let b07 = read_rows("band_b07")?;
-    let b13 = read_rows("band_b13")?;
-    let b15 = read_rows("band_b15")?;
-    bundle.revalidate()?;
-
-    let mut buckets = BTreeMap::<i64, Vec<usize>>::new();
-    for (idx, (&lat, &lon)) in latitudes.iter().zip(&longitudes).enumerate() {
-        let lat = f64::from(lat);
-        let lon = f64::from(lon);
-        if lat.is_finite() && lon.is_finite() {
-            buckets
-                .entry((lat / LATITUDE_BUCKET_DEG).floor() as i64)
-                .or_default()
-                .push(idx);
-        }
-    }
-    let search_span = (PIXEL_TOLERANCE_KM / 111.0 / LATITUDE_BUCKET_DEG).ceil() as i64 + 1;
-    let mut sampled = Vec::with_capacity(targets.len());
-    for (_, _, target) in targets {
-        let target_bucket = (target.lat / LATITUDE_BUCKET_DEG).floor() as i64;
-        let cos_lat = target.lat.to_radians().cos().max(1e-6);
-        let mut best: Option<(usize, f64)> = None;
-        for bucket in (target_bucket - search_span)..=(target_bucket + search_span) {
-            let Some(indices) = buckets.get(&bucket) else {
-                continue;
-            };
-            for &idx in indices {
-                let lat = f64::from(latitudes[idx]);
-                let lon = f64::from(longitudes[idx]);
-                let dlon = ((lon - target.lon + 180.0).rem_euclid(360.0) - 180.0) * cos_lat;
-                let dist2 = (lat - target.lat).powi(2) + dlon.powi(2);
-                if best.is_none_or(|(_, old)| dist2 < old) {
-                    best = Some((idx, dist2));
-                }
-            }
-        }
-        let reading = best.and_then(|(idx, _)| {
-            let nearest = PointValue {
-                lat: f64::from(latitudes[idx]),
-                lon: f64::from(longitudes[idx]),
-            };
-            let distance_km = haversine_km(*target, nearest);
-            if !distance_km.is_finite() || distance_km > PIXEL_TOLERANCE_KM {
-                return None;
-            }
-            let vals = [
-                f64::from(b07[idx]),
-                f64::from(b13[idx]),
-                f64::from(b15[idx]),
-            ];
-            vals.iter().all(|v| v.is_finite()).then_some(vals)
-        });
-        sampled.push(reading);
-    }
-    Ok(sampled)
 }
 
 fn surface_temperature_k(prior: &Prior) -> Option<f64> {
@@ -1131,23 +1053,16 @@ fn run_frame(
         output_path: None,
     };
     let mut result = execute_retrieval(&params)?;
-    let origin = PointValue {
-        lat: request.point_lat,
-        lon: request.point_lon,
-    };
-    let targets = sample_targets(&result.sample_points, origin);
-    if let Ok(bands) = sample_hsd_bands(&frame.manifest_path, &targets) {
-        refine_multispectral_frame(
-            &mut result.column_sets,
-            &mut result.features,
-            &mut result.metrics,
-            &result.sample_points,
-            &result.priors,
-            &bands,
-            request.azimuth_deg,
-            request.radius_km,
-        );
-    }
+    refine_multispectral_frame(
+        &mut result.column_sets,
+        &mut result.features,
+        &mut result.metrics,
+        &result.sample_points,
+        &result.priors,
+        &result.sampled_bands,
+        request.azimuth_deg,
+        request.radius_km,
+    );
     let offset_minutes = timeline_offset_minutes(valid_time, target);
     Ok(RetrievedFrame {
         valid_time,

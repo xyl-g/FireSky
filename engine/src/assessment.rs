@@ -133,7 +133,15 @@ impl Drop for Children {
     fn drop(&mut self) {
         if !self.retained {
             for root in self.owned.iter().rev() {
-                let _ = std::fs::remove_file(root.join("profiles.npy"));
+                for name in [
+                    "profiles.npy",
+                    "families.npy",
+                    "sounding_surface.npy",
+                    "sounding_extra.npy",
+                    "sounding_extra_levels_hpa.npy",
+                ] {
+                    let _ = std::fs::remove_file(root.join(name));
+                }
                 let _ = std::fs::remove_file(root.join("manifest.json"));
                 let _ = std::fs::remove_dir(root);
             }
@@ -383,7 +391,7 @@ fn resolve(base: &Path, path: &Path) -> PathBuf {
 /// Clamp mild GFS relative-humidity supersaturation or interpolation undershoot
 /// into `[0, 100]` (matching the EC and nowcast-prior paths), while leaving
 /// corrupted values outside `[-5, 120]` intact so `RawGrid::from_gfs` rejects them.
-fn clamp_gfs_humidity(grid: &mut gfs::GfsGrid) {
+pub(crate) fn clamp_gfs_humidity(grid: &mut gfs::GfsGrid) {
     for ((kind, _, name), values) in &mut grid.fields {
         if kind == "isobaricInhPa" && name == "r" {
             for value in values.iter_mut() {
@@ -1170,10 +1178,21 @@ fn prepare_frame(
         Model::EcmwfBasic => crate::native::cloud::RhReference::MixedOrIce,
         Model::Gfs => crate::native::cloud::RhReference::Water,
     };
+    let sounding = crate::sounding::enabled(None, input.include_point_core).then(|| {
+        crate::sounding::Arrays::from_grid_with_rh_reference(
+            &decoded,
+            match input.model {
+                Model::Gfs => &gfs::SOUNDING_EXTRA_LEVELS,
+                Model::EcmwfBasic => &ecmwf::SOUNDING_EXTRA_LEVELS,
+            },
+            rh_reference,
+        )
+    });
     let derived = derivation::derive_with_rh_reference(&raw, rh_reference)?;
     let derive_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok((
         crate::derived_cache::Data {
+            sounding,
             latitudes: decoded.latitudes,
             longitudes: decoded.longitudes,
             surface: terrain.clone(),
@@ -1638,6 +1657,7 @@ fn run_input_detailed(
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             cancelled(cancel)?;
+            let want_sounding = crate::sounding::enabled(None, input.include_point_core);
             let mut prepared: Vec<Option<(crate::derived_cache::Data, f64, f64, bool)>> =
                 (0..chunk.len()).map(|_| None).collect();
             let mut missed_offsets = Vec::new();
@@ -1652,7 +1672,7 @@ fn run_input_detailed(
                         missed_offsets.push(offset);
                         continue;
                     }
-                    match derived_cache.frame_cancellable(
+                    match derived_cache.frame_cancellable_with_sounding(
                         &source.path,
                         &source.identity,
                         input.model,
@@ -1660,6 +1680,7 @@ fn run_input_detailed(
                         frame.hour,
                         input.bbox,
                         Some(cancel),
+                        want_sounding,
                         || Err(DERIVED_CACHE_PROBE_MISS.into()),
                     ) {
                         Ok(data) => prepared[offset] = Some((data, 0.0, 0.0, true)),
@@ -1731,7 +1752,7 @@ fn run_input_detailed(
                 let data = if was_hit || !extra_sources.is_empty() {
                     data
                 } else {
-                    derived_cache.frame_cancellable(
+                    derived_cache.frame_cancellable_with_sounding(
                         &source.path,
                         &source.identity,
                         input.model,
@@ -1739,6 +1760,7 @@ fn run_input_detailed(
                         frame.hour,
                         input.bbox,
                         Some(cancel),
+                        want_sounding,
                         || Ok(data),
                     )?
                 };
@@ -1896,6 +1918,9 @@ fn run_input_detailed(
                             &[latitudes.len() as u64, levels.len() as u64],
                             derived.families.iter().map(|&f| f32::from(f)),
                         )?;
+                        if let Some(sounding) = &data.sounding {
+                            sounding.write(&mut profile, latitudes.len())?;
+                        }
                         source.revalidate()?;
                         for extra in &extra_sources {
                             extra.revalidate()?;
@@ -2663,6 +2688,7 @@ fn run_input_detailed(
             "cams_consumed_valid_times_utc":catalog.mapped.keys().map(|v|v.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)).collect::<Vec<_>>(),
             "cams_source_descriptions":[ec["report"]["aerosol"]["source"]],
             "consumed_source_identities":sources,
+            "solar_cloud_model":crate::native::solar_cloud_model_name(),
             "timing":crate::ecmwf_service::timing([
                 model_ms/1000.0,(aerosol_ms+assess_ms)/1000.0,frame_prepare_ms/1000.0,
                 point_postprocess_ms/1000.0,started.elapsed().as_secs_f64()

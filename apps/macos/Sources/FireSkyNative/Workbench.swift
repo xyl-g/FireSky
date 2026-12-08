@@ -400,8 +400,13 @@ struct WorkbenchRootView: View {
                 VStack(spacing: 14) {
                     WorkLocationView()
                     WorkParametersView()
-                }.padding(.trailing, 2)
+                }
+                .padding(.horizontal, 6)
+                .padding(.top, 2)
+                .padding(.bottom, 8)
             }
+            .padding(.horizontal, -6)
+            .padding(.top, -2)
             .defaultScrollAnchor(.top)
             .scrollIndicators(.hidden)
             workbenchActions
@@ -865,9 +870,9 @@ struct WorkAnalysisTabs: View {
                         .background {
                             if selected {
                                 Capsule()
-                                    .fill(scheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.92))
-                                    .shadow(color: Color.black.opacity(scheme == .dark ? 0.25 : 0.08),
-                                            radius: 3, y: 1)
+                                    .fill(scheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.94))
+                                    .shadow(color: scheme == .dark ? Color.black.opacity(0.20) : Color(0x1E, 0x2B, 0x42).opacity(0.055),
+                                            radius: 1.5, y: 0.75)
                                     .overlay {
                                         Capsule().strokeBorder(
                                             scheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.06),
@@ -1017,10 +1022,12 @@ struct WorkSegments: View {
                             if selected {
                                 RoundedRectangle(cornerRadius: 6)
                                     .fill(accented
-                                          ? warm.opacity(scheme == .dark ? 0.20 : 0.14)
-                                          : scheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.94))
-                                    .shadow(color: Color.black.opacity(scheme == .dark ? 0.25 : 0.08),
-                                            radius: 2.5, y: 1)
+                                          ? warm.opacity(scheme == .dark ? 0.20 : 0.13)
+                                          : scheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.95))
+                                    .shadow(color: accented
+                                            ? Color.clear
+                                            : (scheme == .dark ? Color.black.opacity(0.20) : Color(0x1E, 0x2B, 0x42).opacity(0.055)),
+                                            radius: 1.5, y: 0.75)
                             }
                         }
                         .overlay {

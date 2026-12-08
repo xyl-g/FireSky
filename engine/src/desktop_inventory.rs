@@ -432,15 +432,25 @@ fn stage_area_sidecar(
     let Ok(modified) = u64::try_from(key.modified_ns) else {
         return;
     };
-    let mut map = sidecars
-        .as_ref()
-        .and_then(|(dir, val, _)| (dir == parent).then_some(val))
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    if map.len() >= 4096 && !map.contains_key(filename) {
-        return;
+    if let Some((dir, val, dirty)) = sidecars.as_mut() {
+        if dir == parent {
+            if !val.is_object() {
+                *val = Value::Object(serde_json::Map::new());
+            }
+            if let Some(map) = val.as_object_mut() {
+                if map.len() >= 4096 && !map.contains_key(filename) {
+                    return;
+                }
+                map.insert(
+                    filename.to_string(),
+                    json!({"m": modified, "s": entry.bytes, "a": value}),
+                );
+                *dirty = true;
+                return;
+            }
+        }
     }
+    let mut map = serde_json::Map::new();
     map.insert(
         filename.to_string(),
         json!({"m": modified, "s": entry.bytes, "a": value}),
@@ -583,9 +593,9 @@ fn aggregate(
         let mut area_key = None;
         let parsed = match source {
             Source::Gfs if entry.grib2 && entry.bytes > 0 => {
-                indexed_files += 1;
-                indexed_mb += mb;
                 gfs_metadata(&entry.path).map(|(k, h, b)| {
+                    indexed_files += 1;
+                    indexed_mb += mb;
                     bbox = b;
                     let label = label(&k);
                     (k, h, label)
@@ -603,8 +613,9 @@ fn aggregate(
                     .or_else(|| geos.captures(name))
                     .and_then(|m| {
                         let key = m[6].to_owned();
-                        // Inventory includes an area result even for an empty matching file.
-                        if include_areas && !area_bounds.contains_key(&key) {
+                        // Inventory includes an area result even for an empty matching file,
+                        // but a later valid file with the same area key upgrades an earlier None.
+                        if include_areas && !area_bounds.get(&key).is_some_and(Option::is_some) {
                             area_bounds.insert(
                                 key.clone(),
                                 area(entry, &mut sidecars, &mut decoder, cancel),

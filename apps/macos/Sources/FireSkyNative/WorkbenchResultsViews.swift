@@ -257,11 +257,8 @@ private struct WorkActionSummaryView: View {
     }
 
     private var withinNowcastWindow: Bool {
-        guard let raw = reminderBest?.time else { return false }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let date = iso.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
-        guard let date else { return false }
+        guard let raw = reminderBest?.time,
+              let date = ForecastComparison.parseISO8601(raw) else { return false }
         return abs(date.timeIntervalSinceNow) <= 4 * 3600
     }
 
@@ -510,11 +507,7 @@ private struct WorkReminderControl: View {
 
     private var parsedBestTime: Date? {
         guard let bestTime else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: bestTime) { return date }
-        formatter.formatOptions = .withInternetDateTime
-        return formatter.date(from: bestTime)
+        return ForecastComparison.parseISO8601(bestTime)
     }
 
     private func scheduledTime(_ date: Date) -> String {
@@ -808,8 +801,12 @@ struct WorkResultsView: View {
                 } else {
                     ScrollView {
                         WorkHeroView()
-                            .padding(.trailing, 2)
+                            .padding(.horizontal, 6)
+                            .padding(.top, 2)
+                            .padding(.bottom, 8)
                     }
+                    .padding(.horizontal, -6)
+                    .padding(.top, -2)
                     .defaultScrollAnchor(.top)
                     .scrollIndicators(.hidden)
                 }
@@ -829,8 +826,12 @@ struct WorkResultsView: View {
                             pinnedTabBar
                         }
                     }
-                    .padding(.trailing, 2)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 2)
+                    .padding(.bottom, 8)
                 }
+                .padding(.horizontal, -6)
+                .padding(.top, -2)
                 .defaultScrollAnchor(.top)
                 .scrollIndicators(.hidden)
             }
@@ -1418,7 +1419,7 @@ struct WorkComparisonCurveView: View {
                     lineSwatch("EC", coolAccent, dashed: true)
                 }.font(.system(size: 10)).foregroundStyle(.secondary)
             }
-            summaryChips(points: points, peak: peak)
+            summaryChips(points: points, peak: peak, aod: aod)
             qualityChart(points: points, selectedDate: selectedDate)
             ratioChart(ratios)
             aodChart(aod)
@@ -1426,8 +1427,8 @@ struct WorkComparisonCurveView: View {
         }.padding(11).workSurface()
     }
 
-    private func summaryChips(points: [ForecastCurvePoint], peak: ForecastCurvePoint?) -> some View {
-        let aodValues = comparison.aodCurve(timezone: timezone).map(\.quality)
+    private func summaryChips(points: [ForecastCurvePoint], peak: ForecastCurvePoint?, aod: [ForecastCurvePoint]) -> some View {
+        let aodValues = aod.map(\.quality)
         let modelValidityText: String = {
             let parts: [String] = ForecastComparison.models.compactMap { m in
                 let steps = comparison.report(m)?["steps"] as? [JSONObject] ?? []

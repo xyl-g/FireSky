@@ -1803,7 +1803,7 @@ pub(crate) fn download_targets_with_base(
                         let _ = first_error
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .replace(e);
+                            .get_or_insert(e);
                     }
                 }
             });

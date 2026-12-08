@@ -72,6 +72,17 @@ logging:
 
 ### 3.3 Native scorer knobs (performance / debugging — leave defaults)
 
+Rust sounding and fire-cloud diagnostics:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FIRESKY_INCLUDE_SOUNDING_LEVELS` | Desktop point: on; regional ranking: off | `1/true/on` enables, `0/false/off` disables. Adds GFS 100/150/900/950/975/1000 hPa, 2 m temperature/dewpoint and 10 m wind; EC adds 100/150/1000 hPa and available 10 m wind. Explicit request configuration takes precedence. |
+| `FIRESKY_NATIVE_SOLAR_CLOUD_MODEL` | `legacy` | `er_markov` opts into two-state solar-path transmission with temperature-dependent extinction and 1 km substeps. Quality thresholds have not been recalibrated for this model. Compare freshly computed results. |
+
+Optional arrays leave the GFS 11-level, EC 9-level and 24-column scoring contracts intact. Old caches remain readable with sounding limitations. When downloading is allowed, old EC/GFS raw caches attempt a sounding upgrade and fall back on non-cancelled failure; unavailable optional fields remain optional. `derived_cache` persists optional sounding arrays and upgrades legacy entries once when sounding is requested. Saved reports are not rewritten.
+
+The diagnostic RPC `compute_fire_cloud_probe` and HTTP `POST /api/v1/firesky/forecasts/probe` default to `mode="hybrid"`; `sunsetbot_compat` selects upstream empirical optics. This setting is independent of the national scorer environment variable. Probe/Skew-T chart UI is not yet wired into apps; macOS Settings includes the `FIRESKY_NATIVE_SOLAR_CLOUD_MODEL` (`legacy` / `er_markov`, default `legacy`) selector.
+
 All optional; defaults are production values. The authoritative list:
 `grep -rhoE 'FIRESKY_[A-Z0-9_]+' engine/src | sort -u`.
 

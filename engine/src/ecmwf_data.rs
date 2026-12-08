@@ -100,6 +100,7 @@ pub struct Config {
     pub lock_timeout_seconds: f64,
     pub request_attempts: u32,
     pub retry_seconds: f64,
+    pub include_sounding_levels: Option<bool>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -112,6 +113,7 @@ impl Default for Config {
             lock_timeout_seconds: 300.0,
             request_attempts: 3,
             retry_seconds: 1.0,
+            include_sounding_levels: None,
         }
     }
 }
@@ -279,6 +281,12 @@ fn metadata_matches(stored: &Value, config: &Config, cycle: DateTime<Utc>, hour:
     let mut normalized = stored.clone();
     if let Some(obj) = normalized.as_object_mut() {
         obj.insert("source".into(), json!(config.source));
+        obj.remove("sounding_extra_levels_hpa");
+        obj.remove("sounding_extra_params");
+        obj.remove("sounding_requested");
+        if let Some(params) = obj.get_mut("surface_params").and_then(Value::as_array_mut) {
+            params.retain(|item| !matches!(item.as_str(), Some("10u" | "10v")));
+        }
     }
     [CLOUD_PARAMS.as_slice(), LEGACY_CLOUD_PARAMS.as_slice()]
         .iter()
@@ -428,6 +436,8 @@ struct Transfer {
     header_probe_ms: f64,
     copy_buffer: Vec<u8>,
 }
+type PartSelection = (Vec<(u64, u64)>, Vec<&'static str>);
+
 impl Transfer {
     fn new(config: Config, cancel: Option<Arc<AtomicBool>>) -> Result<Self, String> {
         let client = shared_http_client()?;
@@ -621,17 +631,29 @@ impl Transfer {
         );
         Ok(records)
     }
+    #[cfg(test)]
     fn select_part_ranges(
         rows: &[IndexRecord],
         hour: i64,
         kind: &str,
-    ) -> Result<(Vec<(u64, u64)>, Vec<&'static str>), String> {
+    ) -> Result<PartSelection, String> {
+        Self::select_part_ranges_with_sounding(rows, hour, kind, false)
+    }
+
+    fn select_part_ranges_with_sounding(
+        rows: &[IndexRecord],
+        hour: i64,
+        kind: &str,
+        include_sounding: bool,
+    ) -> Result<PartSelection, String> {
         let mut ranges = Vec::<(u64, u64)>::new();
         let mut has_tcc = false;
         let mut has_hcc = false;
         let mut has_mcc = false;
         let mut has_lcc = false;
         let mut has_sp = false;
+        let mut has_10u = false;
+        let mut has_10v = false;
         let hour_text = hour.to_string();
         for row in rows.iter() {
             if row.request_type.as_deref() != Some("fc") || row.step.as_deref() != Some(&hour_text)
@@ -642,12 +664,16 @@ impl Transfer {
             let selected = match kind {
                 "pl" => {
                     row.levtype.as_deref() == Some("pl")
-                        && PRESSURE.contains(&name)
                         && row
                             .levelist
                             .as_deref()
                             .and_then(|v| v.parse::<i32>().ok())
-                            .is_some_and(|v| ecmwf::LEVELS.contains(&v))
+                            .is_some_and(|v| {
+                                (ecmwf::LEVELS.contains(&v) && PRESSURE.contains(&name))
+                                    || (include_sounding
+                                        && ecmwf::SOUNDING_EXTRA_LEVELS.contains(&v)
+                                        && ["gh", "r", "t", "u", "v"].contains(&name))
+                            })
                 }
                 "cloud" => {
                     let matched =
@@ -664,11 +690,14 @@ impl Transfer {
                     matched
                 }
                 "surface" => {
-                    let matched =
-                        row.levtype.as_deref() == Some("sfc") && ["2t", "2d", "sp"].contains(&name);
+                    let matched = row.levtype.as_deref() == Some("sfc")
+                        && (["2t", "2d", "sp"].contains(&name)
+                            || (include_sounding && ["10u", "10v"].contains(&name)));
                     if matched && name == "sp" {
                         has_sp = true;
                     }
+                    has_10u |= matched && name == "10u";
+                    has_10v |= matched && name == "10v";
                     matched
                 }
                 "terrain" => row.levtype.as_deref() == Some("sfc") && name == "z",
@@ -707,7 +736,7 @@ impl Transfer {
             }
             merged.push((start, len));
         }
-        let selected_params = if kind == "cloud" {
+        let mut selected_params = if kind == "cloud" {
             if has_hcc && has_mcc && has_lcc {
                 CLOUD_PARAMS.to_vec()
             } else {
@@ -722,6 +751,12 @@ impl Transfer {
         } else {
             Vec::new()
         };
+        if has_10u {
+            selected_params.push("10u");
+        }
+        if has_10v {
+            selected_params.push("10v");
+        }
         Ok((merged, selected_params))
     }
 
@@ -774,7 +809,12 @@ impl Transfer {
         out: &mut File,
     ) -> Result<Vec<&'static str>, String> {
         let rows = self.index(cycle, hour)?;
-        let (merged, cloud_params) = Self::select_part_ranges(&rows, hour, kind)?;
+        let (merged, cloud_params) = Self::select_part_ranges_with_sounding(
+            &rows,
+            hour,
+            kind,
+            crate::sounding::enabled(self.config.include_sounding_levels, true),
+        )?;
         let url = self.config.url(cycle, hour, "grib2")?;
         self.copy_merged_ranges(&url, merged, out)?;
         Ok(cloud_params)
@@ -789,9 +829,12 @@ impl Transfer {
         out: &mut File,
     ) -> Result<(Vec<&'static str>, Vec<&'static str>), String> {
         let rows = self.index(cycle, hour)?;
-        let (pl_ranges, _) = Self::select_part_ranges(&rows, hour, "pl")?;
-        let (cloud_ranges, cloud_params) = Self::select_part_ranges(&rows, hour, "cloud")?;
-        let (surface_ranges, surface_params) = Self::select_part_ranges(&rows, hour, "surface")?;
+        let sounding = crate::sounding::enabled(self.config.include_sounding_levels, true);
+        let (pl_ranges, _) = Self::select_part_ranges_with_sounding(&rows, hour, "pl", sounding)?;
+        let (cloud_ranges, cloud_params) =
+            Self::select_part_ranges_with_sounding(&rows, hour, "cloud", sounding)?;
+        let (surface_ranges, surface_params) =
+            Self::select_part_ranges_with_sounding(&rows, hour, "surface", sounding)?;
         let mut combined =
             Vec::with_capacity(pl_ranges.len() + cloud_ranges.len() + surface_ranges.len());
         combined.extend(pl_ranges);
@@ -902,6 +945,40 @@ fn download(
     allow: bool,
     refresh_legacy: bool,
 ) -> Result<Value, String> {
+    download_with(
+        transfer,
+        cycle,
+        hour,
+        allow,
+        refresh_legacy,
+        |config, cycle, hour, target| cached(codes, config, cycle, hour, target),
+        |transfer, cycle, hour, out_file, out_path| {
+            let (cloud_params, surface_params) = transfer.hour_parts(cycle, hour, out_file)?;
+            transfer.part(cycle, 0, "terrain", out_file)?;
+            let started = Instant::now();
+            let probe = ecmwf::probe_basic(codes, out_path, cycle, hour)?;
+            transfer.header_probe_ms += started.elapsed().as_secs_f64() * 1000.0;
+            Ok((cloud_params, surface_params, probe))
+        },
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn download_with(
+    transfer: &mut Transfer,
+    cycle: DateTime<Utc>,
+    hour: i64,
+    allow: bool,
+    refresh_legacy: bool,
+    mut probe_cached: impl FnMut(&Config, DateTime<Utc>, i64, &Path) -> Result<(Value, bool), String>,
+    mut fetch_remote: impl FnMut(
+        &mut Transfer,
+        DateTime<Utc>,
+        i64,
+        &mut File,
+        &Path,
+    ) -> Result<(Vec<&'static str>, Vec<&'static str>, Value), String>,
+) -> Result<Value, String> {
     let target = path(&transfer.config.cache_dir, cycle, hour);
     fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
     let lock = target.with_file_name(format!(
@@ -913,14 +990,29 @@ fn download(
     })
     .map_err(|e| e.replace("GFS", "EC"))?;
     let mut upgrading_legacy = false;
+    let mut fallback_probe: Option<Value> = None;
     let cached_hit = if regular(&target)? {
         let started = Instant::now();
-        match cached(codes, &transfer.config, cycle, hour, &target) {
+        match probe_cached(&transfer.config, cycle, hour, &target) {
             Ok((probe, has_layer_clouds)) => {
                 transfer.header_probe_ms += started.elapsed().as_secs_f64() * 1000.0;
-                if !allow || !refresh_legacy || has_layer_clouds {
+                let wants_sounding =
+                    crate::sounding::enabled(transfer.config.include_sounding_levels, true);
+                let sounding_attempted = fs::read(sidecar(&target))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|v| v["sounding_requested"].as_bool() == Some(true));
+                if !allow
+                    || (!refresh_legacy || has_layer_clouds)
+                        && (!wants_sounding || sounding_attempted)
+                {
                     Some(probe)
                 } else {
+                    if !refresh_legacy || has_layer_clouds {
+                        // Existing cache already satisfies cloud coverage; retain it as
+                        // a fallback if a sounding-only upgrade fails offline.
+                        fallback_probe = Some(probe);
+                    }
                     upgrading_legacy = true;
                     None
                 }
@@ -946,51 +1038,72 @@ fn download(
         // Check metadata destination before any network work or publication.
         regular(&sidecar(&target))?;
         let parent = target.parent().unwrap();
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".firesky-ec-bundle-")
-            .tempfile_in(parent)
-            .map_err(|e| e.to_string())?;
-        let (cloud_params, surface_params) =
-            transfer.hour_parts(cycle, hour, temporary.as_file_mut())?;
-        transfer.part(cycle, 0, "terrain", temporary.as_file_mut())?;
-        let started = Instant::now();
-        let probe = ecmwf::probe_basic(codes, temporary.path(), cycle, hour)?;
-        transfer.header_probe_ms += started.elapsed().as_secs_f64() * 1000.0;
-        temporary.as_file().sync_all().map_err(|e| e.to_string())?;
-        let mut meta = tempfile::Builder::new()
-            .prefix(".firesky-ec-meta-")
-            .tempfile_in(parent)
-            .map_err(|e| e.to_string())?;
-        serde_json::to_writer(
-            &mut meta,
-            &metadata_with_params(
-                &transfer.config,
-                cycle,
-                hour,
-                &cloud_params,
-                &surface_params,
-            ),
-        )
-        .map_err(|e| e.to_string())?;
-        meta.as_file().sync_all().map_err(|e| e.to_string())?;
-        if !upgrading_legacy && regular(&target)? {
-            return Err("EC cache target appeared during download".into());
+        let mut stage_upgrade =
+            || -> Result<(tempfile::NamedTempFile, tempfile::NamedTempFile, Value), String> {
+                let mut temporary = tempfile::Builder::new()
+                    .prefix(".firesky-ec-bundle-")
+                    .tempfile_in(parent)
+                    .map_err(|e| e.to_string())?;
+                let temp_path = temporary.path().to_path_buf();
+                let (cloud_params, surface_params, probe) = fetch_remote(
+                    transfer,
+                    cycle,
+                    hour,
+                    temporary.as_file_mut(),
+                    &temp_path,
+                )?;
+                temporary.as_file().sync_all().map_err(|e| e.to_string())?;
+                let mut meta = tempfile::Builder::new()
+                    .prefix(".firesky-ec-meta-")
+                    .tempfile_in(parent)
+                    .map_err(|e| e.to_string())?;
+                let mut stored_metadata = metadata_with_params(
+                    &transfer.config,
+                    cycle,
+                    hour,
+                    &cloud_params,
+                    &surface_params,
+                );
+                if crate::sounding::enabled(transfer.config.include_sounding_levels, true) {
+                    stored_metadata["sounding_requested"] = json!(true);
+                }
+                serde_json::to_writer(&mut meta, &stored_metadata).map_err(|e| e.to_string())?;
+                meta.as_file().sync_all().map_err(|e| e.to_string())?;
+                Ok((temporary, meta, probe))
+            };
+        match stage_upgrade() {
+            Ok((temporary, meta, probe)) => {
+                if !upgrading_legacy && regular(&target)? {
+                    return Err("EC cache target appeared during download".into());
+                }
+                let meta_path = sidecar(&target);
+                regular(&meta_path)?;
+                // Persist bundle first so a failed persist never strips an existing
+                // valid bundle's metadata sidecar; tempfile::persist atomically replaces
+                // existing destinations on both Unix and Windows.
+                temporary
+                    .persist(&target)
+                    .map_err(|e| format!("ec: persist bundle: {}", e.error.to_string()))?;
+                meta.persist(&meta_path)
+                    .map_err(|e| format!("ec: persist meta: {}", e.error.to_string()))?;
+                #[cfg(unix)]
+                File::open(parent)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| e.to_string())?;
+                (false, probe)
+            }
+            Err(error) => {
+                if !error.contains("cancelled") {
+                    if let Some(probe) = fallback_probe {
+                        (true, probe)
+                    } else {
+                        return Err(error);
+                    }
+                } else {
+                    return Err(error);
+                }
+            }
         }
-        let meta_path = sidecar(&target);
-        regular(&meta_path)?;
-        // Persist bundle first so a failed persist never strips an existing
-        // valid bundle's metadata sidecar; tempfile::persist atomically replaces
-        // existing destinations on both Unix and Windows.
-        temporary
-            .persist(&target)
-            .map_err(|e| format!("ec: persist bundle: {}", e.error.to_string()))?;
-        meta.persist(&meta_path)
-            .map_err(|e| format!("ec: persist meta: {}", e.error.to_string()))?;
-        #[cfg(unix)]
-        File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())?;
-        (false, probe)
     };
     Ok(
         json!({"path":target,"cache_hit":hit,"probe":probe,"identity":source_identity(&target)?,
@@ -1345,6 +1458,38 @@ mod tests {
     }
 
     #[test]
+    fn sounding_index_additions_are_optional_and_legacy_metadata_still_matches() {
+        let make = |param: &str, level: &str, kind: &str, offset: u64| {
+            serde_json::from_value::<IndexRecord>(json!({
+            "param":param,"levelist":level,"levtype":kind,"type":"fc","step":"9","_offset":offset,"_length":20
+        })).unwrap()
+        };
+        let rows = vec![
+            make("t", "500", "pl", 0),
+            make("t", "100", "pl", 20),
+            make("w", "100", "pl", 40),
+            make("u", "150", "pl", 60),
+            make("2t", "", "sfc", 80),
+            make("2d", "", "sfc", 100),
+            make("10u", "", "sfc", 120),
+            make("10v", "", "sfc", 140),
+        ];
+        let (old, _) = Transfer::select_part_ranges_with_sounding(&rows, 9, "pl", false).unwrap();
+        let (enhanced, _) =
+            Transfer::select_part_ranges_with_sounding(&rows, 9, "pl", true).unwrap();
+        assert_eq!(old, vec![(0, 20)]);
+        assert_eq!(enhanced, vec![(0, 40), (60, 20)]);
+        let (_, surface) =
+            Transfer::select_part_ranges_with_sounding(&rows, 9, "surface", true).unwrap();
+        assert_eq!(surface, vec!["z", "2t", "2d", "10u", "10v"]);
+        let config = Config::default();
+        let cycle = parse_cycle("2026-12-01T12:00:00Z").unwrap();
+        let mut meta = metadata_with_params(&config, cycle, 9, &CLOUD_PARAMS, &surface);
+        meta["sounding_requested"] = json!(true);
+        assert!(metadata_matches(&meta, &config, cycle, 9));
+    }
+
+    #[test]
     fn cycle_cached_requires_a_matching_metadata_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
@@ -1462,5 +1607,67 @@ mod tests {
         let err = transfer.sleep_cancellable(10.0).unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn sounding_upgrade_falls_back_to_existing_ec_bundle_unless_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            cache_dir: dir.path().to_owned(),
+            include_sounding_levels: Some(true),
+            ..Default::default()
+        };
+        let cycle = parse_cycle("2026-12-05T00:00:00Z").unwrap();
+        let hour = 9;
+        let target = path(&config.cache_dir, cycle, hour);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"cached-ec-bundle").unwrap();
+        let legacy_meta = metadata_with_params(&config, cycle, hour, &CLOUD_PARAMS, &LEGACY_SURFACE);
+        let legacy_meta_bytes = serde_json::to_vec(&legacy_meta).unwrap();
+        fs::write(sidecar(&target), &legacy_meta_bytes).unwrap();
+        let expected_probe = json!({"tcc": true, "layer_clouds": true});
+
+        let mut transfer = Transfer::new(config.clone(), None).unwrap();
+        let fallback = download_with(
+            &mut transfer,
+            cycle,
+            hour,
+            true,
+            true,
+            |_cfg, _cycle, _hour, _path| Ok((expected_probe.clone(), true)),
+            |_transfer, _cycle, _hour, _file, _path| Err("upstream 503".into()),
+        )
+        .unwrap();
+        assert_eq!(fallback["cache_hit"], true);
+        assert_eq!(fallback["probe"], expected_probe);
+        assert_eq!(fs::read(&target).unwrap(), b"cached-ec-bundle");
+        assert_eq!(fs::read(sidecar(&target)).unwrap(), legacy_meta_bytes);
+
+        let mut transfer_cancel = Transfer::new(config.clone(), None).unwrap();
+        let cancel_err = download_with(
+            &mut transfer_cancel,
+            cycle,
+            hour,
+            true,
+            true,
+            |_cfg, _cycle, _hour, _path| Ok((expected_probe.clone(), true)),
+            |_transfer, _cycle, _hour, _file, _path| Err("desktop operation cancelled".into()),
+        )
+        .unwrap_err();
+        assert!(cancel_err.contains("cancelled"));
+
+        // Layer-cloud-missing legacy bundles do NOT fall back when refresh_legacy is true.
+        let mut transfer_layer = Transfer::new(config, None).unwrap();
+        let layer_err = download_with(
+            &mut transfer_layer,
+            cycle,
+            hour,
+            true,
+            true,
+            |_cfg, _cycle, _hour, _path| Ok((expected_probe.clone(), false)),
+            |_transfer, _cycle, _hour, _file, _path| Err("upstream 503".into()),
+        )
+        .unwrap_err();
+        assert_eq!(layer_err, "upstream 503");
     }
 }

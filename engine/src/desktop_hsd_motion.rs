@@ -540,13 +540,15 @@ fn pair_motion(
     let column_inverse = planner.plan_fft_inverse(height);
     let cloud_mask_threshold =
         thermal_cloud_mask_threshold(&previous.values, &latest.values, &finite);
+    let hann_x: Vec<f64> = (0..width).map(|x| hann_weight(x, width)).collect();
     let mut previous_fft = Vec::with_capacity(previous_work.len());
     let mut latest_fft = Vec::with_capacity(latest_work.len());
     for y in 0..height {
         let wy = hann_weight(y, height);
-        for x in 0..width {
-            let idx = y * width + x;
-            let hann = wy * hann_weight(x, width);
+        let row_off = y * width;
+        for (x, &wx) in hann_x.iter().enumerate() {
+            let idx = row_off + x;
+            let hann = wy * wx;
             let prev_mask =
                 thermal_cloud_mask_weight(previous.values[idx], finite[idx], cloud_mask_threshold);
             let latest_mask =

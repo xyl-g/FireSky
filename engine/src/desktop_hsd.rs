@@ -222,8 +222,9 @@ fn cached_payload(
     let payload = cache.remove(position)?;
     let in_window = payload.frame.valid_time + max_age >= reference
         && payload.frame.valid_time + Duration::minutes(5) <= reference;
-    cache.push_back(payload.clone());
-    Some(in_window.then_some(payload))
+    let result = in_window.then(|| payload.clone());
+    cache.push_back(payload);
+    Some(result)
 }
 
 fn remember_payload(payload: FramePayload) {

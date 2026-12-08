@@ -458,24 +458,37 @@ fn current_cache(
         source,
     )?;
     let selected = if exact {
-        let mut hits = BTreeMap::new();
-        for &target in targets {
-            let siblings = siblings_by_time.get(&target).cloned().unwrap_or_default();
-            if let Some(selection) = cams_cache::select_with_key_for_source(
+        if siblings_by_time.is_empty() {
+            let required: BTreeSet<_> = targets.iter().copied().collect();
+            cams_cache::select_with_key_for_source(
                 root,
                 area.bounds,
-                &[target].into_iter().collect(),
+                &required,
                 &area.key,
                 coverage.as_ref(),
-                &siblings,
+                &[],
                 source,
             )?
-            .remove(&target)
-            {
-                hits.insert(target, selection);
+        } else {
+            let mut hits = BTreeMap::new();
+            for &target in targets {
+                let siblings = siblings_by_time.get(&target).cloned().unwrap_or_default();
+                if let Some(selection) = cams_cache::select_with_key_for_source(
+                    root,
+                    area.bounds,
+                    &[target].into_iter().collect(),
+                    &area.key,
+                    coverage.as_ref(),
+                    &siblings,
+                    source,
+                )?
+                .remove(&target)
+                {
+                    hits.insert(target, selection);
+                }
             }
+            hits
         }
-        hits
     } else {
         BTreeMap::new()
     };

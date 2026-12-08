@@ -432,6 +432,7 @@ fn report(
                     timeout_seconds: 45.0,
                     lock_timeout_seconds: 300.0,
                     download_attempts: 4,
+                    include_sounding_levels: None,
                 },
                 shared,
             )?;
@@ -722,6 +723,7 @@ pub(crate) fn execute_cancellable(params: Params, cancel: &AtomicBool) -> Result
                                 timeout_seconds: 45.0,
                                 lock_timeout_seconds: 300.0,
                                 download_attempts: 4,
+                                include_sounding_levels: None,
                             },
                             shared,
                         )?;

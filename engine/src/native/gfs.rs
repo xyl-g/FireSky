@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 pub const PRESSURE_LEVELS: [i32; 11] = [200, 250, 300, 400, 500, 600, 700, 750, 800, 850, 925];
+pub const SOUNDING_EXTRA_LEVELS: [i32; 6] = [100, 150, 900, 950, 975, 1000];
 pub const FEATURE_FIELDS: usize = 20;
 pub const MAX_FEATURE_ROWS: usize = 500_000;
 pub type FieldKey = (String, i32, String);
@@ -10,9 +11,15 @@ pub type FieldKey = (String, i32, String);
 pub fn keep_field(level_type: &str, level: i32, name: &str) -> bool {
     match level_type {
         "isobaricInhPa" => {
-            PRESSURE_LEVELS.contains(&level) || [1000, 975, 950, 900].contains(&level)
+            PRESSURE_LEVELS.contains(&level) || SOUNDING_EXTRA_LEVELS.contains(&level)
         }
-        "surface" => level == 0 && ["orog", "vis", "prate", "t", "dpt"].contains(&name),
+        "surface" => {
+            level == 0 && ["orog", "vis", "prate", "t", "dpt", "sp", "pres"].contains(&name)
+        }
+        "heightAboveGround" => {
+            (level == 2 && ["2t", "t", "2d", "dpt"].contains(&name))
+                || (level == 10 && ["10u", "u", "10v", "v"].contains(&name))
+        }
         "highCloudLayer" | "middleCloudLayer" | "lowCloudLayer" => [
             "hcc", "avg_hcc", "hcdc", "tcc", "tcdc", "mcc", "avg_mcc", "mcdc", "lcc", "avg_lcc",
             "lcdc",
@@ -259,9 +266,13 @@ mod tests {
     #[test]
     fn field_contract_keeps_diagnostics_but_not_unsupported_levels() {
         assert!(keep_field("isobaricInhPa", 975, "rwmr"));
-        assert!(!keep_field("isobaricInhPa", 100, "r"));
+        assert!(keep_field("isobaricInhPa", 100, "r"));
         assert!(keep_field("highCloudTop", 0, "avg_pres"));
-        assert!(!keep_field("heightAboveGround", 2, "t"));
+        assert!(keep_field("heightAboveGround", 2, "t"));
+        assert!(keep_field("heightAboveGround", 2, "dpt"));
+        assert!(keep_field("heightAboveGround", 10, "u"));
+        assert!(keep_field("heightAboveGround", 10, "v"));
+        assert!(!keep_field("heightAboveGround", 80, "u"));
     }
 
     #[test]

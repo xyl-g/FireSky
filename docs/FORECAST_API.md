@@ -115,6 +115,7 @@ GET /api/v1/firesky/forecasts/national/contract
 | GET | `/points/metadata?lat=...&lon=...` | 坐标对应时区、海拔 |
 | POST | `/forecasts` | 启动单点模式任务 |
 | POST | `/forecasts/compute` | 同步单点预测，完成后直接返回结果 |
+| POST | `/forecasts/probe` | 基于已提供剖面计算霞光探针（仅内联 `cross_section`，本地 RPC `compute_fire_cloud_probe` 另支持 `cross_section_params`），合同见 §7.4 |
 | POST | `/forecasts/nowcast` | 启动单点实况任务 |
 | POST | `/forecasts/nowcast/compute` | 同步单点实况 |
 | POST | `/forecasts/national` | 启动区域任务；结果为精简摘要 |
@@ -606,7 +607,7 @@ GET /api/v1/firesky/forecasts/national/cross-section
 | `offset_minutes` | 模式事件时间轴上的精确 5 分钟时刻；默认 0 |
 | `profile_key` | 优先使用单点响应 `cross_section_request` 给出的原值 |
 
-这不是任意两点连线剖面，也没有公共参数任意指定剖面方向；剖面按太阳方位生成。模式剖面默认距离 `0..1000 km`，每 25 km 采样。
+此 GET 路由按太阳方位生成剖面。底层 RPC `build_stored_cross_section` 及本地 RPC `compute_fire_cloud_probe` 的 `cross_section_params` 额外支持 `bearing_deg`（`0 <= bearing_deg < 360`）；未指定时使用太阳方位。输出 `bearing_deg`、`bearing_source=custom|solar-azimuth` 并保留 `solar_azimuth_deg`。模式剖面默认距离 `0..1000 km`，每 25 km 采样。
 
 主要响应：
 
@@ -656,6 +657,60 @@ GET /api/v1/firesky/map-frames?token=返回的map_token&time=返回的map_times�
 GET `/forecasts/national/diagnostic` 要求已经存在的诊断包 token，返回选点 `lat`、`lon`、`observer_name`、`diagnostic`。
 
 当前公共精简摘要没有稳定暴露该 token，不能把此接口当成“任意区域摘要点自动都有完整诊断”。前端代码中另一个 `/forecast/jobs/{job_id}/diagnostic` 调用路径没有在本 FastAPI 服务注册，不应照抄为可用 API。
+
+### 7.4 霞光探针与探空旁路
+
+```http
+POST /api/v1/firesky/forecasts/probe
+Content-Type: application/json
+```
+
+HTTP 接口仅接受内联 `cross_section`（§7.1 的剖面对象）；提交 `cross_section_params` 或参数校验失败时返回 `400 Bad Request`（注意本地 RPC `compute_fire_cloud_probe` 仍二选一支持 `cross_section` 或 `cross_section_params`（与 `build_stored_cross_section` 相同的已保存来源参数，可带 `bearing_deg`），不可同时提供）。此接口复用有界原生 worker 槽并在 `spawn_blocking` 中执行，不主动下载新模型。worker 满时返回 429。
+
+```json
+{
+  "cross_section": { "...": "§7.1 的剖面对象" },
+  "mode": "hybrid",
+  "cloud_base_asl_m": 8000,
+  "aod550": 0.15
+}
+```
+
+本地 RPC `compute_fire_cloud_probe` 也可改为传入 `cross_section_params`（其中身份须替换为实际保存来源）：
+
+```json
+{
+  "cross_section_params": {
+    "source_path": "/absolute/path/cross_section_source.json",
+    "source_identity": {"bytes": 1234, "sha256": "实际来源摘要"},
+    "point": {"lat": 30, "lon": 120, "elevation_m": 0, "timezone_name": "Asia/Shanghai"},
+    "offset_minutes": 0,
+    "bearing_deg": 270
+  },
+  "mode": "hybrid",
+  "cloud_base_asl_m": 8000,
+  "aod550": 0.15
+}
+```
+
+可选参数：`solar_elevation_deg`（几何角）、`aerosol_scale_height_km`（0.2–10）、`angstrom_exponent`（0–3）、`cloud_overlap_points`（温度/水平 km/垂直 km 三元组，最多 100）、`cloud_phase_points`（温度/消光 km⁻¹ 二元组，最多 100）、`custom_parcel={p_hpa,t_c}`。自定义气块的水汽来自该气压处的环境露点。
+
+| 口径 | `hybrid`（默认） | `sunsetbot_compat` |
+| --- | --- | --- |
+| 云消光 | 有效水冰混合比优先采用物理光学厚度，否则温度经验表 | 温度经验表、局地仰角 ≤5° |
+| 臭氧 | 17 点 Chappuis 截面、完整球面高空路径 | 固定 600 nm 光学厚度 0.5 的经验曲线 |
+| 调色 | 逐波长散射增强、log-Reinhard、IEC sRGB | 上游蓝天校色、共享最大散射增强、sqrt 曝光、2.2 gamma |
+| 气溶胶标高优先级 | 手动 → 探空干稳定度 → 1.4 km | 手动 → 探空干稳定度 → 2.0 km |
+
+输出合同为 `firesky-fire-cloud-probe-v1`：`selected_ray` 独占 400–700 nm 的 `intensity_1nm`、`transmittance_1nm`（各 301 点）；`fan_rays` 为 50 条、`reference_rays` 为 5 条，均只带几何和颜色摘要。折线以 km/m 输出，标高取整到米，自动点报告每 20 km、交互每 10 km 保留一点；积分步长仍为 1 km。扇面在剖面时间 ±180 min 内以天文太阳位置反查当地时刻，无交点时回退显式高度角扫描；`spectral_series` 为五波段强度，并非模型随时间演变的预报。
+
+`palette.hex_grid` 为 10 行 ×20 列；不附 200 份完整光谱。`sounding` 带 SB/MU/ML 抬升、CAPE/CIN（非负 J/kg）、LCL/LFC/EL、LI、切变/SRH/Bunkers/临界角及 CMA 风羽计数。缺少相应低层风覆盖时不填造风诊断。`ice_habits` 为五套文献近似规则的定性候选，标有 `qualitative_possible_habits_not_probability=true`，不代表概率或实测粒子。
+
+`origin_sounding` 只从原点最多四邻格读取旁路数组，进行双线性与双时次插值，按气压降序合并（核心层优先）。数组：`sounding_surface[cells,5]=[sp_pa,t2m_k,d2m_k,u10,v10]`；`sounding_extra[cells,k,5]=[gh_m,t_k,rh_pct,u,v]`，伴随 `sounding_extra_levels_hpa[k]`，缺测为 NaN。有效地面气压用于剔除地下等压面，地面锚点位于观测者海拔。`completeness` 为 `full-skewt`、`surface-anchored` 或 `core-only`；即使带部分额外层但无地面锚点，仍保守标为 `core-only`，实际层次见 `pressure_levels_hpa`。
+
+剖面另带 `fields.cloud_path_transmission_markov`、`cloud_path_diagnostic.er_markov.mean_abs_diff` 与观测者高度对应的 `effective_earth_radius_km_isa_at_observer`。它们是并排诊断，不替换默认评分。点报告在 `spectral_color` 增补 `path_coupled_hex`、`path_tau_cloud`、`path_terrain_blocked` 等字段，注明 `path_time_local`；路径变暗不会把正质量评分改写成“No Visible Glow”。
+
+算法归属：`windy-plugin-fire-cloud-probe` v0.4.57，锁定 `9da250204b17d8952cd28b954e1e86e8f7ed706c`（MIT），许可证在 `third_party/windy-plugin-fire-cloud-probe-LICENSE`。基础云属采用 FireSky 自有高度/气压族启发规则，再叠加上游不稳定度修正；未引入无许可证的 `@sedimentary-cloud/cloud-genus`。以上均是诊断近似，不是完整辐射传输或云微物理求解。
 
 ## 8. 异步任务、SSE 和错误处理
 

@@ -56,6 +56,7 @@ struct Job {
     defer_result: bool,
     payload: Value,
     status: &'static str,
+    finalizing: bool,
     result: Option<Value>,
     error: Option<String>,
     created: Instant,
@@ -233,6 +234,32 @@ async fn dispatch(app: &App, method: &str, params: Value) -> ApiResult {
 async fn hello(State(app): State<App>) -> ApiResult {
     dispatch(&app, "hello", json!({})).await
 }
+
+async fn fire_cloud_probe(State(app): State<App>, Json(params): Json<Value>) -> ApiResult {
+    if params
+        .as_object()
+        .is_some_and(|m| m.contains_key("cross_section_params"))
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "cross_section_params is not supported on HTTP /forecasts/probe; provide inline cross_section".into(),
+        ));
+    }
+    let permit = app.slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "native workers are busy".into(),
+        )
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::probe::execute_rpc(params)
+            .map(Json)
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
 async fn health() -> Json<Value> {
     Json(json!({"status":"ok","engine":"firesky-rust","python_required":false}))
 }
@@ -404,7 +431,7 @@ async fn data_fetch(State(app): State<App>, Json(payload): Json<Value>) -> ApiRe
         "data-{:x}-{:x}",
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_nanos(),
         JOB_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
@@ -417,6 +444,7 @@ async fn data_fetch(State(app): State<App>, Json(payload): Json<Value>) -> ApiRe
             defer_result: false,
             payload: payload.clone(),
             status: "running",
+            finalizing: false,
             result: None,
             error: None,
             created: Instant::now(),
@@ -703,7 +731,7 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
         "http-{:x}-{:x}",
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_nanos(),
         JOB_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
@@ -736,6 +764,7 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
             defer_result: regional,
             payload: request_payload,
             status: "running",
+            finalizing: false,
             result: None,
             error: None,
             created: Instant::now(),
@@ -752,13 +781,28 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
             compute(&app.runtime, payload, regional, cancel)
         }))
         .unwrap_or_else(|_| Err("native forecast worker panicked".into()));
-        let mut jobs = app.lock_jobs();
-        if let Some(job) = jobs.get_mut(&task_id) {
-            // Serialize cancellation against both durable and in-memory completion.
-            if let Err(error) = task.finish(&outcome, job.cancel.load(Ordering::Acquire)) {
+        // Snapshot cancellation under a brief lock and mark finalizing so
+        // task.finish() (snapshot JSON + SHA-256 + fsync) runs outside the
+        // global jobs mutex without racing cancel_job.
+        let cancelled = {
+            let mut jobs = app.lock_jobs();
+            match jobs.get_mut(&task_id) {
+                Some(job) => {
+                    job.finalizing = true;
+                    Some(job.cancel.load(Ordering::Acquire))
+                }
+                None => None,
+            }
+        };
+        if let Some(cancelled) = cancelled {
+            if let Err(error) = task.finish(&outcome, cancelled) {
                 outcome = Err(format!("task history commit failed: {error}"));
             }
-            job.finish(outcome);
+            let mut jobs = app.lock_jobs();
+            if let Some(job) = jobs.get_mut(&task_id) {
+                job.finalizing = false;
+                job.finish(outcome);
+            }
         }
     });
     Ok(Json(json!({"job_id":id})))
@@ -934,7 +978,7 @@ async fn cancel_job(State(app): State<App>, Path(id): Path<String>) -> ApiResult
     let (request_id, status) = {
         let mut jobs = app.lock_jobs();
         let job = jobs.get_mut(&id).ok_or_else(missing_job)?;
-        if job.completed_at.is_some() {
+        if job.completed_at.is_some() || job.finalizing {
             return Err(ApiError(
                 StatusCode::CONFLICT,
                 "forecast job already finished".into(),
@@ -1197,6 +1241,7 @@ fn secured_router(workspace: &FsPath, runtime: Arc<Runtime>, policy: security::P
         .route("/desktop/{method}", post(workflow))
         .route("/forecasts", post(point_start))
         .route("/forecasts/compute", post(point_compute))
+        .route("/forecasts/probe", post(fire_cloud_probe))
         .route("/forecasts/nowcast", post(nowcast_start))
         .route("/forecasts/nowcast/compute", post(nowcast_compute))
         .route("/forecasts/national", post(regional_start))
@@ -1347,6 +1392,43 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_endpoint_computes_and_rejects_invalid_contracts() {
+        let (_dir, app) = test_app();
+        for (params, expected) in [
+            (
+                json!({"cross_section":crate::probe::test_section(),"cloud_base_asl_m":8000.0}),
+                StatusCode::OK,
+            ),
+            (
+                json!({"cross_section_params":{"source_path":"/tmp/x.json"}}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (json!({"cross_section":{}}), StatusCode::BAD_REQUEST),
+            (json!({"mode":"unknown"}), StatusCode::BAD_REQUEST),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("{PREFIX}/forecasts/probe"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(params.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                let value: Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 120_000).await.unwrap())
+                        .unwrap();
+                assert_eq!(value["contract"], "firesky-fire-cloud-probe-v1");
+            }
         }
     }
     #[tokio::test]
@@ -1506,6 +1588,7 @@ mod tests {
                 defer_result: false,
                 payload: json!({}),
                 status: "running",
+                finalizing: false,
                 result: None,
                 error: None,
                 created: Instant::now(),

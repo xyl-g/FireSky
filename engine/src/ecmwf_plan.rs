@@ -213,6 +213,8 @@ pub(crate) fn service_request(path: &Path) -> Result<ServiceRequest, String> {
         "cams_cache_dir":std::path::absolute(&input.cams_cache_dir).map_err(|e|e.to_string())?,
         "provider":{"source":input.ec.source,"resolution":input.ec.resolution,"base_url":input.ec.base_url},
         "engine_source":env!("FIRESKY_ENGINE_SOURCE_ID"),
+        "solar_cloud_model":crate::native::solar_cloud_model_name(),
+        "include_sounding_levels":crate::sounding::enabled(input.ec.include_sounding_levels,true),
         "timezone_database":chrono_tz::IANA_TZDB_VERSION,"native_abi":crate::native::NATIVE_ABI_VERSION,
         "architecture":std::env::consts::ARCH,"os":std::env::consts::OS,
     });

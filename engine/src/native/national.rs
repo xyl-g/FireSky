@@ -908,6 +908,182 @@ pub(crate) fn cloud_optical_depth_increment(blocking: f32, step_km: f32) -> f32 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolarCloudTransmissionModel {
+    Legacy,
+    ErMarkov,
+}
+
+const SOLAR_CLOUD_MODEL_UNINIT: u8 = 0;
+const SOLAR_CLOUD_MODEL_LEGACY: u8 = 1;
+const SOLAR_CLOUD_MODEL_ER_MARKOV: u8 = 2;
+
+static SOLAR_CLOUD_MODEL_ACTIVE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(SOLAR_CLOUD_MODEL_UNINIT);
+
+#[cfg(test)]
+thread_local! {
+    static SOLAR_CLOUD_MODEL_OVERRIDE: std::cell::Cell<Option<SolarCloudTransmissionModel>> = const {std::cell::Cell::new(None)};
+    static SOLAR_CLOUD_MODEL_ISOLATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
+#[cfg(test)]
+pub(crate) struct SolarCloudModelTestGuard {
+    prev_override: Option<SolarCloudTransmissionModel>,
+    prev_isolate: bool,
+}
+
+#[cfg(test)]
+impl Drop for SolarCloudModelTestGuard {
+    fn drop(&mut self) {
+        SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.set(self.prev_override));
+        SOLAR_CLOUD_MODEL_ISOLATE.with(|v| v.set(self.prev_isolate));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn isolate_solar_cloud_model_for_test() -> SolarCloudModelTestGuard {
+    let prev_override = SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.get());
+    let prev_isolate = SOLAR_CLOUD_MODEL_ISOLATE.with(|v| v.get());
+    SOLAR_CLOUD_MODEL_ISOLATE.with(|v| v.set(true));
+    let baseline = match SOLAR_CLOUD_MODEL_ACTIVE.load(AtomicOrdering::Acquire) {
+        SOLAR_CLOUD_MODEL_LEGACY => SolarCloudTransmissionModel::Legacy,
+        SOLAR_CLOUD_MODEL_ER_MARKOV => SolarCloudTransmissionModel::ErMarkov,
+        _ => match std::env::var("FIRESKY_NATIVE_SOLAR_CLOUD_MODEL").as_deref() {
+            Ok("er_markov") => SolarCloudTransmissionModel::ErMarkov,
+            _ => SolarCloudTransmissionModel::Legacy,
+        },
+    };
+    SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.set(Some(baseline)));
+    SolarCloudModelTestGuard {
+        prev_override,
+        prev_isolate,
+    }
+}
+
+pub(crate) fn parse_solar_cloud_model(value: &str) -> Result<SolarCloudTransmissionModel, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "legacy" => Ok(SolarCloudTransmissionModel::Legacy),
+        "er_markov" => Ok(SolarCloudTransmissionModel::ErMarkov),
+        _ => Err("solar_cloud_model must be legacy or er_markov".into()),
+    }
+}
+
+pub(crate) fn set_solar_cloud_model(model: SolarCloudTransmissionModel) {
+    #[cfg(test)]
+    if SOLAR_CLOUD_MODEL_ISOLATE.with(|v| v.get()) {
+        SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.set(Some(model)));
+        return;
+    }
+    let encoded = match model {
+        SolarCloudTransmissionModel::Legacy => SOLAR_CLOUD_MODEL_LEGACY,
+        SolarCloudTransmissionModel::ErMarkov => SOLAR_CLOUD_MODEL_ER_MARKOV,
+    };
+    SOLAR_CLOUD_MODEL_ACTIVE.store(encoded, AtomicOrdering::Release);
+}
+
+impl SolarCloudTransmissionModel {
+    #[inline]
+    fn configured() -> Self {
+        #[cfg(test)]
+        if let Some(model) = SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.get()) {
+            return model;
+        }
+        match SOLAR_CLOUD_MODEL_ACTIVE.load(AtomicOrdering::Acquire) {
+            SOLAR_CLOUD_MODEL_LEGACY => Self::Legacy,
+            SOLAR_CLOUD_MODEL_ER_MARKOV => Self::ErMarkov,
+            _ => {
+                let initial = match std::env::var("FIRESKY_NATIVE_SOLAR_CLOUD_MODEL").as_deref() {
+                    Ok("er_markov") => Self::ErMarkov,
+                    _ => Self::Legacy,
+                };
+                let encoded = match initial {
+                    Self::Legacy => SOLAR_CLOUD_MODEL_LEGACY,
+                    Self::ErMarkov => SOLAR_CLOUD_MODEL_ER_MARKOV,
+                };
+                match SOLAR_CLOUD_MODEL_ACTIVE.compare_exchange(
+                    SOLAR_CLOUD_MODEL_UNINIT,
+                    encoded,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => initial,
+                    Err(SOLAR_CLOUD_MODEL_ER_MARKOV) => Self::ErMarkov,
+                    Err(_) => Self::Legacy,
+                }
+            }
+        }
+    }
+    fn transmission(self, tau: f32, peak: f32) -> f32 {
+        match self {
+            Self::Legacy => cloud_transmission_from_path(tau, peak),
+            Self::ErMarkov => (-tau.max(0.0)).exp().clamp(0.0, 1.0),
+        }
+    }
+}
+
+pub(crate) fn solar_cloud_model_name() -> &'static str {
+    match SolarCloudTransmissionModel::configured() {
+        SolarCloudTransmissionModel::Legacy => "legacy",
+        SolarCloudTransmissionModel::ErMarkov => "er_markov",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SolarCloudPath {
+    model: SolarCloudTransmissionModel,
+    state: crate::probe::overlap::TwoStateMarkov,
+    previous_cloud: Option<f64>,
+    previous_height_m: f64,
+}
+
+impl SolarCloudPath {
+    fn new(height_m: f32) -> Self {
+        Self {
+            model: SolarCloudTransmissionModel::configured(),
+            state: crate::probe::overlap::TwoStateMarkov::clear_start(),
+            previous_cloud: None,
+            previous_height_m: f64::from(height_m),
+        }
+    }
+    #[inline]
+    fn step(&mut self, blocking: f32, step_km: f32, height_m: f32, legacy_tau: f32) -> f32 {
+        if self.model == SolarCloudTransmissionModel::Legacy {
+            return legacy_tau + cloud_optical_depth_increment(blocking, step_km);
+        }
+        let cloud = f64::from(blocking).clamp(0.0, 1.0);
+        let height = f64::from(height_m);
+        let prev_cloud = self.previous_cloud.unwrap_or(cloud);
+        // Zero-cost O(1) short-circuit for consecutive clear-air steps with no
+        // residual cloud probability: skips ISA lookup, overlap/phase tables,
+        // exp(), and ln().
+        if prev_cloud <= 1e-9 && cloud <= 1e-9 && self.state.cloud_probability() == 0.0 {
+            self.previous_cloud = Some(0.0);
+            self.previous_height_m = height;
+            return legacy_tau;
+        }
+        use crate::probe::overlap::{
+            cloud_extinction_per_km, cloud_overlap_at, isa_temperature_c,
+            DEFAULT_CLOUD_OVERLAP_POINTS, DEFAULT_CLOUD_PHASE_POINTS,
+        };
+        let temp = isa_temperature_c((height + self.previous_height_m) * 0.5);
+        let (lh, lv) = cloud_overlap_at(&DEFAULT_CLOUD_OVERLAP_POINTS, temp);
+        self.state.step_uniform_subdivided(
+            prev_cloud,
+            cloud,
+            f64::from(step_km),
+            (height - self.previous_height_m) / 1000.0,
+            lh,
+            lv,
+            1.0,
+            cloud_extinction_per_km(&DEFAULT_CLOUD_PHASE_POINTS, temp),
+        );
+        self.previous_cloud = Some(cloud);
+        self.previous_height_m = height;
+        self.state.effective_tau() as f32
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct AerosolColumn {
     aod550: f32,
@@ -12421,6 +12597,8 @@ impl Batch<'_> {
             }
         }
         let mut cloud_optical_depth = [0.0f32; 3];
+        let mut cloud_paths: [SolarCloudPath; 3] =
+            std::array::from_fn(|i| SolarCloudPath::new(clouds[i].base_m));
         let mut aerosol_optical_depth = [0.0f32; 3];
         let mut peak_blocking = [0.0f32; 3];
         let mut target_deck_connected = [true; 3];
@@ -12699,8 +12877,12 @@ impl Batch<'_> {
                     }
                     let blocking = blockings[layer];
                     let segment_km = distance_from_target - ((index - 1) as f32 * step_km);
-                    cloud_optical_depth[layer] +=
-                        cloud_optical_depth_increment(blocking, segment_km);
+                    cloud_optical_depth[layer] = cloud_paths[layer].step(
+                        blocking,
+                        segment_km,
+                        ray_height_m[layer],
+                        cloud_optical_depth[layer],
+                    );
                     peak_blocking[layer] = peak_blocking[layer].max(blocking);
                     if cloud_optical_depth[layer] >= 7.0 {
                         lights[layer] = SolarCloudBaseLight {
@@ -12757,14 +12939,15 @@ impl Batch<'_> {
                     target_self_transmission[layer],
                 );
             }
-            let cloud_transmission =
-                cloud_transmission_from_path(cloud_optical_depth[layer], peak_blocking[layer]);
+            let cloud_transmission = cloud_paths[layer]
+                .model
+                .transmission(cloud_optical_depth[layer], peak_blocking[layer]);
             let target_self_tau = if target_self_transmission[layer] < 1.0 {
                 -target_self_transmission[layer].clamp(0.02, 1.0).ln()
             } else {
                 0.0
             };
-            let path_cloud_transmission_before_target_self = cloud_transmission_from_path(
+            let path_cloud_transmission_before_target_self = cloud_paths[layer].model.transmission(
                 if target_self_transmission[layer] < 1.0 {
                     cloud_optical_depth[layer] - target_self_tau
                 } else {
@@ -12976,6 +13159,7 @@ impl Batch<'_> {
         let max_trace_km = 1000.0f32.min(self.radius_km + 400.0);
         let count = (max_trace_km / step_km).ceil() as usize;
         let mut cloud_optical_depth = 0.0f32;
+        let mut cloud_path = SolarCloudPath::new(cloud_base_m);
         let mut aerosol_optical_depth = 0.0f32;
         let mut peak_blocking = 0.0f32;
         let mut target_deck_connected = true;
@@ -13317,7 +13501,8 @@ impl Batch<'_> {
             // Keep exact endpoint results out of the transcendental path;
             // negative or NaN inputs retain the original powf semantics.
             let segment_km = distance_from_target - ((index - 1) as f32 * step_km);
-            cloud_optical_depth += cloud_optical_depth_increment(blocking, segment_km);
+            cloud_optical_depth =
+                cloud_path.step(blocking, segment_km, ray_height_m, cloud_optical_depth);
             peak_blocking = peak_blocking.max(blocking);
             if cloud_optical_depth >= 7.0 {
                 opaque_cutoff = true;
@@ -13356,8 +13541,10 @@ impl Batch<'_> {
             // optical-depth integral above. Do not feed the same body into
             // the unresolved-path peak correction a second time.
         }
-        let cloud_transmission = cloud_transmission_from_path(cloud_optical_depth, peak_blocking);
-        let path_cloud_transmission_before_target_self = cloud_transmission_from_path(
+        let cloud_transmission = cloud_path
+            .model
+            .transmission(cloud_optical_depth, peak_blocking);
+        let path_cloud_transmission_before_target_self = cloud_path.model.transmission(
             if target_self_transmission < 1.0 {
                 cloud_optical_depth - (-target_self_transmission.clamp(0.02, 1.0).ln())
             } else {
@@ -17560,6 +17747,24 @@ mod tests {
 
     #[test]
     fn batched_solar_layers_match_individual_light_paths() {
+        check_batched_solar_layers_match_individual_light_paths();
+    }
+
+    #[test]
+    fn er_markov_batched_solar_layers_match_individual_light_paths() {
+        let previous = SOLAR_CLOUD_MODEL_OVERRIDE
+            .with(|v| v.replace(Some(SolarCloudTransmissionModel::ErMarkov)));
+        struct Reset(Option<SolarCloudTransmissionModel>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.set(self.0));
+            }
+        }
+        let _reset = Reset(previous);
+        check_batched_solar_layers_match_individual_light_paths();
+    }
+
+    fn check_batched_solar_layers_match_individual_light_paths() {
         let cell_count = 40;
         let mut grid = vec![0.0f32; cell_count * GRID_FIELDS];
         for cell in 0..cell_count {
@@ -19773,6 +19978,47 @@ mod tests {
         assert!(moderate < 1.0 && moderate > 0.20);
         assert!((deep_target_cloud_self_transmission(0.80, 0.58) - 0.20).abs() < 1e-6);
         assert!(deep_target_cloud_self_transmission(1.0, 0.45) > 0.02);
+    }
+
+    #[test]
+    fn solar_cloud_transmission_legacy_vs_er_markov() {
+        println!("case,height_m,blocking,distance_km,legacy,er_markov,diff_pct");
+        for (name, height, cloud, distance) in [
+            ("clear", 5000.0, 0.0, 100.0),
+            ("thin_cirrus", 10000.0, 0.3, 100.0),
+            ("thick_cirrus", 10000.0, 0.8, 100.0),
+            ("mid_patchy", 5000.0, 0.3, 100.0),
+            ("mid_overcast", 5000.0, 1.0, 100.0),
+            ("low_patchy", 1000.0, 0.3, 100.0),
+            ("low_overcast_cell", 1000.0, 1.0, 20.0),
+            ("low_broken", 1000.0, 0.7, 100.0),
+        ] {
+            let legacy =
+                cloud_transmission_from_path(cloud_optical_depth_increment(cloud, distance), cloud);
+            let mut path = SolarCloudPath {
+                model: SolarCloudTransmissionModel::ErMarkov,
+                state: crate::probe::overlap::TwoStateMarkov::clear_start(),
+                previous_cloud: None,
+                previous_height_m: f64::from(height),
+            };
+            let tau = path.step(cloud, distance, height, 0.0);
+            let markov = path.model.transmission(tau, cloud);
+            println!(
+                "{name},{height:.0},{cloud:.2},{distance:.0},{legacy:.8},{markov:.8},{:.2}",
+                (markov / legacy - 1.0) * 100.0
+            );
+            assert!((0.0..=1.0).contains(&markov));
+            if cloud == 0.0 {
+                assert_eq!(markov, 1.0);
+            } else {
+                assert!(markov < legacy);
+            }
+            let self_transmission = 0.4;
+            let with_self = path
+                .model
+                .transmission(add_target_self_optical_depth(tau, self_transmission), cloud);
+            assert!((with_self - markov * self_transmission).abs() < 1e-6);
+        }
     }
 
     #[test]

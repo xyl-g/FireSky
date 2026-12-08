@@ -170,12 +170,11 @@ enum SyncHelperInstaller {
         let directory = plistURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try data.write(to: plistURL, options: .atomic)
-        // Self-heal: an orphaned engine round from a previous install/uninstall
-        // would otherwise keep holding sync.lock and make every new round yield.
-        terminateHelperRounds(workspace: workspace)
-        // Reload cleanly: bootout any previous instance (ignore "not loaded"),
-        // then bootstrap the freshly written plist into the user GUI domain.
+        // Reload cleanly: bootout any previous instance first (ignore "not loaded"),
+        // then terminate any orphaned engine rounds so the old agent cannot respawn
+        // a round holding sync.lock before bootstrap loads the freshly written plist.
         _ = launchctl(["bootout", "gui/\(getuid())/\(label)"])
+        terminateHelperRounds(workspace: workspace)
         let result = launchctl(["bootstrap", "gui/\(getuid())", plistURL.path])
         if result.status != 0 {
             throw EngineError(message: "后台助手注册失败：\(result.output.isEmpty ? "launchctl 退出码 \(result.status)" : result.output)")

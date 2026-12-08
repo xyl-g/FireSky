@@ -9,13 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const LEVELS: [i32; 9] = [200, 250, 300, 400, 500, 600, 700, 850, 925];
+pub const SOUNDING_EXTRA_LEVELS: [i32; 3] = [100, 150, 1000];
 const PARAMETERS: [&str; 6] = ["gh", "r", "t", "w", "u", "v"];
 const GRAVITY: f32 = 9.80665;
 const MAX_RETAINED_VALUES: usize = 64_000_000;
 pub const DEFAULT_MODEL_LEVELS: usize = 137;
 // The complete catalog needs 54 pressure fields, four surface fields, and
 // three messages per model level within the common 4096-message budget.
-pub const MAX_MODEL_LEVELS: usize = (4096 - 58) / 3;
+pub const MAX_MODEL_LEVELS: usize = (4096 - 58 - 17) / 3;
 
 enum Catalog {
     Basic,
@@ -431,7 +432,9 @@ fn metadata(message: &Message<'_>, catalog: &Catalog) -> Result<Option<Metadata>
     let level = i32::try_from(message.long(b"level\0")?).map_err(|_| "EC invalid level")?;
     let name = message.string(b"shortName\0")?;
     let canonical = if level_type == "isobaricInhPa"
-        && LEVELS.contains(&level)
+        && (LEVELS.contains(&level)
+            || (SOUNDING_EXTRA_LEVELS.contains(&level)
+                && ["gh", "z", "r", "t", "u", "v"].contains(&name.as_str())))
         && (PARAMETERS.contains(&name.as_str()) || name == "z")
     {
         key(
@@ -443,16 +446,19 @@ fn metadata(message: &Message<'_>, catalog: &Catalog) -> Result<Option<Metadata>
         key("surface", 0, "z")
     } else if !catalog.full() && level_type == "surface" && level == 0 && name == "sp" {
         key("surface", 0, "sp")
-    } else if catalog.full()
-        && ((level_type == "surface"
+    } else if (level_type == "surface"
+        && level == 0
+        && ["2t", "2d", "10u", "10v"].contains(&name.as_str()))
+        || (level_type == "heightAboveGround"
+            && level == 2
+            && ["2t", "2d"].contains(&name.as_str()))
+        || (level_type == "heightAboveGround"
+            && level == 10
+            && ["10u", "10v"].contains(&name.as_str()))
+        || (catalog.full()
             && level == 0
-            && ["lnsp", "2t", "2d"].contains(&name.as_str()))
-            || (["hybrid", "hybridLevel"].contains(&level_type.as_str())
-                && level == 0
-                && name == "lnsp")
-            || (level_type == "heightAboveGround"
-                && level == 2
-                && ["2t", "2d"].contains(&name.as_str())))
+            && name == "lnsp"
+            && ["surface", "hybrid", "hybridLevel"].contains(&level_type.as_str()))
     {
         key("surface", 0, &name)
     } else if catalog.full()
@@ -522,7 +528,7 @@ fn metadata(message: &Message<'_>, catalog: &Catalog) -> Result<Option<Metadata>
         "r" => &["%"],
         "t" | "2t" | "2d" => &["K"],
         "w" => &["Pa s**-1", "Pa s-1", "Pa s^-1", "Pa/s"],
-        "u" | "v" => &["m s**-1", "m s-1", "m s^-1", "m/s"],
+        "u" | "v" | "10u" | "10v" => &["m s**-1", "m s-1", "m s^-1", "m/s"],
         "tcc" | "hcc" | "mcc" | "lcc" => &["%", "(0 - 1)", "0 - 1", "1"],
         "cc" => &["%", "(0 - 1)", "0 - 1", "1"],
         "clwc" | "ciwc" => &["kg kg**-1", "kg kg-1", "kg/kg"],
@@ -1038,6 +1044,31 @@ fn decode(
             return Err("EC temperature is invalid".into());
         }
     }
+    for level in SOUNDING_EXTRA_LEVELS {
+        if let Some(humidity) = records.get_mut(&key("isobaricInhPa", level, "r")) {
+            if humidity
+                .values()
+                .iter()
+                .any(|&v| !v.is_finite() || !(-5.0..=140.0).contains(&v))
+            {
+                return Err("EC relative humidity is outside [-5, 140]%".into());
+            }
+            if humidity
+                .values()
+                .iter()
+                .any(|&v| !(0.0..=100.0).contains(&v))
+            {
+                for value in humidity.values_mut() {
+                    *value = value.clamp(0.0, 100.0);
+                }
+            }
+        }
+        if let Some(temp) = records.get(&key("isobaricInhPa", level, "t")) {
+            if temp.values().iter().any(|v| !(120.0..=380.0).contains(v)) {
+                return Err("EC temperature is invalid".into());
+            }
+        }
+    }
     let terrain: Vec<f32> = records[&key("surface", 0, "z")]
         .values()
         .iter()
@@ -1049,9 +1080,19 @@ fn decode(
     {
         return Err("EC surface geopotential produces invalid terrain elevation".into());
     }
-    let surface_pressure = records
-        .get(&key("surface", 0, "sp"))
-        .map(|record| record.values().to_vec());
+    let surface_pressure = if let Some(sp) = records.get(&key("surface", 0, "sp")) {
+        Some(sp.values().to_vec())
+    } else if catalog.full() {
+        records.get(&key("surface", 0, "lnsp")).map(|record| {
+            record
+                .values()
+                .iter()
+                .map(|&v| if v.is_finite() { v.exp() } else { f32::NAN })
+                .collect::<Vec<f32>>()
+        })
+    } else {
+        None
+    };
     if surface_pressure.as_ref().is_some_and(|values| {
         values
             .iter()
@@ -1195,6 +1236,51 @@ impl InputTensor {
         ] {
             writer.f32(name, &[values.len() as u64], values.iter().copied())?;
         }
+        let mut sounding = crate::sounding::Arrays::default();
+        let field = |kind: &str, level: i32, name: &str, cell: usize| {
+            self.records
+                .get(&key(kind, level, name))
+                .map_or(f32::NAN, |r| r.values()[cell])
+        };
+        let surface: Vec<_> = (0..cells as usize)
+            .flat_map(|cell| {
+                [
+                    self.surface_pressure.as_ref().map_or(f32::NAN, |p| p[cell]),
+                    field("surface", 0, "2t", cell),
+                    field("surface", 0, "2d", cell),
+                    field("surface", 0, "10u", cell),
+                    field("surface", 0, "10v", cell),
+                ]
+            })
+            .collect();
+        sounding.surface = surface.iter().any(|v| v.is_finite()).then_some(surface);
+        sounding.levels_hpa = SOUNDING_EXTRA_LEVELS
+            .into_iter()
+            .filter(|&p| {
+                ["gh", "t", "r", "u", "v"]
+                    .iter()
+                    .any(|name| self.records.contains_key(&key("isobaricInhPa", p, name)))
+            })
+            .collect();
+        for cell in 0..cells as usize {
+            for &p in &sounding.levels_hpa {
+                let temp_k = field("isobaricInhPa", p, "t", cell);
+                for name in ["gh", "t", "r", "u", "v"] {
+                    let raw = field("isobaricInhPa", p, name, cell);
+                    let value = if name == "r" && raw.is_finite() && temp_k.is_finite() {
+                        crate::native::cloud::normalize_rh_to_water(
+                            raw,
+                            temp_k,
+                            crate::native::cloud::RhReference::MixedOrIce,
+                        )
+                    } else {
+                        raw
+                    };
+                    sounding.extra.push(value);
+                }
+            }
+        }
+        sounding.write(&mut writer, cells as usize)?;
         if full {
             for (name, field) in [
                 ("lnsp", "lnsp"),
@@ -1227,6 +1313,11 @@ impl InputTensor {
                 )?;
             }
         } else {
+            for (name, field_name) in [("surface_temperature", "2t"), ("surface_dewpoint", "2d")] {
+                if let Some(record) = self.records.get(&key("surface", 0, field_name)) {
+                    writer.f32(name, &[cells], record.values().iter().copied())?;
+                }
+            }
             if let Some(surface_pressure) = &self.surface_pressure {
                 writer.f32(
                     "surface_pressure",
@@ -1353,6 +1444,19 @@ impl InputTensor {
         let spacing = spacing.ok_or("EC proxy requires at least one non-singleton axis")?;
         let ordered = |values: &[f32]| order.iter().map(|&i| values[i]).collect::<Vec<_>>();
         let mut fields = BTreeMap::new();
+        for (field_key, record) in &self.records {
+            if (field_key.0 == "isobaricInhPa" && SOUNDING_EXTRA_LEVELS.contains(&field_key.1))
+                || (field_key.0 == "surface"
+                    && ["sp", "2t", "2d", "10u", "10v"].contains(&field_key.2.as_str()))
+            {
+                let canonical = match field_key.2.as_str() {
+                    "2t" | "2d" => key("heightAboveGround", 2, &field_key.2),
+                    "10u" | "10v" => key("heightAboveGround", 10, &field_key.2),
+                    _ => field_key.clone(),
+                };
+                fields.insert(canonical, ordered(record.values()));
+            }
+        }
         fields.insert(key("surface", 0, "orog"), ordered(&self.terrain));
         fields.insert(
             key("surface", 0, "z"),
@@ -1461,6 +1565,111 @@ impl InputTensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ec_basic_sounding_bundle_and_native_grid_preserve_scoring_layers() {
+        let record = |kind: &str, p: i32, name: &str, value: f32| Record {
+            raw_key: key(kind, p, name),
+            units: String::new(),
+            raw: vec![value; 4],
+            converted: None,
+        };
+        let mut records = BTreeMap::new();
+        for p in LEVELS {
+            for name in PARAMETERS {
+                let value = match name {
+                    "gh" => 44000.0 * (1.0 - (p as f32 / 1013.25).powf(0.19)),
+                    "t" => 260.0,
+                    "r" => 70.0,
+                    _ => 0.0,
+                };
+                records.insert(
+                    key("isobaricInhPa", p, name),
+                    record("isobaricInhPa", p, name, value),
+                );
+            }
+        }
+        for (name, value) in [("z", 0.0), ("2t", 290.0), ("2d", 285.0), ("sp", 101000.0)] {
+            records.insert(key("surface", 0, name), record("surface", 0, name, value));
+        }
+        records.insert(
+            key("entireAtmosphere", 0, "tcc"),
+            record("entireAtmosphere", 0, "tcc", 50.0),
+        );
+        let cycle = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let mut tensor = InputTensor {
+            latitudes: vec![1.0, 1.0, 0.0, 0.0],
+            longitudes: vec![0.0, 1.0, 0.0, 1.0],
+            native_latitudes: vec![1.0, 1.0, 0.0, 0.0],
+            native_longitudes: vec![0.0, 1.0, 0.0, 1.0],
+            shape: [2, 2],
+            cycle,
+            valid_time: cycle + Duration::hours(9),
+            hour: 9,
+            records,
+            terrain: vec![0.0; 4],
+            surface_pressure: Some(vec![101000.0; 4]),
+            humidity_low: 0,
+            humidity_high: 0,
+            model_levels: Vec::new(),
+            hybrid_pv: None,
+        };
+        let before = tensor.native_grid().unwrap().0;
+        for p in SOUNDING_EXTRA_LEVELS {
+            for (name, value) in [
+                ("gh", 16000.0),
+                ("t", 220.0),
+                ("r", 60.0),
+                ("u", 20.0),
+                ("v", 5.0),
+            ] {
+                tensor.records.insert(
+                    key("isobaricInhPa", p, name),
+                    record("isobaricInhPa", p, name, value),
+                );
+            }
+        }
+        for name in ["10u", "10v"] {
+            tensor
+                .records
+                .insert(key("surface", 0, name), record("surface", 0, name, 3.0));
+        }
+        let after = tensor.native_grid().unwrap().0;
+        for (key, values) in &before.fields {
+            assert!(values
+                .iter()
+                .zip(&after.fields[key])
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        let sounding = crate::sounding::Arrays::from_grid(&after, &SOUNDING_EXTRA_LEVELS);
+        assert_eq!(sounding.levels_hpa, vec![100, 150, 1000]);
+        assert_eq!(sounding.surface.unwrap()[3], 3.0);
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.grib");
+        std::fs::write(&source, b"fixture").unwrap();
+        let path = tensor
+            .write(
+                &temp.path().join("bundle"),
+                crate::tensor_bundle::source_identity(&source).unwrap(),
+            )
+            .unwrap()
+            .commit(&source)
+            .unwrap();
+        let manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for name in [
+            "surface_temperature",
+            "surface_dewpoint",
+            "sounding_surface",
+            "sounding_extra",
+            "sounding_extra_levels_hpa",
+        ] {
+            assert!(manifest["arrays"][name].is_object(), "{name}");
+        }
+        assert_eq!(
+            manifest["arrays"]["sounding_extra"]["shape"],
+            json!([4, 3, 5])
+        );
+        assert_eq!(LEVELS.len(), 9);
+    }
     /// Regression for the dateline-crossing regional EC proxy grid: the
     /// multi-region envelope wraps across +/-180, so the normalized longitude
     /// axis carries one circular seam. native_grid must accept that seam and

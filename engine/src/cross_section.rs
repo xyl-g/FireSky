@@ -97,6 +97,8 @@ pub struct Params {
     max_distance_km: f64,
     #[serde(default = "default_step")]
     distance_step_km: f64,
+    #[serde(default)]
+    bearing_deg: Option<f64>,
 }
 fn default_radius() -> f64 {
     1000.0
@@ -320,6 +322,8 @@ fn sample_bin_width_km(distances: &[f32], index: usize, target_distance: f32) ->
     (right - left.max(target_distance)).max(0.0)
 }
 
+type CloudPathMatrices = (Vec<Vec<Option<f32>>>, Vec<Vec<Option<f32>>>);
+
 /// Estimate cloud extinction from each theoretically sunlit model layer toward
 /// the sun using only the sampled vertical profiles in this cross-section.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -329,7 +333,7 @@ fn cloud_path_diagnostics(
     terrain: &[f64],
     required_height: &[f32],
     solar_elevation_deg: f64,
-) -> (Vec<Vec<Option<f32>>>, Vec<Vec<Option<f32>>>) {
+) -> CloudPathMatrices {
     cloud_path_diagnostics_with_families(
         distances,
         profiles,
@@ -349,7 +353,30 @@ fn cloud_path_diagnostics_with_families(
     terrain: &[f64],
     required_height: &[f32],
     solar_elevation_deg: f64,
-) -> (Vec<Vec<Option<f32>>>, Vec<Vec<Option<f32>>>) {
+) -> CloudPathMatrices {
+    cloud_path_diagnostics_model(
+        distances,
+        profiles,
+        levels,
+        families,
+        terrain,
+        required_height,
+        solar_elevation_deg,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cloud_path_diagnostics_model(
+    distances: &[f32],
+    profiles: &[Vec<[f32; 24]>],
+    levels: Option<&[f32]>,
+    families: Option<&[Vec<u8>]>,
+    terrain: &[f64],
+    required_height: &[f32],
+    solar_elevation_deg: f64,
+    markov: bool,
+) -> CloudPathMatrices {
     let level_count = profiles.first().map_or(0, Vec::len);
     let mut transmissions = vec![vec![None; level_count]; profiles.len()];
     let mut sunlit_fractions = vec![vec![None; level_count]; profiles.len()];
@@ -404,6 +431,9 @@ fn cloud_path_diagnostics_with_families(
             let target_height = (lit_bottom + top) * 0.5;
             let mut optical_depth = 0.0_f32;
             let mut peak_blocking = 0.0_f32;
+            let mut path = crate::probe::overlap::TwoStateMarkov::clear_start();
+            let mut previous_cloud = None;
+            let mut previous_height = target_height;
 
             for blocker in target + 1..profiles.len() {
                 let path_height = crate::native::solar_ray_height(
@@ -417,6 +447,9 @@ fn cloud_path_diagnostics_with_families(
                     break;
                 }
                 let mut transmission = 1.0_f32;
+                let mut extinction = 0.0_f64;
+                let mut temperature = crate::probe::overlap::isa_temperature_c(path_height);
+                let mut max_blocker_weight = 0.0_f32;
                 for blocker_row in 0..level_count {
                     let Some((blocker_bottom, blocker_top)) = bounds[blocker][blocker_row] else {
                         continue;
@@ -430,10 +463,66 @@ fn cloud_path_diagnostics_with_families(
                     let blocking =
                         (blocker_amount * blocker_opacity * intersection).clamp(0.0, 1.0);
                     transmission *= 1.0 - blocking;
+                    if markov && blocking > 0.0 {
+                        let profile = &profiles[blocker][blocker_row];
+                        let row_temp = if profile[2].is_finite() {
+                            Some(f64::from(profile[2]) - 273.15)
+                        } else {
+                            None
+                        };
+                        if blocking >= max_blocker_weight {
+                            max_blocker_weight = blocking;
+                            if let Some(t) = row_temp {
+                                temperature = t;
+                            }
+                        }
+                        let row_t_c = row_temp.unwrap_or(temperature);
+                        let physical = levels.and_then(|p| {
+                            crate::native::cloud::physical_optical_depth(
+                                p[blocker_row],
+                                profile[2],
+                                profile[6],
+                                profile[11],
+                                profile[12],
+                                1000.0,
+                            )
+                        });
+                        let k = physical
+                            .filter(|&v| v.is_finite() && v > 0.0)
+                            .map(f64::from)
+                            .unwrap_or_else(|| {
+                                crate::probe::overlap::cloud_extinction_per_km(
+                                    &crate::probe::overlap::DEFAULT_CLOUD_PHASE_POINTS,
+                                    row_t_c,
+                                )
+                            });
+                        extinction = extinction.max(k);
+                    }
                 }
                 let blocking = (1.0 - transmission).clamp(0.0, 1.0);
                 let step_km = sample_bin_width_km(distances, blocker, distances[target]);
-                optical_depth += crate::native::cloud_optical_depth_increment(blocking, step_km);
+                if markov {
+                    let (lh, lv) = crate::probe::overlap::cloud_overlap_at(
+                        &crate::probe::overlap::DEFAULT_CLOUD_OVERLAP_POINTS,
+                        temperature,
+                    );
+                    path.step_uniform_subdivided(
+                        previous_cloud.unwrap_or(f64::from(blocking)),
+                        f64::from(blocking),
+                        f64::from(step_km),
+                        (path_height - previous_height) / 1000.0,
+                        lh,
+                        lv,
+                        1.0,
+                        extinction,
+                    );
+                    optical_depth = path.effective_tau() as f32;
+                    previous_cloud = Some(f64::from(blocking));
+                    previous_height = path_height;
+                } else {
+                    optical_depth +=
+                        crate::native::cloud_optical_depth_increment(blocking, step_km);
+                }
                 peak_blocking = peak_blocking.max(blocking);
                 if optical_depth >= 7.0 {
                     optical_depth = 7.0;
@@ -443,7 +532,11 @@ fn cloud_path_diagnostics_with_families(
             transmissions[target][row] = Some(if optical_depth >= 7.0 {
                 0.0
             } else {
-                crate::native::cloud_transmission_from_path(optical_depth, peak_blocking)
+                if markov {
+                    (-optical_depth).exp()
+                } else {
+                    crate::native::cloud_transmission_from_path(optical_depth, peak_blocking)
+                }
             });
         }
     }
@@ -902,11 +995,15 @@ pub(crate) fn for_point(
         offset_minutes,
         max_distance_km: default_radius(),
         distance_step_km: default_step(),
+        bearing_deg: None,
     })
 }
 
 pub fn execute(params: Params) -> Result<Value, String> {
     if !params.offset_minutes.is_finite()
+        || params
+            .bearing_deg
+            .is_some_and(|v| !v.is_finite() || !(0.0..360.0).contains(&v))
         || !params.max_distance_km.is_finite()
         || !(0.0..=1000.0).contains(&params.max_distance_km)
         || !params.distance_step_km.is_finite()
@@ -1023,7 +1120,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
         let (lat, lon) = crate::native::destination_point(
             point.lat,
             point.lon,
-            f64::from(sample[1]),
+            params.bearing_deg.unwrap_or(f64::from(sample[1])),
             f64::from(distance),
         );
         coordinates.push([lat as f32, lon as f32]);
@@ -1042,6 +1139,20 @@ pub fn execute(params: Params) -> Result<Value, String> {
     let second = (right != left && weight > 0.0)
         .then(|| open(right))
         .transpose()?;
+    let origin_stencil = stencils[0];
+    let mut origin_cells = origin_stencil.cells().to_vec();
+    origin_cells.sort_unstable();
+    origin_cells.dedup();
+    let left_sounding = first
+        .as_ref()
+        .map(|tensor| tensor.sounding_cells(&origin_cells))
+        .transpose()?
+        .flatten();
+    let right_sounding = second
+        .as_ref()
+        .map(|tensor| tensor.sounding_cells(&origin_cells))
+        .transpose()?
+        .flatten();
     let first_values = first
         .as_ref()
         .map(|tensor| tensor.load_cells(&selected))
@@ -1190,7 +1301,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
         values.push(profile);
         blended_families.push(col_families);
     }
-    let result = assemble_with_families(
+    let mut result = assemble_with_families(
         &source,
         point,
         params.max_distance_km,
@@ -1205,6 +1316,22 @@ pub fn execute(params: Params) -> Result<Value, String> {
             crate::assessment::from_epoch(row.evaluation[index])?,
             point.timezone,
         )?,
+    );
+    result["bearing_deg"] = json!(params.bearing_deg.unwrap_or(f64::from(sample[1])));
+    result["bearing_source"] = json!(if params.bearing_deg.is_some() {
+        "custom"
+    } else {
+        "solar-azimuth"
+    });
+    result["origin_sounding"] = crate::sounding::origin_json(
+        &values[0],
+        levels,
+        point.elevation_m,
+        &origin_stencil,
+        &origin_cells,
+        left_sounding.as_ref(),
+        right_sounding.as_ref(),
+        weight,
     );
     if let Some(first) = first {
         first.revalidate()?;
@@ -1388,6 +1515,27 @@ fn assemble_with_families(
         &shadow,
         solar,
     );
+    let (markov_transmission, _) = cloud_path_diagnostics_model(
+        distances,
+        profiles,
+        Some(levels),
+        families_by_distance,
+        terrain,
+        &shadow,
+        solar,
+        true,
+    );
+    let differences: Vec<_> = path_transmission
+        .iter()
+        .flatten()
+        .zip(markov_transmission.iter().flatten())
+        .filter_map(|(a, b)| Some((a.as_ref()? - b.as_ref()?).abs()))
+        .collect();
+    let mean_diff = if differences.is_empty() {
+        0.0
+    } else {
+        differences.iter().sum::<f32>() / differences.len() as f32
+    };
     let mut targets = Vec::new();
     let mut amounts = Vec::new();
     let mut status_rows = Vec::new();
@@ -1623,14 +1771,16 @@ fn assemble_with_families(
         "model_source":source.model_source,"terrain_source":source.terrain_source,
         "observer":{"lat":observer.lat,"lon":observer.lon,"elevation_asl_m":observer.elevation_m},
         "offset_minutes":offset,"valid_time_local":valid_time,"solar_elevation_deg":solar,
-        "solar_azimuth_deg":azimuth,"spatial_sampling":"bilinear-regular-grid","analysis_radius_km":radius,
+        "solar_azimuth_deg":azimuth,"bearing_deg":azimuth,"bearing_source":"solar-azimuth","spatial_sampling":"bilinear-regular-grid","analysis_radius_km":radius,
         "distances_km":distances.iter().map(|&d| f64::from(d)).collect::<Vec<_>>(),
         "terrain_elevation_asl_m":terrain.iter().map(|&v| rounded(v,2)).collect::<Vec<_>>(),
         "pressure_levels_hpa":levels.iter().map(|&v| v as i32).collect::<Vec<_>>(),
         "required_illumination_base_asl_m":shadow.iter().map(|&h| f64::from(h)).collect::<Vec<_>>(),
         "required_illumination_base_agl_m":shadow.iter().zip(terrain).map(|(&h,&t)| rounded(f64::from(h)-t,2)).collect::<Vec<_>>(),
-        "cloud_path_diagnostic":{"method":"sampled-profile-beer-lambert-v1","solar_direction":"increasing-distance","radius_limit_km":radius,"peak_blocking_weight":0.72},
-        "observer_cloud_diagnostic":{"method":"sampled-family-envelope-max-coverage-v1","scope":"cross-section-only-not-angular-coverage","effective_earth_radius_km":OBSERVER_RADIUS_KM,"includes_observer_column":true},
+        "cloud_path_diagnostic":{"method":"sampled-profile-beer-lambert-v1","solar_direction":"increasing-distance","radius_limit_km":radius,"peak_blocking_weight":0.72,
+            "er_markov":{"method":"two-state-1km-substeps-physical-or-temperature-extinction","mean_abs_diff":mean_diff}},
+        "observer_cloud_diagnostic":{"method":"sampled-family-envelope-max-coverage-v1","scope":"cross-section-only-not-angular-coverage","effective_earth_radius_km":OBSERVER_RADIUS_KM,
+            "effective_earth_radius_km_isa_at_observer":crate::probe::overlap::effective_earth_radius_m(observer.elevation_m)/1000.0,"includes_observer_column":true},
         "theoretical_targets":targets,
         "fields":{
             "geopotential_height_asl_m":matrix(1,0.0),"temperature_c":matrix(2,-273.15),
@@ -1642,6 +1792,7 @@ fn assemble_with_families(
             "observer_cloud_transmission":observer_transmission,
             "cloud_effective_coverage":effective_coverage,
             "cloud_path_transmission":path_transmission.iter().map(|column| column.iter().map(|value| value.map(|v| rounded(f64::from(v),4)).unwrap_or(Value::Null)).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            "cloud_path_transmission_markov":markov_transmission.iter().map(|column|column.iter().map(|v|v.map(|v|rounded(f64::from(v),4)).unwrap_or(Value::Null)).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "cloud_sunlit_fraction":sunlit_fraction.iter().map(|column| column.iter().map(|value| value.map(|v| rounded(f64::from(v),4)).unwrap_or(Value::Null)).collect::<Vec<_>>()).collect::<Vec<_>>(),
         },
     })
@@ -1690,11 +1841,152 @@ fn sight_height(observer: f64, target: f64, distance: f64, sample: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        cloud_path_diagnostics, displaced_point_at_cos_lat, nearest_evaluation_index,
-        observer_cloud_transmission, radar_clip_context,
+        cloud_path_diagnostics, cloud_path_diagnostics_model, displaced_point_at_cos_lat,
+        nearest_evaluation_index, observer_cloud_transmission, radar_clip_context,
         radar_profile_metrics_with_families_clipped, sight_height, sight_height_range,
         ObserverCloudDeck,
     };
+
+    #[test]
+    fn stored_custom_bearing_samples_requested_direction_and_keeps_parallel_diagnostics() {
+        use crate::tensor_bundle::{source_identity, BundleWriter};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        std::fs::write(&input, b"bearing-fixture").unwrap();
+        let levels = [200.0_f32, 500.0, 925.0];
+        let mut profiles = Vec::new();
+        for cell in 0..25 {
+            for (i, (&p, z)) in levels.iter().zip([12000.0, 5500.0, 800.0]).enumerate() {
+                let mut row = [0.0; 24];
+                row[0] = 80.0;
+                row[1] = z;
+                row[2] = [218.15, 258.15, 287.15][i] + cell as f32;
+                row[6] = 50.0;
+                row[11] = f32::NAN;
+                row[12] = f32::NAN;
+                row[13] = 0.5;
+                row[14] = p;
+                row[17..23].copy_from_slice(&[11000.0, 12500.0, 4000.0, 6000.0, 500.0, 1500.0]);
+                profiles.extend(row);
+            }
+        }
+        let mut frames = Vec::new();
+        for (index, hour) in [0.0, 24.0].into_iter().enumerate() {
+            let name = format!("frame{index}");
+            let mut writer = BundleWriter::create(
+                &dir.path().join(&name),
+                "regional-profiles-v2",
+                source_identity(&input).unwrap(),
+                json!({"frame_index":index,"hour":hour,
+                    "pressure_levels":levels,"profile_fields":24}),
+            )
+            .unwrap();
+            writer
+                .f32("profiles", &[25, 3, 24], profiles.iter().copied())
+                .unwrap();
+            writer
+                .f32("families", &[25, 3], (0..25).flat_map(|_| [0.0, 1.0, 2.0]))
+                .unwrap();
+            let manifest = writer.commit(&input).unwrap();
+            frames.push(json!({"manifest":format!("{name}/manifest.json"),"identity":source_identity(&manifest).unwrap()}));
+        }
+        let source = dir.path().join("source.json");
+        std::fs::write(
+            &source,
+            serde_json::to_vec(&json!({"contract":super::CONTRACT,
+            "model_source":"gfs","target_date":"2026-12-08","phenomenon":"dusk",
+            "cycle_utc":"2026-12-08T00:00:00Z","hours":[0.0,24.0],"pressure_levels":levels,
+            "geometry":{"rows":5,"cols":5,"lat0":28.0,"lon0":118.0,"spacing":1.0},
+            "profile_bundles":frames}))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut params = json!({"source_path":source,"source_identity":source_identity(&source).unwrap(),
+            "point":{"lat":30.0,"lon":120.0,"elevation_m":0.0,"timezone_name":"Asia/Shanghai"},
+            "offset_minutes":0.0,"max_distance_km":50.0,"distance_step_km":25.0});
+        let default = super::execute(serde_json::from_value(params.clone()).unwrap()).unwrap();
+        assert_eq!(default["bearing_source"], "solar-azimuth");
+        assert_eq!(
+            default["bearing_deg"].as_f64(),
+            default["solar_azimuth_deg"].as_f64()
+        );
+        params["bearing_deg"] = json!(90.0);
+        let custom = super::execute(serde_json::from_value(params).unwrap()).unwrap();
+        assert_eq!(custom["bearing_source"], "custom");
+        assert_eq!(custom["bearing_deg"].as_f64(), Some(90.0));
+        assert_ne!(
+            custom["fields"]["temperature_c"][2][0].as_f64(),
+            default["fields"]["temperature_c"][2][0].as_f64()
+        );
+        for section in [&default, &custom] {
+            assert_eq!(
+                section["fields"]["cloud_path_transmission"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                3
+            );
+            assert_eq!(
+                section["fields"]["cloud_path_transmission_markov"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                3
+            );
+            assert!(
+                section["cloud_path_diagnostic"]["er_markov"]["mean_abs_diff"]
+                    .as_f64()
+                    .unwrap()
+                    > 0.0
+            );
+            assert_eq!(section["origin_sounding"]["completeness"], "core-only");
+        }
+    }
+
+    #[test]
+    fn markov_path_diagnostics_fall_back_when_condensate_is_zero() {
+        let levels = [500.0_f32, 850.0_f32];
+        let mut target_row = [0.0_f32; 24];
+        target_row[1] = 1_500.0;
+        target_row[2] = 278.15;
+        target_row[6] = 80.0;
+        target_row[11] = 0.0;
+        target_row[12] = 0.0;
+        target_row[21] = 1_000.0;
+        target_row[22] = 2_000.0;
+
+        let mut blocker_row = target_row;
+        blocker_row[2] = 278.15;
+        blocker_row[6] = 100.0; // overcast GFS-style cloud with finite 0.0 condensate
+        let mut clear_high = [0.0_f32; 24];
+        clear_high[1] = 5_500.0;
+        clear_high[2] = 250.0;
+        clear_high[6] = 0.0;
+        clear_high[11] = 0.0;
+        clear_high[12] = 0.0;
+
+        let distances = [0.0_f32, 25.0, 50.0];
+        let terrain = [0.0_f64; 3];
+        let required = [0.0_f32; 3];
+        let profiles = vec![
+            vec![clear_high, target_row],
+            vec![clear_high, blocker_row],
+            vec![clear_high, blocker_row],
+        ];
+        let (markov, _) = cloud_path_diagnostics_model(
+            &distances,
+            &profiles,
+            Some(&levels),
+            None,
+            &terrain,
+            &required,
+            0.0,
+            true,
+        );
+        let t = markov[0][1].expect("target cloud transmission should be evaluated");
+        assert!(t < 0.99, "expected zero-condensate cloud to attenuate via kappa(T), got {t}");
+    }
 
     #[test]
     fn radar_clip_context_clips_earth_shadow_and_inner_terrain_while_preserving_low_blocker() {
@@ -3357,7 +3649,7 @@ pub(crate) fn azimuth_radar(
             let dist_km = RADAR_RINGS_KM[ring_idx];
             let bearing_deg = bearing_idx as f64 * 22.5;
             let solar_elev_deg = f64::from(sample[0]);
-            let az_delta = (bearing_deg - solar_azimuth_deg).abs();
+            let az_delta = crate::native::angular_difference(bearing_deg, solar_azimuth_deg);
             let clip = radar_clip_context(
                 point.elevation_m as f32,
                 dist_km as f32,
