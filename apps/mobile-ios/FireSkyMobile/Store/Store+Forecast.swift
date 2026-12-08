@@ -140,7 +140,16 @@ extension Store {
                 session = response["session"] as? String
                 applyReport(response)
                 verifyPublications(revision: revision)
-            } catch { if generation == revision { fail(error, page: .point) } }
+            } catch {
+                if generation == revision {
+                    if error is CancellationError || Task.isCancelled {
+                        clearError()
+                        status = "已取消"
+                    } else {
+                        fail(error, page: .point)
+                    }
+                }
+            }
         }
     }
 
@@ -199,7 +208,16 @@ extension Store {
                 try Task.checkCancellation()
                 guard generation == revision, showPreflight else { return }
                 applyReport(response)
-            } catch { if generation == revision { fail(error, page: .point) } }
+            } catch {
+                if generation == revision {
+                    if error is CancellationError || Task.isCancelled {
+                        clearError()
+                        status = "已取消"
+                    } else {
+                        fail(error, page: .point)
+                    }
+                }
+            }
         }
     }
 
@@ -257,7 +275,18 @@ extension Store {
                 }
                 self.session = nil
                 status = kind == .nowcast ? "分析完成" : "预测完成"
-            } catch { if generation == revision { self.session = nil; ready = false; fail(error, page: .point) } }
+            } catch {
+                if generation == revision {
+                    self.session = nil
+                    ready = false
+                    if error is CancellationError || Task.isCancelled {
+                        clearError()
+                        status = "已取消"
+                    } else {
+                        fail(error, page: .point)
+                    }
+                }
+            }
         }
     }
 

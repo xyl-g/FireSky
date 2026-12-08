@@ -1383,9 +1383,11 @@ fn gfs_cache_complete(
         timeout_seconds: 90.0,
         lock_timeout_seconds: 300.0,
         download_attempts: 4,
-    })?;
+        include_sounding_levels: None,
+    })?
+    .with_sounding_levels(crate::sounding::enabled(None, true));
     Ok(client
-        .find_missing_hours(cycle, &hours, &segments, false)?
+        .find_missing_hours_strict(cycle, &hours, &segments, false)?
         .is_empty())
 }
 
@@ -1533,9 +1535,11 @@ where
                 timeout_seconds: 90.0,
                 lock_timeout_seconds: 300.0,
                 download_attempts: 4,
+                include_sounding_levels: None,
             },
             shared,
-        )?;
+        )?
+        .with_sounding_levels(crate::sounding::enabled(None, true));
         let rows = download_pool(&hours, cancel, file_progress, |hour| {
             let resolved = client.resolve_parts(cycle, *hour, Some(bbox), false, true)?;
             if resolved.is_empty() {
@@ -1635,7 +1639,7 @@ where
                         let _ = first_error
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .replace(error);
+                            .get_or_insert(error);
                     }
                 }
             });
@@ -1673,7 +1677,7 @@ where
     let brackets: Mutex<Option<Value>> = Mutex::new(None);
     let index_requests = AtomicUsize::new(0);
     let range_requests = AtomicUsize::new(0);
-    let downloaded_bytes = AtomicUsize::new(0);
+    let downloaded_bytes = AtomicU64::new(0);
     let rows = download_pool(&hours, cancel, file_progress, |hour| {
         let mut value = ecmwf_data::execute_cancellable(
             ecmwf_data::Params {
@@ -1704,7 +1708,7 @@ where
             Ordering::AcqRel,
         );
         downloaded_bytes.fetch_add(
-            value["downloaded_bytes"].as_u64().unwrap_or(0) as usize,
+            value["downloaded_bytes"].as_u64().unwrap_or(0),
             Ordering::AcqRel,
         );
         let _ = brackets

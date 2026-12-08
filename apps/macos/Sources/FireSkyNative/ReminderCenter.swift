@@ -161,7 +161,7 @@ final class ReminderCenter: ObservableObject {
 
     /// 即时投递高分火烧云预警横幅通知（由后台同步完成后的 engine alert_rules 触发）。
     func deliverImmediate(id: String, title: String, body: String) {
-        guard let center, permission == .authorized else { return }
+        guard let center else { return }
         let safeID = id.replacingOccurrences(of: "|", with: "_")
         let content = UNMutableNotificationContent()
         content.title = title
@@ -172,7 +172,29 @@ final class ReminderCenter: ObservableObject {
             content: content,
             trigger: nil
         )
-        center.add(request) { _ in }
+        switch permission {
+        case .authorized:
+            center.add(request) { _ in }
+        case .unknown:
+            // 冷启动 refreshPermission() 尚未回调时先查询真实授权状态，避免静默丢弃预警。
+            center.getNotificationSettings { [weak self] settings in
+                let authorized: Bool
+                switch settings.authorizationStatus {
+                case .authorized, .provisional, .ephemeral:
+                    authorized = true
+                default:
+                    authorized = false
+                }
+                DispatchQueue.main.async {
+                    self?.permission = authorized ? .authorized : (settings.authorizationStatus == .notDetermined ? .notDetermined : .denied)
+                    if authorized {
+                        center.add(request) { _ in }
+                    }
+                }
+            }
+        case .notDetermined, .denied:
+            break
+        }
     }
 
     /// 后台同步助手完成/失败通知：由主应用以自身 bundle 身份投递系统横幅，点击可打开 FireSky。
@@ -189,13 +211,43 @@ final class ReminderCenter: ObservableObject {
             content: content,
             trigger: nil
         )
-        if permission == .authorized {
+        switch permission {
+        case .authorized:
             center.add(request) { _ in }
-        } else if permission == .notDetermined {
+        case .notDetermined:
             requestAuthorization { granted in
                 guard granted else { return }
                 center.add(request) { _ in }
             }
+        case .unknown:
+            // 冷启动 refreshPermission() 尚未回调时主动查询授权，避免同步完成通知被丢弃。
+            center.getNotificationSettings { [weak self] settings in
+                let resolved: Permission
+                switch settings.authorizationStatus {
+                case .authorized, .provisional, .ephemeral:
+                    resolved = .authorized
+                case .notDetermined:
+                    resolved = .notDetermined
+                case .denied:
+                    resolved = .denied
+                @unknown default:
+                    resolved = .denied
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.permission = resolved
+                    if resolved == .authorized {
+                        center.add(request) { _ in }
+                    } else if resolved == .notDetermined {
+                        self.requestAuthorization { granted in
+                            guard granted else { return }
+                            center.add(request) { _ in }
+                        }
+                    }
+                }
+            }
+        case .denied:
+            break
         }
     }
 
@@ -212,10 +264,14 @@ final class ReminderCenter: ObservableObject {
         center.getPendingNotificationRequests { [weak self] requests in
             let stillPending = requests.contains { $0.identifier == item.identifier }
             DispatchQueue.main.async {
-                self?.defaults.removeObject(forKey: key)
-                self?.scheduled = stillPending ? item : nil
-                if !stillPending { return }
-                self?.persist(item)
+                guard let self else { return }
+                // 若异步查询期间用户已新建提醒，不得用旧快照覆盖当前状态或误删持久化数据。
+                guard self.scheduled == nil else { return }
+                if stillPending {
+                    self.scheduled = item
+                } else if self.defaults.data(forKey: key) == data {
+                    self.defaults.removeObject(forKey: key)
+                }
             }
         }
     }

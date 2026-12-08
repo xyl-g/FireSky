@@ -491,6 +491,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     var requestPayload: JSONObject = [:]
     var didCheckStartupCredentials = false
     var connecting = false
+    var connectAttemptID = UUID()
 
     static func launchArgument(_ flag: String, in args: [String] = ProcessInfo.processInfo.arguments) -> String? {
         guard let idx = args.firstIndex(of: flag), args.indices.contains(idx + 1) else { return nil }
@@ -601,10 +602,16 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         elevationSource = ElevationSourceSetting.save(value)
     }
 
-    func connect() async {
-        guard !busy, !probingDownloads, !connecting else { return }
+    func connect(force: Bool = false) async {
+        guard !busy, !probingDownloads, (force || !connecting) else { return }
+        let attemptID = UUID()
+        connectAttemptID = attemptID
         connecting = true
-        defer { connecting = false }
+        defer {
+            if connectAttemptID == attemptID {
+                connecting = false
+            }
+        }
         online = false
         downloadProbeRows = DownloadProbeRow.initial(aerosolSource: aerosolSource)
         downloadProbeDate = nil
@@ -622,15 +629,21 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             if isUITestMockMode {
                 try engine.start(workspace: workspace, transport: MockTransport())
             } else {
-                let token = ServerCredentialStore.loadToken() ?? ""
+                let savedURL = (UserDefaults.standard.string(forKey: "remoteServerURL") ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let targetURL = savedURL.isEmpty ? remoteServerURL : savedURL
+                let normalizedTarget = (try? RemoteHttpTransport.normalizeBaseURL(targetURL).absoluteString) ?? ""
+                let sameSavedServer = !savedURL.isEmpty && normalizedTarget == savedURL
+                let token = sameSavedServer ? (ServerCredentialStore.loadToken() ?? "") : ""
                 let transport = try RemoteHttpTransport(
-                    urlString: remoteServerURL,
+                    urlString: targetURL,
                     token: token,
                     session: remoteSession
                 )
                 try engine.start(workspace: workspace, transport: transport)
             }
             let hello = try await engine.call("hello")
+            guard connectAttemptID == attemptID else { return }
             guard hello["protocol"] as? Int == 1 else {
                 throw EngineError(message: L10n.text("服务端协议版本不匹配。", "Server protocol mismatch."))
             }
@@ -650,17 +663,22 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             }
             clearError()
             await loadRetentionSettings()
+            guard connectAttemptID == attemptID else { return }
             await loadDataSyncSettings()
+            guard connectAttemptID == attemptID else { return }
             let capabilities = Set(hello["capabilities"] as? [String] ?? [])
             if capabilities.isSuperset(of: ["task_history", "result_restore"]) {
                 await restoreLatestForecastResult()
+                guard connectAttemptID == attemptID else { return }
             }
             if page == .data {
                 await loadInventory()
+                guard connectAttemptID == attemptID else { return }
                 loadTerrain()
             }
             if page == .history { loadTaskHistory() }
         } catch {
+            guard connectAttemptID == attemptID else { return }
             if isRemoteMode {
                 remoteWorkspace = ""
             }

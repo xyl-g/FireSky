@@ -235,7 +235,7 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
                 "validate_point_core", "materialize_point_core", "forecast_stored_point_to_files",
                 "gfs_data", "plan_gfs_inputs", "forecast_cached_gfs_point_to_files", "cams_data", "calculate_earth_engine_aod", "ecmwf_data",
                 "materialize_ecmwf_point", "plan_ecmwf_inputs", "forecast_cached_ecmwf_point_to_files",
-                "build_stored_cross_section", "render_html_report", "forecast_ecmwf_service_to_files",
+                "build_stored_cross_section", "compute_fire_cloud_probe", "render_html_report", "forecast_ecmwf_service_to_files",
                 "read_ecmwf_service_cross_section", "forecast_ecmwf_service_cached",
                 "read_cached_ecmwf_service_cross_section", "location", "check_desktop_data",
                 "desktop_inventory", "desktop_location", "desktop_publications", "desktop_prepare", "desktop_session",
@@ -363,6 +363,7 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
         "build_stored_cross_section" => crate::cross_section::execute(
             serde_json::from_value(params).map_err(|e| e.to_string())?,
         ),
+        "compute_fire_cloud_probe" => crate::probe::execute_rpc(params),
         "render_html_report" => {
             crate::html_report::execute(serde_json::from_value(params).map_err(|e| e.to_string())?)
         }
@@ -556,11 +557,12 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
         }
         "derive_gfs" => {
             let params: GfsParams = serde_json::from_value(params).map_err(|e| e.to_string())?;
-            let grid = EcCodes::load()?.decode_gfs_file(
+            let mut grid = EcCodes::load()?.decode_gfs_file(
                 Path::new(&params.path),
                 params.max_messages,
                 params.max_points,
             )?;
+            assessment::clamp_gfs_humidity(&mut grid);
             let raw = derivation::RawGrid::from_gfs(&grid)?;
             if raw.latitudes.len()
                 * (derivation::COLUMN_FIELDS + raw.levels.len() * derivation::PROFILE_FIELDS)
@@ -586,10 +588,11 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
                 serde_json::from_value(params).map_err(|e| e.to_string())?;
             let path = Path::new(&params.path);
             let source = source_identity(path)?;
-            let grid =
+            let mut grid =
                 EcCodes::load()?.decode_gfs_file(path, params.max_messages, params.max_points)?;
             let cells = grid.latitudes.len() as u64;
             let mut writer = if method == "derive_gfs_to_files" {
+                assessment::clamp_gfs_humidity(&mut grid);
                 let raw = derivation::RawGrid::from_gfs(&grid)?;
                 let derived = derivation::derive(&raw)?;
                 let mut writer = BundleWriter::create(
@@ -633,6 +636,8 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
                 )?;
                 writer
             };
+            crate::sounding::Arrays::from_grid(&grid, &crate::native::gfs::SOUNDING_EXTRA_LEVELS)
+                .write(&mut writer, cells as usize)?;
             writer.f32("latitudes", &[cells], grid.latitudes.iter().copied())?;
             writer.f32("longitudes", &[cells], grid.longitudes.iter().copied())?;
             let manifest = writer.commit(path)?;
@@ -715,6 +720,12 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
                     ],
                     derived.profiles.iter().flatten().copied(),
                 )?;
+                crate::sounding::Arrays::from_grid_with_rh_reference(
+                    &grid,
+                    &ecmwf::SOUNDING_EXTRA_LEVELS,
+                    crate::native::cloud::RhReference::MixedOrIce,
+                )
+                .write(&mut writer, cells as usize)?;
                 writer
             };
             Ok(json!({"manifest_path": writer.commit(path)?}))
@@ -984,6 +995,7 @@ mod tests {
                 "plan_ecmwf_inputs",
                 "forecast_cached_ecmwf_point_to_files",
                 "build_stored_cross_section",
+                "compute_fire_cloud_probe",
                 "render_html_report",
                 "forecast_ecmwf_service_to_files",
                 "read_ecmwf_service_cross_section",

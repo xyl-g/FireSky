@@ -1303,7 +1303,7 @@ public sealed partial class MainWindow
             "duration" => DoubleValue(report["duration_minutes"] ?? components?["duration_minutes"])
                 is { } v ? $"{v:0} 分钟" : "—",
             "confidence" => DoubleValue(report["confidence_score"]) is { } v ? $"{v * 100:0}%" : "—",
-            "convective" => DoubleValue(report["convective_risk_score"]) is { } v ? $"{v * 100:0}%" : "—",
+            "convective" => DoubleValue(report["convective_risk"] ?? report["convective_risk_score"]) is { } v ? $"{v * 100:0}%" : "—",
             _ => "—",
         };
     }

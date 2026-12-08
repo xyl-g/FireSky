@@ -4,6 +4,8 @@
 //! grazing optical path, producing sRGB hex colors and sky gradients directly from the
 //! forecast step's solar elevation, aerosol optical depth, and cloud-base height.
 
+use std::sync::OnceLock;
+
 use chrono::DateTime;
 use serde_json::{json, Value};
 
@@ -13,16 +15,17 @@ fn step_local_time(step: &Value) -> Option<&str> {
         .or_else(|| step["valid"].as_str())
 }
 
-const R_EARTH_KM: f64 = 6371.0088;
-const RAYLEIGH_TAU_550: f64 = 0.098;
-const AEROSOL_ANGSTROM: f64 = 1.3;
-const AEROSOL_SCALE_HEIGHT_KM: f64 = 1.4;
-const RAYLEIGH_SCALE_HEIGHT_KM: f64 = 7.5;
+pub(crate) const R_EARTH_KM: f64 = 6371.0088;
+pub(crate) const RAYLEIGH_TAU_550: f64 = 0.098;
+pub(crate) const RAYLEIGH_EXPONENT: f64 = 4.08;
+pub(crate) const AEROSOL_ANGSTROM: f64 = 1.3;
+pub(crate) const AEROSOL_SCALE_HEIGHT_KM: f64 = 1.4;
+pub(crate) const RAYLEIGH_SCALE_HEIGHT_KM: f64 = 7.5;
 const OZONE_DU: f64 = 300.0;
 const OZONE_PEAK_KM: f64 = 22.0;
 const OZONE_WIDTH_KM: f64 = 5.5;
 /// Vertical column integral of `exp(-0.5 * ((z - 22) / 5.5)^2)` over `z >= 0` (km).
-const OZONE_VERTICAL_INTEGRAL_KM: f64 = 13.786_0;
+pub(crate) const OZONE_VERTICAL_INTEGRAL_KM: f64 = 13.786_0;
 const SUN_TEMP_K: f64 = 5778.0;
 
 /// US76 standard-atmosphere one-way grazing refraction table (sea level, 1013.25 hPa, 288.15 K).
@@ -82,7 +85,7 @@ fn interp_table(table: &[(f64, f64)], x: f64) -> f64 {
 }
 
 /// US76 grazing refraction boost (degrees) for a ray arriving at `cloud_base_km`.
-fn us76_refraction_deg(sun_elev_deg: f64, cloud_base_km: f64) -> f64 {
+pub(crate) fn us76_refraction_deg(sun_elev_deg: f64, cloud_base_km: f64) -> f64 {
     let sea_refraction = interp_table(&US76_REFRACTION_TABLE, sun_elev_deg);
     let h = cloud_base_km.clamp(0.0, 18.0);
     // Scale by density at the lowest point of the ray (cloud base for positive
@@ -98,7 +101,7 @@ fn us76_refraction_deg(sun_elev_deg: f64, cloud_base_km: f64) -> f64 {
 }
 
 /// Vertical ozone optical depth at `lam_nm` for `OZONE_DU` (300 DU) in the Chappuis band.
-fn ozone_tau_vertical(lam_nm: f64) -> f64 {
+pub(crate) fn ozone_tau_vertical(lam_nm: f64) -> f64 {
     let sigma_1e21 = interp_table(&OZONE_CHAPPUIS_TABLE, lam_nm);
     // 1 DU = 2.6867e16 molecules/cm^2 -> 300 DU * 1e-21 = 0.0080601
     sigma_1e21 * (OZONE_DU * 2.6867e-5)
@@ -136,7 +139,7 @@ fn gauss_lobe(x: f64, mu: f64, s1: f64, s2: f64) -> f64 {
 }
 
 /// Wyman, Sloan & Shirley (2013) analytic Gaussian fit to CIE 1931 color matching functions.
-fn cie_xyz(lam_nm: f64) -> (f64, f64, f64) {
+pub(crate) fn cie_xyz(lam_nm: f64) -> (f64, f64, f64) {
     let x = 1.056 * gauss_lobe(lam_nm, 599.8, 37.9, 31.0)
         + 0.362 * gauss_lobe(lam_nm, 442.0, 16.0, 26.7)
         - 0.065 * gauss_lobe(lam_nm, 501.1, 20.4, 26.2);
@@ -147,7 +150,7 @@ fn cie_xyz(lam_nm: f64) -> (f64, f64, f64) {
     (x, y, z)
 }
 
-fn gamma_srgb(c: f64) -> u8 {
+pub(crate) fn gamma_srgb(c: f64) -> u8 {
     let c = c.clamp(0.0, 1.0);
     let srgb = if c <= 0.003_130_8 {
         12.92 * c
@@ -157,16 +160,24 @@ fn gamma_srgb(c: f64) -> u8 {
     (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn ozone_shell_density(altitude_km: f64) -> f64 {
+pub(crate) fn ozone_shell_density(altitude_km: f64) -> f64 {
     let z = (altitude_km - OZONE_PEAK_KM) / OZONE_WIDTH_KM;
     (-0.5 * z * z).exp()
 }
 
 /// Returns `(m_rayleigh, m_aerosol, m_ozone)` along the US76-refracted spherical incoming ray.
-fn airmass(sun_elev_deg: f64, cloud_base_km: f64) -> (f64, f64, f64) {
-    if !sun_elev_deg.is_finite() || !cloud_base_km.is_finite() {
+pub(crate) fn airmass_with_scale_height(
+    sun_elev_deg: f64,
+    cloud_base_km: f64,
+    aerosol_scale_height_km: f64,
+) -> (f64, f64, f64) {
+    if !sun_elev_deg.is_finite()
+        || !cloud_base_km.is_finite()
+        || !aerosol_scale_height_km.is_finite()
+    {
         return (f64::INFINITY, f64::INFINITY, f64::INFINITY);
     }
+    let aer_h = aerosol_scale_height_km.clamp(0.2, 10.0);
     let h = cloud_base_km.clamp(0.0, 18.0);
     let radius = R_EARTH_KM + h;
     let refracted_deg = (sun_elev_deg + us76_refraction_deg(sun_elev_deg, h)).clamp(-90.0, 90.0);
@@ -176,31 +187,28 @@ fn airmass(sun_elev_deg: f64, cloud_base_km: f64) -> (f64, f64, f64) {
     }
     // Integrate Rayleigh, aerosol, and stratospheric ozone density along the spherical
     // refracted incoming ray. Each integral is normalized by its vertical sea-level column.
+    let sin_elev = elevation.sin();
+    let two_r_sin = 2.0 * radius * sin_elev;
+    let r_sq = radius * radius;
     let mut mass = [0.0; 3];
     let mut previous_distance = 0.0;
     let mut previous_density = [
         (-h / RAYLEIGH_SCALE_HEIGHT_KM).exp(),
-        (-h / AEROSOL_SCALE_HEIGHT_KM).exp(),
+        (-h / aer_h).exp(),
         ozone_shell_density(h),
     ];
     for i in 1..=512 {
-        let distance = 2000.0 * (i as f64 / 512.0).powi(2);
-        let path_radius =
-            (radius * radius + distance * distance + 2.0 * radius * distance * elevation.sin())
-                .sqrt();
-        let altitude =
-            h + distance * (distance + 2.0 * radius * elevation.sin()) / (path_radius + radius);
+        let t = i as f64 / 512.0;
+        let distance = 2000.0 * t * t;
+        let path_radius = (r_sq + distance * (distance + two_r_sin)).sqrt();
+        let altitude = h + distance * (distance + two_r_sin) / (path_radius + radius);
         let ds = distance - previous_distance;
         let densities = [
             (-altitude / RAYLEIGH_SCALE_HEIGHT_KM).exp(),
-            (-altitude / AEROSOL_SCALE_HEIGHT_KM).exp(),
+            (-altitude / aer_h).exp(),
             ozone_shell_density(altitude),
         ];
-        let norms = [
-            RAYLEIGH_SCALE_HEIGHT_KM,
-            AEROSOL_SCALE_HEIGHT_KM,
-            OZONE_VERTICAL_INTEGRAL_KM,
-        ];
+        let norms = [RAYLEIGH_SCALE_HEIGHT_KM, aer_h, OZONE_VERTICAL_INTEGRAL_KM];
         for j in 0..3 {
             mass[j] += 0.5 * (previous_density[j] + densities[j]) * ds / norms[j];
             previous_density[j] = densities[j];
@@ -208,6 +216,11 @@ fn airmass(sun_elev_deg: f64, cloud_base_km: f64) -> (f64, f64, f64) {
         previous_distance = distance;
     }
     (mass[0], mass[1], mass[2])
+}
+
+/// Returns `(m_rayleigh, m_aerosol, m_ozone)` along the US76-refracted spherical incoming ray.
+pub(crate) fn airmass(sun_elev_deg: f64, cloud_base_km: f64) -> (f64, f64, f64) {
+    airmass_with_scale_height(sun_elev_deg, cloud_base_km, AEROSOL_SCALE_HEIGHT_KM)
 }
 
 fn classify_glow(r: u8, g: u8, b: u8, sun_elev_deg: f64) -> (&'static str, &'static str) {
@@ -232,7 +245,7 @@ fn classify_glow(r: u8, g: u8, b: u8, sun_elev_deg: f64) -> (&'static str, &'sta
     }
 }
 
-fn cloud_base_asl(
+pub(crate) fn cloud_base_asl(
     value: &Value,
     fallback_terrain_asl_m: Option<f64>,
     observer_elevation_asl_m: f64,
@@ -256,33 +269,133 @@ fn cloud_base_asl(
     is_above_terrain(base).then_some(base)
 }
 
-/// Computes the physical sunset/sunrise chromaticity at the cloud base.
-pub(crate) fn compute_color(sun_elev_deg: f64, aod550: f64, cloud_base_km: f64) -> SpectralSample {
+/// Photographic 5-decade log-Reinhard adaptive exposure: preserves exact 0.0 in
+/// Earth shadow while lifting deep twilight (`lum ~ 1e-5..1e-2`) so `e = -2°..-3°`
+/// retains legible twilight color instead of collapsing to pure black.
+pub(crate) fn log_reinhard_brightness(lum: f64) -> f64 {
+    if !lum.is_finite() || lum <= 0.0 {
+        0.0
+    } else {
+        let log_norm = (1.0 + lum * 1.0e5).ln() / (1.0 + 1.0e5_f64).ln();
+        ((log_norm * 1.65) / (1.0 + log_norm * 0.65)).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WavelengthBin {
+    ratio_550: f64,
+    radiance: f64,
+    rayleigh_blue: f64,
+    tau_ray: f64,
+    tau_o3: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+}
+
+struct SpectrumTable {
+    bins: [WavelengthBin; 61],
+    white_y: f64,
+}
+
+fn spectrum_table() -> &'static SpectrumTable {
+    static TABLE: OnceLock<SpectrumTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut bins = [WavelengthBin {
+            ratio_550: 1.0,
+            radiance: 0.0,
+            rayleigh_blue: 1.0,
+            tau_ray: 0.0,
+            tau_o3: 0.0,
+            cx: 0.0,
+            cy: 0.0,
+            cz: 0.0,
+        }; 61];
+        let mut white_y = 0.0;
+        for (i, slot) in bins.iter_mut().enumerate() {
+            let lam = 400.0 + f64::from(i as u32 * 5);
+            let ratio_550 = 550.0 / lam;
+            let radiance = planck(lam);
+            let rayleigh_blue = ratio_550.powf(RAYLEIGH_EXPONENT);
+            let tau_ray = RAYLEIGH_TAU_550 * rayleigh_blue;
+            let tau_o3 = ozone_tau_vertical(lam);
+            let (cx, cy, cz) = cie_xyz(lam);
+            white_y += radiance * cy;
+            *slot = WavelengthBin {
+                ratio_550,
+                radiance,
+                rayleigh_blue,
+                tau_ray,
+                tau_o3,
+                cx,
+                cy,
+                cz,
+            };
+        }
+        SpectrumTable { bins, white_y }
+    })
+}
+
+/// Computes the physical sunset/sunrise chromaticity at the cloud base with explicit
+/// aerosol scale height, Angstrom exponent, path cloud optical depth, and terrain block.
+/// Returns `(SpectralSample, relative_transmitted_spectrum_5nm)`.
+pub(crate) fn compute_color_with_options(
+    sun_elev_deg: f64,
+    aod550: f64,
+    cloud_base_km: f64,
+    aerosol_scale_height_km: f64,
+    angstrom_exponent: f64,
+    cloud_tau: f64,
+    terrain_blocked: bool,
+) -> (SpectralSample, [f64; 61]) {
+    if terrain_blocked {
+        return (
+            SpectralSample {
+                r: 0,
+                g: 0,
+                b: 0,
+                luminance: 0.0,
+                label_zh: "暮蓝微晖",
+                label_en: "Dusk Blue",
+            },
+            [0.0; 61],
+        );
+    }
     let aod = if aod550.is_finite() {
         aod550.clamp(0.02, 2.5)
     } else {
         0.15
     };
-    let (m_ray, m_aer, m_o3) = airmass(sun_elev_deg, cloud_base_km);
+    let angstrom = if angstrom_exponent.is_finite() {
+        angstrom_exponent.clamp(0.0, 3.0)
+    } else {
+        AEROSOL_ANGSTROM
+    };
+    let tau_cloud = if cloud_tau.is_finite() {
+        cloud_tau.clamp(0.0, 700.0)
+    } else {
+        0.0
+    };
+    let (m_ray, m_aer, m_o3) =
+        airmass_with_scale_height(sun_elev_deg, cloud_base_km, aerosol_scale_height_km);
 
+    let table = spectrum_table();
+    let white_y = table.white_y;
     let mut x_sum = 0.0_f64;
     let mut y_sum = 0.0_f64;
     let mut z_sum = 0.0_f64;
-    let mut white_y = 0.0_f64;
+    let mut spectrum_5nm = [0.0_f64; 61];
+    let cloud_trans = (-tau_cloud).exp();
 
-    for i in 0..=60 {
-        let lam = 400.0 + f64::from(i * 5);
-        let radiance = planck(lam);
-        let tau_ray = RAYLEIGH_TAU_550 * (550.0 / lam).powi(4);
-        let tau_aer = aod * (550.0 / lam).powf(AEROSOL_ANGSTROM);
-        let tau_o3 = ozone_tau_vertical(lam);
-        let transmittance = (-(tau_ray * m_ray + tau_aer * m_aer + tau_o3 * m_o3)).exp();
-        let (cx, cy, cz) = cie_xyz(lam);
-        let weight = radiance * transmittance;
-        x_sum += weight * cx;
-        y_sum += weight * cy;
-        z_sum += weight * cz;
-        white_y += radiance * cy;
+    for (i, bin) in table.bins.iter().enumerate() {
+        let tau_aer = aod * bin.ratio_550.powf(angstrom);
+        let transmittance =
+            (-(bin.tau_ray * m_ray + tau_aer * m_aer + bin.tau_o3 * m_o3)).exp() * cloud_trans;
+        let weight = bin.radiance * transmittance;
+        spectrum_5nm[i] = weight;
+        x_sum += weight * bin.cx;
+        y_sum += weight * bin.cy;
+        z_sum += weight * bin.cz;
     }
 
     let direct_lum = if white_y > 0.0 {
@@ -300,20 +413,16 @@ pub(crate) fn compute_color(sun_elev_deg: f64, aod550: f64, cloud_base_km: f64) 
         let clean_air = (-aod * 2.4).exp();
         let altitude_factor = (cloud_base_km.clamp(0.0, 18.0) / 10.0).clamp(0.2, 1.2);
         let diffuse_ratio = 0.48 * twilight_factor * clean_air * altitude_factor;
+        let o3_eff = (m_o3 * 0.7).min(24.0);
         let mut dx = 0.0_f64;
         let mut dy = 0.0_f64;
         let mut dz = 0.0_f64;
-        for i in 0..=60 {
-            let lam = 400.0 + f64::from(i * 5);
-            let radiance = planck(lam);
-            let tau_o3 = ozone_tau_vertical(lam);
-            let rayleigh_blue = (550.0 / lam).powi(4);
-            let chappuis_filter = (-(tau_o3 * (m_o3 * 0.7).min(24.0))).exp();
-            let (cx, cy, cz) = cie_xyz(lam);
-            let w = radiance * rayleigh_blue * chappuis_filter;
-            dx += w * cx;
-            dy += w * cy;
-            dz += w * cz;
+        for bin in &table.bins {
+            let chappuis_filter = (-(bin.tau_o3 * o3_eff)).exp();
+            let w = bin.radiance * bin.rayleigh_blue * chappuis_filter;
+            dx += w * bin.cx;
+            dy += w * bin.cy;
+            dz += w * bin.cz;
         }
         if dy > 0.0 {
             let scale = (y_sum * diffuse_ratio) / dy;
@@ -334,30 +443,39 @@ pub(crate) fn compute_color(sun_elev_deg: f64, aod550: f64, cloud_base_km: f64) 
     let lin_b = (0.0557 * x_sum - 0.2040 * y_sum + 1.0570 * z_sum).max(0.0);
 
     let max_chan = lin_r.max(lin_g).max(lin_b).max(1e-12);
-    // Photographic 5-decade log-Reinhard adaptive exposure: preserves exact 0.0 in
-    // Earth shadow while lifting deep twilight (lum ~ 1e-5..1e-2) so e = -2°..-3°
-    // retains legible twilight color instead of collapsing to pure black.
-    let brightness = if lum <= 0.0 {
-        0.0
-    } else {
-        let log_norm = (1.0 + lum * 1.0e5).ln() / (1.0 + 1.0e5_f64).ln();
-        ((log_norm * 1.65) / (1.0 + log_norm * 0.65)).clamp(0.0, 1.0)
-    };
+    let brightness = log_reinhard_brightness(lum);
     let r = gamma_srgb(lin_r / max_chan * brightness);
     let g = gamma_srgb(lin_g / max_chan * brightness);
     let b = gamma_srgb(lin_b / max_chan * brightness);
     let (label_zh, label_en) = classify_glow(r, g, b, sun_elev_deg);
 
-    SpectralSample {
-        r,
-        g,
-        b,
-        // Keep the physical signal until presentation. Rounding to 0.001
-        // previously turned faint positive light into an absence verdict.
-        luminance: lum,
-        label_zh,
-        label_en,
-    }
+    (
+        SpectralSample {
+            r,
+            g,
+            b,
+            // Keep the physical signal until presentation. Rounding to 0.001
+            // previously turned faint positive light into an absence verdict.
+            luminance: lum,
+            label_zh,
+            label_en,
+        },
+        spectrum_5nm,
+    )
+}
+
+/// Computes the physical sunset/sunrise chromaticity at the cloud base.
+pub(crate) fn compute_color(sun_elev_deg: f64, aod550: f64, cloud_base_km: f64) -> SpectralSample {
+    compute_color_with_options(
+        sun_elev_deg,
+        aod550,
+        cloud_base_km,
+        AEROSOL_SCALE_HEIGHT_KM,
+        AEROSOL_ANGSTROM,
+        0.0,
+        false,
+    )
+    .0
 }
 
 fn sky_gradient(peak: SpectralSample, sun_elev_deg: f64) -> Vec<String> {
@@ -505,6 +623,46 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
         "aod550": (peak_aod * 1000.0).round() / 1000.0,
         "steps": step_rows,
     });
+    if result["fire_cloud_probe"]["available"].as_bool() == Some(true) {
+        let probe = &result["fire_cloud_probe"];
+        let mut additions = serde_json::Map::new();
+        for key in [
+            "rayleigh_exponent",
+            "aerosol_scale_height_km",
+            "aerosol_scale_height_source",
+            "angstrom_exponent",
+            "blackbody_temp_k",
+            "blackbody_out_of_range",
+        ] {
+            additions.insert(key.into(), probe[key].clone());
+        }
+        additions.insert("clear_sky_peak_hex".into(), json!(peak_sample.hex()));
+        additions.insert("path_coupled".into(), json!(true));
+        additions.insert(
+            "path_time_local".into(),
+            result["cross_section"]["valid_time_local"].clone(),
+        );
+        additions.insert(
+            "path_tau_cloud".into(),
+            probe["selected_ray"]["cloud_optical_depth"].clone(),
+        );
+        additions.insert(
+            "path_terrain_blocked".into(),
+            probe["selected_ray"]["terrain_blocked"].clone(),
+        );
+        additions.insert(
+            "path_coupled_hex".into(),
+            probe["selected_ray"]["hex"].clone(),
+        );
+        additions.insert(
+            "path_coupled_luminance".into(),
+            probe["selected_ray"]["luminance"].clone(),
+        );
+        result["spectral_color"]
+            .as_object_mut()
+            .unwrap()
+            .extend(additions);
+    }
 }
 
 #[cfg(test)]

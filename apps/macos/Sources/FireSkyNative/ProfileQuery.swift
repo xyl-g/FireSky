@@ -122,18 +122,11 @@ enum ProfileQueryBuilder {
     }
 
     private static func utcDate(_ value: String) -> Date? {
-        let internet = ISO8601DateFormatter()
-        internet.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = internet.date(from: value) { return date }
-        internet.formatOptions = [.withInternetDateTime]
-        return internet.date(from: value)
+        ObservationDate.parseISO(value)
     }
 
     private static func formatUTC(_ value: Date, source: String) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.formatOptions = [.withInternetDateTime]
-        let seconds = formatter.string(from: Date(timeIntervalSince1970: floor(value.timeIntervalSince1970)))
+        let seconds = ObservationDate.formatISOUTC(Date(timeIntervalSince1970: floor(value.timeIntervalSince1970)))
         // Foundation's fractional formatter emits milliseconds; keep the exact
         // source fraction so Rust can validate its microsecond event grid.
         let parts = source.split(separator: ".", maxSplits: 1)

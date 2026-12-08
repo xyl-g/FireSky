@@ -133,7 +133,15 @@ impl Drop for Children {
     fn drop(&mut self) {
         if !self.retained {
             for root in self.owned.iter().rev() {
-                let _ = std::fs::remove_file(root.join("profiles.npy"));
+                for name in [
+                    "profiles.npy",
+                    "families.npy",
+                    "sounding_surface.npy",
+                    "sounding_extra.npy",
+                    "sounding_extra_levels_hpa.npy",
+                ] {
+                    let _ = std::fs::remove_file(root.join(name));
+                }
                 let _ = std::fs::remove_file(root.join("manifest.json"));
                 let _ = std::fs::remove_dir(root);
             }
@@ -383,7 +391,7 @@ fn resolve(base: &Path, path: &Path) -> PathBuf {
 /// Clamp mild GFS relative-humidity supersaturation or interpolation undershoot
 /// into `[0, 100]` (matching the EC and nowcast-prior paths), while leaving
 /// corrupted values outside `[-5, 120]` intact so `RawGrid::from_gfs` rejects them.
-fn clamp_gfs_humidity(grid: &mut gfs::GfsGrid) {
+pub(crate) fn clamp_gfs_humidity(grid: &mut gfs::GfsGrid) {
     for ((kind, _, name), values) in &mut grid.fields {
         if kind == "isobaricInhPa" && name == "r" {
             for value in values.iter_mut() {
@@ -587,30 +595,17 @@ const DERIVED_CACHE_PROBE_MISS: &str = "__firesky_derived_cache_probe_miss__";
 /// Desktop Unix builds (macOS Homebrew / Linux system ecCodes) compile ecCodes
 /// with `GRIB_PTHREADS=1`, so concurrent file handles decoded on independent
 /// `FILE*` streams are thread-safe. Windows (MSVC vcpkg) and mobile static
-/// builds compile without pthreads support, so those targets serialize only the
-/// C decoder calls while still running file hashing, derivation, and CAMS
-/// mapping in parallel.
+/// builds serialize ecCodes calls process-globally inside `grib::EcCodes`.
 struct SharedDecoder<'a> {
     codes: &'a EcCodes,
-    #[cfg(any(windows, mobile_decoder))]
-    lock: std::sync::Mutex<()>,
 }
 
 impl<'a> SharedDecoder<'a> {
     fn new(codes: &'a EcCodes) -> Self {
-        Self {
-            codes,
-            #[cfg(any(windows, mobile_decoder))]
-            lock: std::sync::Mutex::new(()),
-        }
+        Self { codes }
     }
 
     fn call<T>(&self, f: impl FnOnce(&EcCodes) -> Result<T, String>) -> Result<T, String> {
-        #[cfg(any(windows, mobile_decoder))]
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| "ecCodes decoder mutex poisoned".to_string())?;
         f(self.codes)
     }
 }
@@ -642,6 +637,7 @@ struct CachedPreparedGrid {
     cycle: DateTime<Utc>,
     frame_hours: Vec<u32>,
     bbox: Option<[f64; 4]>,
+    has_sounding: bool,
     frame_input_identities: Vec<Vec<SourceIdentity>>,
     grid_hash: [u8; 32],
     levels: Vec<i32>,
@@ -668,6 +664,7 @@ struct CachedOpticalProfile {
 #[derive(Clone)]
 struct CachedProfileManifest {
     hour: u32,
+    has_sounding: bool,
     input_identities: Vec<SourceIdentity>,
     manifest: PathBuf,
     manifest_identity: SourceIdentity,
@@ -700,9 +697,12 @@ fn profile_cache_header_matches(
 fn profile_manifest_matches(
     cached: &CachedProfileManifest,
     hour: u32,
+    want_sounding: bool,
     input_identities: &[SourceIdentity],
 ) -> bool {
-    cached.hour == hour && cached.input_identities == input_identities
+    cached.hour == hour
+        && (!want_sounding || cached.has_sounding)
+        && cached.input_identities == input_identities
 }
 
 fn restore_cached_optical_source(
@@ -1170,10 +1170,21 @@ fn prepare_frame(
         Model::EcmwfBasic => crate::native::cloud::RhReference::MixedOrIce,
         Model::Gfs => crate::native::cloud::RhReference::Water,
     };
+    let sounding = crate::sounding::enabled(None, input.include_point_core).then(|| {
+        crate::sounding::Arrays::from_grid_with_rh_reference(
+            &decoded,
+            match input.model {
+                Model::Gfs => &gfs::SOUNDING_EXTRA_LEVELS,
+                Model::EcmwfBasic => &ecmwf::SOUNDING_EXTRA_LEVELS,
+            },
+            rh_reference,
+        )
+    });
     let derived = derivation::derive_with_rh_reference(&raw, rh_reference)?;
     let derive_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok((
         crate::derived_cache::Data {
+            sounding,
             latitudes: decoded.latitudes,
             longitudes: decoded.longitudes,
             surface: terrain.clone(),
@@ -1296,6 +1307,7 @@ fn run_input_detailed(
         }
         input.include_point_core = true;
     }
+    let want_sounding = crate::sounding::enabled(None, input.include_point_core);
     if input.points.is_empty()
         || input.points.len() > timeline::MAX_POINTS
         || input.frames.is_empty()
@@ -1458,6 +1470,7 @@ fn run_input_detailed(
                     && p.cycle == cycle
                     && p.frame_hours == frame_hours
                     && p.bbox == input.bbox
+                    && (!want_sounding || p.has_sounding)
                     && p.frame_input_identities.len() == total_frames
                     && (!with_profiles || p.boundary_semantics.is_some())
             }) {
@@ -1514,7 +1527,7 @@ fn run_input_detailed(
                         .enumerate()
                         .all(|(idx, (frame, ids))| {
                             cache.profile_manifests.get(idx).is_some_and(|manifest| {
-                                profile_manifest_matches(manifest, frame.hour, ids)
+                                profile_manifest_matches(manifest, frame.hour, want_sounding, ids)
                                     && manifest.manifest.is_file()
                             })
                         })
@@ -1652,7 +1665,7 @@ fn run_input_detailed(
                         missed_offsets.push(offset);
                         continue;
                     }
-                    match derived_cache.frame_cancellable(
+                    match derived_cache.frame_cancellable_with_sounding(
                         &source.path,
                         &source.identity,
                         input.model,
@@ -1660,6 +1673,7 @@ fn run_input_detailed(
                         frame.hour,
                         input.bbox,
                         Some(cancel),
+                        want_sounding,
                         || Err(DERIVED_CACHE_PROBE_MISS.into()),
                     ) {
                         Ok(data) => prepared[offset] = Some((data, 0.0, 0.0, true)),
@@ -1731,7 +1745,7 @@ fn run_input_detailed(
                 let data = if was_hit || !extra_sources.is_empty() {
                     data
                 } else {
-                    derived_cache.frame_cancellable(
+                    derived_cache.frame_cancellable_with_sounding(
                         &source.path,
                         &source.identity,
                         input.model,
@@ -1739,6 +1753,7 @@ fn run_input_detailed(
                         frame.hour,
                         input.bbox,
                         Some(cancel),
+                        want_sounding,
                         || Ok(data),
                     )?
                 };
@@ -1853,8 +1868,12 @@ fn run_input_detailed(
                         })
                         .flatten()
                         .filter(|cached| {
-                            profile_manifest_matches(cached, frame.hour, &input_identities)
-                                && cached.manifest.is_file()
+                            profile_manifest_matches(
+                                cached,
+                                frame.hour,
+                                want_sounding,
+                                &input_identities,
+                            ) && cached.manifest.is_file()
                         });
                     if let Some(cached) = cached_profile {
                         source.revalidate()?;
@@ -1896,6 +1915,11 @@ fn run_input_detailed(
                             &[latitudes.len() as u64, levels.len() as u64],
                             derived.families.iter().map(|&f| f32::from(f)),
                         )?;
+                        if want_sounding {
+                            if let Some(sounding) = &data.sounding {
+                                sounding.write(&mut profile, latitudes.len())?;
+                            }
+                        }
                         source.revalidate()?;
                         for extra in &extra_sources {
                             extra.revalidate()?;
@@ -1914,6 +1938,7 @@ fn run_input_detailed(
                         if shared_cache.is_some() {
                             current_profile_manifests.push(CachedProfileManifest {
                                 hour: frame.hour,
+                                has_sounding: want_sounding && data.sounding.is_some(),
                                 input_identities: input_identities.clone(),
                                 manifest,
                                 manifest_identity: identity.clone(),
@@ -2215,6 +2240,7 @@ fn run_input_detailed(
                     cycle,
                     frame_hours: frame_hours.clone(),
                     bbox: input.bbox,
+                    has_sounding: want_sounding,
                     frame_input_identities,
                     grid_hash: computed_hash,
                     levels: levels.clone(),
@@ -2325,9 +2351,9 @@ fn run_input_detailed(
         geom.spacing,
         input.radius_km as f32,
         &mut result[..points.len() * span * NATIONAL_OUTPUT_FIELDS],
-        // AtomicBool::load only needs a shared borrow, so the batch can
-        // observe the desktop cancel flag without taking ownership.
-        &crate::native::BatchCancel::from_ref(cancel),
+        // SAFETY: AtomicBool::load only needs a shared borrow, and `cancel`
+        // outlives this synchronous `assess_batch_*` call.
+        unsafe { &crate::native::BatchCancel::from_ref(cancel) },
         &|update| progress(AssessmentProgress::Batch(update)),
         crate::native::BatchExecutionOptions { skip_veto_ledger },
         shared_cache
@@ -2663,6 +2689,7 @@ fn run_input_detailed(
             "cams_consumed_valid_times_utc":catalog.mapped.keys().map(|v|v.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)).collect::<Vec<_>>(),
             "cams_source_descriptions":[ec["report"]["aerosol"]["source"]],
             "consumed_source_identities":sources,
+            "solar_cloud_model":crate::native::solar_cloud_model_name(),
             "timing":crate::ecmwf_service::timing([
                 model_ms/1000.0,(aerosol_ms+assess_ms)/1000.0,frame_prepare_ms/1000.0,
                 point_postprocess_ms/1000.0,started.elapsed().as_secs_f64()
@@ -2774,12 +2801,14 @@ mod tests {
         cache.profile_hours = vec![0, 3];
         cache.profile_manifests.push(CachedProfileManifest {
             hour: 0,
+            has_sounding: false,
             input_identities: vec![source_identity("frame-0")],
             manifest: PathBuf::from("profiles_000/manifest.json"),
             manifest_identity: source_identity("manifest-0"),
         });
         cache.profile_manifests.push(CachedProfileManifest {
             hour: 3,
+            has_sounding: false,
             input_identities: vec![source_identity("frame-3")],
             manifest: PathBuf::from("profiles_001/manifest.json"),
             manifest_identity: source_identity("manifest-1"),
@@ -2820,8 +2849,9 @@ mod tests {
 
     #[test]
     fn profile_cache_rejects_changed_source_contents_for_same_frame() {
-        let cached = CachedProfileManifest {
+        let mut cached = CachedProfileManifest {
             hour: 3,
+            has_sounding: false,
             input_identities: vec![source_identity("old-frame")],
             manifest: PathBuf::from("profiles_001/manifest.json"),
             manifest_identity: source_identity("manifest"),
@@ -2829,16 +2859,32 @@ mod tests {
         assert!(profile_manifest_matches(
             &cached,
             3,
+            false,
             &[source_identity("old-frame")]
         ));
         assert!(!profile_manifest_matches(
             &cached,
             3,
+            true,
+            &[source_identity("old-frame")]
+        ));
+        cached.has_sounding = true;
+        assert!(profile_manifest_matches(
+            &cached,
+            3,
+            true,
+            &[source_identity("old-frame")]
+        ));
+        assert!(!profile_manifest_matches(
+            &cached,
+            3,
+            false,
             &[source_identity("new-frame")]
         ));
         assert!(!profile_manifest_matches(
             &cached,
             6,
+            false,
             &[source_identity("old-frame")]
         ));
     }

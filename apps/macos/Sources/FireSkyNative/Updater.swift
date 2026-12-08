@@ -431,7 +431,7 @@ final class Updater: ObservableObject {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                delegate.start(task: task, continuation: continuation)
+                delegate.start(session: session, task: task, continuation: continuation)
             }
         } onCancel: {
             delegate.cancel()
@@ -515,7 +515,10 @@ final class Updater: ObservableObject {
                     throw UpdateError.network("hdiutil \(arguments.first ?? "") 失败")
                 }
             }
-            defer { try? FileManager.default.removeItem(at: mount) }
+            defer {
+                try? fileManager.removeItem(at: mount)
+                try? fileManager.removeItem(at: archive)
+            }
             try hdiutil(["attach", archive.path, "-nobrowse", "-readonly",
                          "-mountpoint", mount.path])
             defer { try? hdiutil(["detach", mount.path, "-force"]) }
@@ -605,11 +608,12 @@ private final class DMGDownloadDelegate: NSObject, URLSessionDownloadDelegate, @
         self.onFinalBytes = onFinalBytes
     }
 
-    func start(task: URLSessionDownloadTask, continuation: CheckedContinuation<URL, Error>) {
+    func start(session: URLSession, task: URLSessionDownloadTask, continuation: CheckedContinuation<URL, Error>) {
         lock.lock()
         if cancelled {
             lock.unlock()
             task.cancel()
+            session.invalidateAndCancel()
             continuation.resume(throwing: CancellationError())
             return
         }

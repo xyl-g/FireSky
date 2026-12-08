@@ -252,6 +252,9 @@ public sealed class EngineClient : IDisposable
         // delegate rooted for the lifetime of the process.
         private static readonly ProgressFn ProgressCallback = ProgressThunk;
 
+        private static readonly object LibraryLock = new();
+        private static readonly Dictionary<string, IntPtr> LoadedLibraries = new(StringComparer.OrdinalIgnoreCase);
+
         private readonly IntPtr library;
         private readonly AbiVersionFn abiVersion;
         private readonly EngineOpenFn open;
@@ -268,9 +271,22 @@ public sealed class EngineClient : IDisposable
         private bool stopping;
         private bool disposed;
 
+        private static IntPtr AcquireLibrary(string libraryPath)
+        {
+            var fullPath = Path.GetFullPath(libraryPath);
+            lock (LibraryLock)
+            {
+                if (LoadedLibraries.TryGetValue(fullPath, out var existing))
+                    return existing;
+                var loaded = NativeLibrary.Load(fullPath);
+                LoadedLibraries[fullPath] = loaded;
+                return loaded;
+            }
+        }
+
         internal FfiEngine(string libraryPath, string workspace)
         {
-            library = NativeLibrary.Load(libraryPath);
+            library = AcquireLibrary(libraryPath);
             try
             {
                 abiVersion = Export<AbiVersionFn>("firesky_ffi_abi_version");
@@ -298,7 +314,6 @@ public sealed class EngineClient : IDisposable
                     free?.Invoke(runtime);
                     runtime = IntPtr.Zero;
                 }
-                NativeLibrary.Free(library);
                 throw;
             }
         }
@@ -515,7 +530,8 @@ public sealed class EngineClient : IDisposable
                     runtime = IntPtr.Zero;
                 }
             }
-            NativeLibrary.Free(library);
+            // firesky_engine.dll 内部包含进程级 Tokio/Rayon 后台线程池；
+            // 仅释放 runtime 实例，不卸载 DLL，避免重连或切换工作区时后台线程跳转到已卸载内存崩溃。
         }
 
         private sealed class FfiRequest

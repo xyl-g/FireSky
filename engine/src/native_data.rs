@@ -618,6 +618,7 @@ pub fn fetch(workspace: &Path, payload: &Value, cancel: &AtomicBool) -> Result<V
                                     timeout_seconds: 90.0,
                                     lock_timeout_seconds: 300.0,
                                     download_attempts: 4,
+                                    include_sounding_levels: None,
                                 },
                                 shared,
                             )?;
@@ -899,25 +900,69 @@ pub fn prune(workspace: &Path, payload: &Value) -> Result<Value, String> {
         } else {
             workspace.join(value)
         };
-        if root.exists() {
-            let canonical = root.canonicalize().map_err(|e| e.to_string())?;
-            let allowed = [
-                default.clone(),
-                cfg.gfs_cache_dir.clone(),
-                cfg.ecmwf_cache_dir.clone(),
-                cfg.cams_cache_dir.clone(),
-            ];
-            if !allowed
-                .iter()
-                .any(|value| value.canonicalize().is_ok_and(|value| value == canonical))
-            {
-                return Err("HTTP prune is restricted to configured cache directories".into());
+        let allowed = [
+            default.clone(),
+            cfg.gfs_cache_dir.clone(),
+            cfg.ecmwf_cache_dir.clone(),
+            cfg.cams_cache_dir.clone(),
+        ];
+        let resolve_comparable = |path: &Path| -> Result<PathBuf, String> {
+            if fs::symlink_metadata(path).is_ok() {
+                if !path.exists() {
+                    return Err("HTTP prune is restricted to configured cache directories".into());
+                }
+                return path.canonicalize().map_err(|_| {
+                    "HTTP prune is restricted to configured cache directories".into()
+                });
             }
+            let mut normalized = PathBuf::new();
+            for comp in path.components() {
+                match comp {
+                    std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                        normalized.push(comp.as_os_str());
+                    }
+                    std::path::Component::CurDir => {}
+                    std::path::Component::Normal(seg) => normalized.push(seg),
+                    std::path::Component::ParentDir => {
+                        return Err(
+                            "HTTP prune is restricted to configured cache directories".into(),
+                        );
+                    }
+                }
+            }
+            let mut cur = Some(normalized.as_path());
+            let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+            while let Some(candidate) = cur {
+                if candidate.exists() {
+                    let mut base = candidate.canonicalize().map_err(|_| {
+                        "HTTP prune is restricted to configured cache directories".to_string()
+                    })?;
+                    for comp in suffix.into_iter().rev() {
+                        base.push(comp);
+                    }
+                    return Ok(base);
+                }
+                if let Some(name) = candidate.file_name() {
+                    suffix.push(name.to_os_string());
+                    cur = candidate.parent();
+                } else {
+                    break;
+                }
+            }
+            Err("HTTP prune is restricted to configured cache directories".into())
+        };
+        let canonical = resolve_comparable(&root)?;
+        if !allowed
+            .iter()
+            .any(|value| resolve_comparable(value).is_ok_and(|value| value == canonical))
+        {
+            return Err("HTTP prune is restricted to configured cache directories".into());
         }
         vec![root]
     } else if std::env::var_os("FIRESKY_CACHE_ROOT").is_none()
         && crate::paths::generation(workspace) == crate::paths::Generation::Visible
-        && !default.exists()
+        && (!default.exists()
+            || fs::read_dir(&default).is_ok_and(|mut entries| entries.next().is_none()))
     {
         vec![
             cfg.gfs_cache_dir.clone(),
@@ -1240,5 +1285,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
+    }
+    #[test]
+    fn prune_rejects_disallowed_cache_root_whether_existing_or_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing_other = dir.path().join("other-existing");
+        fs::create_dir_all(&existing_other).unwrap();
+        let err_existing = prune(dir.path(), &json!({"cache_root": existing_other})).unwrap_err();
+        let err_missing = prune(
+            dir.path(),
+            &json!({"cache_root": "nonexistent-secret-dir"}),
+        )
+        .unwrap_err();
+        assert_eq!(err_existing, err_missing);
+        assert!(err_missing.contains("restricted to configured cache directories"));
+    }
+    #[test]
+    fn prune_visible_workspace_prunes_visible_dirs_when_legacy_cache_is_empty_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(crate::paths::MARKER_FILE), "{}").unwrap();
+        fs::create_dir_all(dir.path().join(".cache")).unwrap();
+        let cfg = config(dir.path());
+        fs::create_dir_all(&cfg.gfs_cache_dir).unwrap();
+        let stale = cfg.gfs_cache_dir.join("stale.grib2");
+        fs::write(&stale, vec![1u8; 4096]).unwrap();
+        let res = prune(dir.path(), &json!({"max_age_days": 0.0})).unwrap();
+        assert!(!stale.exists(), "visible cache should be pruned: {res}");
     }
 }

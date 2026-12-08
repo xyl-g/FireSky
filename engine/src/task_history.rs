@@ -508,12 +508,33 @@ impl TaskHistory {
         cache.retain(|id, _| seen.contains(id));
         drop(cache);
         records.sort_by(|left, right| {
-            right
-                .created_at_utc
-                .cmp(&left.created_at_utc)
+            Self::cmp_timestamps(&right.created_at_utc, &left.created_at_utc)
                 .then_with(|| right.task_id.cmp(&left.task_id))
         });
         Ok((records, issues))
+    }
+
+    fn cmp_timestamps(left: &str, right: &str) -> std::cmp::Ordering {
+        match (
+            chrono::DateTime::parse_from_rfc3339(left),
+            chrono::DateTime::parse_from_rfc3339(right),
+        ) {
+            (Ok(l), Ok(r)) => l.with_timezone(&chrono::Utc).cmp(&r.with_timezone(&chrono::Utc)),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+            (Err(_), Err(_)) => left.cmp(right),
+        }
+    }
+
+    fn cmp_record_to_cursor(
+        record: &Record,
+        cursor_dt: chrono::DateTime<chrono::Utc>,
+        _cursor_ts: &str,
+    ) -> std::cmp::Ordering {
+        match chrono::DateTime::parse_from_rfc3339(&record.created_at_utc) {
+            Ok(dt) => dt.with_timezone(&chrono::Utc).cmp(&cursor_dt),
+            Err(_) => std::cmp::Ordering::Less,
+        }
     }
 
     fn public_record(record: Record) -> Value {
@@ -531,16 +552,14 @@ impl TaskHistory {
             None => None,
         };
         let (mut records, _) = self.ordered_records()?;
-        if let Some((cursor_ts, cursor_id)) = parsed_cursor {
-            records.retain(
-                |record| match record.created_at_utc.as_str().cmp(cursor_ts) {
-                    std::cmp::Ordering::Less => true,
-                    std::cmp::Ordering::Equal => {
-                        cursor_id.is_some_and(|id| record.task_id.as_str() < id)
-                    }
-                    std::cmp::Ordering::Greater => false,
-                },
-            );
+        if let Some((cursor_dt, cursor_ts, cursor_id)) = parsed_cursor {
+            records.retain(|record| match Self::cmp_record_to_cursor(record, cursor_dt, cursor_ts) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => {
+                    cursor_id.is_some_and(|id| record.task_id.as_str() < id)
+                }
+                std::cmp::Ordering::Greater => false,
+            });
         }
         Ok(records
             .into_iter()
@@ -562,16 +581,14 @@ impl TaskHistory {
         };
         let (mut records, issues) = self.ordered_records()?;
         let total = records.len();
-        if let Some((cursor_ts, cursor_id)) = parsed_cursor {
-            records.retain(
-                |record| match record.created_at_utc.as_str().cmp(cursor_ts) {
-                    std::cmp::Ordering::Less => true,
-                    std::cmp::Ordering::Equal => {
-                        cursor_id.is_some_and(|id| record.task_id.as_str() < id)
-                    }
-                    std::cmp::Ordering::Greater => false,
-                },
-            );
+        if let Some((cursor_dt, cursor_ts, cursor_id)) = parsed_cursor {
+            records.retain(|record| match Self::cmp_record_to_cursor(record, cursor_dt, cursor_ts) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => {
+                    cursor_id.is_some_and(|id| record.task_id.as_str() < id)
+                }
+                std::cmp::Ordering::Greater => false,
+            });
         }
         let has_more = records.len() > limit;
         records.truncate(limit);
@@ -587,7 +604,9 @@ impl TaskHistory {
     }
 
     /// 分页游标校验：支持纯 RFC3339 时间戳或 `timestamp|task_id` 复合游标。
-    fn parse_cursor(cursor: &str) -> Result<(&str, Option<&str>), String> {
+    fn parse_cursor(
+        cursor: &str,
+    ) -> Result<(chrono::DateTime<chrono::Utc>, &str, Option<&str>), String> {
         if cursor.is_empty() || cursor.len() > 140 {
             return Err("task history cursor must be an ISO8601 timestamp".into());
         }
@@ -601,7 +620,7 @@ impl TaskHistory {
             None => (cursor, None),
         };
         chrono::DateTime::parse_from_rfc3339(ts)
-            .map(|_| (ts, id))
+            .map(|dt| (dt.with_timezone(&chrono::Utc), ts, id))
             .map_err(|_| "task history cursor must be an ISO8601 timestamp".into())
     }
 
@@ -1464,5 +1483,62 @@ mod pagination_tests {
         assert_eq!(tasks[0]["created_at_utc"], json!(stamps[0]));
         // 非法游标被拒绝。
         assert!(history.list(2, Some("not-a-time")).is_err());
+    }
+
+    #[test]
+    fn mixed_rfc3339_offsets_and_invalid_timestamps_sort_transitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = TaskHistory::open(dir.path()).unwrap();
+        let entries = [
+            ("2026-11-20T12:00:00+08:00", 1usize), // 04:00Z
+            ("2026-11-20T05:00:00Z", 2usize),      // 05:00Z
+            ("zzz-invalid", 3usize),
+            ("aaa-invalid", 4usize),
+        ];
+        for (stamp, index) in entries {
+            let id = format!("{index:064x}");
+            let record = json!({
+                "schema": SCHEMA, "task_id": id,
+                "request_id": format!("req-{index}"), "owner": "owner",
+                "method": "forecast", "status": "done",
+                "created_at_utc": stamp, "updated_at_utc": stamp,
+                "cancel_requested": false, "retry_request": null, "result_ref": null,
+                "progress": {}, "event_seq": 1,
+                "events": [{"seq": 1, "at_utc": stamp, "event": "running", "data": {}}],
+            });
+            fs::write(
+                dir.path().join("jobs").join(format!("{id}.json")),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
+        let listed = history.list(10, None).unwrap();
+        let ordered_ts: Vec<&str> = listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["created_at_utc"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ordered_ts,
+            vec![
+                "2026-11-20T05:00:00Z",
+                "2026-11-20T12:00:00+08:00",
+                "zzz-invalid",
+                "aaa-invalid",
+            ]
+        );
+        // Cursor pagination before 04:30Z retains both older records (04:00Z and invalid).
+        let paged = history.list(10, Some("2026-11-20T04:30:00Z")).unwrap();
+        let paged_ts: Vec<&str> = paged["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["created_at_utc"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paged_ts,
+            vec!["2026-11-20T12:00:00+08:00", "zzz-invalid", "aaa-invalid"]
+        );
     }
 }

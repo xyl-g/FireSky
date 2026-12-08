@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 const CACHE_SCHEMA_VERSION: u64 = 2;
 const FRAME_SCHEMA_VERSION: u64 = 1;
 const CACHE_ALGORITHM: &str = "ahi-hsd-calibrated-frame-v1";
-const ADVECTION_ALGORITHM_VERSION: &str = "ahi-hsd-motion-projection-v3";
+const ADVECTION_ALGORITHM_VERSION: &str = "ahi-hsd-motion-projection-v4";
 const PROJECTION_IDENTITY: &str = "ahi-geos9-himawari9-full-disk-5500x5500-v1";
 const MAX_CELLS: usize = 16_000_000;
 const MAX_HORIZON_HOURS: f64 = 4.0;
@@ -193,8 +193,24 @@ fn materialize_frame(header: FrameHeader) -> Result<Frame, String> {
         bands.push(values);
     }
     bundle.revalidate()?;
-    if latitudes.iter().any(|value| !value.is_finite())
-        || longitudes.iter().any(|value| !value.is_finite())
+    let mut earth_count = 0usize;
+    for (&lat, &lon) in latitudes.iter().zip(&longitudes) {
+        match (lat.is_finite(), lon.is_finite()) {
+            (true, true) => {
+                if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                    return Err("HSD advection arrays contain invalid values".into());
+                }
+                earth_count += 1;
+            }
+            (false, false) => {
+                if !lat.is_nan() || !lon.is_nan() {
+                    return Err("HSD advection arrays contain invalid values".into());
+                }
+            }
+            _ => return Err("HSD advection arrays contain invalid values".into()),
+        }
+    }
+    if earth_count == 0
         || bands
             .iter()
             .any(|values| values.iter().any(|value| value.is_infinite()))
@@ -433,6 +449,14 @@ fn field_displacements(
 ) -> (Vec<f64>, Vec<f64>) {
     let [height, width] = shape;
     let [grid_y, grid_x] = field.grid;
+    let block_count = grid_y * grid_x;
+    let mut blended_vx = Vec::with_capacity(block_count);
+    let mut blended_vy = Vec::with_capacity(block_count);
+    for i in 0..block_count {
+        let confidence = field.confidence[i].clamp(0.0, 1.0);
+        blended_vx.push(confidence * field.dx_px_per_hour[i] + (1.0 - confidence) * global_dx);
+        blended_vy.push(confidence * field.dy_px_per_hour[i] + (1.0 - confidence) * global_dy);
+    }
     let mut disp_x = Vec::with_capacity(height * width);
     let mut disp_y = Vec::with_capacity(height * width);
     let col_interp: Vec<(usize, usize, f64, f64)> = (0..width)
@@ -463,21 +487,14 @@ fn field_displacements(
             let i01 = row0 + x1;
             let i10 = row1 + x0;
             let i11 = row1 + x1;
-            let blend_block = |values: &[f64]| {
-                let blend = |index: usize| {
-                    let confidence = field.confidence[index].clamp(0.0, 1.0);
-                    confidence * values[index] + (1.0 - confidence) * global_dx
-                };
-                w00 * blend(i00) + w01 * blend(i01) + w10 * blend(i10) + w11 * blend(i11)
-            };
-            let vx = blend_block(&field.dx_px_per_hour);
-            let vy = {
-                let blend = |index: usize| {
-                    let confidence = field.confidence[index].clamp(0.0, 1.0);
-                    confidence * field.dy_px_per_hour[index] + (1.0 - confidence) * global_dy
-                };
-                w00 * blend(i00) + w01 * blend(i01) + w10 * blend(i10) + w11 * blend(i11)
-            };
+            let vx = w00 * blended_vx[i00]
+                + w01 * blended_vx[i01]
+                + w10 * blended_vx[i10]
+                + w11 * blended_vx[i11];
+            let vy = w00 * blended_vy[i00]
+                + w01 * blended_vy[i01]
+                + w10 * blended_vy[i10]
+                + w11 * blended_vy[i11];
             disp_x.push(vx * horizon_hours);
             disp_y.push(vy * horizon_hours);
         }
@@ -485,11 +502,22 @@ fn field_displacements(
     (disp_x, disp_y)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn shifted_by_displacements(
     values: &[f32],
     shape: [usize; 2],
     disp_x: &[f64],
     disp_y: &[f64],
+) -> Vec<f32> {
+    shifted_by_displacements_band(values, shape, disp_x, disp_y, None)
+}
+
+fn shifted_by_displacements_band(
+    values: &[f32],
+    shape: [usize; 2],
+    disp_x: &[f64],
+    disp_y: &[f64],
+    wavelength_um: Option<f64>,
 ) -> Vec<f32> {
     let [height, width] = shape;
     let mut result = vec![f32::NAN; values.len()];
@@ -519,14 +547,26 @@ fn shifted_by_displacements(
             let row1 = y1 * width;
             let wx = source_x - x0 as f64;
             let wy = source_y - y0 as f64;
-            if let Some(sampled) = bilinear_sample_4(
-                values[row0 + x0],
-                values[row0 + x1],
-                values[row1 + x0],
-                values[row1 + x1],
-                wx,
-                wy,
-            ) {
+            let sample = match wavelength_um {
+                Some(wl) => bilinear_sample_4_planck(
+                    values[row0 + x0],
+                    values[row0 + x1],
+                    values[row1 + x0],
+                    values[row1 + x1],
+                    wx,
+                    wy,
+                    wl,
+                ),
+                None => bilinear_sample_4(
+                    values[row0 + x0],
+                    values[row0 + x1],
+                    values[row1 + x0],
+                    values[row1 + x1],
+                    wx,
+                    wy,
+                ),
+            };
+            if let Some(sampled) = sample {
                 result[idx] = sampled;
             }
         }
@@ -711,9 +751,27 @@ pub fn execute(params: Params) -> Result<Value, String> {
             field,
         );
         [
-            shifted_by_displacements(&frame.bands[0], frame.shape, &disp_x, &disp_y),
-            shifted_by_displacements(&frame.bands[1], frame.shape, &disp_x, &disp_y),
-            shifted_by_displacements(&frame.bands[2], frame.shape, &disp_x, &disp_y),
+            shifted_by_displacements_band(
+                &frame.bands[0],
+                frame.shape,
+                &disp_x,
+                &disp_y,
+                Some(AHI_BAND_WAVELENGTHS_UM[0]),
+            ),
+            shifted_by_displacements_band(
+                &frame.bands[1],
+                frame.shape,
+                &disp_x,
+                &disp_y,
+                Some(AHI_BAND_WAVELENGTHS_UM[1]),
+            ),
+            shifted_by_displacements_band(
+                &frame.bands[2],
+                frame.shape,
+                &disp_x,
+                &disp_y,
+                Some(AHI_BAND_WAVELENGTHS_UM[2]),
+            ),
         ]
     } else {
         [

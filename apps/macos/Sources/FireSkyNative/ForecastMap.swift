@@ -95,7 +95,12 @@ struct ForecastMap: NSViewRepresentable {
             return
         }
         let signature = "\(store.page)-\(store.lat)-\(store.lon)"
-        guard signature != coordinator.signature else { return }
+        if signature == coordinator.signature {
+            if let pin = map.annotations.first as? MKPointAnnotation, pin.title != store.name {
+                pin.title = store.name
+            }
+            return
+        }
         coordinator.signature = signature
         let point = CLLocationCoordinate2D(latitude: store.lat, longitude: store.lon)
         map.removeAnnotations(map.annotations)

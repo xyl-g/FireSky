@@ -78,8 +78,9 @@ struct WorkRegionPage: View {
                 VStack(spacing: 0) {
                     map(store.regionalModel)
                     legend
-                }.fireSkySurface(role: .content, cornerRadius: 12)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .fireSkySurface(role: .content, cornerRadius: 12)
                 if store.showRegionalInspector {
                     inspector
                         .padding(10)

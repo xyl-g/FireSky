@@ -120,7 +120,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     @Published var inventoryCategories: [JSONObject] = []
     @Published var result: JSONObject? {
         didSet {
-            if result == nil { resultParams = nil }
+            if result == nil { resultParams = nil; resultSolarCloudModel = nil }
             resultVersion += 1
             regionalCache = RegionalForecast(result: result)
             selectedRegionalCoordinate = nil
@@ -152,6 +152,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     /// UX #1/#3：当前结果对应的原始请求参数（预测成功或历史恢复时写入）。
     /// 标题与「参数已变更」徽标都以它为准，而不是当前表单。
     @Published private(set) var resultParams: JSONObject?
+    @Published private(set) var resultSolarCloudModel: String?
+    private var solarCloudModelRevision = 0
     @Published var selectedModel = "gfs"
     @Published var satelliteMap = false
     @Published var expandedInventory: Set<String> = []
@@ -284,7 +286,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     @Published var defaultRegionalPreset: [String] = ["china"]
     @Published var customRegion = false { didSet { sessionChanged() } }
     @Published var workspace: String
-    @Published var engineBinary: String
+    @Published var engineBinary: String {
+        didSet {
+            guard sessionPersistenceEnabled else { return }
+            UserDefaults.standard.set(engineBinary, forKey: "engineBinary")
+        }
+    }
     @Published var appearance: String
     @Published var appLanguage: L10n.Language = L10n.language {
         didSet {
@@ -345,8 +352,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     @Published var dataSyncState: JSONObject = [:]
     /// 同步进行中的每源实时进度（source → {percent, message}），由进度事件喂入。
     @Published var dataSyncProgress: JSONObject = [:]
-    /// 当前正在执行同步的单一数据源名（用于避免已完成源停留在中间进度百分比）。
+    /// 最近一次收到同步进度事件的数据源名。
     @Published var dataSyncActiveSource = ""
+    /// 预测准备阶段的每源实时进度（source → {percent, message}）。
+    @Published var prepareProgress: JSONObject = [:]
+    /// 主评分太阳云层透射模型（legacy 默认 / er_markov 实验）。
+    @Published var solarCloudModel = UserDefaults.standard.string(forKey: "solarCloudModel") ?? "legacy"
     /// 后台同步助手（launchd LaunchAgent）安装/运行状态与上次运行结果。
     @Published var helperAvailable = false
     @Published var helperInstalled = false
@@ -542,8 +553,23 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         }
     }
 
+    private var connecting = false
+
+    func reconnect() async {
+        guard !busy, !probingDownloads, !connecting else { return }
+        if sessionPersistenceEnabled {
+            UserDefaults.standard.set(engineBinary, forKey: "engineBinary")
+        }
+        engine.stop()
+        online = false
+        engine.connected = false
+        await connect()
+    }
+
     func connect() async {
-        guard !online, !busy, !probingDownloads else { return }
+        guard !online, !busy, !probingDownloads, !connecting else { return }
+        connecting = true
+        defer { connecting = false }
         online = false
         downloadProbeRows = initialProbes()
         downloadProbeDate = nil
@@ -560,6 +586,30 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             }
             online = true
             engine.connected = true
+            if capabilities.contains("solar_cloud_model") {
+                for _ in 0..<4 {
+                    let revision = solarCloudModelRevision
+                    let desired = solarCloudModel == "er_markov" ? "er_markov" : "legacy"
+                    do {
+                        let response = try await engine.call("set_solar_cloud_model", ["model": desired])
+                        if self.solarCloudModelRevision != revision {
+                            continue
+                        }
+                        if let active = response["solar_cloud_model"] as? String {
+                            solarCloudModel = active
+                        }
+                        break
+                    } catch {
+                        if self.solarCloudModelRevision != revision {
+                            continue
+                        }
+                        solarCloudModel = (hello["solar_cloud_model"] as? String) ?? "legacy"
+                        break
+                    }
+                }
+            } else if let active = hello["solar_cloud_model"] as? String {
+                solarCloudModel = active == "er_markov" ? "er_markov" : "legacy"
+            }
             regionDefinitions = hello["regions"] as? [JSONObject] ?? []
             camsConfiguration = hello["cams_credentials"] as? JSONObject
             if !didCheckStartupCredentials, let camsConfiguration {
@@ -874,13 +924,14 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         checking = true
         ready = false
         percent = 0
+        prepareProgress = [:]
         clearError()
         status = "正在准备数据"
         let revision = generation
         operation = Task {
             var shouldAutoStart = false
             defer {
-                if generation == revision { busy = false; checking = false }
+                if generation == revision { busy = false; checking = false; prepareProgress = [:] }
                 if shouldAutoStart { confirm() }
             }
             do {
@@ -936,6 +987,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         status = "正在预测"
         let revision = generation
         let kind = requestKind
+        let requestedSolarCloudModel = solarCloudModel
         operation = Task {
             defer { if generation == revision { busy = false } }
             do {
@@ -946,7 +998,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 let response = try await engine.call("forecast", params, progress: updateProgress)
                 try Task.checkCancellation()
                 guard generation == revision else { return }
-                adoptResult(response, kind: kind, params: requestPayload)
+                adoptResult(response, kind: kind, params: requestPayload, fallbackSolarCloudModel: requestedSolarCloudModel)
                 selectedModel = (response["model_results"] as? JSONObject)?["gfs"] == nil ? "ec" : "gfs"
                 if kind == .regional, regionalDisplay != "compare" { regionalDisplay = selectedModel }
                 self.session = nil
@@ -970,6 +1022,16 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             dataSyncActiveSource = source
             dataSyncProgress[source] = ["percent": sourcePercent, "message": message]
         }
+        if checking, !source.isEmpty {
+            let key: String
+            switch source {
+            case "ecmwf": key = "ec"
+            case "geos-fp": key = "cams"
+            case "satellite": key = "hsd"
+            default: key = source
+            }
+            prepareProgress[key] = ["percent": sourcePercent, "message": message]
+        }
         status = message.isEmpty
             ? (checking ? "正在准备 \(source) 数据" : "正在计算 \(source)")
             : message
@@ -980,6 +1042,32 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             Task { _ = try? await engine.call("dismiss", ["session": session]) }
         }
         session = nil
+    }
+
+    func setSolarCloudModel(_ model: String) {
+        let normalized = model == "er_markov" ? "er_markov" : "legacy"
+        let previous = solarCloudModel
+        solarCloudModelRevision &+= 1
+        let revision = solarCloudModelRevision
+        solarCloudModel = normalized
+        UserDefaults.standard.set(normalized, forKey: "solarCloudModel")
+        guard online else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let response = try await engine.call("set_solar_cloud_model", ["model": normalized])
+                guard self.solarCloudModelRevision == revision else { return }
+                if let active = response["solar_cloud_model"] as? String {
+                    self.solarCloudModel = active
+                    UserDefaults.standard.set(active, forKey: "solarCloudModel")
+                }
+            } catch {
+                guard self.solarCloudModelRevision == revision else { return }
+                self.solarCloudModel = previous
+                UserDefaults.standard.set(previous, forKey: "solarCloudModel")
+                self.setError(friendlyEngineMessage(error.localizedDescription))
+            }
+        }
     }
 
     func closePreflight() {
@@ -993,6 +1081,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         publicationsPending = false
         busy = false
         ready = false
+        prepareProgress = [:]
         clearError()
         status = "已取消"
     }
@@ -1193,6 +1282,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                     : friendlyEngineMessage(error.localizedDescription)
                 terrainMessageFailed = !Task.isCancelled
             }
+            terrainDownloading = false
+            terrainCancelling = false
+            terrainDownloadTask = nil
             loadTerrain()
         }
     }
@@ -1320,8 +1412,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                     layoutMessage = "迁移完成（\(migrated.count) 项），正在按新布局重连引擎…"
                     layoutMessageFailed = false
                     engine.stop()
+                    online = false
+                    engine.connected = false
                     await connect()
                 }
+                layoutMigrating = false
                 loadLayout()
             } catch {
                 layoutMessage = friendlyEngineMessage(error.localizedDescription)
@@ -1577,7 +1672,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 if let retry = item.retryRequest {
                     applyRetryPayload(retry.payload, kind: kind)
                 }
-                adoptResult(response, kind: kind, params: item.retryRequest?.payload)
+                adoptResult(response, kind: kind, params: item.retryRequest?.payload, fallbackSolarCloudModel: "legacy")
                 page = kind
                 if kind != .nowcast {
                     if let model = item.retryRequest?.payload["model_source"] as? String,
@@ -2092,7 +2187,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     private func retentionNumber(_ value: String) -> Any {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? NSNull() : (Double(trimmed) ?? -1)
+        if trimmed.isEmpty { return NSNull() }
+        guard let parsed = Double(trimmed), parsed.isFinite else { return -1 }
+        return parsed
     }
 
     // MARK: 后台数据同步（设计 11 节）
@@ -2802,10 +2899,30 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     // MARK: - UX #1/#3 结果与原始参数
 
+    private static func extractSolarCloudModel(from response: JSONObject) -> String? {
+        if let direct = response["solar_cloud_model"] as? String {
+            return direct
+        }
+        if let models = response["model_results"] as? JSONObject {
+            for value in models.values {
+                guard let entry = value as? JSONObject else { continue }
+                if let nested = entry["solar_cloud_model"] as? String {
+                    return nested
+                }
+                if let evidence = entry["evidence"] as? JSONObject,
+                   let fromEvidence = evidence["solar_cloud_model"] as? String {
+                    return fromEvidence
+                }
+            }
+        }
+        return nil
+    }
+
     /// 统一结果入口：预测成功与历史恢复都经由这里，同时记录结果的原始参数。
     /// 内部可见以便截图夹具构造「参数已变更」场景。
-    func adoptResult(_ response: JSONObject, kind: Page, params: JSONObject?) {
+    func adoptResult(_ response: JSONObject, kind: Page, params: JSONObject?, fallbackSolarCloudModel: String? = nil) {
         resultParams = params
+        resultSolarCloudModel = Self.extractSolarCloudModel(from: response) ?? fallbackSolarCloudModel ?? solarCloudModel
         result = response
         resultKind = kind
     }
@@ -2825,6 +2942,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         if !sameString("phenomenon", phenomenon) { return true }
         if !sameString("ecmwf_source", ecmwfSource) { return true }
         if !sameString("aerosol_source", aerosolSource) { return true }
+        if resultKind != .nowcast, let savedModel = resultSolarCloudModel, savedModel != solarCloudModel { return true }
         if resultKind == .regional {
             if !sameString("model_source", regionalModel) { return true }
             if let regions = params["regions"] as? [String] {
@@ -2894,7 +3012,6 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     var hasActiveWork: Bool { busy || probingDownloads || dataSyncRunning || terrainDownloading }
 
     func shutdown() {
-        downloadProbeTask?.cancel()
         locationTimeout?.cancel()
         metadataTask?.cancel()
         operation?.cancel()

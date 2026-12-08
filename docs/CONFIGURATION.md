@@ -73,6 +73,17 @@ logging:
 
 ### 3.3 原生评分器开关（性能/调试，日常不动）
 
+探空与霞光探针（Rust 引擎）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `FIRESKY_INCLUDE_SOUNDING_LEVELS` | 桌面单点开启，纯区域排行关闭 | `1/true/on` 开启、`0/false/off` 关闭。GFS 追加 100/150/900/950/975/1000 hPa 与 2 m 温湿、10 m 风；EC 追加 100/150/1000 hPa 与可用的 10 m 风。请求级显式开关优先。 |
+| `FIRESKY_NATIVE_SOLAR_CLOUD_MODEL` | `legacy` | `legacy` 保持原主评分；`er_markov` 启用温度相关消光的两态 Markov 太阳路径，1 km 子步长。此模式尚未重校准质量阈值，应在重新计算的结果上比较。 |
+
+旁路数组不扩展 GFS 11 层、EC 9 层或 24 列评分剖面。旧缓存缺少探空数组时仍可读取，输出完整度限制；允许下载时旧 EC/GFS 原始缓存会尝试升级，离线或非取消失败时回退现有缓存。派生帧缓存（`derived_cache`）会一并持久化探空旁路数组；旧派生缓存缺少这些数组时，在需要探空的单点请求下会自动升级重建一次。已保存报告不会自动更新。
+
+`compute_fire_cloud_probe` / `POST /api/v1/firesky/forecasts/probe` 的 `mode` 默认 `hybrid`，可选 `sunsetbot_compat`；此参数只控制诊断探针，与区域主评分环境变量独立。探针/Skew-T 图表 UI 暂未接入各端；macOS 设置页已提供 `FIRESKY_NATIVE_SOLAR_CLOUD_MODEL` 的 `legacy` / `er_markov` 切换选项（默认 `legacy`）。
+
 以下全部是**可选**微调，默认值即生产值；完整清单以
 `grep -rhoE 'FIRESKY_[A-Z0-9_]+' engine/src | sort -u` 为准。
 

@@ -480,6 +480,7 @@ data class WorkbenchState(
     // 远程服务器连接（Mac / Windows / Docker + CF Tunnel / LAN）
     val serverConfigured: Boolean = false,
     val isRemoteTransport: Boolean = true,
+    val capabilities: Set<String> = emptySet(),
     val remoteServerUrl: String = "",
     val remoteTokenDraft: String = "",
     val remoteTokenSaved: Boolean = false,

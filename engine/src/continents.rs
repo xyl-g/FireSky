@@ -78,7 +78,7 @@ pub(crate) fn envelope_for(area: [f64; 4]) -> Result<[f64; 4], String> {
             .expect("nonempty container list");
         return Ok(smallest.1);
     }
-    let matched: Vec<_> = CONTINENTS
+    let mut matched: Vec<_> = CONTINENTS
         .iter()
         .filter(|(_, envelope)| intersects(envelope, &area))
         .map(|(_, envelope)| *envelope)
@@ -86,6 +86,7 @@ pub(crate) fn envelope_for(area: [f64; 4]) -> Result<[f64; 4], String> {
     Ok(if matched.is_empty() {
         area
     } else {
+        matched.push(area);
         union(&matched)
     })
 }
@@ -132,6 +133,25 @@ mod tests {
             envelope_for([-20.0, -160.0, -30.0, -150.0]).unwrap(),
             [-20.0, -160.0, -30.0, -150.0]
         );
+    }
+
+    #[test]
+    fn intersecting_requests_never_truncate_the_requested_area() {
+        // Africa-Middle-East (south = -40 extends south of Africa's -35 box)
+        let ame = [38.0, -20.0, -40.0, 62.0];
+        let ame_env = envelope_for(ame).unwrap();
+        assert!(ame_env[0] >= ame[0] && ame_env[1] <= ame[1] && ame_env[2] <= ame[2] && ame_env[3] >= ame[3], "ame_env={ame_env:?}");
+
+        // North-Asia (north = 82 extends north of Asia's 81 box)
+        let na = [82.0, 60.0, 45.0, 180.0];
+        let na_env = envelope_for(na).unwrap();
+        assert!(na_env[0] >= na[0] && na_env[1] <= na[1] && na_env[2] <= na[2] && na_env[3] >= na[3], "na_env={na_env:?}");
+
+        // Coastal points whose surrounding box straddles continent edge (Reykjavik, Perth)
+        for pt in [[69.0, -27.0, 59.0, -17.0], [-27.0, 111.0, -37.0, 121.0]] {
+            let env = envelope_for(pt).unwrap();
+            assert!(env[0] >= pt[0] && env[1] <= pt[1] && env[2] <= pt[2] && env[3] >= pt[3], "pt={pt:?} env={env:?}");
+        }
     }
 
     #[test]

@@ -190,7 +190,7 @@ private struct HistoryRow: View {
                             Button(L10n.text("恢复参数并重新检查数据", "Restore parameters & re-check")) { store.restoreTaskParameters(item) }
                                 .disabled(store.busy || item.status == "running" || store.restoringTaskID != nil)
                         }
-                        if item.status != "running" {
+                        if store.isUITestMockMode && item.status != "running" {
                             if item.canRestoreResult || item.retryPayload != nil {
                                 Divider()
                             }

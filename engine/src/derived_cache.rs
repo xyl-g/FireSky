@@ -4,6 +4,7 @@ use crate::native::{derivation, gfs};
 use crate::{
     assessment::{Geometry, Model},
     cache_lock::Lock,
+    ecmwf,
     grib::EcCodes,
     tensor_bundle::{source_identity, BundleWriter, F32Bundle, SourceIdentity},
 };
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -62,8 +64,16 @@ struct Metadata {
     boundary_semantics: String,
     ec_proxy_coverage: Option<f64>,
     ec_native_grid_shape: Option<[usize; 2]>,
+    #[serde(default)]
+    sounding_captured: bool,
+}
+enum ReadOutcome {
+    Hit(Data),
+    NeedsSoundingUpgrade,
+    Invalid(String),
 }
 pub(crate) struct Data {
+    pub sounding: Option<crate::sounding::Arrays>,
     pub latitudes: Vec<f32>,
     pub longitudes: Vec<f32>,
     pub surface: Vec<f32>,
@@ -115,6 +125,36 @@ impl Data {
                     && levels.iter().all(|v| crate::ecmwf::LEVELS.contains(v)) => {}
             _ => return Err("invalid derived cache model metadata".into()),
         }
+        if let Some(sounding) = &self.sounding {
+            let expected_surface = cells
+                .checked_mul(5)
+                .ok_or_else(|| "derived cache sounding surface size overflow".to_string())?;
+            if let Some(surface) = &sounding.surface {
+                if surface.len() != expected_surface {
+                    return Err("invalid derived cache sounding surface length".into());
+                }
+            }
+            let allowed: &[i32] = match model {
+                Model::Gfs => &gfs::SOUNDING_EXTRA_LEVELS,
+                Model::EcmwfBasic => &ecmwf::SOUNDING_EXTRA_LEVELS,
+            };
+            let mut seen_levels = BTreeSet::new();
+            for &pressure in &sounding.levels_hpa {
+                if !allowed.contains(&pressure) || !seen_levels.insert(pressure) {
+                    return Err("invalid derived cache sounding pressure levels".into());
+                }
+            }
+            if sounding.levels_hpa.windows(2).any(|w| w[0] >= w[1]) {
+                return Err("invalid derived cache sounding pressure levels".into());
+            }
+            let expected_extra = cells
+                .checked_mul(sounding.levels_hpa.len())
+                .and_then(|v| v.checked_mul(5))
+                .ok_or_else(|| "derived cache sounding extra size overflow".to_string())?;
+            if sounding.extra.len() != expected_extra {
+                return Err("invalid derived cache sounding extra length".into());
+            }
+        }
         let mut coordinates = gfs::GfsGrid {
             latitudes: self.latitudes.clone(),
             longitudes: self.longitudes.clone(),
@@ -126,63 +166,151 @@ impl Data {
         }
         Ok(())
     }
-    fn read(root: &Path, key: &str, source: &SourceIdentity, model: Model) -> Result<Self, String> {
-        let bundle = F32Bundle::<Metadata>::open(&root.join("manifest.json"), KIND, source)?;
+
+    fn read_for(
+        root: &Path,
+        key: &str,
+        source: &SourceIdentity,
+        model: Model,
+        require_sounding: bool,
+    ) -> ReadOutcome {
+        const BASE_ARRAYS: [&str; 6] = [
+            "columns",
+            "families",
+            "latitudes",
+            "longitudes",
+            "profiles",
+            "surface",
+        ];
+        let bundle = match F32Bundle::<Metadata>::open(&root.join("manifest.json"), KIND, source) {
+            Ok(bundle) => bundle,
+            Err(err) => return ReadOutcome::Invalid(err),
+        };
         let meta = bundle.metadata().clone();
+        let names: Vec<&str> = bundle.names().collect();
+        let valid_arrays = if !meta.sounding_captured {
+            names == BASE_ARRAYS
+        } else {
+            BASE_ARRAYS.iter().all(|name| names.contains(name))
+                && names.iter().all(|name| {
+                    BASE_ARRAYS.contains(name)
+                        || matches!(
+                            *name,
+                            "sounding_surface" | "sounding_extra_levels_hpa" | "sounding_extra"
+                        )
+                })
+                && names.contains(&"sounding_extra_levels_hpa") == names.contains(&"sounding_extra")
+        };
         if meta.key != key
             || meta.cells == 0
             || meta.cells > derivation::MAX_WRAPPED_CELLS
             || meta.pressure_levels.is_empty()
             || meta.pressure_levels.len() > gfs::PRESSURE_LEVELS.len()
-            || bundle.names().collect::<Vec<_>>()
-                != [
-                    "columns",
-                    "families",
-                    "latitudes",
-                    "longitudes",
-                    "profiles",
-                    "surface",
-                ]
+            || !valid_arrays
         {
-            return Err("invalid derived cache metadata/arrays".into());
+            return ReadOutcome::Invalid("invalid derived cache metadata/arrays".into());
         }
-        let n = meta.cells as u64;
-        let p = meta.pressure_levels.len() as u64;
-        let scalar = |name| -> Result<Vec<f32>, String> {
-            Ok(bundle
-                .rows::<1>(name, &[n])?
+        if require_sounding && !meta.sounding_captured {
+            return ReadOutcome::NeedsSoundingUpgrade;
+        }
+        let load = || -> Result<Self, String> {
+            let n = meta.cells as u64;
+            let p = meta.pressure_levels.len() as u64;
+            let scalar = |name| -> Result<Vec<f32>, String> {
+                Ok(bundle
+                    .rows::<1>(name, &[n])?
+                    .into_iter()
+                    .map(|v| v[0])
+                    .collect())
+            };
+            let families = bundle
+                .rows::<1>("families", &[n, p])?
                 .into_iter()
-                .map(|v| v[0])
-                .collect())
-        };
-        let families = bundle
-            .rows::<1>("families", &[n, p])?
-            .into_iter()
-            .map(|[v]| {
-                if !v.is_finite() || !(0.0..=2.0).contains(&v) || v.fract() != 0.0 {
-                    Err("invalid derived cache cloud-family code".into())
+                .map(|[v]| {
+                    if !v.is_finite() || !(0.0..=2.0).contains(&v) || v.fract() != 0.0 {
+                        Err("invalid derived cache cloud-family code".into())
+                    } else {
+                        Ok(v as u8)
+                    }
+                })
+                .collect::<Result<Vec<u8>, String>>()?;
+            let sounding = if require_sounding && meta.sounding_captured {
+                let surface = if names.contains(&"sounding_surface") {
+                    Some(
+                        bundle
+                            .rows::<5>("sounding_surface", &[n, 5])?
+                            .into_iter()
+                            .flatten()
+                            .collect(),
+                    )
                 } else {
-                    Ok(v as u8)
-                }
-            })
-            .collect::<Result<Vec<u8>, String>>()?;
-        let data = Self {
-            latitudes: scalar("latitudes")?,
-            longitudes: scalar("longitudes")?,
-            surface: scalar("surface")?,
-            derived: derivation::DerivedGrid {
-                levels: meta.pressure_levels,
-                columns: bundle.rows::<36>("columns", &[n, 36])?,
-                profiles: bundle.rows::<24>("profiles", &[n, p, 24])?,
-                families,
-            },
-            boundary_semantics: meta.boundary_semantics,
-            ec_proxy_coverage: meta.ec_proxy_coverage,
-            ec_native_grid_shape: meta.ec_native_grid_shape,
+                    None
+                };
+                let (levels_hpa, extra) = if names.contains(&"sounding_extra_levels_hpa") {
+                    let allowed: &[i32] = match model {
+                        Model::Gfs => &gfs::SOUNDING_EXTRA_LEVELS,
+                        Model::EcmwfBasic => &ecmwf::SOUNDING_EXTRA_LEVELS,
+                    };
+                    let k = match bundle.shape("sounding_extra_levels_hpa") {
+                        Some([k]) if *k >= 1 && *k <= allowed.len() as u64 => *k,
+                        _ => {
+                            return Err(
+                                "invalid derived cache sounding extra levels shape".into(),
+                            )
+                        }
+                    };
+                    let levels_hpa = bundle
+                        .rows::<1>("sounding_extra_levels_hpa", &[k])?
+                        .into_iter()
+                        .map(|[v]| {
+                            if !v.is_finite() || v.fract() != 0.0 || !(1.0..=1200.0).contains(&v)
+                            {
+                                Err("invalid derived cache sounding extra level".into())
+                            } else {
+                                Ok(v as i32)
+                            }
+                        })
+                        .collect::<Result<Vec<i32>, String>>()?;
+                    let extra = bundle
+                        .rows::<5>("sounding_extra", &[n, k, 5])?
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    (levels_hpa, extra)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                Some(crate::sounding::Arrays {
+                    surface,
+                    levels_hpa,
+                    extra,
+                })
+            } else {
+                None
+            };
+            let data = Self {
+                sounding,
+                latitudes: scalar("latitudes")?,
+                longitudes: scalar("longitudes")?,
+                surface: scalar("surface")?,
+                derived: derivation::DerivedGrid {
+                    levels: meta.pressure_levels,
+                    columns: bundle.rows::<36>("columns", &[n, 36])?,
+                    profiles: bundle.rows::<24>("profiles", &[n, p, 24])?,
+                    families,
+                },
+                boundary_semantics: meta.boundary_semantics,
+                ec_proxy_coverage: meta.ec_proxy_coverage,
+                ec_native_grid_shape: meta.ec_native_grid_shape,
+            };
+            data.validate(model)?;
+            bundle.revalidate()?;
+            Ok(data)
         };
-        data.validate(model)?;
-        bundle.revalidate()?;
-        Ok(data)
+        match load() {
+            Ok(data) => ReadOutcome::Hit(data),
+            Err(err) => ReadOutcome::Invalid(err),
+        }
     }
     fn write(
         &self,
@@ -202,6 +330,7 @@ impl Data {
                 boundary_semantics: self.boundary_semantics.clone(),
                 ec_proxy_coverage: self.ec_proxy_coverage,
                 ec_native_grid_shape: self.ec_native_grid_shape,
+                sounding_captured: self.sounding.is_some(),
             })
             .map_err(|e| e.to_string())?,
         )?;
@@ -228,6 +357,9 @@ impl Data {
             &[n, self.derived.levels.len() as u64],
             self.derived.families.iter().map(|&f| f32::from(f)),
         )?;
+        if let Some(sounding) = &self.sounding {
+            sounding.write(&mut writer, self.latitudes.len())?;
+        }
         writer.commit(source_path)?;
         Ok(())
     }
@@ -276,6 +408,7 @@ impl Session {
         self.frame_cancellable(source_path, source, model, cycle, hour, bbox, None, build)
     }
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn frame_cancellable(
         &mut self,
         source_path: &Path,
@@ -285,6 +418,31 @@ impl Session {
         hour: u32,
         bbox: Option<[f64; 4]>,
         cancel: Option<&AtomicBool>,
+        build: impl FnOnce() -> Result<Data, String>,
+    ) -> Result<Data, String> {
+        self.frame_cancellable_with_sounding(
+            source_path,
+            source,
+            model,
+            cycle,
+            hour,
+            bbox,
+            cancel,
+            false,
+            build,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn frame_cancellable_with_sounding(
+        &mut self,
+        source_path: &Path,
+        source: &SourceIdentity,
+        model: Model,
+        cycle: &str,
+        hour: u32,
+        bbox: Option<[f64; 4]>,
+        cancel: Option<&AtomicBool>,
+        require_sounding: bool,
         build: impl FnOnce() -> Result<Data, String>,
     ) -> Result<Data, String> {
         let check_cancel = || {
@@ -337,22 +495,30 @@ impl Session {
             Err(e) => return Err(e.to_string()),
         };
         let mut invalid_reason = None;
+        let mut verified_sounding_upgrade = false;
         if existed {
-            match Data::read(&target, &key, source, model) {
-                Ok(data) => {
+            match Data::read_for(&target, &key, source, model, require_sounding) {
+                ReadOutcome::Hit(data) => {
                     if source_identity(source_path)? != *source {
                         return Err("derived source changed during cache lookup".into());
                     }
                     self.frames.push(json!({"hour":hour,"status":"hit","key":key,"lookup_ms":start.elapsed().as_secs_f64()*1000.0}));
                     return Ok(data);
                 }
-                Err(error) => invalid_reason = Some(error),
+                ReadOutcome::NeedsSoundingUpgrade => {
+                    verified_sounding_upgrade = true;
+                    invalid_reason = Some("derived cache missing optional sounding arrays".into());
+                }
+                ReadOutcome::Invalid(error) => invalid_reason = Some(error),
             }
         }
         let lookup_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
         let data = build()?;
         data.validate(model)?;
+        if require_sounding && data.sounding.is_none() {
+            return Err("derived cache builder omitted required sounding arrays".into());
+        }
         let build_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
         let staging = tempfile::Builder::new()
@@ -363,15 +529,26 @@ impl Session {
         data.write(&bundle, &key, source_path, source)?;
         sync_dir(&bundle)?;
         if existed {
-            // Preserve malformed entries and unknown additions for inspection.
-            // Never recursively delete a directory we did not create.
-            let quarantine = tempfile::Builder::new()
-                .prefix(".derived-invalid-")
-                .tempdir_in(&root)
-                .map_err(|e| e.to_string())?;
-            let quarantine = quarantine.keep();
-            fs::rename(&target, quarantine.join(&key)).map_err(|e| e.to_string())?;
-            sync_dir(&quarantine)?;
+            let quarantine_dir = |src: &Path| -> Result<(), String> {
+                let quarantine = tempfile::Builder::new()
+                    .prefix(".derived-invalid-")
+                    .tempdir_in(&root)
+                    .map_err(|e| e.to_string())?;
+                let quarantine = quarantine.keep();
+                fs::rename(src, quarantine.join(&key)).map_err(|e| e.to_string())?;
+                sync_dir(&quarantine)
+            };
+            if verified_sounding_upgrade {
+                let old = staging.path().join("replaced");
+                fs::rename(&target, &old).map_err(|e| e.to_string())?;
+                if !remove_clean_legacy_derived_dir(&old) {
+                    quarantine_dir(&old)?;
+                }
+            } else {
+                // Preserve malformed entries and unknown additions for inspection.
+                // Never recursively delete a directory we did not create.
+                quarantine_dir(&target)?;
+            }
         }
         fs::rename(&bundle, &target).map_err(|e| e.to_string())?;
         sync_dir(&root)?;
@@ -388,6 +565,47 @@ impl Session {
             "hits":self.frames.iter().filter(|f| f["status"]=="hit").count(),"frames":self.frames})
     }
 }
+fn remove_clean_legacy_derived_dir(dir: &Path) -> bool {
+    const ALLOWED: [&str; 7] = [
+        "manifest.json",
+        "columns.npy",
+        "families.npy",
+        "latitudes.npy",
+        "longitudes.npy",
+        "profiles.npy",
+        "surface.npy",
+    ];
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if !file_type.is_file() {
+            return false;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        if !ALLOWED.contains(&name) {
+            return false;
+        }
+        paths.push(entry.path());
+    }
+    for path in paths {
+        if fs::remove_file(path).is_err() {
+            return false;
+        }
+    }
+    fs::remove_dir(dir).is_ok()
+}
+
 fn sync_dir(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     fs::File::open(path)
@@ -404,6 +622,7 @@ mod tests {
 
     fn data() -> Data {
         Data {
+            sounding: None,
             latitudes: vec![0., 0., 1., 1.],
             longitudes: vec![100., 101., 100., 101.],
             surface: vec![20.; 4],
@@ -639,5 +858,199 @@ mod tests {
         trigger.join().unwrap();
         assert!(error.contains("cancelled"), "{error}");
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn sounding_arrays_round_trip_and_upgrade_legacy_cache_when_required() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("raw");
+        fs::write(&source, b"source").unwrap();
+        let identity = source_identity(&source).unwrap();
+        let cache_dir = temp.path().join("cache");
+
+        // Write a legacy cache entry lacking `sounding_captured` in manifest.json.
+        let mut legacy_session = session(&cache_dir);
+        legacy_session
+            .frame(&source, &identity, Model::Gfs, "2026-11-09T00:00:00Z", 9, None, || {
+                Ok(data())
+            })
+            .unwrap();
+        assert_eq!(legacy_session.frames[0]["status"], "miss");
+        let entry_key = legacy_session.frames[0]["key"].as_str().unwrap().to_owned();
+        let manifest_path = cache_dir.join(&entry_key).join("manifest.json");
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sounding_captured");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        // Reading without sounding hits the legacy cache entry (`sounding == None`).
+        let mut regional_session = session(&cache_dir);
+        let legacy_hit = regional_session
+            .frame_cancellable_with_sounding(
+                &source,
+                &identity,
+                Model::Gfs,
+                "2026-11-09T00:00:00Z",
+                9,
+                None,
+                None,
+                false,
+                || panic!("legacy cache should hit when sounding is not required"),
+            )
+            .unwrap();
+        assert!(legacy_hit.sounding.is_none());
+        assert_eq!(regional_session.frames[0]["status"], "hit");
+
+        // Reading with `require_sounding == true` rebuilds the entry and preserves NaN bits.
+        let nan_payload = f32::from_bits(0x7fc0abcd);
+        let mut with_sounding = data();
+        with_sounding.sounding = Some(crate::sounding::Arrays {
+            surface: Some(vec![
+                101_325.0,
+                290.0,
+                nan_payload,
+                1.5,
+                -2.0,
+                101_200.0,
+                289.0,
+                285.0,
+                2.0,
+                -1.0,
+                101_100.0,
+                288.0,
+                284.0,
+                3.0,
+                0.0,
+                101_000.0,
+                287.0,
+                283.0,
+                4.0,
+                1.0,
+            ]),
+            levels_hpa: vec![150, 1000],
+            extra: (0..4 * 2 * 5).map(|i| 100.0 + i as f32).collect(),
+        });
+
+        let mut rebuild_session = session(&cache_dir);
+        let err = rebuild_session
+            .frame_cancellable_with_sounding(
+                &source,
+                &identity,
+                Model::Gfs,
+                "2026-11-09T00:00:00Z",
+                9,
+                None,
+                None,
+                true,
+                || Err("probe-miss".into()),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(err, "probe-miss");
+        assert!(rebuild_session.frames.is_empty());
+
+        let mut populate_session = session(&cache_dir);
+        let rebuilt = populate_session
+            .frame_cancellable_with_sounding(
+                &source,
+                &identity,
+                Model::Gfs,
+                "2026-11-09T00:00:00Z",
+                9,
+                None,
+                None,
+                true,
+                || Ok(with_sounding),
+            )
+            .unwrap();
+        assert_eq!(populate_session.frames[0]["status"], "rebuilt");
+        assert!(rebuilt.sounding.is_some());
+        assert!(
+            !fs::read_dir(&cache_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with(".derived-invalid-")),
+            "clean legacy-to-sounding upgrade must not leave quarantined directories"
+        );
+
+        // Unsorted sounding levels must be rejected by Data::validate.
+        let mut bad_order = data();
+        bad_order.sounding = Some(crate::sounding::Arrays {
+            surface: None,
+            levels_hpa: vec![1000, 150],
+            extra: vec![0.0; 4 * 2 * 5],
+        });
+        assert!(bad_order.validate(Model::Gfs).is_err());
+
+        // Subsequent reads hit for both `require_sounding == true` and `false` (which skips sounding arrays).
+        for require_sounding in [true, false] {
+            let mut verify_session = session(&cache_dir);
+            let loaded = verify_session
+                .frame_cancellable_with_sounding(
+                    &source,
+                    &identity,
+                    Model::Gfs,
+                    "2026-11-09T00:00:00Z",
+                    9,
+                    None,
+                    None,
+                    require_sounding,
+                    || panic!("expected cache hit after sounding rebuild"),
+                )
+                .unwrap();
+            assert_eq!(verify_session.frames[0]["status"], "hit");
+            if require_sounding {
+                let sounding = loaded.sounding.as_ref().unwrap();
+                assert_eq!(sounding.levels_hpa, vec![150, 1000]);
+                let surface = sounding.surface.as_ref().unwrap();
+                assert_eq!(surface.len(), 20);
+                assert_eq!(surface[2].to_bits(), nan_payload.to_bits());
+                assert_eq!(sounding.extra.len(), 40);
+                assert_eq!(sounding.extra[17], 117.0);
+            } else {
+                assert!(loaded.sounding.is_none());
+            }
+        }
+
+        // Empty captured sounding (`Some(Arrays::default())`) writes `sounding_captured: true`
+        // and hits on subsequent `require_sounding == true`.
+        let mut empty_session = session(&temp.path().join("cache-empty"));
+        let mut empty_data = data();
+        empty_data.sounding = Some(crate::sounding::Arrays::default());
+        empty_session
+            .frame_cancellable_with_sounding(
+                &source,
+                &identity,
+                Model::Gfs,
+                "2026-11-09T00:00:00Z",
+                12,
+                None,
+                None,
+                true,
+                || Ok(empty_data),
+            )
+            .unwrap();
+        let mut empty_hit = session(&temp.path().join("cache-empty"));
+        let loaded_empty = empty_hit
+            .frame_cancellable_with_sounding(
+                &source,
+                &identity,
+                Model::Gfs,
+                "2026-11-09T00:00:00Z",
+                12,
+                None,
+                None,
+                true,
+                || panic!("empty captured sounding should still hit"),
+            )
+            .unwrap();
+        assert_eq!(empty_hit.frames[0]["status"], "hit");
+        let sounding = loaded_empty.sounding.unwrap();
+        assert!(sounding.surface.is_none());
+        assert!(sounding.levels_hpa.is_empty());
+        assert!(sounding.extra.is_empty());
     }
 }

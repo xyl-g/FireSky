@@ -1,17 +1,48 @@
 import Foundation
 
 enum ObservationDate {
+    private static let lock = NSLock()
+    private static var dateFormatters: [String: DateFormatter] = [:]
+    private static let isoFractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let isoPlain: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+    private static let isoUTC: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    private static func cachedFormatter(pattern: String, timeZone: TimeZone, localeID: String) -> DateFormatter {
+        let key = "\(pattern)|\(timeZone.identifier)|\(localeID)"
+        if let existing = dateFormatters[key] {
+            return existing
+        }
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: localeID)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = pattern
+        dateFormatters[key] = formatter
+        return formatter
+    }
+
     static func label(_ date: Date, timezone: String) -> String {
         format(date, timezone: timezone, pattern: "yyyy-MM-dd")
     }
 
     static func date(_ value: String, timezone: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: timezone) ?? .current
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: value)
+        let tz = TimeZone(identifier: timezone) ?? .current
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedFormatter(pattern: "yyyy-MM-dd", timeZone: tz, localeID: "en_US_POSIX").date(from: value)
     }
 
     static func timeLabel(_ date: Date, timezone: String) -> String {
@@ -19,22 +50,31 @@ enum ObservationDate {
     }
 
     private static func format(_ date: Date, timezone: String, pattern: String) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: timezone) ?? .current
-        formatter.dateFormat = pattern
-        return formatter.string(from: date)
+        let tz = TimeZone(identifier: timezone) ?? .current
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedFormatter(pattern: pattern, timeZone: tz, localeID: "en_US_POSIX").string(from: date)
     }
 
     /// Tolerates both plain and fractional-second ISO8601 stamps: engine task
     /// events carry `.300Z` while some receipts use whole seconds.
     static func parseISO(_ value: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: value) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: value)
+        lock.lock()
+        defer { lock.unlock() }
+        if let date = isoFractional.date(from: value) { return date }
+        return isoPlain.date(from: value)
+    }
+
+    static func formatISOUTC(_ date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return isoUTC.string(from: date)
+    }
+
+    fileprivate static func formatHistory(_ date: Date, timeZone: TimeZone) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedFormatter(pattern: "MM-dd HH:mm", timeZone: timeZone, localeID: "zh_CN").string(from: date)
     }
 }
 
@@ -42,12 +82,7 @@ enum ObservationDate {
 /// 解析失败时原样返回，不吞掉信息；原始 UTC 串由调用方放进 help 提示。
 func historyTimeText(_ iso: String, timeZone: TimeZone = .current) -> String {
     guard let date = ObservationDate.parseISO(iso) else { return iso }
-    let formatter = DateFormatter()
-    formatter.calendar = Calendar(identifier: .gregorian)
-    formatter.locale = Locale(identifier: "zh_CN")
-    formatter.timeZone = timeZone
-    formatter.dateFormat = "MM-dd HH:mm"
-    return formatter.string(from: date)
+    return ObservationDate.formatHistory(date, timeZone: timeZone)
 }
 
 struct ObservationMonth {

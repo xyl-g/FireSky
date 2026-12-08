@@ -71,9 +71,8 @@ struct Frame {
     center_lat_lon: Option<(f64, f64)>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ManifestVersion {
-    path: PathBuf,
     manifest: SourceIdentity,
     band_b13: SourceIdentity,
 }
@@ -90,9 +89,11 @@ struct CachedMotion {
 static MOTION_CACHE: OnceLock<Mutex<VecDeque<CachedMotion>>> = OnceLock::new();
 
 fn manifest_version(path: &Path) -> Result<ManifestVersion, String> {
+    if !path.is_absolute() {
+        return Err("HSD motion manifests must be absolute".into());
+    }
     let root = path.parent().ok_or("HSD motion manifest has no parent")?;
     Ok(ManifestVersion {
-        path: path.to_path_buf(),
         manifest: regular_identity(path)?,
         band_b13: regular_identity(&root.join("band_b13.npy"))?,
     })
@@ -217,16 +218,23 @@ fn fft2_with_scratch(
     column_fft: &Arc<dyn rustfft::Fft<f64>>,
     inverse: bool,
     column: &mut Vec<Complex<f64>>,
+    fft_scratch: &mut Vec<Complex<f64>>,
 ) {
+    let row_scratch_len = row_fft.get_inplace_scratch_len();
+    let column_scratch_len = column_fft.get_inplace_scratch_len();
+    let required_scratch = row_scratch_len.max(column_scratch_len);
+    if fft_scratch.len() < required_scratch {
+        fft_scratch.resize(required_scratch, Complex::new(0.0, 0.0));
+    }
     for row in values.chunks_exact_mut(width) {
-        row_fft.process(row);
+        row_fft.process_with_scratch(row, &mut fft_scratch[..row_scratch_len]);
     }
     column.resize(height, Complex::new(0.0, 0.0));
     for x in 0..width {
         for y in 0..height {
             column[y] = values[y * width + x];
         }
-        column_fft.process(column);
+        column_fft.process_with_scratch(column, &mut fft_scratch[..column_scratch_len]);
         for y in 0..height {
             values[y * width + x] = column[y];
         }
@@ -237,26 +245,6 @@ fn fft2_with_scratch(
             *value *= scale;
         }
     }
-}
-
-fn fft2(
-    values: &mut [Complex<f64>],
-    height: usize,
-    width: usize,
-    row_fft: &Arc<dyn rustfft::Fft<f64>>,
-    column_fft: &Arc<dyn rustfft::Fft<f64>>,
-    inverse: bool,
-) {
-    let mut column = Vec::with_capacity(height);
-    fft2_with_scratch(
-        values,
-        height,
-        width,
-        row_fft,
-        column_fft,
-        inverse,
-        &mut column,
-    );
 }
 
 fn subpixel_offset(
@@ -540,13 +528,15 @@ fn pair_motion(
     let column_inverse = planner.plan_fft_inverse(height);
     let cloud_mask_threshold =
         thermal_cloud_mask_threshold(&previous.values, &latest.values, &finite);
+    let hann_x: Vec<f64> = (0..width).map(|x| hann_weight(x, width)).collect();
     let mut previous_fft = Vec::with_capacity(previous_work.len());
     let mut latest_fft = Vec::with_capacity(latest_work.len());
     for y in 0..height {
         let wy = hann_weight(y, height);
-        for x in 0..width {
-            let idx = y * width + x;
-            let hann = wy * hann_weight(x, width);
+        let row_off = y * width;
+        for (x, &wx) in hann_x.iter().enumerate() {
+            let idx = row_off + x;
+            let hann = wy * wx;
             let prev_mask =
                 thermal_cloud_mask_weight(previous.values[idx], finite[idx], cloud_mask_threshold);
             let latest_mask =
@@ -566,21 +556,27 @@ fn pair_motion(
             l.re -= latest_dc;
         }
     }
-    fft2(
+    let mut column = Vec::with_capacity(height);
+    let mut fft_scratch = Vec::new();
+    fft2_with_scratch(
         &mut previous_fft,
         height,
         width,
         &row_forward,
         &column_forward,
         false,
+        &mut column,
+        &mut fft_scratch,
     );
-    fft2(
+    fft2_with_scratch(
         &mut latest_fft,
         height,
         width,
         &row_forward,
         &column_forward,
         false,
+        &mut column,
+        &mut fft_scratch,
     );
     let mut correlation_map = Vec::with_capacity(previous_fft.len());
     for (latest_value, previous_value) in latest_fft.iter().zip(&previous_fft) {
@@ -588,13 +584,15 @@ fn pair_motion(
     }
     let row_inverse = row_inverse;
     let column_inverse = column_inverse;
-    fft2(
+    fft2_with_scratch(
         &mut correlation_map,
         height,
         width,
         &row_inverse,
         &column_inverse,
         true,
+        &mut column,
+        &mut fft_scratch,
     );
     let mut peak_index = 0usize;
     let mut peak_value = f64::NEG_INFINITY;
@@ -801,6 +799,7 @@ struct BlockFftScratch {
     correlation_map: Vec<Complex<f64>>,
     shifted: Vec<f64>,
     column: Vec<Complex<f64>>,
+    fft_scratch: Vec<Complex<f64>>,
 }
 
 impl BlockFftScratch {
@@ -816,6 +815,7 @@ impl BlockFftScratch {
             correlation_map: Vec::new(),
             shifted: Vec::new(),
             column: Vec::new(),
+            fft_scratch: Vec::new(),
         }
     }
 
@@ -930,6 +930,7 @@ fn block_shift(
         &plans.column_forward,
         false,
         &mut scratch.column,
+        &mut scratch.fft_scratch,
     );
     fft2_with_scratch(
         &mut scratch.latest_fft,
@@ -939,6 +940,7 @@ fn block_shift(
         &plans.column_forward,
         false,
         &mut scratch.column,
+        &mut scratch.fft_scratch,
     );
     scratch.correlation_map.clear();
     for (latest_value, aligned_value) in scratch.latest_fft.iter().zip(&scratch.aligned_fft) {
@@ -954,6 +956,7 @@ fn block_shift(
         &plans.column_inverse,
         true,
         &mut scratch.column,
+        &mut scratch.fft_scratch,
     );
     let mut peak_index = 0usize;
     let mut peak_value = f64::NEG_INFINITY;
@@ -1744,6 +1747,71 @@ mod tests {
 
         assert!(execute(params()).is_err());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn identical_bundles_in_distinct_directories_hit_motion_cache() {
+        let dir_a = directory();
+        let dir_b = directory();
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let field = cloud_field();
+        let next_field: Vec<f32> = shifted_bilinear(&field, SHAPE, 1.5, -1.0)
+            .into_iter()
+            .map(|value| value as f32)
+            .collect();
+        let prev_f32: Vec<f32> = field.iter().map(|value| *value as f32).collect();
+
+        let prev_a = write_frame(&dir_a, "previous", "2026-11-12T00:00:00+00:00", prev_f32.clone());
+        let next_a = write_frame(&dir_a, "latest", "2026-11-12T00:10:00+00:00", next_field.clone());
+        let prev_b = write_frame(&dir_b, "previous", "2026-11-12T00:00:00+00:00", prev_f32);
+        let next_b = write_frame(&dir_b, "latest", "2026-11-12T00:10:00+00:00", next_field);
+
+        assert_eq!(
+            manifest_version(&prev_a).unwrap(),
+            manifest_version(&prev_b).unwrap()
+        );
+        assert_eq!(
+            manifest_version(&next_a).unwrap(),
+            manifest_version(&next_b).unwrap()
+        );
+
+        let expected = execute(Params {
+            previous_manifest: prev_a,
+            latest_manifest: next_a,
+            earlier_manifests: Vec::new(),
+            min_overlap: DEFAULT_MIN_OVERLAP,
+            min_correlation: DEFAULT_MIN_CORRELATION,
+            lookup_time_utc: None,
+        })
+        .unwrap();
+        // Remove payload in dir_b's manifest? No, verify lookup hits cached value
+        // even after removing dir_a's payloads on disk? We already verified
+        // manifest_version(&prev_b) matches & remember_motion stores by content;
+        // check cached_motion directly hits with dir_b versions and execute matches.
+        let cached = cached_motion(
+            &manifest_version(&prev_b).unwrap(),
+            &manifest_version(&next_b).unwrap(),
+            &[],
+            DEFAULT_MIN_OVERLAP,
+            DEFAULT_MIN_CORRELATION,
+        )
+        .expect("identical bundle in another temp directory should hit MOTION_CACHE");
+        assert_eq!(cached, expected);
+        assert_eq!(
+            execute(Params {
+                previous_manifest: prev_b,
+                latest_manifest: next_b,
+                earlier_manifests: Vec::new(),
+                min_overlap: DEFAULT_MIN_OVERLAP,
+                min_correlation: DEFAULT_MIN_CORRELATION,
+                lookup_time_utc: None,
+            })
+            .unwrap(),
+            expected
+        );
+        fs::remove_dir_all(dir_a).unwrap();
+        fs::remove_dir_all(dir_b).unwrap();
     }
 
     #[test]

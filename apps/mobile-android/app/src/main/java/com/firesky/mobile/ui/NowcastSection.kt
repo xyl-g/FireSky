@@ -371,7 +371,7 @@ private fun NowcastHeroCard(
                 fun TimingCol(colMod: Modifier) {
                     Column(colMod, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(stringResource(R.string.best_time), fontSize = 11.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
-                        Text(timeLabel(report.optString("best_time_local")), fontSize = 24.sp, fontWeight = FontWeight.Bold, style = tnumStyle)
+                        Text(timeLabel(report.optCleanString("best_time_local")), fontSize = 24.sp, fontWeight = FontWeight.Bold, style = tnumStyle)
                         Text(
                             stringResource(R.string.nowcast_coverage_fmt, "${profileStats.statusLabel} · ${profileStats.coverageText}"),
                             fontSize = 11.sp,
@@ -448,11 +448,11 @@ private fun NowcastOverviewContent(
         NowcastMetricSpec("confidence", stringResource(R.string.nc_confidence), stringResource(R.string.nc_confidence_cap)),
     )
 
-    val radarSource = nowcast.optString("radar_source", "").trim()
+    val radarSource = nowcast.optCleanString("radar_source", "").trim()
     val radarTimeliness = if (radarSource.isEmpty()) {
         stringResource(R.string.nc_radar_unconnected)
     } else {
-        val obsTime = timeLabel(nowcast.optString("radar_valid_time_utc"))
+        val obsTime = timeLabel(nowcast.optCleanString("radar_valid_time_utc"))
         val age = nowcast.optNum("radar_age_minutes")?.let { "%.0f".format(it) } ?: "—"
         stringResource(R.string.nc_radar_timeliness_fmt, radarSource, obsTime, age)
     }
@@ -901,13 +901,13 @@ private fun NowcastProfileContent(
     }
     LaunchedEffect(report) {
         if (state.nowcastProfileStep.isEmpty() || state.nowcastProfileStep !in steps) {
-            val defaultStep = report.optString("best_time_local", "").ifEmpty { steps.firstOrNull().orEmpty() }
+            val defaultStep = report.optCleanString("best_time_local", "").ifEmpty { steps.firstOrNull().orEmpty() }
             if (defaultStep.isNotEmpty()) store.setNowcastProfileStep(defaultStep)
         }
     }
 
     val bearingCaption = if (bearing != null) {
-        val basis = if (report.optString("best_time_local", "").isEmpty()) "诊断采样方位" else "峰值附近采样方位"
+        val basis = if (report.optCleanString("best_time_local", "").isEmpty()) "诊断采样方位" else "峰值附近采样方位"
         stringResource(R.string.nc_profile_bearing_fmt, basis, bearing)
     } else {
         stringResource(R.string.nc_profile_bearing_fallback)
@@ -1885,7 +1885,7 @@ private fun NowcastDiagnosticContent(
         }
         WorkSurface(Modifier.fillMaxWidth(), grouped = true, cornerRadius = 12.dp) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                DiagLine(stringResource(R.string.nowcast_radar_source), nowcast.optString("radar_source", "").ifEmpty { "—" })
+                DiagLine(stringResource(R.string.nowcast_radar_source), nowcast.optCleanString("radar_source", "").ifEmpty { "—" })
                 DiagLine(stringResource(R.string.nowcast_radar_max_dbz), nowcast.optNum("radar_max_dbz")?.let { "%.1f dBZ".format(it) } ?: "—")
                 DiagLine(stringResource(R.string.nowcast_radar_reliability), formatNowcastMetricValue("radar_reliability_score", nowcast))
                 DiagLine(stringResource(R.string.nowcast_radar_convective), formatNowcastMetricValue("effective_convective_risk", nowcast))

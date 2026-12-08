@@ -104,9 +104,11 @@ fn gfs_client(
             timeout_seconds: 90.0,
             lock_timeout_seconds: 300.0,
             download_attempts: 4,
+            include_sounding_levels: None,
         },
         cancel,
     )
+    .map(|client| client.with_sounding_levels(crate::sounding::enabled(None, !input.regional)))
 }
 
 fn ec_config(input: &Input) -> ecmwf_data::Config {
@@ -117,6 +119,7 @@ fn ec_config(input: &Input) -> ecmwf_data::Config {
     ecmwf_data::Config {
         cache_dir: input.config.ecmwf_cache_dir.clone(),
         source,
+        include_sounding_levels: Some(crate::sounding::enabled(None, !input.regional)),
         ..Default::default()
     }
 }

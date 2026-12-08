@@ -56,6 +56,30 @@ fn check(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
+static SOLAR_CLOUD_MODEL_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn try_lock_recover<'a, T>(
+    mutex: &'a Mutex<T>,
+    busy: &'static str,
+) -> Result<std::sync::MutexGuard<'a, T>, String> {
+    match mutex.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(busy.into()),
+    }
+}
+
+fn acquire_solar_cloud_model_write(
+) -> Result<std::sync::RwLockWriteGuard<'static, ()>, String> {
+    match SOLAR_CLOUD_MODEL_LOCK.try_write() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            Err("another prepare/forecast is active".into())
+        }
+    }
+}
+
 type ActiveRequests = Mutex<BTreeMap<String, Arc<AtomicBool>>>;
 
 fn request_active_cancel(
@@ -674,32 +698,42 @@ impl Runtime {
             }
             progress(event)
         };
-        let outcome = match method {
-            "hello" => Ok(json!({
-                "protocol":1,"engine":"firesky-rust","workspace":self.workspace,
-                "source_id":env!("FIRESKY_ENGINE_SOURCE_ID"),
-                "runtime_python_used":false,"production_desktop_complete":false,
-                "capabilities":["point","regional","nowcast","inventory","search","metadata","network_probe","data_sync","cancel","profile_query","task_history","task_events","result_restore","data_delete","terrain_inventory","terrain_download","data_layout"],
-                "profile_capabilities":{
-                    "dynamic_model_cross_section":true,"regional_result_points":true,
-                    "satellite_step_solar_path":true,"dynamic_satellite_vertical":false,
-                    "downloads_during_query":false,"source_lifetime_seconds":crate::desktop_profiles::TTL_SECONDS,
-                },
-                "unsupported":[],
-                "regions":regions(),"cams_credentials":desktop_credentials::status(),
-            })),
-            "cams_credentials" => Ok(desktop_credentials::status()),
-            "retention_settings" => crate::retention_settings::status(&self.workspace),
-            "save_retention_settings" => crate::retention_settings::save(&self.workspace, params),
-            "apply_retention_settings" => {
-                let _operation = self
-                    .operation
-                    .try_lock()
-                    .map_err(|_| "another prepare/forecast is active")?;
-                let _sync = self
-                    .sync
-                    .try_lock()
-                    .map_err(|_| "another data sync is active")?;
+        let outcome = (|| -> Result<Value, String> {
+            match method {
+                "hello" => Ok(json!({
+                    "protocol":1,"engine":"firesky-rust","workspace":self.workspace,
+                    "source_id":env!("FIRESKY_ENGINE_SOURCE_ID"),
+                    "runtime_python_used":false,"production_desktop_complete":false,
+                    "solar_cloud_model":crate::native::solar_cloud_model_name(),
+                    "capabilities":["point","regional","nowcast","inventory","search","metadata","network_probe","data_sync","cancel","profile_query","task_history","task_events","result_restore","data_delete","terrain_inventory","terrain_download","data_layout","solar_cloud_model"],
+                    "profile_capabilities":{
+                        "dynamic_model_cross_section":true,"regional_result_points":true,
+                        "satellite_step_solar_path":true,"dynamic_satellite_vertical":false,
+                        "downloads_during_query":false,"source_lifetime_seconds":crate::desktop_profiles::TTL_SECONDS,
+                    },
+                    "unsupported":[],
+                    "regions":regions(),"cams_credentials":desktop_credentials::status(),
+                })),
+                "set_solar_cloud_model" => {
+                    let _operation =
+                        try_lock_recover(&self.operation, "another prepare/forecast is active")?;
+                    let _model_guard = acquire_solar_cloud_model_write()?;
+                    let raw = params["model"]
+                        .as_str()
+                        .ok_or("model must be legacy or er_markov")?;
+                    let model = crate::native::parse_solar_cloud_model(raw)?;
+                    crate::native::set_solar_cloud_model(model);
+                    Ok(json!({
+                        "solar_cloud_model": crate::native::solar_cloud_model_name(),
+                    }))
+                }
+                "cams_credentials" => Ok(desktop_credentials::status()),
+                "retention_settings" => crate::retention_settings::status(&self.workspace),
+                "save_retention_settings" => crate::retention_settings::save(&self.workspace, params),
+                "apply_retention_settings" => {
+                    let _operation =
+                        try_lock_recover(&self.operation, "another prepare/forecast is active")?;
+                    let _sync = try_lock_recover(&self.sync, "another data sync is active")?;
                 match crate::retention_settings::apply_configured(&self.workspace)? {
                     Some(result) => Ok(json!({"configured": true, "result": result})),
                     None => Ok(json!({"configured": false, "result": null})),
@@ -754,8 +788,9 @@ impl Runtime {
             "data_sync_due" => {
                 // A busy engine (manual prepare/forecast or a running round)
                 // skips the publication probe entirely.
-                let operation_busy = self.operation.try_lock().is_err();
-                let sync_busy = self.sync.try_lock().is_err();
+                let operation_busy =
+                    try_lock_recover(&self.operation, "operation busy").is_err();
+                let sync_busy = try_lock_recover(&self.sync, "sync busy").is_err();
                 crate::desktop_sync::due(
                     &self.workspace,
                     operation_busy || sync_busy,
@@ -767,16 +802,14 @@ impl Runtime {
                 // an in-flight manual prepare/forecast makes the round yield
                 // (the "active" keyword maps to the FFI busy code) — and the
                 // dedicated sync mutex keeps at most one round at a time.
-                let operation_free = self.operation.try_lock().is_ok();
+                let operation_free =
+                    try_lock_recover(&self.operation, "operation busy").is_ok();
                 if !operation_free {
                     return Err(
                         "data sync skipped because another prepare/forecast is active".into(),
                     );
                 }
-                let _sync_guard = self
-                    .sync
-                    .try_lock()
-                    .map_err(|_| "another data sync is active")?;
+                let _sync_guard = try_lock_recover(&self.sync, "another data sync is active")?;
                 crate::desktop_sync::run(
                     &crate::desktop_sync::RunContext {
                         workspace: &self.workspace,
@@ -795,8 +828,9 @@ impl Runtime {
                 // Scheduler): judge due, then run only the due sources. Keeps
                 // the due+run decision in the cross-platform engine so every
                 // platform's helper is a single `desktop-call data_sync_tick`.
-                let operation_busy = self.operation.try_lock().is_err();
-                let sync_busy = self.sync.try_lock().is_err();
+                let operation_busy =
+                    try_lock_recover(&self.operation, "operation busy").is_err();
+                let sync_busy = try_lock_recover(&self.sync, "sync busy").is_err();
                 let due = crate::desktop_sync::due(
                     &self.workspace,
                     operation_busy || sync_busy,
@@ -818,16 +852,14 @@ impl Runtime {
                         "due": due,
                     }));
                 }
-                let operation_free = self.operation.try_lock().is_ok();
+                let operation_free =
+                    try_lock_recover(&self.operation, "operation busy").is_ok();
                 if !operation_free {
                     return Err(
                         "data sync skipped because another prepare/forecast is active".into(),
                     );
                 }
-                let _sync_guard = self
-                    .sync
-                    .try_lock()
-                    .map_err(|_| "another data sync is active")?;
+                let _sync_guard = try_lock_recover(&self.sync, "another data sync is active")?;
                 let round = crate::desktop_sync::run(
                     &crate::desktop_sync::RunContext {
                         workspace: &self.workspace,
@@ -848,10 +880,10 @@ impl Runtime {
                 }))
             }
             "network_probe" => {
-                let _guard = self
-                    .network_probe
-                    .try_lock()
-                    .map_err(|_| "network probe is already active")?;
+                let _guard = try_lock_recover(
+                    &self.network_probe,
+                    "network probe is already active",
+                )?;
                 desktop_network::execute_with_progress(params, progress)
             }
             "search" | "metadata" => {
@@ -867,20 +899,16 @@ impl Runtime {
             "data_layout_status" => {
                 let mut value = crate::paths::status(&self.workspace);
                 // 迁移需要独占：忙时 UI 显示原因而非失败。
-                value["operation_busy"] = json!(self.operation.try_lock().is_err());
-                value["sync_busy"] = json!(self.sync.try_lock().is_err());
+                value["operation_busy"] =
+                    json!(try_lock_recover(&self.operation, "operation busy").is_err());
+                value["sync_busy"] = json!(try_lock_recover(&self.sync, "sync busy").is_err());
                 Ok(value)
             }
             "data_layout_migrate" => {
                 // 迁移独占计算与同步锁（方案 8.2-3：暂停任务并协调活跃读写）。
-                let _operation = self
-                    .operation
-                    .try_lock()
-                    .map_err(|_| "another prepare/forecast is active")?;
-                let _sync = self
-                    .sync
-                    .try_lock()
-                    .map_err(|_| "another data sync is active")?;
+                let _operation =
+                    try_lock_recover(&self.operation, "another prepare/forecast is active")?;
+                let _sync = try_lock_recover(&self.sync, "another data sync is active")?;
                 // 迁移改变工作区路径布局：本进程内的已解析路径随之失效，
                 // 响应标记 requires_restart，UI 成功后重连引擎通道。
                 let result = crate::paths::migrate(&self.workspace)?;
@@ -890,14 +918,9 @@ impl Runtime {
                 // Deletion shares the compute lock with prepare/forecast and
                 // refuses to run while a sync round is active, matching the
                 // cross-process occupancy matrix (design 7.1 / phase C).
-                let _operation = self
-                    .operation
-                    .try_lock()
-                    .map_err(|_| "another prepare/forecast is active")?;
-                let _sync = self
-                    .sync
-                    .try_lock()
-                    .map_err(|_| "another data sync is active")?;
+                let _operation =
+                    try_lock_recover(&self.operation, "another prepare/forecast is active")?;
+                let _sync = try_lock_recover(&self.sync, "another data sync is active")?;
                 if method == "data_delete_preview" {
                     crate::desktop_delete::preview(&self.workspace, &params, &cancel)
                 } else {
@@ -910,10 +933,8 @@ impl Runtime {
                 config.terrain_inventory(&params)
             }
             "terrain_download" => {
-                let _terrain = self
-                    .terrain
-                    .try_lock()
-                    .map_err(|_| "another terrain download is active")?;
+                let _terrain =
+                    try_lock_recover(&self.terrain, "another terrain download is active")?;
                 if params["mode"].as_str() == Some("global") {
                     // Bulk runs last hours and must not hold the compute lock;
                     // per-tile download locks already protect concurrent
@@ -922,10 +943,8 @@ impl Runtime {
                     config.cancellation = Some(cancel);
                     config.terrain_download(&params, &progress)
                 } else {
-                    let _operation = self
-                        .operation
-                        .try_lock()
-                        .map_err(|_| "another prepare/forecast is active")?;
+                    let _operation =
+                        try_lock_recover(&self.operation, "another prepare/forecast is active")?;
                     let mut config = self.location.clone();
                     config.cancellation = Some(cancel);
                     config.terrain_download(&params, &progress)
@@ -1012,7 +1031,7 @@ impl Runtime {
                 apply_publications(&mut report, &value["publications"]);
                 // No long operation lock is held during publication network I/O.
                 // If preparation/forecast has started, a stale probe must not overwrite it.
-                if let Ok(_guard) = self.operation.try_lock() {
+                if try_lock_recover(&self.operation, "operation busy").is_ok() {
                     let current = self.session("get", token, json!({}))?;
                     if current["report"] == snapshot["report"] {
                         self.session("update", token, json!({"report":report}))?;
@@ -1025,10 +1044,8 @@ impl Runtime {
                 Ok(json!({"session":token,"report":report}))
             }
             "prepare" | "forecast" => {
-                let _guard = self
-                    .operation
-                    .try_lock()
-                    .map_err(|_| "another prepare/forecast is active")?;
+                let _guard =
+                    try_lock_recover(&self.operation, "another prepare/forecast is active")?;
                 // v1.9.7 手动优先：放置跨进程让路哨兵，后台/助手的同步轮在
                 // 源边界与文件粒度上让路（cancelled 不计熔断）；Drop 清理。
                 let _yield_guard = crate::desktop_sync::manual_yield_guard(&self.workspace);
@@ -1132,7 +1149,8 @@ impl Runtime {
                 }
             }
             _ => Err(format!("unsupported Rust desktop method: {method}")),
-        };
+        }
+        })();
         // 停看门狗并检查空转触发：Err 结果若由看门狗取消所致，替换为
         // 明确的可重试错误（成功结果不受影响）。
         if let Some(mut guard) = watchdog.take() {
@@ -1142,10 +1160,12 @@ impl Runtime {
             // Clear the watchdog-induced cancel flag so JSONL/FFI/HTTP callers
             // report this as a failed stall timeout instead of user cancellation.
             cancel_for_stall.store(false, Ordering::Release);
-            return Err(format!(
-                "任务超过 {} 分钟没有任何进展（网络或数据源无响应），已自动中断；可重试或稍后再试",
-                Self::STALL_SECONDS / 60
-            ));
+            if outcome.is_err() {
+                return Err(format!(
+                    "任务超过 {} 分钟没有任何进展（网络或数据源无响应），已自动中断；可重试或稍后再试",
+                    Self::STALL_SECONDS / 60
+                ));
+            }
         }
         outcome
     }
@@ -1161,10 +1181,7 @@ impl Runtime {
         regional: bool,
         cancel: Arc<AtomicBool>,
     ) -> Result<Value, String> {
-        let _guard = self
-            .operation
-            .try_lock()
-            .map_err(|_| "another prepare/forecast is active")?;
+        let _guard = try_lock_recover(&self.operation, "another prepare/forecast is active")?;
         check(&cancel)?;
         if payload["forecast_mode"] == "nowcast" || payload.get("cached_nowcast").is_some() {
             if regional {
@@ -1181,10 +1198,7 @@ impl Runtime {
         payload: Value,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, String> {
-        let _guard = self
-            .operation
-            .try_lock()
-            .map_err(|_| "another prepare/forecast is active")?;
+        let _guard = try_lock_recover(&self.operation, "another prepare/forecast is active")?;
         let fallback = AtomicBool::new(false);
         let cancel = cancel.unwrap_or(&fallback);
         let payload = Self::normalized(payload)?;
@@ -1198,6 +1212,10 @@ impl Runtime {
         cancel: &AtomicBool,
         progress: &(dyn Fn(Value) -> Result<(), String> + Sync),
     ) -> Result<Value, String> {
+        let _model_guard = SOLAR_CLOUD_MODEL_LOCK
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let solar_cloud_model = crate::native::solar_cloud_model_name();
         let key = cache_key(payload, regional)?;
         if payload["force_refresh"] != true {
             if let Ok(value) = self.read_cache(json!({"key":key,"regional":regional})) {
@@ -1244,7 +1262,7 @@ impl Runtime {
                 Value::Object(errors)
             ));
         }
-        let result = json!({"model_results":results,"model_errors":errors});
+        let result = json!({"model_results":results,"model_errors":errors,"solar_cloud_model":solar_cloud_model});
         self.publish_cache(
             payload,
             regional,
@@ -1747,6 +1765,7 @@ impl Runtime {
             result["cross_section"] = Value::Null;
             result["azimuth_radar"] = Value::Null;
         }
+        crate::probe::enrich_point_report(&mut result);
         crate::glow_spectrum::enrich_point_report(&mut result);
         result["profile_source"] = if cross.is_object() {
             crate::desktop_profiles::retain_model(
@@ -2317,6 +2336,8 @@ fn cache_key(payload: &Value, regional: bool) -> Result<String, String> {
     let bytes = serde_json::to_vec(&json!({
         "contract":"rust-native-runtime-cache-v1","source_id":env!("FIRESKY_ENGINE_SOURCE_ID"),
         "regional":regional,"request":request,
+        "solar_cloud_model":crate::native::solar_cloud_model_name(),
+        "include_sounding_levels":crate::sounding::enabled(None,!regional),
     }))
     .map_err(|e| e.to_string())?;
     Ok(Sha256::digest(bytes)

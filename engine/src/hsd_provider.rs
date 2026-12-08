@@ -313,6 +313,7 @@ fn download(
                 .map_err(|e| e.to_string())?;
             let mut count = 0u64;
             let mut chunk = [0u8; 32 * 1024];
+            let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
             loop {
                 check_cancel(cancel)?;
                 let n = response
@@ -325,6 +326,7 @@ fn download(
                 if count > item.size {
                     return Err("HSD segment transfer length mismatch".into());
                 }
+                sha2::Digest::update(&mut hasher, &chunk[..n]);
                 temporary
                     .write_all(&chunk[..n])
                     .map_err(|e| e.to_string())?;
@@ -333,7 +335,10 @@ fn download(
                 return Err("HSD segment transfer length mismatch".into());
             }
             temporary.as_file().sync_all().map_err(|e| e.to_string())?;
-            let hash = crate::tensor_bundle::regular_identity(temporary.path())?;
+            let sha256: String = sha2::Digest::finalize(hasher)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
             temporary.persist(&target).map_err(|e| e.to_string())?;
             let mut metadata = tempfile::Builder::new()
                 .prefix(".hsd-metadata-")
@@ -341,7 +346,7 @@ fn download(
                 .map_err(|e| e.to_string())?;
             serde_json::to_writer(
                 &mut metadata,
-                &json!({"identity":identity,"sha256":hash.sha256}),
+                &json!({"identity":identity,"sha256":sha256}),
             )
             .map_err(|e| e.to_string())?;
             metadata.as_file().sync_all().map_err(|e| e.to_string())?;
@@ -386,8 +391,7 @@ pub fn write_compact_cancellable(
     if !cache_dir.is_absolute() {
         return Err("HSD compact cache directory must be absolute".into());
     }
-    let frame = crate::desktop_hsd_retrieval::frame(manifest)?;
-    let verified = crate::tensor_bundle::verify_files(manifest, "hsd-compact-frame-v1")?;
+    let (frame, verified) = crate::desktop_hsd_retrieval::frame_verified(manifest)?;
     let keys = [
         "cache_schema_version",
         "cache_algorithm",

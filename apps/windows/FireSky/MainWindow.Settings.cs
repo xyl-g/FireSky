@@ -75,6 +75,12 @@ public sealed partial class MainWindow
 
     private async void OnRefreshCams(object sender, RoutedEventArgs args) => await LoadCamsConfiguration();
 
+    private void OnCamKeyPasswordChanged(object sender, RoutedEventArgs args)
+    {
+        camsKeyDraft = CamKeyBox.Password;
+        ApplyCamsState();
+    }
+
     private void ApplyCamsState()
     {
         camsConfigured = BoolValue(camsConfiguration, "configured") == true;
@@ -734,7 +740,7 @@ public sealed partial class MainWindow
             var suspended = BoolValue(state, "suspended") == true;
             var inProgress = BoolValue(state, "in_progress") == true || status == "in_progress";
             var nextRetry = Text(state, "next_retry_at_utc");
-            var live = running && dataSyncActiveSource == source
+            var live = running
                 ? dataSyncProgress.GetValueOrDefault(source)
                 : (inProgress ? state["live_progress"] as JsonObject : null);
             var badge = inProgress

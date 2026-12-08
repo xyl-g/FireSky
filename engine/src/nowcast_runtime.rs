@@ -428,37 +428,56 @@ fn aerosol_reading(
             cancel,
         );
         check_cancel(cancel)?;
-        let right = cams_paths_for_time(
-            &areas,
-            &cache_dir,
-            &time_contract::iso(right_time),
-            true,
-            allow_download,
-            aerosol_source,
-            cancel,
-        );
-        check_cancel(cancel)?;
-        if let (Ok(left_paths), Ok(right_paths)) = (left, right) {
-            if !left_paths
-                .iter()
-                .chain(&right_paths)
-                .all(|p| crate::geos_fp::is_fsopt_file(p))
-                && codes.is_none()
-            {
-                codes = Some(crate::grib::EcCodes::load()?);
+        if left_time == right_time {
+            if let Ok(left_paths) = left {
+                if !left_paths
+                    .iter()
+                    .all(|p| crate::geos_fp::is_fsopt_file(p))
+                    && codes.is_none()
+                {
+                    codes = Some(crate::grib::EcCodes::load()?);
+                }
+                let left_optics = crate::cams::decode_many_paths(codes.as_ref(), &left_paths)?;
+                if let Some((aod, samples)) =
+                    corridor_aod(&left_optics, lat, lon, radius, azimuth)
+                {
+                    let source = corridor_source(&left_optics.source, left_paths.iter());
+                    interpolated = Some((aod, samples, source, left_optics.source));
+                }
             }
-            let left_optics = crate::cams::decode_many_paths(codes.as_ref(), &left_paths)?;
-            let right_optics = crate::cams::decode_many_paths(codes.as_ref(), &right_paths)?;
-            if let (Some((aod_left, left_samples)), Some((aod_right, right_samples))) = (
-                corridor_aod(&left_optics, lat, lon, radius, azimuth),
-                corridor_aod(&right_optics, lat, lon, radius, azimuth),
-            ) {
-                let w = f64::from(weight);
-                let aod = aod_left + (aod_right - aod_left) * w;
-                let samples = blend_corridor_samples(&left_samples, &right_samples, w);
-                let source =
-                    corridor_source(&left_optics.source, left_paths.iter().chain(&right_paths));
-                interpolated = Some((aod, samples, source, left_optics.source));
+        } else {
+            let right = cams_paths_for_time(
+                &areas,
+                &cache_dir,
+                &time_contract::iso(right_time),
+                true,
+                allow_download,
+                aerosol_source,
+                cancel,
+            );
+            check_cancel(cancel)?;
+            if let (Ok(left_paths), Ok(right_paths)) = (left, right) {
+                if !left_paths
+                    .iter()
+                    .chain(&right_paths)
+                    .all(|p| crate::geos_fp::is_fsopt_file(p))
+                    && codes.is_none()
+                {
+                    codes = Some(crate::grib::EcCodes::load()?);
+                }
+                let left_optics = crate::cams::decode_many_paths(codes.as_ref(), &left_paths)?;
+                let right_optics = crate::cams::decode_many_paths(codes.as_ref(), &right_paths)?;
+                if let (Some((aod_left, left_samples)), Some((aod_right, right_samples))) = (
+                    corridor_aod(&left_optics, lat, lon, radius, azimuth),
+                    corridor_aod(&right_optics, lat, lon, radius, azimuth),
+                ) {
+                    let w = f64::from(weight);
+                    let aod = aod_left + (aod_right - aod_left) * w;
+                    let samples = blend_corridor_samples(&left_samples, &right_samples, w);
+                    let source =
+                        corridor_source(&left_optics.source, left_paths.iter().chain(&right_paths));
+                    interpolated = Some((aod, samples, source, left_optics.source));
+                }
             }
         }
     }

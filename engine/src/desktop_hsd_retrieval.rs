@@ -346,6 +346,12 @@ fn metadata_string<'a>(metadata: &'a Value, key: &str) -> Result<&'a str, String
 }
 
 pub(crate) fn frame(path: &Path) -> Result<FrameContract, String> {
+    frame_verified(path).map(|(contract, _)| contract)
+}
+
+pub(crate) fn frame_verified(
+    path: &Path,
+) -> Result<(FrameContract, crate::tensor_bundle::VerifiedFiles), String> {
     if !path.is_absolute() {
         return Err("HSD retrieval manifest must be absolute".into());
     }
@@ -420,14 +426,17 @@ pub(crate) fn frame(path: &Path) -> Result<FrameContract, String> {
     if source.is_empty() || !matches!(quality, "medium" | "low") {
         return Err("HSD retrieval frame provenance or quality is invalid".into());
     }
-    Ok(FrameContract {
-        valid_time,
-        observation_time,
-        source: source.to_owned(),
-        quality: quality.to_owned(),
-        range_bytes,
-        range_blocks,
-    })
+    Ok((
+        FrameContract {
+            valid_time,
+            observation_time,
+            source: source.to_owned(),
+            quality: quality.to_owned(),
+            range_bytes,
+            range_blocks,
+        },
+        verified,
+    ))
 }
 
 fn finite(value: f64) -> bool {

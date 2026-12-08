@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 #[path = "cloud_compositor.rs"]
 mod cloud_compositor;
@@ -39,9 +39,10 @@ impl BatchCancel {
     /// Borrow an existing flag (e.g. the desktop runtime's cancel token).
     /// The caller must keep the flag alive for the whole batch call.
     ///
-    /// # Safety contract
-    /// The referenced `AtomicBool` must outlive every use of this value.
-    pub fn from_ref(flag: &AtomicBool) -> Self {
+    /// # Safety
+    /// The referenced `AtomicBool` must outlive every clone and use of this
+    /// `BatchCancel` value, and no exclusive mutation may race with its reads.
+    pub unsafe fn from_ref(flag: &AtomicBool) -> Self {
         Self {
             flag: None,
             borrowed: Some(flag as *const AtomicBool),
@@ -908,6 +909,188 @@ pub(crate) fn cloud_optical_depth_increment(blocking: f32, step_km: f32) -> f32 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolarCloudTransmissionModel {
+    Legacy,
+    ErMarkov,
+}
+
+const SOLAR_CLOUD_MODEL_UNINIT: u8 = 0;
+const SOLAR_CLOUD_MODEL_LEGACY: u8 = 1;
+const SOLAR_CLOUD_MODEL_ER_MARKOV: u8 = 2;
+
+static SOLAR_CLOUD_MODEL_ACTIVE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(SOLAR_CLOUD_MODEL_UNINIT);
+
+#[cfg(test)]
+thread_local! {
+    static SOLAR_CLOUD_MODEL_OVERRIDE: std::cell::Cell<Option<SolarCloudTransmissionModel>> = const {std::cell::Cell::new(None)};
+    static SOLAR_CLOUD_MODEL_ISOLATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
+#[cfg(test)]
+pub(crate) struct SolarCloudModelTestGuard {
+    prev_override: Option<SolarCloudTransmissionModel>,
+    prev_isolate: bool,
+}
+
+#[cfg(test)]
+impl Drop for SolarCloudModelTestGuard {
+    fn drop(&mut self) {
+        SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.set(self.prev_override));
+        SOLAR_CLOUD_MODEL_ISOLATE.with(|v| v.set(self.prev_isolate));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn isolate_solar_cloud_model_for_test() -> SolarCloudModelTestGuard {
+    let prev_override = SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.get());
+    let prev_isolate = SOLAR_CLOUD_MODEL_ISOLATE.with(|v| v.get());
+    SOLAR_CLOUD_MODEL_ISOLATE.with(|v| v.set(true));
+    let baseline = match SOLAR_CLOUD_MODEL_ACTIVE.load(AtomicOrdering::Acquire) {
+        SOLAR_CLOUD_MODEL_LEGACY => SolarCloudTransmissionModel::Legacy,
+        SOLAR_CLOUD_MODEL_ER_MARKOV => SolarCloudTransmissionModel::ErMarkov,
+        _ => match std::env::var("FIRESKY_NATIVE_SOLAR_CLOUD_MODEL").as_deref() {
+            Ok("er_markov") => SolarCloudTransmissionModel::ErMarkov,
+            _ => SolarCloudTransmissionModel::Legacy,
+        },
+    };
+    SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.set(Some(baseline)));
+    SolarCloudModelTestGuard {
+        prev_override,
+        prev_isolate,
+    }
+}
+
+pub(crate) fn parse_solar_cloud_model(value: &str) -> Result<SolarCloudTransmissionModel, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "legacy" => Ok(SolarCloudTransmissionModel::Legacy),
+        "er_markov" => Ok(SolarCloudTransmissionModel::ErMarkov),
+        _ => Err("solar_cloud_model must be legacy or er_markov".into()),
+    }
+}
+
+pub(crate) fn set_solar_cloud_model(model: SolarCloudTransmissionModel) {
+    #[cfg(test)]
+    if SOLAR_CLOUD_MODEL_ISOLATE.with(|v| v.get()) {
+        SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.set(Some(model)));
+        return;
+    }
+    let encoded = match model {
+        SolarCloudTransmissionModel::Legacy => SOLAR_CLOUD_MODEL_LEGACY,
+        SolarCloudTransmissionModel::ErMarkov => SOLAR_CLOUD_MODEL_ER_MARKOV,
+    };
+    SOLAR_CLOUD_MODEL_ACTIVE.store(encoded, AtomicOrdering::Release);
+}
+
+impl SolarCloudTransmissionModel {
+    #[inline]
+    fn configured() -> Self {
+        #[cfg(test)]
+        if let Some(model) = SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.get()) {
+            return model;
+        }
+        match SOLAR_CLOUD_MODEL_ACTIVE.load(AtomicOrdering::Acquire) {
+            SOLAR_CLOUD_MODEL_LEGACY => Self::Legacy,
+            SOLAR_CLOUD_MODEL_ER_MARKOV => Self::ErMarkov,
+            _ => {
+                let initial = match std::env::var("FIRESKY_NATIVE_SOLAR_CLOUD_MODEL").as_deref() {
+                    Ok("er_markov") => Self::ErMarkov,
+                    _ => Self::Legacy,
+                };
+                let encoded = match initial {
+                    Self::Legacy => SOLAR_CLOUD_MODEL_LEGACY,
+                    Self::ErMarkov => SOLAR_CLOUD_MODEL_ER_MARKOV,
+                };
+                match SOLAR_CLOUD_MODEL_ACTIVE.compare_exchange(
+                    SOLAR_CLOUD_MODEL_UNINIT,
+                    encoded,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => initial,
+                    Err(SOLAR_CLOUD_MODEL_ER_MARKOV) => Self::ErMarkov,
+                    Err(_) => Self::Legacy,
+                }
+            }
+        }
+    }
+    fn transmission(self, tau: f32, peak: f32) -> f32 {
+        match self {
+            Self::Legacy => cloud_transmission_from_path(tau, peak),
+            Self::ErMarkov => {
+                if !tau.is_finite() {
+                    0.0
+                } else {
+                    (-tau.max(0.0)).exp().clamp(0.0, 1.0)
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn solar_cloud_model_name() -> &'static str {
+    match SolarCloudTransmissionModel::configured() {
+        SolarCloudTransmissionModel::Legacy => "legacy",
+        SolarCloudTransmissionModel::ErMarkov => "er_markov",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SolarCloudPath {
+    model: SolarCloudTransmissionModel,
+    state: crate::probe::overlap::TwoStateMarkov,
+    previous_cloud: Option<f64>,
+    previous_height_m: f64,
+}
+
+impl SolarCloudPath {
+    fn new(height_m: f32, model: SolarCloudTransmissionModel) -> Self {
+        Self {
+            model,
+            state: crate::probe::overlap::TwoStateMarkov::clear_start(),
+            previous_cloud: None,
+            previous_height_m: f64::from(height_m),
+        }
+    }
+    #[inline]
+    fn step(&mut self, blocking: f32, step_km: f32, height_m: f32, legacy_tau: f32) -> f32 {
+        if self.model == SolarCloudTransmissionModel::Legacy {
+            return legacy_tau + cloud_optical_depth_increment(blocking, step_km);
+        }
+        let cloud = f64::from(blocking).clamp(0.0, 1.0);
+        let height = f64::from(height_m);
+        let prev_cloud = self.previous_cloud.unwrap_or(cloud);
+        // Zero-cost O(1) short-circuit for consecutive clear-air steps with no
+        // residual cloud probability: skips ISA lookup, overlap/phase tables,
+        // exp(), and ln().
+        if prev_cloud <= 1e-9 && cloud <= 1e-9 && self.state.cloud_probability() == 0.0 {
+            self.previous_cloud = Some(0.0);
+            self.previous_height_m = height;
+            return legacy_tau;
+        }
+        use crate::probe::overlap::{
+            cloud_extinction_per_km, cloud_overlap_at, isa_temperature_c,
+            DEFAULT_CLOUD_OVERLAP_POINTS, DEFAULT_CLOUD_PHASE_POINTS,
+        };
+        let temp = isa_temperature_c((height + self.previous_height_m) * 0.5);
+        let (lh, lv) = cloud_overlap_at(&DEFAULT_CLOUD_OVERLAP_POINTS, temp);
+        self.state.step_uniform_subdivided(
+            prev_cloud,
+            cloud,
+            f64::from(step_km),
+            (height - self.previous_height_m) / 1000.0,
+            lh,
+            lv,
+            1.0,
+            cloud_extinction_per_km(&DEFAULT_CLOUD_PHASE_POINTS, temp),
+        );
+        self.previous_cloud = Some(cloud);
+        self.previous_height_m = height;
+        self.state.effective_tau() as f32
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct AerosolColumn {
     aod550: f32,
@@ -1600,7 +1783,7 @@ fn temporal_cache_key(
     let span = if raw_span >= 1800.0 {
         raw_span
     } else if right > left {
-        ((right - left) * 3600) as f32
+        right.saturating_sub(left).saturating_mul(3600) as f32
     } else {
         3600.0
     };
@@ -4435,6 +4618,7 @@ struct SkyBuffers {
     motion_scalar_cache: Vec<f32>,
     motion_scalar_cache_generation: Vec<u32>,
     shared_wind_index: Option<usize>,
+    layer_cache_cell_count: usize,
     layer_cache_key: Option<LayerCacheKey>,
     layer_cache_current_generation: u32,
     angular: Vec<AngularAccum>,
@@ -4550,6 +4734,7 @@ impl SkyBuffers {
             motion_scalar_cache: Vec::new(),
             motion_scalar_cache_generation: Vec::new(),
             shared_wind_index: None,
+            layer_cache_cell_count: 0,
             layer_cache_key: None,
             layer_cache_current_generation: 0,
             angular: vec![AngularAccum::default(); VIEW_ANGULAR_CELLS],
@@ -4875,17 +5060,19 @@ impl SkyBuffers {
         });
     }
 
-    fn begin_layer_cache_with_key(&mut self, cell_count: usize, key: Option<LayerCacheKey>) {
-        self.shared_wind_index = None;
-        let required = cell_count.saturating_mul(3);
-        let mut resized = false;
+    #[inline]
+    fn ensure_layer_cache(&mut self) {
+        let required = self.layer_cache_cell_count.saturating_mul(3);
         if self.layer_cache.len() != required {
             self.layer_cache
                 .resize(required, CloudLayerSample::default());
             self.layer_cache_generation.resize(required, 0);
-            self.layer_cache_current_generation = 0;
-            resized = true;
         }
+    }
+
+    #[inline]
+    fn ensure_aerosol_column_cache(&mut self) {
+        let cell_count = self.layer_cache_cell_count;
         if self.aerosol_column_cache.len() != cell_count {
             self.aerosol_column_cache.resize(
                 cell_count,
@@ -4895,37 +5082,86 @@ impl SkyBuffers {
                 },
             );
             self.aerosol_column_cache_generation.resize(cell_count, 0);
-            self.layer_cache_current_generation = 0;
-            resized = true;
         }
+    }
+
+    #[inline]
+    fn ensure_terrain_cache(&mut self) {
+        let cell_count = self.layer_cache_cell_count;
         if self.terrain_cache.len() != cell_count {
             self.terrain_cache.resize(cell_count, 0.0);
             self.terrain_cache_generation.resize(cell_count, 0);
-            self.layer_cache_current_generation = 0;
-            resized = true;
         }
-        if self.motion_layer_cache.len() != required {
-            self.motion_layer_cache
-                .resize(required, CloudLayerSample::default());
-            self.motion_layer_cache_generation.resize(required, 0);
+    }
+
+    #[inline]
+    fn ensure_motion_wind_cache(&mut self) {
+        let cell_count = self.layer_cache_cell_count;
+        let required = cell_count.saturating_mul(3);
+        if self.motion_wind_all_generation.len() != cell_count
+            || self.motion_state_cache.len() != required
+        {
+            self.motion_wind_all_generation.resize(cell_count, 0);
             self.motion_state_cache.resize(required, 0);
             self.motion_state_cache_generation.resize(required, 0);
             self.motion_wind_cache.resize(required, [0.0; 4]);
-            self.motion_position_cache.resize(required, [0.0; 4]);
-            self.motion_position_cache_generation.resize(required, 0);
-            let scalar_required = required.saturating_mul(2);
+        }
+    }
+
+    #[inline]
+    fn ensure_motion_layer_cache(&mut self) {
+        let required = self.layer_cache_cell_count.saturating_mul(3);
+        let scalar_required = required.saturating_mul(2);
+        if self.motion_layer_cache.len() != required
+            || self.motion_scalar_cache.len() != scalar_required
+        {
+            self.motion_layer_cache
+                .resize(required, CloudLayerSample::default());
+            self.motion_layer_cache_generation.resize(required, 0);
             self.motion_scalar_cache.resize(scalar_required, 0.0);
             self.motion_scalar_cache_generation
                 .resize(scalar_required, 0);
-            self.layer_cache_current_generation = 0;
-            resized = true;
         }
-        if self.motion_wind_all_generation.len() != cell_count {
-            self.motion_wind_all_generation.resize(cell_count, 0);
-            self.layer_cache_current_generation = 0;
-            resized = true;
+    }
+
+    #[inline]
+    fn ensure_motion_position_cache(&mut self) {
+        let required = self.layer_cache_cell_count.saturating_mul(3);
+        if self.motion_position_cache.len() != required {
+            self.motion_position_cache.resize(required, [0.0; 4]);
+            self.motion_position_cache_generation.resize(required, 0);
         }
-        if resized || key.is_none() || self.layer_cache_key != key {
+    }
+
+    fn clear_lazy_layer_caches(&mut self) {
+        self.layer_cache.clear();
+        self.layer_cache_generation.clear();
+        self.aerosol_column_cache.clear();
+        self.aerosol_column_cache_generation.clear();
+        self.terrain_cache.clear();
+        self.terrain_cache_generation.clear();
+        self.motion_layer_cache.clear();
+        self.motion_layer_cache_generation.clear();
+        self.motion_state_cache.clear();
+        self.motion_state_cache_generation.clear();
+        self.motion_wind_all_generation.clear();
+        self.motion_wind_cache.clear();
+        self.motion_position_cache.clear();
+        self.motion_position_cache_generation.clear();
+        self.motion_scalar_cache.clear();
+        self.motion_scalar_cache_generation.clear();
+    }
+
+    fn begin_layer_cache_with_key(&mut self, cell_count: usize, key: Option<LayerCacheKey>) {
+        self.shared_wind_index = None;
+        if self.layer_cache_cell_count != cell_count {
+            self.layer_cache_cell_count = cell_count;
+            self.clear_lazy_layer_caches();
+            self.layer_cache_current_generation = 1;
+            self.layer_cache_key = key;
+            return;
+        }
+        if key.is_none() || self.layer_cache_key != key {
             self.layer_cache_current_generation =
                 self.layer_cache_current_generation.wrapping_add(1).max(1);
             self.layer_cache_key = key;
@@ -5056,11 +5292,14 @@ impl SkyBuffers {
             // cloud-layer path.
             return;
         }
-        let max_entries = std::env::var("FIRESKY_NATIVE_SOLAR_PATH_CLOUD_CACHE_ENTRIES")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(262_144);
+        static SOLAR_PATH_CLOUD_CACHE_MAX_ENTRIES: OnceLock<usize> = OnceLock::new();
+        let max_entries = *SOLAR_PATH_CLOUD_CACHE_MAX_ENTRIES.get_or_init(|| {
+            std::env::var("FIRESKY_NATIVE_SOLAR_PATH_CLOUD_CACHE_ENTRIES")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(262_144)
+        });
         if self.solar_path_cloud_cache.len() >= max_entries
             && !self.solar_path_cloud_cache.contains_key(&key)
         {
@@ -5757,6 +5996,7 @@ struct Batch<'a> {
     spacing: f32,
     radius_km: f32,
     observer_geometry_templates: Option<ObserverGeometryTemplates>,
+    solar_cloud_model: SolarCloudTransmissionModel,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6688,9 +6928,10 @@ impl Batch<'_> {
             }
             let left_seconds = sample[SAMPLE_LEFT_SECONDS].max(0.0);
             let right_seconds = sample[SAMPLE_RIGHT_SECONDS].max(0.0);
+            let max_time = self.time_count.saturating_sub(1);
             let key = WindCacheKey {
-                left: sample[2].max(0.0) as usize,
-                right: sample[3].max(0.0) as usize,
+                left: (sample[2].max(0.0) as usize).min(max_time),
+                right: (sample[3].max(0.0) as usize).min(max_time),
                 left_enabled: left_seconds > 0.0 && left_seconds.is_finite(),
                 right_enabled: right_seconds > 0.0 && right_seconds.is_finite(),
             };
@@ -6852,9 +7093,10 @@ impl Batch<'_> {
                 continue;
             }
             valid_sample_count += 1;
+            let max_time = self.time_count.saturating_sub(1);
             let key = temporal_cache_key(
-                sample[2].max(0.0) as usize,
-                sample[3].max(0.0) as usize,
+                (sample[2].max(0.0) as usize).min(max_time),
+                (sample[3].max(0.0) as usize).min(max_time),
                 clamp01(sample[4]),
                 sample[SAMPLE_LEFT_SECONDS].max(0.0),
                 sample[SAMPLE_RIGHT_SECONDS].max(0.0),
@@ -7759,6 +8001,7 @@ impl Batch<'_> {
         {
             return *value;
         }
+        buffers.ensure_terrain_cache();
         if cell >= buffers.terrain_cache.len() || cell >= buffers.terrain_cache_generation.len() {
             return self.interpolated(left, right, weight, cell, TERRAIN_ELEVATION);
         }
@@ -8194,6 +8437,7 @@ impl Batch<'_> {
             };
         }
         let has_profiles = !self.aerosol_profiles.is_empty();
+        buffers.ensure_aerosol_column_cache();
         if horizontal[0].1 == 1.0
             && !(horizontal[1].1 > 0.0)
             && !(horizontal[2].1 > 0.0)
@@ -8661,7 +8905,7 @@ impl Batch<'_> {
         let mut amount_sum = 0.0f32;
         let mut amount_weight = 0.0f32;
         let mut amount_values = [0.0f32; 4];
-        let scalar_time = time.min(self.time_count.saturating_sub(1));
+        let time = time.min(self.time_count.saturating_sub(1));
         let mut scalar_sum = 0.0f32;
         let mut scalar_weight = 0.0f32;
         for (index, &(cell, horizontal_weight)) in horizontal.iter().enumerate() {
@@ -8675,7 +8919,7 @@ impl Batch<'_> {
                 amount_weight += horizontal_weight;
             }
             if INCLUDE_SCALAR {
-                let sample = self.value(scalar_time, cell, scalar_field);
+                let sample = self.value(time, cell, scalar_field);
                 if sample.is_finite() {
                     scalar_sum += horizontal_weight * sample;
                     scalar_weight += horizontal_weight;
@@ -9198,6 +9442,7 @@ impl Batch<'_> {
         if cell >= self.cell_count || layer >= 3 || self.cols == 0 {
             return [0.0; 4];
         }
+        buffers.ensure_motion_wind_cache();
         let cache_index = cell * 3 + layer;
         if buffers.motion_state_cache_generation[cache_index]
             == buffers.layer_cache_current_generation
@@ -9226,6 +9471,7 @@ impl Batch<'_> {
         layer: usize,
         winds: [f32; 4],
     ) -> [f32; 4] {
+        buffers.ensure_motion_position_cache();
         let cache_index = cell * 3 + layer;
         if buffers.motion_position_cache_generation[cache_index]
             == buffers.layer_cache_current_generation
@@ -9304,7 +9550,11 @@ impl Batch<'_> {
         right_seconds: f32,
         cell: usize,
     ) {
-        if cell >= self.cell_count || self.cols == 0 {
+        if cell >= self.cell_count {
+            return;
+        }
+        buffers.ensure_motion_wind_cache();
+        if self.cols == 0 {
             return;
         }
         let generation = buffers.layer_cache_current_generation;
@@ -9380,6 +9630,7 @@ impl Batch<'_> {
         if cell >= self.cell_count || layer >= 3 || self.cols == 0 {
             return false;
         }
+        buffers.ensure_motion_wind_cache();
         let cache_index = cell * 3 + layer;
         if buffers.motion_state_cache_generation[cache_index]
             == buffers.layer_cache_current_generation
@@ -9539,6 +9790,9 @@ impl Batch<'_> {
                 active[layer] |= buffers.motion_state_cache[cache_base + layer] != 0;
             }
         }
+        if active.iter().any(|&a| a) {
+            buffers.ensure_motion_layer_cache();
+        }
         let mut amount = [0.0f32; 3];
         let mut material_weight = [0.0f32; 3];
         let mut material = [[0.0f32; 4]; 3];
@@ -9676,6 +9930,9 @@ impl Batch<'_> {
             }
         }
 
+        if active.iter().any(|&a| a) {
+            buffers.ensure_motion_layer_cache();
+        }
         let mut amount = [0.0f32; 3];
         let mut material_weight = [0.0f32; 3];
         let mut opacity = [0.0f32; 3];
@@ -9786,6 +10043,7 @@ impl Batch<'_> {
                 buffers, left, right, weight, horizontal, layer,
             );
         }
+        buffers.ensure_motion_layer_cache();
         let mut amount = 0.0f32;
         let mut material_weight = 0.0f32;
         let mut opacity = 0.0f32;
@@ -9886,6 +10144,7 @@ impl Batch<'_> {
         if buffers.motion_state_cache[cell * 3 + layer] == 0 {
             return self.cached_cloud_layer_sample(buffers, left, right, weight, cell, layer);
         }
+        buffers.ensure_motion_layer_cache();
         let cache_index = cell * 3 + layer;
         if buffers.motion_layer_cache_generation[cache_index]
             == buffers.layer_cache_current_generation
@@ -9946,6 +10205,9 @@ impl Batch<'_> {
             buffers.motion_state_cache[cache_base + 1] != 0,
             buffers.motion_state_cache[cache_base + 2] != 0,
         ];
+        if active.iter().any(|&a| a) {
+            buffers.ensure_motion_layer_cache();
+        }
         std::array::from_fn(|layer| {
             if !active[layer] {
                 return self.cached_cloud_layer_sample(buffers, left, right, weight, cell, layer);
@@ -10140,6 +10402,7 @@ impl Batch<'_> {
             }
             return value;
         }
+        buffers.ensure_motion_layer_cache();
         let mut value = 0.0f32;
         for &(cell, horizontal_weight) in &horizontal {
             if horizontal_weight <= 0.0 || cell >= self.cell_count || layer >= 3 {
@@ -10225,6 +10488,7 @@ impl Batch<'_> {
                 self.motion_family_scalar_at_grid_cell(left, right, weight, layer, field, cell),
             );
         }
+        buffers.ensure_motion_layer_cache();
         let cache_index = cell * 3 + layer;
         let scalar_index = cache_index * 2 + scalar_slot;
         if buffers.motion_scalar_cache_generation[scalar_index]
@@ -11392,6 +11656,7 @@ impl Batch<'_> {
         layer: usize,
     ) -> CloudLayerSample {
         if cell < self.cell_count && layer < 3 {
+            buffers.ensure_layer_cache();
             let cache_index = cell * 3 + layer;
             if buffers.layer_cache_generation[cache_index] == buffers.layer_cache_current_generation
             {
@@ -12421,6 +12686,8 @@ impl Batch<'_> {
             }
         }
         let mut cloud_optical_depth = [0.0f32; 3];
+        let mut cloud_paths: [SolarCloudPath; 3] =
+            std::array::from_fn(|i| SolarCloudPath::new(clouds[i].base_m, self.solar_cloud_model));
         let mut aerosol_optical_depth = [0.0f32; 3];
         let mut peak_blocking = [0.0f32; 3];
         let mut target_deck_connected = [true; 3];
@@ -12699,8 +12966,12 @@ impl Batch<'_> {
                     }
                     let blocking = blockings[layer];
                     let segment_km = distance_from_target - ((index - 1) as f32 * step_km);
-                    cloud_optical_depth[layer] +=
-                        cloud_optical_depth_increment(blocking, segment_km);
+                    cloud_optical_depth[layer] = cloud_paths[layer].step(
+                        blocking,
+                        segment_km,
+                        ray_height_m[layer],
+                        cloud_optical_depth[layer],
+                    );
                     peak_blocking[layer] = peak_blocking[layer].max(blocking);
                     if cloud_optical_depth[layer] >= 7.0 {
                         lights[layer] = SolarCloudBaseLight {
@@ -12757,14 +13028,15 @@ impl Batch<'_> {
                     target_self_transmission[layer],
                 );
             }
-            let cloud_transmission =
-                cloud_transmission_from_path(cloud_optical_depth[layer], peak_blocking[layer]);
+            let cloud_transmission = cloud_paths[layer]
+                .model
+                .transmission(cloud_optical_depth[layer], peak_blocking[layer]);
             let target_self_tau = if target_self_transmission[layer] < 1.0 {
                 -target_self_transmission[layer].clamp(0.02, 1.0).ln()
             } else {
                 0.0
             };
-            let path_cloud_transmission_before_target_self = cloud_transmission_from_path(
+            let path_cloud_transmission_before_target_self = cloud_paths[layer].model.transmission(
                 if target_self_transmission[layer] < 1.0 {
                     cloud_optical_depth[layer] - target_self_tau
                 } else {
@@ -12976,6 +13248,7 @@ impl Batch<'_> {
         let max_trace_km = 1000.0f32.min(self.radius_km + 400.0);
         let count = (max_trace_km / step_km).ceil() as usize;
         let mut cloud_optical_depth = 0.0f32;
+        let mut cloud_path = SolarCloudPath::new(cloud_base_m, self.solar_cloud_model);
         let mut aerosol_optical_depth = 0.0f32;
         let mut peak_blocking = 0.0f32;
         let mut target_deck_connected = true;
@@ -13317,7 +13590,8 @@ impl Batch<'_> {
             // Keep exact endpoint results out of the transcendental path;
             // negative or NaN inputs retain the original powf semantics.
             let segment_km = distance_from_target - ((index - 1) as f32 * step_km);
-            cloud_optical_depth += cloud_optical_depth_increment(blocking, segment_km);
+            cloud_optical_depth =
+                cloud_path.step(blocking, segment_km, ray_height_m, cloud_optical_depth);
             peak_blocking = peak_blocking.max(blocking);
             if cloud_optical_depth >= 7.0 {
                 opaque_cutoff = true;
@@ -13325,7 +13599,8 @@ impl Batch<'_> {
                     cloud_transmission: 0.0,
                     geometry_reachable: true,
                     path_cloud_transmission_before_target_self: 0.0,
-                    aerosol_optical_depth: aerosol_optical_depth.max(0.0),
+                    aerosol_optical_depth: aerosol_optical_depth.max(0.0)
+                        * SOLAR_GLOW_ANGSTROM_550_TO_630_SCALE,
                     rayleigh_reddening: solar_rayleigh_reddening_factor(
                         local_solar_elevation.to_degrees(),
                     ),
@@ -13356,8 +13631,10 @@ impl Batch<'_> {
             // optical-depth integral above. Do not feed the same body into
             // the unresolved-path peak correction a second time.
         }
-        let cloud_transmission = cloud_transmission_from_path(cloud_optical_depth, peak_blocking);
-        let path_cloud_transmission_before_target_self = cloud_transmission_from_path(
+        let cloud_transmission = cloud_path
+            .model
+            .transmission(cloud_optical_depth, peak_blocking);
+        let path_cloud_transmission_before_target_self = cloud_path.model.transmission(
             if target_self_transmission < 1.0 {
                 cloud_optical_depth - (-target_self_transmission.clamp(0.02, 1.0).ln())
             } else {
@@ -13376,7 +13653,8 @@ impl Batch<'_> {
             path_cloud_transmission_before_target_self: clamp01(
                 path_cloud_transmission_before_target_self,
             ),
-            aerosol_optical_depth: aerosol_optical_depth.max(0.0),
+            aerosol_optical_depth: aerosol_optical_depth.max(0.0)
+                * SOLAR_GLOW_ANGSTROM_550_TO_630_SCALE,
             rayleigh_reddening: solar_rayleigh_reddening_factor(local_solar_elevation.to_degrees()),
             target_deck_connected: if target_deck_connected { 1.0 } else { 0.0 },
             target_deck_attenuated_fraction: attenuated_target_cells as f32
@@ -14354,11 +14632,7 @@ impl Batch<'_> {
                             rect,
                             cloud.layer,
                             coverage,
-                            if share_view_compositor {
-                                cloud.distance_km
-                            } else {
-                                f32::NAN
-                            },
+                            cloud.distance_km,
                         );
                         if visible <= 0.0 {
                             return;
@@ -14469,9 +14743,13 @@ impl Batch<'_> {
                         let visible = if share_view_compositor {
                             ledger_visible
                         } else {
-                            buffers
-                                .cloud_compositor
-                                .composite(index, rect, cloud.layer, coverage)
+                            buffers.cloud_compositor.composite_with_distance(
+                                index,
+                                rect,
+                                cloud.layer,
+                                coverage,
+                                cloud.distance_km,
+                            )
                         };
                         if visible <= 0.0 {
                             return;
@@ -14587,10 +14865,13 @@ impl Batch<'_> {
                         let acc = &mut buffers.angular[index];
                         acc.unoccluded_burn_upper =
                             (acc.unoccluded_burn_upper + unoccluded_burn).min(1.0);
-                        let visible =
-                            buffers
-                                .cloud_compositor
-                                .composite(index, rect, cloud.layer, coverage);
+                        let visible = buffers.cloud_compositor.composite_with_distance(
+                            index,
+                            rect,
+                            cloud.layer,
+                            coverage,
+                            cloud.distance_km,
+                        );
                         if visible <= 0.0 {
                             return;
                         }
@@ -15511,6 +15792,7 @@ fn assess_batch_internal(
         spacing,
         radius_km,
         observer_geometry_templates,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
     };
     let observer_parallel_min_len = std::env::var("FIRESKY_NATIVE_PARALLEL_MIN_LEN")
         .ok()
@@ -15935,6 +16217,7 @@ pub fn audit_selected_batch(
         spacing,
         radius_km,
         observer_geometry_templates: None,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
     };
     output
         .par_chunks_mut(PATH_AUDIT_FIELDS)
@@ -16022,6 +16305,7 @@ pub fn audit_selected_targets(
         spacing,
         radius_km,
         observer_geometry_templates: None,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
     };
     let stride = TARGET_AUDIT_MAX_RECORDS * TARGET_AUDIT_FIELDS;
     output.par_chunks_mut(stride).enumerate().for_each_init(
@@ -16120,6 +16404,7 @@ mod tests {
             spacing: 0.5,
             radius_km: 120.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut normal_row = [0.0f32; OUTPUT_FIELDS];
         let mut audit_row = [0.0f32; OUTPUT_FIELDS];
@@ -16392,6 +16677,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut forward = SkyBuffers::new();
         let mut reverse = SkyBuffers::new();
@@ -16435,6 +16721,7 @@ mod tests {
             spacing: 1.,
             radius_km: 200.,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         assert_eq!(
             batch.horizontal_weights(0.5, -179.5),
@@ -16535,6 +16822,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let bits = |clouds: [CloudLayerSample; 3]| {
             clouds.map(|cloud| {
@@ -16569,6 +16857,8 @@ mod tests {
             let weight = (scenario % 4) as f32 * 0.25;
             for current in [&mut buffers, &mut original_buffers] {
                 current.begin_layer_cache_for_sample(4, 0, 1, weight, 600.0, 900.0);
+                current.ensure_motion_wind_cache();
+                current.ensure_motion_layer_cache();
                 let generation = current.layer_cache_current_generation;
                 current.motion_wind_all_generation.fill(generation);
                 current.motion_state_cache_generation.fill(generation);
@@ -16743,6 +17033,7 @@ mod tests {
                 spacing: 1.0,
                 radius_km: 100.0,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             let mut actual_buffers = SkyBuffers::new();
             let mut original_buffers = SkyBuffers::new();
@@ -16923,6 +17214,7 @@ mod tests {
                 spacing: 0.25,
                 radius_km: 50.0,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             for horizontal in &horizontals {
                 for time in 0..2 {
@@ -17029,6 +17321,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 600.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(1);
@@ -17080,6 +17373,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 600.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(1);
@@ -17140,6 +17434,7 @@ mod tests {
                 spacing: 0.25,
                 radius_km: 250.0,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             let mut buffers = SkyBuffers::new();
             buffers.begin_layer_cache(cell_count);
@@ -17203,6 +17498,7 @@ mod tests {
                 spacing: 0.25,
                 radius_km: 250.0,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             let mut buffers = SkyBuffers::new();
             buffers.begin_layer_cache(cell_count);
@@ -17269,6 +17565,7 @@ mod tests {
                 spacing: 0.25,
                 radius_km: 250.0,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             let mut buffers = SkyBuffers::new();
             buffers.begin_layer_cache(cell_count);
@@ -17336,6 +17633,7 @@ mod tests {
                 spacing: 0.25,
                 radius_km: 100.0,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             let mut output = vec![0.0f32; OUTPUT_FIELDS];
             let mut buffers = SkyBuffers::new();
@@ -17395,6 +17693,7 @@ mod tests {
                 spacing: 0.25,
                 radius_km: 100.0,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             let mut output = vec![0.0f32; OUTPUT_FIELDS];
             let mut buffers = SkyBuffers::new();
@@ -17448,6 +17747,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let horizontal = [(0, 0.75), (1, 0.25), (0, 0.0), (0, 0.0)];
         let mut buffers = SkyBuffers::new();
@@ -17527,6 +17827,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 600.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(cell_count);
@@ -17560,6 +17861,24 @@ mod tests {
 
     #[test]
     fn batched_solar_layers_match_individual_light_paths() {
+        check_batched_solar_layers_match_individual_light_paths();
+    }
+
+    #[test]
+    fn er_markov_batched_solar_layers_match_individual_light_paths() {
+        let previous = SOLAR_CLOUD_MODEL_OVERRIDE
+            .with(|v| v.replace(Some(SolarCloudTransmissionModel::ErMarkov)));
+        struct Reset(Option<SolarCloudTransmissionModel>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SOLAR_CLOUD_MODEL_OVERRIDE.with(|v| v.set(self.0));
+            }
+        }
+        let _reset = Reset(previous);
+        check_batched_solar_layers_match_individual_light_paths();
+    }
+
+    fn check_batched_solar_layers_match_individual_light_paths() {
         let cell_count = 40;
         let mut grid = vec![0.0f32; cell_count * GRID_FIELDS];
         for cell in 0..cell_count {
@@ -17584,6 +17903,7 @@ mod tests {
         let batch = Batch {
             grid: &grid,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             aerosol_profiles: &[],
             time_count: 1,
             cell_count,
@@ -17769,6 +18089,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 600.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let clouds = [
             CloudLayerSample {
@@ -17854,6 +18175,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 600.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(cols);
@@ -17909,6 +18231,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(1);
@@ -17947,6 +18270,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
 
         let centre = batch.interpolated_horizontal(0, 0, 0.0, 0.5, 0.5, AEROSOL_AOD550);
@@ -17985,6 +18309,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(4);
@@ -18017,6 +18342,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
 
         let departure = batch.wind_displaced_position(0, 30.0, 110.0, 0, 3_600.0, -1.0);
@@ -18054,6 +18380,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
 
         let stationary = batch.semi_lagrangian_cloud_layer_sample(0, 0, 0.0, 0.0, 0.0, 0.5, 0.5, 0);
@@ -18095,6 +18422,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let lat = 1.70;
         let lon = 1.65;
@@ -18173,6 +18501,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let direct = batch.semi_lagrangian_cloud_layer_sample(0, 0, 0.0, 3_600.0, 0.0, 0.0, 0.0, 0);
         let mut buffers = SkyBuffers::new();
@@ -18217,6 +18546,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
 
         assert_eq!(
@@ -18296,6 +18626,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(batch.cell_count);
@@ -18362,6 +18693,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
 
         let cloud = batch.semi_lagrangian_cloud_layer_sample(0, 0, 0.0, 3_600.0, 0.0, 0.5, 1.0, 0);
@@ -18406,6 +18738,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
 
         // A northward carrier at the southern grid edge has a departure
@@ -18446,6 +18779,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let linear = batch.cloud_layer_sample(0, 1, 0.35, 0, 0);
         let transported =
@@ -18481,6 +18815,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
 
         let cloud = batch.cloud_layer_sample(0, 1, 0.5, 0, HIGH);
@@ -18531,6 +18866,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let positions = [30.0, 110.0, 30.0, 110.0];
         let (_, body_risk) = batch
@@ -18579,6 +18915,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
 
         let cell = 2 * COLS + 2;
@@ -18683,6 +19020,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
 
         assert!(batch.interpolated(0, 1, 0.0, 0, HIGH).is_nan());
@@ -18714,6 +19052,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
 
         let cloud =
@@ -18787,6 +19126,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(1);
@@ -18834,6 +19174,7 @@ mod tests {
                 spacing: 1.0,
                 radius_km: 50.0,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             let mut buffers = SkyBuffers::new();
             let mut output = vec![0.0f32; OUTPUT_FIELDS];
@@ -19151,6 +19492,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let clouds = [
             CloudLayerSample {
@@ -19776,6 +20118,47 @@ mod tests {
     }
 
     #[test]
+    fn solar_cloud_transmission_legacy_vs_er_markov() {
+        println!("case,height_m,blocking,distance_km,legacy,er_markov,diff_pct");
+        for (name, height, cloud, distance) in [
+            ("clear", 5000.0, 0.0, 100.0),
+            ("thin_cirrus", 10000.0, 0.3, 100.0),
+            ("thick_cirrus", 10000.0, 0.8, 100.0),
+            ("mid_patchy", 5000.0, 0.3, 100.0),
+            ("mid_overcast", 5000.0, 1.0, 100.0),
+            ("low_patchy", 1000.0, 0.3, 100.0),
+            ("low_overcast_cell", 1000.0, 1.0, 20.0),
+            ("low_broken", 1000.0, 0.7, 100.0),
+        ] {
+            let legacy =
+                cloud_transmission_from_path(cloud_optical_depth_increment(cloud, distance), cloud);
+            let mut path = SolarCloudPath {
+                model: SolarCloudTransmissionModel::ErMarkov,
+                state: crate::probe::overlap::TwoStateMarkov::clear_start(),
+                previous_cloud: None,
+                previous_height_m: f64::from(height),
+            };
+            let tau = path.step(cloud, distance, height, 0.0);
+            let markov = path.model.transmission(tau, cloud);
+            println!(
+                "{name},{height:.0},{cloud:.2},{distance:.0},{legacy:.8},{markov:.8},{:.2}",
+                (markov / legacy - 1.0) * 100.0
+            );
+            assert!((0.0..=1.0).contains(&markov));
+            if cloud == 0.0 {
+                assert_eq!(markov, 1.0);
+            } else {
+                assert!(markov < legacy);
+            }
+            let self_transmission = 0.4;
+            let with_self = path
+                .model
+                .transmission(add_target_self_optical_depth(tau, self_transmission), cloud);
+            assert!((with_self - markov * self_transmission).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn deep_target_transmission_does_not_increase_for_thicker_cloud_structure() {
         let moderate = deep_target_cloud_self_transmission(0.80, 0.45);
         let deeper = deep_target_cloud_self_transmission(0.80, 0.60);
@@ -20006,6 +20389,7 @@ mod tests {
                 spacing: 0.25,
                 radius_km: 100.0,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             let mut frame = vec![0.0f32; OUTPUT_FIELDS];
             let mut buffers = SkyBuffers::new();
@@ -20085,6 +20469,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(2);
@@ -20149,6 +20534,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(3);
@@ -20206,6 +20592,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(1);
@@ -20269,6 +20656,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut ridge_buffers = SkyBuffers::new();
         ridge_buffers.begin_layer_cache(2);
@@ -20312,6 +20700,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut ray_buffers = SkyBuffers::new();
         ray_buffers.begin_layer_cache(2);
@@ -20354,6 +20743,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut domain_buffers = SkyBuffers::new();
         domain_buffers.begin_layer_cache(1);
@@ -20408,6 +20798,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 600.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(cell_count);
@@ -20458,6 +20849,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
 
         for (cloud_base_m, cloud_top_m) in [(-100.0, 100.0), (-100.0, -50.0)] {
@@ -20521,6 +20913,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         let mut output = vec![0.0f32; OUTPUT_FIELDS];
@@ -20569,6 +20962,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 700.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(cell_count);
@@ -20631,6 +21025,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 600.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(cell_count);
@@ -20687,6 +21082,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         let mut output = vec![0.0f32; OUTPUT_FIELDS];
@@ -20755,6 +21151,7 @@ mod tests {
                 spacing: 0.25,
                 radius_km: 200.0,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             let mut buffers = SkyBuffers::new();
             let mut output = vec![0.0f32; OUTPUT_FIELDS];
@@ -20796,6 +21193,7 @@ mod tests {
                 spacing,
                 radius_km,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             let mut buffers = SkyBuffers::new();
             let mut output = vec![0.0f32; OUTPUT_FIELDS];
@@ -20880,6 +21278,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         let mut output = vec![0.0f32; OUTPUT_FIELDS];
@@ -20993,6 +21392,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 600.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         let target =
@@ -21042,6 +21442,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut normal_frame = [0.0f32; OUTPUT_FIELDS];
         let mut normal_buffers = SkyBuffers::new();
@@ -21115,6 +21516,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut frame = vec![0.0f32; OUTPUT_FIELDS];
         let mut buffers = SkyBuffers::new();
@@ -21168,6 +21570,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut frame = vec![0.0f32; OUTPUT_FIELDS];
         let mut buffers = SkyBuffers::new();
@@ -21226,6 +21629,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut frame = vec![0.0f32; OUTPUT_FIELDS];
         let mut buffers = SkyBuffers::new();
@@ -21271,6 +21675,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut before = vec![0.0f32; OUTPUT_FIELDS];
         let mut after = vec![0.0f32; OUTPUT_FIELDS];
@@ -21324,6 +21729,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 100.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut expected = vec![vec![0.0f32; OUTPUT_FIELDS]; 4];
         let mut expected_audit = [0.0f32; PATH_AUDIT_FIELDS];
@@ -21475,6 +21881,7 @@ mod tests {
                 spacing: 0.25,
                 radius_km: 100.0,
                 observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
 
             // Each case replaces the immutable batch input. Invalidate the
@@ -21750,6 +22157,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 300.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let key = temporal_cache_key(0, 1, 0.37, 420.0, 780.0, *TEMPORAL_CACHE_MODE);
         let weight = f32::from_bits(key.weight_bits);
@@ -21926,6 +22334,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 300.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         // Compare the same operation order: an exact-cell temporal blend in
         // the stateless builder versus the cached exact-cell observer path.
@@ -22104,6 +22513,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 500.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let sets_24 = batch_24
             .build_shared_solar_path_node_sets()
@@ -22132,6 +22542,7 @@ mod tests {
         let batch_160 = Batch {
             samples: &samples_160,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             ..batch_24
         };
         let sets_160 = batch_160
@@ -22163,6 +22574,7 @@ mod tests {
         let batch_unique = Batch {
             samples: &samples_unique,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
             ..batch_24
         };
         assert!(batch_unique.build_shared_solar_path_node_sets().is_none());
@@ -22220,13 +22632,15 @@ mod tests {
             spacing: 0.25,
             radius_km: 120.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let node_sets = batch
             .build_shared_solar_path_node_sets()
             .expect("multi-bearing node sets must build");
         assert_eq!(node_sets.paths.len(), 128);
         let cancel_flag = AtomicBool::new(false);
-        let cancel = BatchCancel::from_ref(&cancel_flag);
+        // SAFETY: `cancel_flag` stays alive on the stack for the whole test block.
+        let cancel = unsafe { BatchCancel::from_ref(&cancel_flag) };
         let shared_winds = batch.build_shared_wind_cache(&cancel);
         let shared_motion = batch.build_shared_motion_cache(&cancel);
         let shared_terrain = batch.build_shared_terrain_cache(&cancel);
@@ -22323,6 +22737,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 1000.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut culled_buffers = SkyBuffers::new();
         let mut culled_out = [0.0f32; OUTPUT_FIELDS];
@@ -22448,6 +22863,7 @@ mod tests {
             spacing: 1.0,
             radius_km: 1000.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let max_top = batch.batch_max_cloud_top_m();
         assert!((max_top - 3001.0).abs() < 1e-3, "max_top={max_top}");
@@ -22505,9 +22921,11 @@ mod tests {
             spacing: 0.25,
             radius_km: 200.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let flag = AtomicBool::new(true);
-        let cancel = BatchCancel::from_ref(&flag);
+        // SAFETY: `flag` stays alive on the stack for the whole test block.
+        let cancel = unsafe { BatchCancel::from_ref(&flag) };
         assert!(batch.build_shared_wind_cache(&cancel).is_none());
         assert!(batch.build_shared_terrain_cache(&cancel).is_none());
     }
@@ -22594,6 +23012,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 400.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let cancel = BatchCancel::default();
         let shared_terrain = batch
@@ -22714,6 +23133,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 300.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let shared_terrain = batch
             .build_shared_terrain_cache(&BatchCancel::default())
@@ -22823,6 +23243,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 300.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buffers = SkyBuffers::new();
         buffers.begin_layer_cache(cell_count);
@@ -22994,8 +23415,7 @@ mod tests {
         );
         assert_eq!(
             multi_eager[HIGH].aerosol_optical_depth.to_bits(),
-            (single_crossing.aerosol_optical_depth * SOLAR_GLOW_ANGSTROM_550_TO_630_SCALE)
-                .to_bits(),
+            single_crossing.aerosol_optical_depth.to_bits(),
         );
     }
 
@@ -23072,6 +23492,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 500.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let cancel = BatchCancel::default();
         let shared_terrain = batch
@@ -23718,6 +24139,7 @@ mod tests {
             spacing,
             radius_km,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let mut buf_cached = SkyBuffers::new();
         let mut buf_uncached = SkyBuffers::new();
@@ -23932,6 +24354,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 150.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let motion = batch
             .build_shared_motion_cache_with_progress_and_reuse(&BatchCancel::default(), None, None)
@@ -24243,6 +24666,7 @@ mod tests {
             spacing: 0.25,
             radius_km: 150.0,
             observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         let motion = batch
             .build_shared_motion_cache_with_progress_and_reuse(&BatchCancel::default(), None, None)
@@ -24331,5 +24755,105 @@ mod tests {
         for (idx, (a, b)) in out_cached.iter().zip(&out_uncached).enumerate() {
             assert!((a - b).abs() <= 1e-6, "idx={idx} cached={a} uncached={b}");
         }
+    }
+
+    #[test]
+    fn out_of_range_sample_time_indices_are_clamped_across_shared_caches_and_scalar_sampler() {
+        let rows = 8usize;
+        let cols = 16usize;
+        let cell_count = rows * cols;
+        let grid = vec![0.25f32; cell_count * GRID_FIELDS];
+        let observer_count = 32usize;
+        let observers: Vec<f32> = (0..observer_count)
+            .flat_map(|i| [30.0, 110.0 + (i as f32) * 0.05, 0.0])
+            .collect();
+        let mut samples = vec![0.0f32; observer_count * SAMPLE_FIELDS];
+        for i in 0..observer_count {
+            let off = i * SAMPLE_FIELDS;
+            samples[off] = -2.0;
+            samples[off + 1] = 270.0;
+            samples[off + 2] = 99.0;
+            samples[off + 3] = 100.0;
+            samples[off + 4] = 0.5;
+            samples[off + SAMPLE_VALID] = 1.0;
+        }
+        let batch = Batch {
+            grid: &grid,
+            aerosol_profiles: &[],
+            time_count: 1,
+            cell_count,
+            observers: &observers,
+            samples: &samples,
+            step_count: 1,
+            rows,
+            cols,
+            lat0: 30.0,
+            lon0: 110.0,
+            spacing: 0.25,
+            radius_km: 100.0,
+            observer_geometry_templates: None,
+            solar_cloud_model: SolarCloudTransmissionModel::configured(),
+        };
+        let cancel_flag = AtomicBool::new(false);
+        // SAFETY: `cancel_flag` outlives every shared cache call in this test.
+        let cancel = unsafe { BatchCancel::from_ref(&cancel_flag) };
+        let wind = batch.build_shared_wind_cache(&cancel);
+        assert!(wind.is_some());
+        let motion = batch.build_shared_motion_cache(&cancel);
+        assert!(motion.is_some());
+        let (layer_sample, scalar) = batch
+            .cloud_layer_sample_at_time_with_horizontal_and_scalar::<true>(
+                99,
+                &[(0, 1.0); 4],
+                LOW,
+                LOW_MATERIAL,
+            );
+        assert!(layer_sample.amount.is_finite() && scalar.is_finite());
+        let inf_key = temporal_cache_key(0, usize::MAX, 0.5, 0.0, 0.0, TemporalCacheMode::Exact);
+        assert_eq!(inf_key.right, usize::MAX);
+        let sat_key = temporal_cache_key(
+            0,
+            usize::MAX,
+            0.5,
+            0.0,
+            0.0,
+            TemporalCacheMode::Consistent120,
+        );
+        assert!(sat_key.left_seconds_bits != 0);
+    }
+
+    #[test]
+    fn er_markov_nonfinite_tau_evaluates_to_zero() {
+        assert_eq!(
+            SolarCloudTransmissionModel::ErMarkov.transmission(f32::NAN, 0.0),
+            0.0
+        );
+        assert_eq!(
+            SolarCloudTransmissionModel::ErMarkov.transmission(f32::INFINITY, 0.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn sky_buffers_lazy_allocation_defers_resizes_and_clears_generations() {
+        let mut buffers = SkyBuffers::new();
+        buffers.begin_layer_cache(1024);
+        assert!(buffers.layer_cache.is_empty());
+        assert!(buffers.terrain_cache.is_empty());
+        assert!(buffers.aerosol_column_cache.is_empty());
+        assert!(buffers.motion_layer_cache.is_empty());
+        assert!(buffers.motion_wind_cache.is_empty());
+        assert!(buffers.motion_position_cache.is_empty());
+
+        buffers.begin_layer_cache(4);
+        buffers.ensure_terrain_cache();
+        buffers.terrain_cache_generation[2] = buffers.layer_cache_current_generation;
+
+        buffers.begin_layer_cache(8);
+        assert!(buffers.terrain_cache.is_empty());
+
+        buffers.begin_layer_cache(4);
+        buffers.ensure_terrain_cache();
+        assert_eq!(buffers.terrain_cache_generation, vec![0; 4]);
     }
 }

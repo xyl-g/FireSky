@@ -138,9 +138,9 @@ fun ResultSection(store: WorkbenchStore, state: WorkbenchState) {
         ?: modelReport(activeResult, MODEL_EC)
     val resultTz = state.resultParams?.optString("timezone_name")?.ifEmpty { null }
         ?: state.location.timezone
-    val bestTimeForWindow = preferred?.optString("best_time_local")?.ifEmpty { null }
-        ?: modelReport(activeResult, MODEL_GFS)?.optString("best_time_local")?.ifEmpty { null }
-        ?: modelReport(activeResult, MODEL_EC)?.optString("best_time_local")?.ifEmpty { null }
+    val bestTimeForWindow = preferred?.optCleanString("best_time_local")?.ifEmpty { null }
+        ?: modelReport(activeResult, MODEL_GFS)?.optCleanString("best_time_local")?.ifEmpty { null }
+        ?: modelReport(activeResult, MODEL_EC)?.optCleanString("best_time_local")?.ifEmpty { null }
     val showNowcastSwitchChip = isBestTimeWithinFourHours(bestTimeForWindow, resultTz)
 
     WorkSurface(Modifier.fillMaxWidth(), emphasized = true) {
@@ -473,7 +473,7 @@ private fun HeroSummary(result: JSONObject, model: String, modifier: Modifier = 
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(stringResource(R.string.best_time), fontSize = 11.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
             Text(
-                timeLabel(report?.optString("best_time_local")),
+                timeLabel(report?.optCleanString("best_time_local")),
                 fontSize = 22.sp,
                 fontWeight = FontWeight.Bold,
                 style = tnumStyle,
@@ -756,8 +756,8 @@ private fun ActionSummaryCard(
         else -> stringResource(R.string.action_models_differ_fmt, gfsLevel.orEmpty().ifEmpty { "—" }, ecLevel.orEmpty().ifEmpty { "—" })
     }
     val preferred = modelReport(result, selectedModel) ?: gfsReport ?: ecReport
-    val gfsBest = timeLabel(gfsReport?.optString("best_time_local"))
-    val ecBest = timeLabel(ecReport?.optString("best_time_local"))
+    val gfsBest = timeLabel(gfsReport?.optCleanString("best_time_local"))
+    val ecBest = timeLabel(ecReport?.optCleanString("best_time_local"))
     val timingLine = when {
         gfsReport != null && ecReport != null && gfsBest == ecBest ->
             stringResource(R.string.action_timing_agree_fmt, gfsBest, windowLabel(gfsReport))
@@ -767,7 +767,7 @@ private fun ActionSummaryCard(
             stringResource(
                 R.string.action_timing_model_fmt,
                 if (gfsReport != null) "GFS" else "EC",
-                timeLabel(preferred.optString("best_time_local")),
+                timeLabel(preferred.optCleanString("best_time_local")),
                 windowLabel(preferred),
             )
         else -> null
@@ -840,7 +840,7 @@ private fun SkyTimeline(report: JSONObject) {
     val goldenRange = lightWindowRange(report, "golden_hour")
     val blueRange = lightWindowRange(report, "blue_hour")
     val window = windowLabel(report)
-    val best = timeLabel(report.optString("best_time_local"))
+    val best = timeLabel(report.optCleanString("best_time_local"))
     if (goldenRange == null && blueRange == null && window == "—") return
 
     val warm = MaterialTheme.colorScheme.primary
@@ -1954,7 +1954,7 @@ private fun LedgerContent(
     }
     var showInvalid by remember(result, model) { mutableStateOf(false) }
     val allSteps = stepsOf(report)
-    val bestTimeLocal = report.optString("best_time_local", "").ifEmpty { null }
+    val bestTimeLocal = report.optCleanString("best_time_local", "").ifEmpty { null }
     val hiddenInvalidCount = allSteps.count { !isStepValid(it) }
     val visibleSteps = if (showInvalid) allSteps else allSteps.filter { isStepValid(it) }
     val secondary = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)

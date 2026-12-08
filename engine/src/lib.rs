@@ -91,12 +91,23 @@ pub mod cancel_scope {
                 if mirror_flag.load(Ordering::Acquire) {
                     return;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::park_timeout(std::time::Duration::from_millis(100));
             });
-            let result = body(shared.clone());
-            shared.store(true, Ordering::Release);
-            let _ = mirror.join();
-            result
+            struct StopMirror {
+                shared: Arc<AtomicBool>,
+                thread: std::thread::Thread,
+            }
+            impl Drop for StopMirror {
+                fn drop(&mut self) {
+                    self.shared.store(true, Ordering::Release);
+                    self.thread.unpark();
+                }
+            }
+            let _stop = StopMirror {
+                shared: shared.clone(),
+                thread: mirror.thread().clone(),
+            };
+            body(shared.clone())
         })
     }
 }
@@ -114,6 +125,7 @@ pub mod native;
 pub mod native_data;
 pub mod nowcast_runtime;
 pub mod point_core;
+pub mod probe;
 pub mod profile_diagnostics;
 pub mod quality;
 pub mod radar;
@@ -123,9 +135,41 @@ mod response_cache;
 pub mod result_snapshot;
 pub mod retention_settings;
 pub mod rpc;
+mod sounding;
 pub mod spectral;
 pub mod task_history;
 pub mod tensor_bundle;
 pub mod time_contract;
 pub mod timeline;
 mod timezone_lookup;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn with_shared_cancel_unwinds_without_deadlock_and_wakes_mirror_promptly() {
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::cancel_scope::with_shared_cancel(&cancel, |_shared| -> Result<(), String> {
+                panic!("simulated worker panic");
+            })
+        }));
+        assert!(panic_res.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "mirror thread should unwind promptly without deadlocking"
+        );
+
+        let started = Instant::now();
+        let ok = super::cancel_scope::with_shared_cancel(&cancel, |shared| {
+            assert!(!shared.load(Ordering::Acquire));
+            Ok(42)
+        })
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+}

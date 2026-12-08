@@ -57,6 +57,81 @@ struct CrossSectionData {
         self.requiredASL = (section["required_illumination_base_asl_m"] as? [Any])?.compactMap(number) ?? []
         self.targets = section["theoretical_targets"] as? [JSONObject] ?? []
     }
+
+    struct ColumnStratum {
+        let baseASL: Double
+        let topASL: Double
+        let amount: Double
+        let coverage: Double
+        let status: Int
+        let pathTransmission: Double?
+        let observerTransmission: Double?
+
+        var visualStrength: Double { glowStrength * coverage }
+
+        var glowStrength: Double {
+            guard status == 3, let incident = pathTransmission,
+                  let returning = observerTransmission else { return 0 }
+            return Swift.min(1, Swift.max(0, incident * returning))
+        }
+    }
+
+    func scalar(_ grid: [[Double?]], _ sample: Int, _ level: Int) -> Double? {
+        guard grid.indices.contains(sample), grid[sample].indices.contains(level) else { return nil }
+        return grid[sample][level]
+    }
+
+    func integer(_ grid: [[Int]], _ sample: Int, _ level: Int) -> Int? {
+        guard grid.indices.contains(sample), grid[sample].indices.contains(level) else { return nil }
+        return grid[sample][level]
+    }
+
+    func columnStratum(sample: Int, family: Int) -> ColumnStratum? {
+        let cloudyLevels = levels.indices.filter { level in
+            guard integer(familyCodes, sample, level) == family else { return false }
+            let amount = scalar(amounts, sample, level)
+                ?? Swift.max(scalar(presence, sample, level) ?? 0,
+                             (scalar(fractions, sample, level) ?? 0) / 100)
+            return amount >= 0.06
+        }
+        guard !cloudyLevels.isEmpty else { return nil }
+
+        let bases = cloudyLevels.compactMap { scalar(layerBases, sample, $0) }
+        let tops = cloudyLevels.compactMap { scalar(layerTops, sample, $0) }
+        let cellHeights = cloudyLevels.compactMap { scalar(heights, sample, $0) }
+        guard let layerBase = bases.min() ?? cellHeights.min().map({ $0 - 700 }),
+              let layerTop = tops.max() ?? cellHeights.max().map({ $0 + 700 }),
+              layerTop > layerBase else { return nil }
+
+        let amountMax = cloudyLevels.compactMap {
+            scalar(amounts, sample, $0)
+                ?? Swift.max(scalar(presence, sample, $0) ?? 0,
+                             (scalar(fractions, sample, $0) ?? 0) / 100)
+        }.max() ?? 0.2
+        let coverage = Swift.min(1, Swift.max(0, cloudyLevels.compactMap {
+            scalar(effectiveCoverage, sample, $0)
+        }.max() ?? amountMax))
+        let status = cloudyLevels.compactMap { integer(statuses, sample, $0) }.max() ?? 0
+        var transmissionTotal = 0.0
+        var transmissionWeight = 0.0
+        for level in cloudyLevels {
+            guard let lit = scalar(sunlitFractions, sample, level), lit > 0,
+                  let transmission = scalar(pathTransmission, sample, level) else { continue }
+            let amount = scalar(amounts, sample, level)
+                ?? Swift.max(scalar(presence, sample, level) ?? 0,
+                             (scalar(fractions, sample, level) ?? 0) / 100)
+            let weight = Swift.max(0.06, amount) * lit
+            transmissionTotal += transmission * weight
+            transmissionWeight += weight
+        }
+        let pathTrans = transmissionWeight > 0 ? transmissionTotal / transmissionWeight : nil
+        let observerTrans = cloudyLevels.compactMap {
+            scalar(observerTransmission, sample, $0)
+        }.min()
+        return ColumnStratum(baseASL: layerBase, topASL: layerTop, amount: amountMax,
+                             coverage: coverage, status: status, pathTransmission: pathTrans,
+                             observerTransmission: observerTrans)
+    }
 }
 
 struct WorkCrossSectionView: View {
@@ -82,8 +157,170 @@ struct WorkCrossSectionView: View {
 private final class CrossSectionZoomState: ObservableObject {
     @Published var scale = 1.0
     @Published var showIsobars = false
-    @Published var hoverDistanceKM: Double? = nil
-    @Published var hoverOnLeftHalf = false
+}
+
+/// 悬停状态独立隔离在轻量 overlay 内，鼠标移动不再触发主剖面 Canvas 重绘与 JSON 重解析。
+private final class CrossSectionHoverState: ObservableObject {
+    @Published var distanceKM: Double? = nil
+    @Published var onLeftHalf = false
+}
+
+/// 无 @Published 属性的稳定引用包装器，避免父视图随 hover 刷新整张主剖面 Canvas。
+private final class CrossSectionHoverBox: ObservableObject {
+    let state = CrossSectionHoverState()
+}
+
+private struct CrossSectionHoverTrackOverlay: View {
+    let data: CrossSectionData
+    @ObservedObject var hover: CrossSectionHoverState
+    let plotWidth: CGFloat
+    let plotHeight: CGFloat
+    let viewportWidth: CGFloat
+    let coordinateSpaceName: String
+    let plotLeftMargin: Double
+    let plotRightMargin: Double
+    let plotTopMargin: Double
+    let plotBottomOffset: Double
+
+    var body: some View {
+        GeometryReader { scrollProxy in
+            Canvas { context, size in
+                guard let hoverDistanceKM = hover.distanceKM else { return }
+                let left = plotLeftMargin
+                let right = size.width - plotRightMargin
+                let top = plotTopMargin
+                let bottom = size.height - plotBottomOffset
+                guard bottom > top + 20, right > left + 20 else { return }
+                let maxDistance = Swift.max(1.0, data.distances.last ?? 1.0)
+                let hx = left + Swift.min(Swift.max(hoverDistanceKM, 0), maxDistance) / maxDistance * (right - left)
+                var crosshair = Path()
+                crosshair.move(to: CGPoint(x: hx, y: top))
+                crosshair.addLine(to: CGPoint(x: hx, y: bottom))
+                context.stroke(crosshair,
+                               with: .color(Color.primary.opacity(0.45)),
+                               style: StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
+            }
+            .allowsHitTesting(false)
+            .frame(width: plotWidth, height: plotHeight)
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let location):
+                    let left = plotLeftMargin
+                    let right = Double(plotWidth) - plotRightMargin
+                    let top = plotTopMargin
+                    let bottom = Double(plotHeight) - plotBottomOffset
+                    guard right > left + 10,
+                          Double(location.x) >= left, Double(location.x) <= right,
+                          Double(location.y) >= top, Double(location.y) <= bottom else {
+                        hover.distanceKM = nil
+                        return
+                    }
+                    let ratio = Swift.min(1.0, Swift.max(0.0, (Double(location.x) - left) / (right - left)))
+                    let maxDist = Swift.max(1.0, data.distances.last ?? 1.0)
+                    let viewportX = Double(scrollProxy.frame(in: .named(coordinateSpaceName)).minX) + Double(location.x)
+                    hover.onLeftHalf = viewportX < Double(viewportWidth) * 0.5
+                    hover.distanceKM = ratio * maxDist
+                case .ended:
+                    hover.distanceKM = nil
+                @unknown default:
+                    hover.distanceKM = nil
+                }
+            }
+        }
+        .frame(width: plotWidth, height: plotHeight)
+    }
+}
+
+private struct CrossSectionHoverCardOverlay: View {
+    let data: CrossSectionData
+    @ObservedObject var hover: CrossSectionHoverState
+    let plotLeftMargin: Double
+    let plotRightMargin: Double
+    let plotTopMargin: Double
+
+    var body: some View {
+        ZStack(alignment: hover.onLeftHalf ? .topTrailing : .topLeading) {
+            Color.clear
+            if let hoverDistance = hover.distanceKM {
+                hoverOverlayCard(distanceKM: hoverDistance)
+                    .padding(.leading, hover.onLeftHalf ? 0 : plotLeftMargin + 8)
+                    .padding(.trailing, hover.onLeftHalf ? plotRightMargin + 8 : 0)
+                    .padding(.top, plotTopMargin + 8)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: hover.onLeftHalf ? .topTrailing : .topLeading)
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private func hoverOverlayCard(distanceKM: Double) -> some View {
+        if let nearestIndex = data.distances.indices.min(by: {
+            abs(data.distances[$0] - distanceKM) < abs(data.distances[$1] - distanceKM)
+        }) {
+            let sampleDist = data.distances[nearestIndex]
+            let terrainText = data.terrain.indices.contains(nearestIndex)
+                ? String(format: "%.0f m", data.terrain[nearestIndex]) : "—"
+            let reqText = data.requiredASL.indices.contains(nearestIndex)
+                ? String(format: "%.1f km", data.requiredASL[nearestIndex] / 1000) : "—"
+            let presentStrata: [(Int, CrossSectionData.ColumnStratum)] = [1, 2, 3].compactMap { fam in
+                guard let s = data.columnStratum(sample: nearestIndex, family: fam) else { return nil }
+                return (fam, s)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(String(format: "%.0f km", sampleDist))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .monospacedDigit()
+                    Text("\(L10n.text("地形", "Terrain")) \(terrainText)")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Text("\(L10n.text("受光基准", "Sunlit base")) \(reqText)")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Color(red: 0.90, green: 0.58, blue: 0.20))
+                        .monospacedDigit()
+                }
+                if presentStrata.isEmpty {
+                    Text(L10n.text("该列无显著模式云层（缺测或低于阈值）", "No significant clouds (missing or below threshold)"))
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(presentStrata, id: \.0) { fam, stratum in
+                        let statusText = stratum.status == 3
+                            ? L10n.text("理论受光候选", "Theoretical sunlit candidate")
+                            : stratum.status == 2
+                                ? L10n.text("达到受光但被遮挡", "Lit but occluded")
+                                : L10n.text("地影区内", "In Earth shadow")
+                        let statusColor: Color = stratum.glowStrength >= 0.5
+                            ? Color(red: 0.96, green: 0.42, blue: 0.18)
+                            : stratum.status == 2
+                                ? Color(red: 0.88, green: 0.58, blue: 0.20)
+                                : .secondary
+                        let transmissionText = stratum.pathTransmission.map {
+                            " · \(L10n.text("入射", "Incident")) \(Int(($0 * 100).rounded()))%"
+                        } ?? ""
+                        let returnText = stratum.observerTransmission.map {
+                            " · \(L10n.text("返程云透过", "Return cloud")) \(Int(($0 * 100).rounded()))%"
+                        } ?? L10n.text(" · 返程云遮挡未评估", " · Return cloud occlusion unavailable")
+                        let familyText = fam == 1 ? "高" : fam == 2 ? "中" : "低"
+                        HStack(spacing: 5) {
+                            Circle().fill(statusColor).frame(width: 5.5, height: 5.5)
+                            Text("\(familyText) \(String(format: "%.1f–%.1f km", stratum.baseASL / 1000, stratum.topASL / 1000))")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .monospacedDigit()
+                            Text("· \(statusText)\(transmissionText)\(returnText)")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(statusColor)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .fireSkySurface(role: .overlay, cornerRadius: 8)
+        }
+    }
 }
 
 /// 距离×高度剖面图层组件（regional-7，区域/单点共用，方案 :123-124）。
@@ -92,8 +329,10 @@ private final class CrossSectionZoomState: ObservableObject {
 struct CrossSectionFigureView: View {
     let section: JSONObject
     let genusProxy: JSONObject?
+    private let data: CrossSectionData?
     @Environment(\.colorScheme) private var scheme
     @StateObject private var zoom = CrossSectionZoomState()
+    @StateObject private var hoverBox = CrossSectionHoverBox()
     private var zoomScale: Double {
         get { zoom.scale }
         nonmutating set { zoom.scale = newValue }
@@ -102,6 +341,7 @@ struct CrossSectionFigureView: View {
     init(section: JSONObject, genusProxy: JSONObject? = nil) {
         self.section = section
         self.genusProxy = genusProxy
+        self.data = CrossSectionData(section: section)
     }
 
     private let plotHeightFixed: CGFloat = 360
@@ -110,8 +350,6 @@ struct CrossSectionFigureView: View {
     private let plotBottomOffset: Double = 24
 
     private var plotRightMargin: Double { zoom.showIsobars ? 50 : 16 }
-
-    private var data: CrossSectionData? { CrossSectionData(section: section) }
 
     private struct ColumnStratum {
         let baseASL: Double
@@ -167,52 +405,41 @@ struct CrossSectionFigureView: View {
                 GeometryReader { geometry in
                     let plotWidth = geometry.size.width * CGFloat(zoomScale)
                     let plotHeight = geometry.size.height
-                    ZStack(alignment: zoom.hoverOnLeftHalf ? .topTrailing : .topLeading) {
-                        ScrollView(.horizontal) {
-                            Canvas { context, size in
-                                draw(context: context,
-                                     size: size,
-                                     data: data,
-                                     scale: zoomScale,
-                                     showIsobars: zoom.showIsobars,
-                                     hoverDistanceKM: zoom.hoverDistanceKM)
-                            }
-                            .frame(width: plotWidth, height: plotHeight)
-                            .contentShape(Rectangle())
-                            .onContinuousHover { phase in
-                                switch phase {
-                                case .active(let location):
-                                    let left = plotLeftMargin
-                                    let right = Double(plotWidth) - plotRightMargin
-                                    let top = plotTopMargin
-                                    let bottom = Double(plotHeight) - plotBottomOffset
-                                    guard right > left + 10,
-                                          Double(location.x) >= left, Double(location.x) <= right,
-                                          Double(location.y) >= top, Double(location.y) <= bottom else {
-                                        zoom.hoverDistanceKM = nil
-                                        return
-                                    }
-                                    let ratio = Swift.min(1.0, Swift.max(0.0, (Double(location.x) - left) / (right - left)))
-                                    let maxDist = Swift.max(1.0, data.distances.last ?? 1.0)
-                                    zoom.hoverOnLeftHalf = ratio < 0.5
-                                    zoom.hoverDistanceKM = ratio * maxDist
-                                case .ended:
-                                    zoom.hoverDistanceKM = nil
-                                @unknown default:
-                                    zoom.hoverDistanceKM = nil
-                                }
-                            }
+                    ScrollView(.horizontal) {
+                        Canvas { context, size in
+                            draw(context: context,
+                                 size: size,
+                                 data: data,
+                                 scale: zoomScale,
+                                 showIsobars: zoom.showIsobars)
                         }
-                        .frame(height: plotHeight)
-                        .scrollIndicators(zoomScale > 1 ? .automatic : .hidden)
-
-                        if let hoverDistance = zoom.hoverDistanceKM {
-                            hoverOverlayCard(data: data, distanceKM: hoverDistance)
-                                .padding(.leading, zoom.hoverOnLeftHalf ? 0 : plotLeftMargin + 8)
-                                .padding(.trailing, zoom.hoverOnLeftHalf ? plotRightMargin + 8 : 0)
-                                .padding(.top, plotTopMargin + 8)
-                                .allowsHitTesting(false)
+                        .frame(width: plotWidth, height: plotHeight)
+                        .overlay {
+                            CrossSectionHoverTrackOverlay(
+                                data: data,
+                                hover: hoverBox.state,
+                                plotWidth: plotWidth,
+                                plotHeight: plotHeight,
+                                viewportWidth: geometry.size.width,
+                                coordinateSpaceName: "crossSectionViewport",
+                                plotLeftMargin: plotLeftMargin,
+                                plotRightMargin: plotRightMargin,
+                                plotTopMargin: plotTopMargin,
+                                plotBottomOffset: plotBottomOffset
+                            )
                         }
+                    }
+                    .coordinateSpace(name: "crossSectionViewport")
+                    .frame(height: plotHeight)
+                    .scrollIndicators(zoomScale > 1 ? .automatic : .hidden)
+                    .overlay {
+                        CrossSectionHoverCardOverlay(
+                            data: data,
+                            hover: hoverBox.state,
+                            plotLeftMargin: plotLeftMargin,
+                            plotRightMargin: plotRightMargin,
+                            plotTopMargin: plotTopMargin
+                        )
                     }
                 }
                 .frame(height: plotHeightFixed)
@@ -425,74 +652,6 @@ struct CrossSectionFigureView: View {
     }
 
     @ViewBuilder
-    private func hoverOverlayCard(data: CrossSectionData, distanceKM: Double) -> some View {
-        if let nearestIndex = data.distances.indices.min(by: {
-            abs(data.distances[$0] - distanceKM) < abs(data.distances[$1] - distanceKM)
-        }) {
-            let sampleDist = data.distances[nearestIndex]
-            let terrainText = data.terrain.indices.contains(nearestIndex)
-                ? String(format: "%.0f m", data.terrain[nearestIndex]) : "—"
-            let reqText = data.requiredASL.indices.contains(nearestIndex)
-                ? String(format: "%.1f km", data.requiredASL[nearestIndex] / 1000) : "—"
-            let presentStrata: [(Int, ColumnStratum)] = [1, 2, 3].compactMap { fam in
-                guard let s = columnStratum(data: data, sample: nearestIndex, family: fam) else { return nil }
-                return (fam, s)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(String(format: "%.0f km", sampleDist))
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .monospacedDigit()
-                    Text("\(L10n.text("地形", "Terrain")) \(terrainText)")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                    Text("\(L10n.text("受光基准", "Sunlit base")) \(reqText)")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(Color(red: 0.90, green: 0.58, blue: 0.20))
-                        .monospacedDigit()
-                }
-                if presentStrata.isEmpty {
-                    Text(L10n.text("该列无显著模式云层（缺测或低于阈值）", "No significant clouds (missing or below threshold)"))
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(presentStrata, id: \.0) { fam, stratum in
-                        let statusText = stratum.status == 3
-                            ? L10n.text("理论受光候选", "Theoretical sunlit candidate")
-                            : stratum.status == 2
-                                ? L10n.text("达到受光但被遮挡", "Lit but occluded")
-                                : L10n.text("地影区内", "In Earth shadow")
-                        let statusColor: Color = stratum.glowStrength >= 0.5
-                            ? Color(red: 0.96, green: 0.42, blue: 0.18)
-                            : stratum.status == 2
-                                ? Color(red: 0.88, green: 0.58, blue: 0.20)
-                                : .secondary
-                        let transmissionText = stratum.pathTransmission.map {
-                            " · \(L10n.text("入射", "Incident")) \(Int(($0 * 100).rounded()))%"
-                        } ?? ""
-                        let returnText = stratum.observerTransmission.map {
-                            " · \(L10n.text("返程云透过", "Return cloud")) \(Int(($0 * 100).rounded()))%"
-                        } ?? L10n.text(" · 返程云遮挡未评估", " · Return cloud occlusion unavailable")
-                        HStack(spacing: 5) {
-                            Circle().fill(statusColor).frame(width: 5.5, height: 5.5)
-                            Text("\(familyShortZh(fam)) \(String(format: "%.1f–%.1f km", stratum.baseASL / 1000, stratum.topASL / 1000))")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .monospacedDigit()
-                            Text("· \(statusText)\(transmissionText)\(returnText)")
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(statusColor)
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .fireSkySurface(role: .overlay, cornerRadius: 8)
-        }
-    }
-
-    @ViewBuilder
     private var genusSummary: some View {
         if let genusProxy {
             let label = genusProxy["label"] as? String ?? "unknown"
@@ -683,7 +842,7 @@ struct CrossSectionFigureView: View {
     // MARK: drawing
 
     private func draw(context: GraphicsContext, size: CGSize, data: CrossSectionData,
-                      scale: Double, showIsobars: Bool, hoverDistanceKM: Double?) {
+                      scale: Double, showIsobars: Bool) {
         let left = plotLeftMargin
         let right = size.width - (showIsobars ? 50.0 : 16.0)
         let top = plotTopMargin
@@ -1124,16 +1283,6 @@ struct CrossSectionFigureView: View {
                 anchor: .trailing
             )
 
-            // Layer 8 — Vertical hover crosshair
-            if let hoverDistanceKM {
-                let hx = x(hoverDistanceKM)
-                var crosshair = Path()
-                crosshair.move(to: CGPoint(x: hx, y: top))
-                crosshair.addLine(to: CGPoint(x: hx, y: bottom))
-                layer.stroke(crosshair,
-                             with: .color(Color.primary.opacity(0.45)),
-                             style: StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
-            }
         }
 
         // Crisp rounded plot border

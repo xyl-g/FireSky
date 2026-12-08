@@ -277,7 +277,7 @@ private fun HistoryRow(store: WorkbenchStore, state: WorkbenchState, item: TaskH
                                     enabled = !state.busy && item.status != "running" && state.restoringTaskId == null,
                                 )
                             }
-                            if (item.status != "running") {
+                            if (item.status != "running" && "task_forget" in state.capabilities) {
                                 DropdownMenuItem(
                                     leadingIcon = {
                                         Icon(
@@ -502,7 +502,7 @@ private fun ForecastResultModelRow(model: String, report: JSONObject?, error: St
                 )
                 Spacer(Modifier.weight(1f))
                 Text(
-                    "${stringResource(R.string.best_time)} ${timeLabel(report.optString("best_time_local"))}",
+                    "${stringResource(R.string.best_time)} ${timeLabel(report.optCleanString("best_time_local"))}",
                     fontSize = 11.sp,
                     style = TextStyle(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),

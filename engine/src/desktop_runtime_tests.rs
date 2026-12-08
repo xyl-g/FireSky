@@ -924,6 +924,7 @@ fn regional_temp_derived_cache_is_reused_by_cloned_city_request_and_cleaned_on_d
         fs::write(&source, b"synthetic-grib-payload").unwrap();
         let identity = tensor_bundle::source_identity(&source).unwrap();
         let sample_data = || crate::derived_cache::Data {
+            sounding: None,
             latitudes: vec![30.0, 30.0, 31.0, 31.0],
             longitudes: vec![110.0, 111.0, 110.0, 111.0],
             surface: vec![100.0; 4],
@@ -1268,4 +1269,35 @@ fn regional_progress_weights_raytrace_and_reports_live_observer_counts() {
     assert_eq!(mid["total"], 1000);
     assert_eq!(mid["message"], "光线追踪评估 · 500/1000（50%）");
     assert_eq!(city_decode["message"], "城市排行评估 · 解码模型帧 · 1/12");
+}
+
+#[test]
+fn set_solar_cloud_model_updates_runtime_and_rejects_invalid_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(dir.path()).unwrap();
+    let _isolate = crate::native::isolate_solar_cloud_model_for_test();
+
+    let hello = runtime.dispatch("hello", json!({})).unwrap();
+    assert!(hello["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("solar_cloud_model")));
+
+    let updated = runtime
+        .dispatch("set_solar_cloud_model", json!({"model": "er_markov"}))
+        .unwrap();
+    assert_eq!(updated["solar_cloud_model"], "er_markov");
+    assert_eq!(
+        runtime.dispatch("hello", json!({})).unwrap()["solar_cloud_model"],
+        "er_markov"
+    );
+
+    let back = runtime
+        .dispatch("set_solar_cloud_model", json!({"model": "legacy"}))
+        .unwrap();
+    assert_eq!(back["solar_cloud_model"], "legacy");
+
+    assert!(runtime
+        .dispatch("set_solar_cloud_model", json!({"model": "invalid"}))
+        .is_err());
 }

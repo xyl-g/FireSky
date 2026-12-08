@@ -50,18 +50,37 @@ struct PreflightView: View {
             if !store.rows.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(store.rows) { row in
+                        let rowKey = row.source == "ecmwf" ? "ec" : row.source
+                        let rowLive = store.checking ? (store.prepareProgress[rowKey] as? JSONObject) : nil
+                        let rowPercent = (rowLive?["percent"] as? NSNumber)?.doubleValue
+                        let rowMessage = rowLive?["message"] as? String ?? ""
                         HStack(spacing: 10) {
                             Image(systemName: row.source == "hsd" ? "antenna.radiowaves.left.and.right" : "externaldrive")
                                 .font(.system(size: 14)).foregroundStyle(.secondary).frame(width: 22)
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(row.title).font(.system(size: 12, weight: .semibold))
-                                Text(L10n.status(row.detail)).font(.system(size: 11)).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                if let rowPercent, rowLive != nil {
+                                    HStack(spacing: 8) {
+                                        ProgressView(value: rowPercent, total: 100).frame(width: 110)
+                                        Text("\(Int(rowPercent))%").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                    }
+                                    if !rowMessage.isEmpty {
+                                        Text(rowMessage).font(.system(size: 11)).foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                } else {
+                                    Text(L10n.status(row.detail)).font(.system(size: 11)).foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                             Spacer(minLength: 8)
                             StatusChip(
-                                status: !row.ready ? "pending" : row.old && !row.historicalLocalOnly ? "interrupted" : "done",
-                                title: L10n.status(row.status),
+                                status: rowLive != nil
+                                    ? ((rowPercent ?? 0) >= 100 ? "done" : "running")
+                                    : (!row.ready ? "pending" : row.old && !row.historicalLocalOnly ? "interrupted" : "done"),
+                                title: rowLive != nil
+                                    ? ((rowPercent ?? 0) >= 100 ? L10n.t("已完成") : L10n.t("准备中"))
+                                    : L10n.status(row.status),
                             )
                         }
                         .padding(.horizontal, 12)
@@ -176,7 +195,7 @@ struct PreflightView: View {
                         systemImage: "arrow.down.to.line"
                     ) { store.prepare() }
                         .buttonStyle(.borderedProminent).disabled(!actions.canDownload)
-                        .foregroundStyle(scheme == .dark ? Color.black : Color.white)
+                        .foregroundStyle(actions.canDownload ? (scheme == .dark ? Color.black : Color.white) : Color.secondary)
                         .keyboardShortcut(.defaultAction)
                 } else if !store.busy {
                     if store.rows.contains(where: \.updateAvailable) {
@@ -185,7 +204,7 @@ struct PreflightView: View {
                     }
                     Button(confirmTitle) { store.confirm() }
                         .buttonStyle(.borderedProminent).disabled(!actions.canForecast)
-                        .foregroundStyle(scheme == .dark ? Color.black : Color.white)
+                        .foregroundStyle(actions.canForecast ? (scheme == .dark ? Color.black : Color.white) : Color.secondary)
                         .keyboardShortcut(.defaultAction)
                 }
             }

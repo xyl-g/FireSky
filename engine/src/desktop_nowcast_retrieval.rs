@@ -5,7 +5,7 @@
 //! construction, HSD pixel selection, calibrated posterior and metrics.
 
 use crate::desktop_hsd_retrieval::{
-    frame, horizontal_metrics, retrieve as retrieve_columns, HorizontalMetrics, Level,
+    frame_verified, horizontal_metrics, retrieve as retrieve_columns, HorizontalMetrics, Level,
     OutputColumn, Prior, Sample,
 };
 use crate::desktop_nowcast_prior::{
@@ -71,6 +71,7 @@ pub(crate) struct RetrievalResult {
     pub(crate) metrics: HorizontalMetrics,
     pub(crate) priors: Vec<Option<Prior>>,
     pub(crate) sample_points: Vec<(f64, f64)>,
+    pub(crate) sampled_bands: Vec<Option<[f64; 3]>>,
     pub(crate) timings: RetrievalTimings,
 }
 
@@ -292,8 +293,7 @@ fn sample_points(azimuth_deg: f64, radius_km: f64) -> Result<Vec<(f64, f64)>, St
 }
 
 fn load_frame_uncached(path: &std::path::Path) -> Result<HsdFrame, String> {
-    let contract = frame(path)?;
-    let verified = crate::tensor_bundle::verify_files(path, "hsd-compact-frame-v1")?;
+    let (contract, verified) = frame_verified(path)?;
     let shape = verified
         .shapes
         .get("latitudes")
@@ -324,10 +324,24 @@ fn load_frame_uncached(path: &std::path::Path) -> Result<HsdFrame, String> {
         .try_into()
         .map_err(|_| "HSD calibrated bands are invalid")?;
     bundle.revalidate()?;
-    if latitudes
-        .iter()
-        .chain(&longitudes)
-        .any(|value| !value.is_finite())
+    let mut earth_count = 0usize;
+    for (&lat, &lon) in latitudes.iter().zip(&longitudes) {
+        match (lat.is_finite(), lon.is_finite()) {
+            (true, true) => {
+                if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                    return Err("HSD calibrated frame contains invalid values".into());
+                }
+                earth_count += 1;
+            }
+            (false, false) => {
+                if !lat.is_nan() || !lon.is_nan() {
+                    return Err("HSD calibrated frame contains invalid values".into());
+                }
+            }
+            _ => return Err("HSD calibrated frame contains invalid values".into()),
+        }
+    }
+    if earth_count == 0
         || bands
             .iter()
             .any(|values| values.iter().any(|value| value.is_infinite()))
@@ -338,11 +352,13 @@ fn load_frame_uncached(path: &std::path::Path) -> Result<HsdFrame, String> {
     let latitude_min = latitudes
         .iter()
         .copied()
+        .filter(|value| value.is_finite())
         .reduce(f32::min)
         .ok_or("HSD calibrated frame has no finite latitudes")?;
     let latitude_max = latitudes
         .iter()
         .copied()
+        .filter(|value| value.is_finite())
         .reduce(f32::max)
         .ok_or("HSD calibrated frame has no finite latitudes")?;
     Ok(HsdFrame {
@@ -448,28 +464,16 @@ fn nearest_pixel(frame: &HsdFrame, target: Point) -> Option<usize> {
     let mut best = None;
     let mut best_distance = f64::INFINITY;
     let target_bucket = (target.lat / LATITUDE_BUCKET_DEGREES).floor() as i64;
-    let mut candidates: Vec<(i64, usize)> = Vec::with_capacity(index.candidates.len());
     let insertion = index
         .candidates
         .binary_search_by_key(&target_bucket, |(bucket, _)| *bucket)
         .unwrap_or_else(|position| position);
-    candidates.push(index.candidates[insertion.min(index.candidates.len() - 1)]);
-    for offset in 1..index.candidates.len() {
-        if let Some(candidate) = insertion.checked_sub(offset) {
-            candidates.push(index.candidates[candidate]);
-        }
-        if let Some(candidate) = insertion.checked_add(offset) {
-            if let Some(candidate) = index.candidates.get(candidate) {
-                candidates.push(*candidate);
-            }
-        }
-    }
+    let center = insertion.min(index.candidates.len() - 1);
     let cos_lat = target.lat.to_radians().cos().max(1e-6);
-    for (bucket, _) in candidates {
+    let mut scan_bucket = |bucket: i64| -> bool {
         let lower = bucket_latitude_lower_bound(target.lat, bucket);
-        let lower_distance = lower * lower;
-        if finite(best_distance) && lower_distance > best_distance {
-            continue;
+        if finite(best_distance) && lower * lower > best_distance {
+            return false;
         }
         let indices = &index.buckets[&bucket];
         for &candidate in indices {
@@ -483,6 +487,33 @@ fn nearest_pixel(frame: &HsdFrame, target: Point) -> Option<usize> {
                 best = Some(candidate);
                 best_distance = distance;
             }
+        }
+        true
+    };
+    scan_bucket(index.candidates[center].0);
+    let mut left_done = false;
+    let mut right_done = false;
+    for offset in 1..index.candidates.len() {
+        if !left_done {
+            if let Some(pos) = center.checked_sub(offset) {
+                if !scan_bucket(index.candidates[pos].0) {
+                    left_done = true;
+                }
+            } else {
+                left_done = true;
+            }
+        }
+        if !right_done {
+            if let Some(&(bucket, _)) = center.checked_add(offset).and_then(|pos| index.candidates.get(pos)) {
+                if !scan_bucket(bucket) {
+                    right_done = true;
+                }
+            } else {
+                right_done = true;
+            }
+        }
+        if left_done && right_done {
+            break;
         }
     }
     let candidate = best?;
@@ -546,16 +577,15 @@ fn build_prior_for_target(
     let left_features = features_at(left, &left_geometry)?;
     let left_terrain = terrain_at(left, &left_geometry)?;
     let left_surface_temp = surface_temperature_at(left, &left_geometry);
-    let (right_features, right_terrain, right_surface_temp) = match right {
+    let (features, right_terrain, right_surface_temp) = match right {
         Some(grid) => {
-            let geometry = select_geometry(grid, target.lat, target.lon, params.local_radius_km);
-            (
-                features_at(grid, &geometry)?,
-                terrain_at(grid, &geometry)?,
-                surface_temperature_at(grid, &geometry),
-            )
+            let right_features = features_at(grid, &left_geometry)?;
+            let right_terrain = terrain_at(grid, &left_geometry)?;
+            let right_surface_temp = surface_temperature_at(grid, &left_geometry);
+            let features = interpolate(&left_features, &right_features, params.fraction)?;
+            (features, right_terrain, right_surface_temp)
         }
-        None => (left_features.clone(), left_terrain, left_surface_temp),
+        None => (left_features, left_terrain, left_surface_temp),
     };
     let identity = format!(
         "gfs-prior:{}:f{:03}-{:03}:{}:domain={}:point={:+.5},{:+.5}",
@@ -567,7 +597,6 @@ fn build_prior_for_target(
         target.lat,
         target.lon
     );
-    let features = interpolate(&left_features, &right_features, params.fraction)?;
     for feature in &features {
         validate_feature(feature)?;
     }
@@ -981,6 +1010,7 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
     let started = std::time::Instant::now();
     let mut output: Vec<Vec<OutputColumn>> = Vec::with_capacity(samples.len());
     let mut priors: Vec<Option<Prior>> = Vec::with_capacity(samples.len());
+    let mut sampled_bands: Vec<Option<[f64; 3]>> = Vec::with_capacity(samples.len());
     let mut features = Vec::new();
     for ((bearing_deg, distance_km, target), pixel) in targets.into_iter().zip(pixels) {
         let prior_result = build_prior_for_target(
@@ -1030,6 +1060,7 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
                 params.motion_dy_px_per_hour,
             )]);
             priors.push(None);
+            sampled_bands.push(None);
             continue;
         };
         let Some(pixel) = pixel else {
@@ -1045,6 +1076,7 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
                 params.motion_dy_px_per_hour,
             )]);
             priors.push(Some(prior));
+            sampled_bands.push(None);
             continue;
         };
         let channels = [
@@ -1069,8 +1101,10 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
                 params.motion_dy_px_per_hour,
             )]);
             priors.push(Some(prior));
+            sampled_bands.push(None);
             continue;
         };
+        let band_triplet = [channels[0], channels[1], channels[2]];
         let sample = Sample {
             lat: target.lat,
             lon: target.lon,
@@ -1083,9 +1117,9 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
                     wrapped
                 }
             },
-            b07: Some(channels[0]),
-            b13: Some(channels[1]),
-            b15: Some(channels[2]),
+            b07: Some(band_triplet[0]),
+            b13: Some(band_triplet[1]),
+            b15: Some(band_triplet[2]),
             observation_time_utc: Some(time_contract::iso(hsd.observation_time)),
             motion_dx_px_per_hour: params.motion_dx_px_per_hour,
             motion_dy_px_per_hour: params.motion_dy_px_per_hour,
@@ -1105,11 +1139,13 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
                 params.motion_dy_px_per_hour,
             )]);
             priors.push(Some(prior));
+            sampled_bands.push(Some(band_triplet));
             continue;
         }
         features.extend(features_for_column(&columns, &prior, footprint)?);
         output.push(columns);
         priors.push(Some(prior));
+        sampled_bands.push(Some(band_triplet));
     }
     let retrieval_ms = started.elapsed().as_secs_f64() * 1000.0;
     let started = std::time::Instant::now();
@@ -1167,6 +1203,7 @@ pub(crate) fn execute_retrieval(params: &Params) -> Result<RetrievalResult, Stri
         metrics: horizontal_metrics(&output, params.azimuth_deg),
         priors,
         sample_points: samples,
+        sampled_bands,
         timings: RetrievalTimings {
             hsd_frame_load_ms: frame_load_ms,
             hsd_sampling_ms,

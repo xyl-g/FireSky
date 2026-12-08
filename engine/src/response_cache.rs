@@ -24,7 +24,7 @@ use std::fs::File;
 const CONTRACT: &str = "rust-ecmwf-response-cache-v1";
 const MAX_JSON: u64 = 16 * 1024 * 1024;
 const MAX_RECEIPT: u64 = 256 * 1024;
-const MAX_FILES: usize = 256;
+const MAX_FILES: usize = 512;
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 fn timeout() -> f64 {
     30.0
@@ -270,6 +270,8 @@ fn verify_bundle(
         "snapshot main tensor axes mismatch",
     )?;
     let mut files = parent.files;
+    let mut cross_section_source = None;
+    let mut ecmwf_service = None;
     for (key, name) in [
         ("input_plan", "input_plan.json"),
         ("frame_payload", "forecast.json"),
@@ -278,14 +280,19 @@ fn verify_bundle(
         ("cross_section_source", "cross_section_source.json"),
         ("ecmwf_service", "ecmwf_service.json"),
     ] {
-        let (_, actual) = json_file(&root.join(name))?;
+        let (value, actual) = json_file(&root.join(name))?;
         require(
             metadata[key]["file"] == name && identity(&metadata[key]["identity"])? == actual,
             "snapshot artifact descriptor mismatch",
         )?;
         files.insert(name.into(), actual);
+        if key == "cross_section_source" {
+            cross_section_source = Some(value);
+        } else if key == "ecmwf_service" {
+            ecmwf_service = Some(value);
+        }
     }
-    let (source, _) = json_file(&root.join("cross_section_source.json"))?;
+    let source = cross_section_source.ok_or("snapshot cross-section source is missing")?;
     require(
         source["contract"] == "rust-cross-section-source-v2"
             && source["model_source"] == "ec"
@@ -309,9 +316,27 @@ fn verify_bundle(
             &root.join(&folder).join("manifest.json"),
             "regional-profiles-v2",
         )?;
+        let sounding_shapes_valid = child.shapes.iter().all(|(name, shape)| match name.as_str() {
+            "profiles" | "families" => true,
+            "sounding_surface" => shape == &[cells, 5],
+            "sounding_extra_levels_hpa" => shape.len() == 1 && (1..=6).contains(&shape[0]),
+            "sounding_extra" => {
+                shape.len() == 3
+                    && shape[0] == cells
+                    && (1..=6).contains(&shape[1])
+                    && shape[2] == 5
+            }
+            _ => false,
+        }) && child.shapes.contains_key("sounding_extra")
+            == child.shapes.contains_key("sounding_extra_levels_hpa")
+            && child
+                .shapes
+                .get("sounding_extra")
+                .zip(child.shapes.get("sounding_extra_levels_hpa"))
+                .is_none_or(|(extra, extra_levels)| extra[1] == extra_levels[0]);
         require(
             identity(&descriptor["identity"])? == child.manifest
-                && child.shapes.len() == 2
+                && sounding_shapes_valid
                 && child.shapes.get("profiles") == Some(&vec![cells, levels.len() as u64, 24])
                 && child.shapes.get("families") == Some(&vec![cells, levels.len() as u64])
                 && child.metadata["frame_index"] == i
@@ -327,7 +352,7 @@ fn verify_bundle(
     let html = regular_identity(&root.join("report.html"))?;
     require(html.bytes <= MAX_JSON, "snapshot HTML exceeds bound")?;
     files.insert("report.html".into(), html.clone());
-    let (service, _) = json_file(&root.join("ecmwf_service.json"))?;
+    let service = ecmwf_service.ok_or("snapshot ecmwf service is missing")?;
     require(
         service["contract"] == "rust-ecmwf-service-v1"
             && service["html_artifact"]["file"] == "report.html"

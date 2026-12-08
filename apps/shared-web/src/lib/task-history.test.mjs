@@ -255,3 +255,21 @@ test("missing or malformed snapshots display an error and can be explicitly retr
   assert.match(f.controller.state.resultError, /不完整/);
   assert.equal(f.controller.state.resultLoading, false);
 });
+
+test("stale refresh finally does not clear refreshing for a newer reset generation", async () => {
+  const f = fixture();
+  const stale = f.controller.refresh();
+  f.controller.reset();
+  const next = f.controller.refresh();
+  assert.equal(f.requests.length, 2);
+  f.requests[0].reject(new Error("stale"));
+  await stale;
+  // Newer generation's in-flight refresh must still hold refreshing = true and ignore another concurrent refresh.
+  const ignored = f.controller.refresh();
+  assert.equal(f.requests.length, 2);
+  f.requests[1].resolve(response(record(first)));
+  await next;
+  await ignored;
+  assert.equal(f.controller.state.tasks.length, 1);
+  assert.equal(f.controller.state.loading, false);
+});

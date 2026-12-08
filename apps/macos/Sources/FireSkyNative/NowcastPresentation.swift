@@ -101,15 +101,25 @@ struct NowcastPresentation {
                                        pressureCount: 0, bands: [], pressureRows: [])
         }
         let samples = profile["samples"] as? [[String: Any]] ?? []
-        let levels = samples.flatMap { $0["levels"] as? [[String: Any]] ?? [] }
-        let maxHeight = max(10_000.0, levels.compactMap { Self.number($0["height_m"]) }.max() ?? 10_000)
+        var maxHeight = 10_000.0
+        var firstHeightByPressure: [Int: Double] = [:]
+        for sample in samples {
+            guard let sampleLevels = sample["levels"] as? [[String: Any]] else { continue }
+            for level in sampleLevels {
+                guard let height = Self.number(level["height_m"]) else { continue }
+                if height > maxHeight { maxHeight = height }
+                if let p = Self.number(level["pressure_hpa"]) {
+                    let key = Int(p.rounded())
+                    if firstHeightByPressure[key] == nil {
+                        firstHeightByPressure[key] = height
+                    }
+                }
+            }
+        }
         let pressures = (profile["pressure_levels_hpa"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue } ?? []
         let rows: [NowcastPressureRow] = pressures.enumerated().map { index, pressure in
-            let matched = levels.first {
-                (Self.number($0["pressure_hpa"]) ?? -1) == Double(pressure) && Self.number($0["height_m"]) != nil
-            }
             // Same placement fallback as the Web profile (SatelliteVerticalProfile.svelte:27).
-            let height = matched.flatMap { Self.number($0["height_m"]) }
+            let height = firstHeightByPressure[pressure]
                 ?? maxHeight * (0.08 + Double(index) / Double(max(1, pressures.count - 1)) * 0.84)
             return NowcastPressureRow(pressure: pressure, heightKM: height / 1000)
         }

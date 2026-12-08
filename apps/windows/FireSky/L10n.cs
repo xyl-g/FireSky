@@ -1,5 +1,7 @@
+using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using Windows.Storage;
 
 namespace FireSky;
@@ -10,31 +12,76 @@ namespace FireSky;
 internal static class L10n
 {
     private const string SettingsKey = "appLanguage";
+    private static readonly string PreferenceFilePath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "FireSky",
+        "language.txt"
+    );
+    private static string? cachedPreference;
+
+    private static string NormalizePreference(string? value) =>
+        value?.Trim() switch
+        {
+            "zh" => "zh",
+            "en" => "en",
+            _ => "system",
+        };
 
     /// system / zh / en。
     public static string Preference
     {
         get
         {
+            if (cachedPreference != null) return cachedPreference;
             try
             {
-                return ApplicationData.Current.LocalSettings.Values[SettingsKey] as string ?? "system";
+                if (ApplicationData.Current.LocalSettings.Values[SettingsKey] is string stored)
+                {
+                    cachedPreference = NormalizePreference(stored);
+                    return cachedPreference;
+                }
             }
             catch
             {
-                return "system";
+                // 未打包环境（WindowsPackageType=None）无 LocalSettings 容器，改走本地文件。
             }
+            try
+            {
+                if (File.Exists(PreferenceFilePath))
+                {
+                    cachedPreference = NormalizePreference(File.ReadAllText(PreferenceFilePath));
+                    return cachedPreference;
+                }
+            }
+            catch
+            {
+                // 文件读取失败时回落默认跟随系统。
+            }
+            cachedPreference = "system";
+            return cachedPreference;
         }
         set
         {
+            var normalized = NormalizePreference(value);
+            cachedPreference = normalized;
             try
             {
-                ApplicationData.Current.LocalSettings.Values[SettingsKey] = value;
+                ApplicationData.Current.LocalSettings.Values[SettingsKey] = normalized;
+                return;
             }
             catch
             {
-                // 未打包/受限环境：语言偏好回落内存态（重启丢失）。
-                _ = value;
+                // 未打包/受限环境：落盘到 LocalAppData\FireSky\language.txt。
+            }
+            try
+            {
+                var dir = Path.GetDirectoryName(PreferenceFilePath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(PreferenceFilePath, normalized);
+            }
+            catch
+            {
+                // 写文件失败时仍保留内存态，保证本次会话语言切换生效。
             }
         }
     }

@@ -150,6 +150,13 @@ pub fn read(dir: &Path, identity: &Value) -> Result<Value, String> {
         .filter(|bytes| (1..=MAX_SNAPSHOT).contains(bytes))
         .ok_or("invalid result snapshot size")?;
     let path = dir.join(format!("{sha}.json"));
+    // Avoid creating a brand-new `.lease` file when the snapshot is already absent.
+    if let Err(error) = fs::symlink_metadata(&path) {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Err("result snapshot is no longer available (expired or removed)".into());
+        }
+        return Err(error.to_string());
+    }
     let _lease = shared_lease(dir, sha)?;
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,

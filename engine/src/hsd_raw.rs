@@ -295,16 +295,48 @@ pub fn footprint_indices(
     {
         return Err("invalid HSD footprint".into());
     }
+    let (center_row, center_col) = lonlat_pixel(lat, lon)?;
     let radius_lat = radius_km / 111.2;
     let radius_lon = radius_km / (111.2 * lat.to_radians().cos()).max(20.0);
-    let mut rows = Vec::new();
-    let mut cols = Vec::new();
-    for y in [lat - radius_lat, lat + radius_lat] {
-        for x in [lon - radius_lon, lon + radius_lon] {
-            let (row, col) = lonlat_pixel(y, x)?;
-            rows.push(row);
-            cols.push(col);
+    let corners = [
+        lonlat_pixel(lat - radius_lat, lon - radius_lon),
+        lonlat_pixel(lat - radius_lat, lon + radius_lon),
+        lonlat_pixel(lat + radius_lat, lon - radius_lon),
+        lonlat_pixel(lat + radius_lat, lon + radius_lon),
+    ];
+    let (mut rows, mut cols) = if corners.iter().all(Result::is_ok) {
+        let mut r = Vec::with_capacity(4);
+        let mut c = Vec::with_capacity(4);
+        for (row, col) in corners.into_iter().flatten() {
+            r.push(row);
+            c.push(col);
         }
+        (r, c)
+    } else {
+        const GRID_STEPS: usize = 17;
+        let lat_min = (lat - radius_lat).clamp(-89.9, 89.9);
+        let lat_max = (lat + radius_lat).clamp(-89.9, 89.9);
+        let lon_min = lon - radius_lon;
+        let lon_max = lon + radius_lon;
+        let mut r = vec![center_row];
+        let mut c = vec![center_col];
+        for iy in 0..GRID_STEPS {
+            let fy = iy as f64 / (GRID_STEPS - 1) as f64;
+            let sample_lat = lat_min + (lat_max - lat_min) * fy;
+            for ix in 0..GRID_STEPS {
+                let fx = ix as f64 / (GRID_STEPS - 1) as f64;
+                let sample_lon = lon_min + (lon_max - lon_min) * fx;
+                if let Ok((row, col)) = lonlat_pixel(sample_lat, sample_lon) {
+                    r.push(row);
+                    c.push(col);
+                }
+            }
+        }
+        (r, c)
+    };
+    if rows.is_empty() || cols.is_empty() {
+        rows.push(center_row);
+        cols.push(center_col);
     }
     Ok((
         [
@@ -446,33 +478,10 @@ pub fn execute(params: Params) -> Result<Value, String> {
     {
         return Err("HSD raw frame is missing required B07/B13/B15 segments".into());
     }
-    let mut min_coverage = 1.0f64;
-    for values in bands.values_mut() {
-        if values.iter().any(|n| n.is_infinite()) {
-            return Err("HSD calibration produced infinite temperatures".into());
-        }
-        let finite = values.iter().filter(|n| n.is_finite()).count() as f64 / count as f64;
-        let outliers = values
-            .iter()
-            .filter(|n| n.is_finite() && !(100.0..=400.0).contains(*n))
-            .count() as f64
-            / count as f64;
-        if finite < 0.95 || outliers > 0.02 {
-            return Err("HSD calibrated band has insufficient valid coverage".into());
-        }
-        for value in values.iter_mut() {
-            if value.is_finite() && !(100.0..=400.0).contains(value) {
-                *value = f32::NAN;
-            }
-        }
-        min_coverage =
-            min_coverage.min(values.iter().filter(|n| n.is_finite()).count() as f64 / count as f64);
-        if min_coverage < 0.95 {
-            return Err("HSD calibrated band has insufficient post-mask coverage".into());
-        }
-    }
     let mut latitudes = Vec::with_capacity(count);
     let mut longitudes = Vec::with_capacity(count);
+    let mut earth_mask = Vec::with_capacity(count);
+    let mut earth_count = 0usize;
     let pixel = 2.0 * EXTENT / 5500.0;
     let col_trig: Vec<(f64, f64)> = (cols[0]..cols[1])
         .map(|col| {
@@ -484,9 +493,62 @@ pub fn execute(params: Params) -> Result<Value, String> {
         let y = (EXTENT - (row as f64 + 0.5) * pixel) / HEIGHT;
         let (cos_y, sin_y) = (y.cos(), y.sin());
         for &(cos_x, sin_x) in &col_trig {
-            let (lat, lon) = pixel_lonlat_from_trig(cos_x, sin_x, cos_y, sin_y)?;
-            latitudes.push(lat);
-            longitudes.push(lon);
+            match pixel_lonlat_from_trig(cos_x, sin_x, cos_y, sin_y) {
+                Ok((lat, lon)) => {
+                    latitudes.push(lat);
+                    longitudes.push(lon);
+                    earth_mask.push(true);
+                    earth_count += 1;
+                }
+                Err(_) => {
+                    latitudes.push(f32::NAN);
+                    longitudes.push(f32::NAN);
+                    earth_mask.push(false);
+                }
+            }
+        }
+    }
+    if earth_count == 0 {
+        return Err("HSD footprint includes space pixels".into());
+    }
+    let mut min_coverage = 1.0f64;
+    for values in bands.values_mut() {
+        for (value, &is_earth) in values.iter_mut().zip(&earth_mask) {
+            if !is_earth {
+                *value = f32::NAN;
+            }
+        }
+        if values.iter().any(|n| n.is_infinite()) {
+            return Err("HSD calibration produced infinite temperatures".into());
+        }
+        let finite_earth = values
+            .iter()
+            .zip(&earth_mask)
+            .filter(|(n, &is_earth)| is_earth && n.is_finite())
+            .count();
+        let outlier_earth = values
+            .iter()
+            .zip(&earth_mask)
+            .filter(|(n, &is_earth)| is_earth && n.is_finite() && !(100.0..=400.0).contains(*n))
+            .count();
+        let finite = finite_earth as f64 / earth_count as f64;
+        let outliers = outlier_earth as f64 / earth_count as f64;
+        if finite < 0.95 || outliers > 0.02 {
+            return Err("HSD calibrated band has insufficient valid coverage".into());
+        }
+        for value in values.iter_mut() {
+            if value.is_finite() && !(100.0..=400.0).contains(value) {
+                *value = f32::NAN;
+            }
+        }
+        let post_finite_earth = values
+            .iter()
+            .zip(&earth_mask)
+            .filter(|(n, &is_earth)| is_earth && n.is_finite())
+            .count();
+        min_coverage = min_coverage.min(post_finite_earth as f64 / earth_count as f64);
+        if min_coverage < 0.95 {
+            return Err("HSD calibrated band has insufficient post-mask coverage".into());
         }
     }
     let source_hash = digest
@@ -590,5 +652,15 @@ mod tests {
         assert!(rows[0] < row && row < rows[1]);
         assert!(cols[0] < col && col < cols[1]);
         assert!(footprint_indices(30.0, 120.0, 0.0).is_err());
+
+        for (lat, lon) in [(30.67, 104.06), (29.65, 91.11), (-36.85, 174.76)] {
+            let (r, c) = footprint_indices(lat, lon, 900.0).unwrap();
+            let (obs_r, obs_c) = lonlat_pixel(lat, lon).unwrap();
+            assert!(
+                r[0] <= obs_r && obs_r < r[1] && c[0] <= obs_c && obs_c < c[1],
+                "limb city ({lat}, {lon}) should stay inside bounded footprint: rows={r:?} cols={c:?} obs=({obs_r}, {obs_c})"
+            );
+        }
+        assert!(footprint_indices(0.0, 0.0, 100.0).is_err());
     }
 }

@@ -361,7 +361,7 @@ fn python_round(value: f64, digits: u32) -> f64 {
         return value;
     }
     if value == 0.0 {
-        return value;
+        return 0.0;
     }
     let scale = 10u64.pow(digits) as u128;
     let bits = value.to_bits();
@@ -399,7 +399,7 @@ fn python_round(value: f64, digits: u32) -> f64 {
     // The key domain keeps `rounded` far below 2^53, so the integer converts
     // exactly and the single division is the one rounding Python performs.
     let result = rounded as f64 / scale as f64;
-    if negative {
+    if negative && result != 0.0 {
         -result
     } else {
         result
@@ -625,15 +625,16 @@ fn condensate_presence_opt(feature: &Feature<'_>) -> Option<f64> {
 // Spatial index (FeatureSpatialIndex query family).
 // ---------------------------------------------------------------------------
 
+const SPATIAL_BEARING_BINS: usize = 180;
+
 struct SpatialIndex {
-    bin_count: i64,
     distances: Vec<f64>,
-    by_bearing: HashMap<i64, Vec<usize>>,
-    blockers_by_bearing: HashMap<i64, Vec<usize>>,
+    by_bearing: Vec<Vec<usize>>,
+    blockers_by_bearing: Vec<Vec<usize>>,
     by_pressure_bearing: HashMap<(i64, i64), Vec<usize>>,
     pressure_distances: HashMap<(i64, i64), Vec<f64>>,
-    distances_by_bearing: HashMap<i64, Vec<f64>>,
-    blocker_distances_by_bearing: HashMap<i64, Vec<f64>>,
+    distances_by_bearing: Vec<Vec<f64>>,
+    blocker_distances_by_bearing: Vec<Vec<f64>>,
 }
 
 fn bearing_key(bearing_deg: f64, bin_count: i64, bin_deg: f64) -> i64 {
@@ -642,27 +643,22 @@ fn bearing_key(bearing_deg: f64, bin_count: i64, bin_deg: f64) -> i64 {
 
 impl SpatialIndex {
     fn build(features: &[Feature<'_>]) -> SpatialIndex {
-        let bin_count = 360.0 / BEARING_BIN_DEG;
-        let bin_count = (bin_count.round() as i64).max(1);
+        let bin_count = SPATIAL_BEARING_BINS as i64;
         let mut index = SpatialIndex {
-            bin_count,
             distances: features.iter().map(|f| f.distance_km()).collect(),
-            by_bearing: HashMap::new(),
-            blockers_by_bearing: HashMap::new(),
+            by_bearing: vec![Vec::new(); SPATIAL_BEARING_BINS],
+            blockers_by_bearing: vec![Vec::new(); SPATIAL_BEARING_BINS],
             by_pressure_bearing: HashMap::new(),
             pressure_distances: HashMap::new(),
-            distances_by_bearing: HashMap::new(),
-            blocker_distances_by_bearing: HashMap::new(),
+            distances_by_bearing: Vec::with_capacity(SPATIAL_BEARING_BINS),
+            blocker_distances_by_bearing: Vec::with_capacity(SPATIAL_BEARING_BINS),
         };
         for (position, feature) in features.iter().enumerate() {
             let key = bearing_key(feature.bearing_deg(), bin_count, BEARING_BIN_DEG);
-            index.by_bearing.entry(key).or_default().push(position);
+            let bin = key as usize;
+            index.by_bearing[bin].push(position);
             if feature.blocker_opacity() > 0.12 {
-                index
-                    .blockers_by_bearing
-                    .entry(key)
-                    .or_default()
-                    .push(position);
+                index.blockers_by_bearing[bin].push(position);
             }
             index
                 .by_pressure_bearing
@@ -670,19 +666,25 @@ impl SpatialIndex {
                 .or_default()
                 .push(position);
         }
-        for values in index.by_bearing.values_mut() {
+        for values in &mut index.by_bearing {
             values.sort_by(|a, b| {
                 index.distances[*a]
                     .partial_cmp(&index.distances[*b])
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            index
+                .distances_by_bearing
+                .push(values.iter().map(|p| index.distances[*p]).collect());
         }
-        for values in index.blockers_by_bearing.values_mut() {
+        for values in &mut index.blockers_by_bearing {
             values.sort_by(|a, b| {
                 index.distances[*a]
                     .partial_cmp(&index.distances[*b])
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            index
+                .blocker_distances_by_bearing
+                .push(values.iter().map(|p| index.distances[*p]).collect());
         }
         for values in index.by_pressure_bearing.values_mut() {
             values.sort_by(|a, b| {
@@ -691,26 +693,6 @@ impl SpatialIndex {
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
         }
-        index.distances_by_bearing = index
-            .by_bearing
-            .iter()
-            .map(|(key, positions)| {
-                (
-                    *key,
-                    positions.iter().map(|p| index.distances[*p]).collect(),
-                )
-            })
-            .collect();
-        index.blocker_distances_by_bearing = index
-            .blockers_by_bearing
-            .iter()
-            .map(|(key, positions)| {
-                (
-                    *key,
-                    positions.iter().map(|p| index.distances[*p]).collect(),
-                )
-            })
-            .collect();
         index.pressure_distances = index
             .by_pressure_bearing
             .iter()
@@ -724,21 +706,63 @@ impl SpatialIndex {
         index
     }
 
-    fn matching_keys(&self, windows: &[(f64, f64)]) -> Vec<i64> {
-        let mut keys = std::collections::BTreeSet::new();
+    fn active_bins(windows: &[(f64, f64)]) -> [bool; SPATIAL_BEARING_BINS] {
+        let bin_count = SPATIAL_BEARING_BINS as i64;
+        let mut active = [false; SPATIAL_BEARING_BINS];
         let half_bin = BEARING_BIN_DEG * 0.5;
         for (bearing, tolerance) in windows {
-            let base_key = bearing_key(*bearing, self.bin_count, BEARING_BIN_DEG);
+            let base_key = bearing_key(*bearing, bin_count, BEARING_BIN_DEG);
             let radius = (((tolerance + half_bin) / BEARING_BIN_DEG).ceil() as i64) + 1;
             for offset in -radius..=radius {
-                let key = (base_key + offset).rem_euclid(self.bin_count);
+                let key = (base_key + offset).rem_euclid(bin_count);
                 let center = (key as f64 + 0.5) * BEARING_BIN_DEG;
                 if angular_difference_deg(center, *bearing) <= tolerance + half_bin {
-                    keys.insert(key);
+                    active[key as usize] = true;
                 }
             }
         }
-        keys.into_iter().collect()
+        active
+    }
+
+    /// Zero-allocation visitor in Python `FeatureSpatialIndex.query` order
+    /// (key ascending, distance ascending within a key).
+    fn for_each_in_query(
+        &self,
+        windows: &[(f64, f64)],
+        min_distance_km: f64,
+        max_distance_km: f64,
+        blockers_only: bool,
+        mut visit: impl FnMut(usize),
+    ) {
+        if max_distance_km < min_distance_km {
+            return;
+        }
+        let source = if blockers_only {
+            &self.blockers_by_bearing
+        } else {
+            &self.by_bearing
+        };
+        let distances = if blockers_only {
+            &self.blocker_distances_by_bearing
+        } else {
+            &self.distances_by_bearing
+        };
+        let active = Self::active_bins(windows);
+        for (bin, &enabled) in active.iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            let positions = &source[bin];
+            if positions.is_empty() {
+                continue;
+            }
+            let key_distances = &distances[bin];
+            let start = lower_bound(key_distances, min_distance_km);
+            let end = upper_bound(key_distances, max_distance_km);
+            for &position in &positions[start..end] {
+                visit(position);
+            }
+        }
     }
 
     /// `FeatureSpatialIndex.query` in Python result order (key ascending,
@@ -750,32 +774,14 @@ impl SpatialIndex {
         max_distance_km: f64,
         blockers_only: bool,
     ) -> Vec<usize> {
-        let source = if blockers_only {
-            &self.blockers_by_bearing
-        } else {
-            &self.by_bearing
-        };
-        let distances = if blockers_only {
-            &self.blocker_distances_by_bearing
-        } else {
-            &self.distances_by_bearing
-        };
         let mut result = Vec::new();
-        for key in self.matching_keys(windows) {
-            let positions = match source.get(&key) {
-                Some(values) if !values.is_empty() => values,
-                _ => continue,
-            };
-            let key_distances = match distances.get(&key) {
-                Some(values) => values,
-                None => continue,
-            };
-            let start = lower_bound(key_distances, min_distance_km);
-            let end = upper_bound(key_distances, max_distance_km);
-            if start < end {
-                result.extend_from_slice(&positions[start..end]);
-            }
-        }
+        self.for_each_in_query(
+            windows,
+            min_distance_km,
+            max_distance_km,
+            blockers_only,
+            |position| result.push(position),
+        );
         result
     }
 
@@ -791,8 +797,12 @@ impl SpatialIndex {
         max_distance_km: f64,
     ) -> Vec<usize> {
         let mut result = Vec::new();
-        for bearing_key in self.matching_keys(windows) {
-            let key = (pressure_hpa, bearing_key);
+        let active = Self::active_bins(windows);
+        for (bin, &enabled) in active.iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            let key = (pressure_hpa, bin as i64);
             let positions = match self.by_pressure_bearing.get(&key) {
                 Some(values) if !values.is_empty() => values,
                 _ => continue,
@@ -1459,48 +1469,50 @@ fn path_clearance_weight(
     );
     let candidate_distance = candidate.distance_km();
     let mut legacy_risk = 0.0f64;
-    for position in index.query(
+    index.for_each_in_query(
         &[(candidate.bearing_deg(), 12.0)],
         20.0,
         candidate_distance + 220.0,
         true,
-    ) {
-        if position == candidate_position {
-            continue;
-        }
-        let feature = &features[position];
-        if feature.pressure_hpa() <= candidate.pressure_hpa() {
-            continue;
-        }
-        if feature.distance_km() < 20.0 {
-            continue;
-        }
-        if angular_difference_deg(feature.bearing_deg(), candidate.bearing_deg()) > 12.0 {
-            continue;
-        }
-        let opacity = feature.blocker_opacity();
-        if opacity <= 0.0 {
-            continue;
-        }
-        let apparent_elevation = feature.apparent_top_deg();
-        if feature.distance_km() < candidate_distance {
-            if apparent_elevation >= candidate_apparent_elevation_deg - 0.25 {
-                let distance_factor =
-                    clamp(1.0 - feature.distance_km() / candidate_distance.max(1.0));
-                legacy_risk = legacy_risk.max(opacity * (0.55 + 0.45 * distance_factor));
+        |position| {
+            if position == candidate_position {
+                return;
             }
-        } else if feature.distance_km() <= candidate_distance + 220.0
-            && feature.height_m() <= candidate.height_m() + 1200.0
-        {
-            let distance_factor = clamp(1.0 - (feature.distance_km() - candidate_distance) / 220.0);
-            let layer_factor = if feature.pressure_hpa() >= candidate.pressure_hpa() {
-                1.0
-            } else {
-                0.55
-            };
-            legacy_risk = legacy_risk.max(0.65 * opacity * distance_factor * layer_factor);
-        }
-    }
+            let feature = &features[position];
+            if feature.pressure_hpa() <= candidate.pressure_hpa() {
+                return;
+            }
+            if feature.distance_km() < 20.0 {
+                return;
+            }
+            if angular_difference_deg(feature.bearing_deg(), candidate.bearing_deg()) > 12.0 {
+                return;
+            }
+            let opacity = feature.blocker_opacity();
+            if opacity <= 0.0 {
+                return;
+            }
+            let apparent_elevation = feature.apparent_top_deg();
+            if feature.distance_km() < candidate_distance {
+                if apparent_elevation >= candidate_apparent_elevation_deg - 0.25 {
+                    let distance_factor =
+                        clamp(1.0 - feature.distance_km() / candidate_distance.max(1.0));
+                    legacy_risk = legacy_risk.max(opacity * (0.55 + 0.45 * distance_factor));
+                }
+            } else if feature.distance_km() <= candidate_distance + 220.0
+                && feature.height_m() <= candidate.height_m() + 1200.0
+            {
+                let distance_factor =
+                    clamp(1.0 - (feature.distance_km() - candidate_distance) / 220.0);
+                let layer_factor = if feature.pressure_hpa() >= candidate.pressure_hpa() {
+                    1.0
+                } else {
+                    0.55
+                };
+                legacy_risk = legacy_risk.max(0.65 * opacity * distance_factor * layer_factor);
+            }
+        },
+    );
     let sightline_risk = observer_sightline_blocking_risk(
         features,
         index,
@@ -1530,44 +1542,47 @@ fn observer_sightline_blocking_risk(
 ) -> f64 {
     let target = &features[target_position];
     let mut max_penalty = 0.0f64;
-    for position in index.query(
+    index.for_each_in_query(
         &[(target.bearing_deg(), 14.0)],
         15.0,
         (target.distance_km() - 5.0).max(15.0),
         true,
-    ) {
-        if position == target_position {
-            continue;
-        }
-        let feature = &features[position];
-        if feature.distance_km() >= target.distance_km() - 5.0 {
-            continue;
-        }
-        if feature.distance_km() < 15.0 {
-            continue;
-        }
-        if angular_difference_deg(feature.bearing_deg(), target.bearing_deg()) > 14.0 {
-            continue;
-        }
-        let opacity = feature.lightpath_opacity();
-        if opacity <= 0.0 {
-            continue;
-        }
-        let ray_height = sightline_height_at_distance_m(
-            target.distance_km(),
-            target_height_m,
-            feature.distance_km(),
-            observer_elevation_m,
-        );
-        let cloud_base = feature.cloud_base_m();
-        let intersection =
-            vertical_ray_intersection_score(ray_height, cloud_base, feature.height_m(), 650.0);
-        if intersection <= 0.0 {
-            continue;
-        }
-        let distance_factor = clamp(1.0 - feature.distance_km() / target.distance_km().max(1.0));
-        max_penalty = max_penalty.max(opacity * intersection * (0.55 + 0.45 * distance_factor));
-    }
+        |position| {
+            if position == target_position {
+                return;
+            }
+            let feature = &features[position];
+            if feature.distance_km() >= target.distance_km() - 5.0 {
+                return;
+            }
+            if feature.distance_km() < 15.0 {
+                return;
+            }
+            if angular_difference_deg(feature.bearing_deg(), target.bearing_deg()) > 14.0 {
+                return;
+            }
+            let opacity = feature.lightpath_opacity();
+            if opacity <= 0.0 {
+                return;
+            }
+            let ray_height = sightline_height_at_distance_m(
+                target.distance_km(),
+                target_height_m,
+                feature.distance_km(),
+                observer_elevation_m,
+            );
+            let cloud_base = feature.cloud_base_m();
+            let intersection =
+                vertical_ray_intersection_score(ray_height, cloud_base, feature.height_m(), 650.0);
+            if intersection <= 0.0 {
+                return;
+            }
+            let distance_factor =
+                clamp(1.0 - feature.distance_km() / target.distance_km().max(1.0));
+            max_penalty =
+                max_penalty.max(opacity * intersection * (0.55 + 0.45 * distance_factor));
+        },
+    );
     max_penalty
 }
 
@@ -1585,63 +1600,66 @@ fn solar_inflow_blocking_risk(
 ) -> f64 {
     let target = &features[target_position];
     let mut max_penalty = 0.0f64;
-    for position in index.query(
+    index.for_each_in_query(
         &[(target.bearing_deg(), 16.0), (solar_azimuth_deg, 18.0)],
         target.distance_km() + 8.0,
         MAX_SOLAR_INFLOW_BLOCKER_DISTANCE_KM,
         true,
-    ) {
-        if position == target_position {
-            continue;
-        }
-        let feature = &features[position];
-        if feature.distance_km() <= target.distance_km() + 8.0 {
-            continue;
-        }
-        if feature.distance_km() > MAX_SOLAR_INFLOW_BLOCKER_DISTANCE_KM {
-            continue;
-        }
-        let gap_km = feature.distance_km() - target.distance_km();
-        let bearing_tolerance = if gap_km <= 360.0 { 16.0 } else { 8.0 };
-        let solar_tolerance = if gap_km <= 360.0 { 18.0 } else { 10.0 };
-        if angular_difference_deg(feature.bearing_deg(), target.bearing_deg()) > bearing_tolerance
-            && angular_difference_deg(feature.bearing_deg(), solar_azimuth_deg) > solar_tolerance
-        {
-            continue;
-        }
-        let opacity = feature.lightpath_opacity();
-        if opacity <= 0.0 {
-            continue;
-        }
-        let ray_height = solar_ray_height_at_distance_m(
-            target.distance_km(),
-            target_height_m,
-            feature.distance_km(),
-            solar_elevation_deg,
-            angular_difference_deg(target.bearing_deg(), solar_azimuth_deg),
-        );
-        let cloud_base = feature.cloud_base_m();
-        let intersection =
-            vertical_ray_intersection_score(ray_height, cloud_base, feature.height_m(), 850.0);
-        if intersection <= 0.0 {
-            continue;
-        }
-        let distance_factor =
-            clamp(1.0 - (gap_km - 20.0) / (MAX_SOLAR_INFLOW_BLOCKER_DISTANCE_KM - 20.0));
-        let far_factor = if gap_km <= 360.0 { 1.0 } else { 0.72 };
-        max_penalty = max_penalty.max(
-            opacity
-                * intersection
-                * solar_alignment_score(
-                    angular_difference_deg(feature.bearing_deg(), target.bearing_deg()),
-                    angular_difference_deg(feature.bearing_deg(), solar_azimuth_deg),
-                    bearing_tolerance,
-                    solar_tolerance,
-                )
-                * (0.45 + 0.55 * distance_factor)
-                * far_factor,
-        );
-    }
+        |position| {
+            if position == target_position {
+                return;
+            }
+            let feature = &features[position];
+            if feature.distance_km() <= target.distance_km() + 8.0 {
+                return;
+            }
+            if feature.distance_km() > MAX_SOLAR_INFLOW_BLOCKER_DISTANCE_KM {
+                return;
+            }
+            let gap_km = feature.distance_km() - target.distance_km();
+            let bearing_tolerance = if gap_km <= 360.0 { 16.0 } else { 8.0 };
+            let solar_tolerance = if gap_km <= 360.0 { 18.0 } else { 10.0 };
+            if angular_difference_deg(feature.bearing_deg(), target.bearing_deg())
+                > bearing_tolerance
+                && angular_difference_deg(feature.bearing_deg(), solar_azimuth_deg)
+                    > solar_tolerance
+            {
+                return;
+            }
+            let opacity = feature.lightpath_opacity();
+            if opacity <= 0.0 {
+                return;
+            }
+            let ray_height = solar_ray_height_at_distance_m(
+                target.distance_km(),
+                target_height_m,
+                feature.distance_km(),
+                solar_elevation_deg,
+                angular_difference_deg(target.bearing_deg(), solar_azimuth_deg),
+            );
+            let cloud_base = feature.cloud_base_m();
+            let intersection =
+                vertical_ray_intersection_score(ray_height, cloud_base, feature.height_m(), 850.0);
+            if intersection <= 0.0 {
+                return;
+            }
+            let distance_factor =
+                clamp(1.0 - (gap_km - 20.0) / (MAX_SOLAR_INFLOW_BLOCKER_DISTANCE_KM - 20.0));
+            let far_factor = if gap_km <= 360.0 { 1.0 } else { 0.72 };
+            max_penalty = max_penalty.max(
+                opacity
+                    * intersection
+                    * solar_alignment_score(
+                        angular_difference_deg(feature.bearing_deg(), target.bearing_deg()),
+                        angular_difference_deg(feature.bearing_deg(), solar_azimuth_deg),
+                        bearing_tolerance,
+                        solar_tolerance,
+                    )
+                    * (0.45 + 0.55 * distance_factor)
+                    * far_factor,
+            );
+        },
+    );
     max_penalty
 }
 
@@ -3866,54 +3884,56 @@ fn boundary_path_clearance(
 ) -> f64 {
     let boundary = &features[boundary_position];
     let mut legacy_risk = 0.0f64;
-    for position in index.query(
+    index.for_each_in_query(
         &[(boundary.bearing_deg(), 16.0)],
         15.0,
         (boundary.distance_km() - 5.0).max(15.0),
         true,
-    ) {
-        if position == boundary_position {
-            continue;
-        }
-        let feature = &features[position];
-        if feature.distance_km() >= boundary.distance_km() - 5.0 {
-            continue;
-        }
-        if feature.distance_km() < 15.0 {
-            continue;
-        }
-        if angular_difference_deg(feature.bearing_deg(), boundary.bearing_deg()) > 16.0 {
-            continue;
-        }
-        let opacity = feature.blocker_opacity();
-        if opacity <= 0.0 {
-            continue;
-        }
-        let blocker_base = feature.cloud_base_m();
-        let sightline_height = sightline_height_at_distance_m(
-            boundary.distance_km(),
-            cloud_base_m,
-            feature.distance_km(),
-            observer_elevation_m,
-        );
-        let intersection = vertical_ray_intersection_score(
-            sightline_height,
-            blocker_base,
-            feature.height_m(),
-            650.0,
-        );
-        if intersection <= 0.0 {
-            continue;
-        }
-        let distance_factor = clamp(1.0 - feature.distance_km() / boundary.distance_km().max(1.0));
-        let layer_factor = if feature.pressure_hpa() >= boundary.pressure_hpa() {
-            1.0
-        } else {
-            0.55
-        };
-        legacy_risk = legacy_risk
-            .max(opacity * intersection * layer_factor * (0.55 + 0.45 * distance_factor));
-    }
+        |position| {
+            if position == boundary_position {
+                return;
+            }
+            let feature = &features[position];
+            if feature.distance_km() >= boundary.distance_km() - 5.0 {
+                return;
+            }
+            if feature.distance_km() < 15.0 {
+                return;
+            }
+            if angular_difference_deg(feature.bearing_deg(), boundary.bearing_deg()) > 16.0 {
+                return;
+            }
+            let opacity = feature.blocker_opacity();
+            if opacity <= 0.0 {
+                return;
+            }
+            let blocker_base = feature.cloud_base_m();
+            let sightline_height = sightline_height_at_distance_m(
+                boundary.distance_km(),
+                cloud_base_m,
+                feature.distance_km(),
+                observer_elevation_m,
+            );
+            let intersection = vertical_ray_intersection_score(
+                sightline_height,
+                blocker_base,
+                feature.height_m(),
+                650.0,
+            );
+            if intersection <= 0.0 {
+                return;
+            }
+            let distance_factor =
+                clamp(1.0 - feature.distance_km() / boundary.distance_km().max(1.0));
+            let layer_factor = if feature.pressure_hpa() >= boundary.pressure_hpa() {
+                1.0
+            } else {
+                0.55
+            };
+            legacy_risk = legacy_risk
+                .max(opacity * intersection * layer_factor * (0.55 + 0.45 * distance_factor));
+        },
+    );
     let sightline_risk = observer_sightline_blocking_risk(
         features,
         index,
@@ -4016,40 +4036,44 @@ fn boundary_clear_slot_score(
 ) -> f64 {
     let boundary = &features[boundary_position];
     let mut max_penalty = 0.0f64;
-    for position in index.query(
+    index.for_each_in_query(
         &[(boundary.bearing_deg(), 18.0), (solar_azimuth_deg, 22.0)],
         15.0,
         (boundary.distance_km() - 8.0).max(15.0),
         true,
-    ) {
-        if position == boundary_position {
-            continue;
-        }
-        let feature = &features[position];
-        if feature.pressure_hpa() < boundary.pressure_hpa() {
-            continue;
-        }
-        if feature.distance_km() < 15.0 || feature.distance_km() >= boundary.distance_km() - 8.0 {
-            continue;
-        }
-        if angular_difference_deg(feature.bearing_deg(), boundary.bearing_deg()) > 18.0
-            && angular_difference_deg(feature.bearing_deg(), solar_azimuth_deg) > 22.0
-        {
-            continue;
-        }
-        let opacity = feature.blocker_opacity();
-        if opacity <= 0.0 {
-            continue;
-        }
-        let distance_factor = clamp(1.0 - feature.distance_km() / boundary.distance_km().max(1.0));
-        let lower_layer_factor = if feature.pressure_hpa() >= 700 {
-            1.0
-        } else {
-            0.72
-        };
-        max_penalty =
-            max_penalty.max(opacity * lower_layer_factor * (0.55 + 0.45 * distance_factor));
-    }
+        |position| {
+            if position == boundary_position {
+                return;
+            }
+            let feature = &features[position];
+            if feature.pressure_hpa() < boundary.pressure_hpa() {
+                return;
+            }
+            if feature.distance_km() < 15.0
+                || feature.distance_km() >= boundary.distance_km() - 8.0
+            {
+                return;
+            }
+            if angular_difference_deg(feature.bearing_deg(), boundary.bearing_deg()) > 18.0
+                && angular_difference_deg(feature.bearing_deg(), solar_azimuth_deg) > 22.0
+            {
+                return;
+            }
+            let opacity = feature.blocker_opacity();
+            if opacity <= 0.0 {
+                return;
+            }
+            let distance_factor =
+                clamp(1.0 - feature.distance_km() / boundary.distance_km().max(1.0));
+            let lower_layer_factor = if feature.pressure_hpa() >= 700 {
+                1.0
+            } else {
+                0.72
+            };
+            max_penalty =
+                max_penalty.max(opacity * lower_layer_factor * (0.55 + 0.45 * distance_factor));
+        },
+    );
     clamp(1.0 - max_penalty)
 }
 

@@ -491,7 +491,7 @@ impl SidecarIndex {
             if !name.starts_with(prefix) {
                 break;
             }
-            if candidate.as_path() != path {
+            if name.as_bytes().get(prefix.len()) == Some(&b'.') && candidate.as_path() != path {
                 out.push(candidate.clone());
             }
         }
@@ -582,7 +582,7 @@ fn satellite_scan(path: &Path) -> Option<DateTime<Utc>> {
     } else {
         name
     };
-    if value.len() >= 16 && value.as_bytes().get(8) == Some(&b'T') {
+    if value.is_ascii() && value.len() >= 16 && value.as_bytes().get(8) == Some(&b'T') {
         if let Ok(time) = NaiveDateTime::parse_from_str(&value[..15], "%Y%m%dT%H%M%S") {
             return Some(time.and_utc());
         }
@@ -665,6 +665,11 @@ fn referenced_maps(report_roots: &[PathBuf], map_root: &Path) -> Result<BTreeSet
     for root in report_roots {
         for path in walk(root)? {
             if path.extension().and_then(|v| v.to_str()) != Some("json") {
+                continue;
+            }
+            if !fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() <= 32 * 1024 * 1024)
+            {
                 continue;
             }
             let bytes = match fs::read(&path) {
@@ -805,6 +810,11 @@ pub(crate) fn snapshot_map_refs(root: &Path, map_root: &Path) -> Result<BTreeSet
         if snapshot_sha(path.file_name().and_then(|v| v.to_str()).unwrap_or("")).is_none() {
             continue;
         }
+        if !fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= 64 * 1024 * 1024)
+        {
+            continue;
+        }
         let bytes = match fs::read(&path) {
             Ok(bytes) if bytes.len() <= 64 * 1024 * 1024 => bytes,
             _ => continue,
@@ -909,7 +919,9 @@ pub fn apply(workspace: &Path, payload: &Value) -> Result<Value, String> {
         satellite_root.join(".rust-bundles"),
         satellite_root.join(".rust-advection"),
     ] {
-        if intermediate.is_dir() && !tree_has_active_lock(&intermediate) {
+        if fs::symlink_metadata(&intermediate).is_ok_and(|meta| meta.file_type().is_dir())
+            && !tree_has_active_lock(&intermediate)
+        {
             let bytes = tree_bytes(&intermediate).unwrap_or(0);
             if fs::remove_dir_all(&intermediate).is_ok() {
                 summary.add_removed(&intermediate, bytes);

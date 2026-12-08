@@ -409,7 +409,7 @@ pub fn parse_grads_time(text: &str) -> Result<DateTime<Utc>, String> {
             0,
         ),
     };
-    if hour > 23 || minute > 59 || date_part.len() < 8 {
+    if hour > 23 || minute > 59 || date_part.len() < 8 || !date_part.is_ascii() {
         return Err(format!("invalid GrADS date/time bounds: {text}"));
     }
     // e.g. 25nov2026 or 5nov2026
@@ -1803,7 +1803,7 @@ pub(crate) fn download_targets_with_base(
                         let _ = first_error
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .replace(e);
+                            .get_or_insert(e);
                     }
                 }
             });

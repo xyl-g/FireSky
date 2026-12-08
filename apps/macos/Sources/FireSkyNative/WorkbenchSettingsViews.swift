@@ -1115,7 +1115,7 @@ struct SettingsView: View {
                     NSWorkspace.shared.open(URL(fileURLWithPath: store.workspace))
                 }
                 Spacer()
-                Button(L10n.t("重新连接"), systemImage: "arrow.clockwise") { Task { await store.connect() } }
+                Button(L10n.t("重新连接"), systemImage: "arrow.clockwise") { Task { await store.reconnect() } }
                     .disabled(store.busy || store.probingDownloads)
                     .help(L10n.t("重新连接引擎"))
             }
@@ -1226,6 +1226,29 @@ struct SettingsView: View {
                 Divider().opacity(0.5).padding(.leading, 46)
 
                 settingsRow(
+                    symbol: "sun.haze",
+                    title: L10n.text("太阳云层透射模型", "Solar Cloud Transmission Model"),
+                    subtitle: L10n.text(
+                        "Legacy 为当前校准默认；ER-Markov 为实验性两态物理模型（中低云遮挡更严，切换后结果缓存自动隔离）。",
+                        "Legacy is the calibrated default; ER-Markov is an experimental two-state model (stricter on mid/low clouds; result cache is isolated)."
+                    )
+                ) {
+                    Picker("", selection: Binding(
+                        get: { store.solarCloudModel },
+                        set: { store.setSolarCloudModel($0) }
+                    )) {
+                        Text(L10n.text("Legacy（默认）", "Legacy (Default)")).tag("legacy")
+                        Text(L10n.text("ER-Markov（实验）", "ER-Markov (Exp)")).tag("er_markov")
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 248)
+                    .disabled(store.busy)
+                    .accessibilityLabel(L10n.text("太阳云层透射模型", "Solar Cloud Transmission Model"))
+                }
+
+                Divider().opacity(0.5).padding(.leading, 46)
+
+                settingsRow(
                     symbol: "folder.badge.gearshape",
                     title: L10n.text("当前工作区", "Active Workspace"),
                     subtitle: store.workspace.isEmpty ? L10n.t("数据目录未设置") : store.workspace
@@ -1248,7 +1271,7 @@ struct SettingsView: View {
                         : L10n.text("当前未连接，可尝试重新建立连接", "Offline — reconnect to restore engine")
                 ) {
                     Button(L10n.t("重新连接")) {
-                        Task { await store.connect() }
+                        Task { await store.reconnect() }
                     }
                     .disabled(store.busy || store.probingDownloads)
                 }
@@ -1377,7 +1400,7 @@ struct SettingsView: View {
                             String(format: "Took %.0f min %.0f s", seconds / 60, seconds.truncatingRemainder(dividingBy: 60)))
                 : L10n.text(String(format: "耗时 %.0f 秒", seconds), String(format: "Took %.0f s", seconds)))
         }
-        let live = (store.dataSyncRunning && store.dataSyncActiveSource == name)
+        let live = store.dataSyncRunning
             ? (store.dataSyncProgress[name] as? JSONObject)
             : (inProgress ? (state["live_progress"] as? JSONObject) : nil)
         let isSyncing = inProgress || live != nil
@@ -1401,7 +1424,16 @@ struct SettingsView: View {
         return HStack(alignment: .top, spacing: 12) {
             Text(label).font(.callout.weight(.medium)).frame(width: 108, alignment: .leading)
             VStack(alignment: .leading, spacing: 4) {
-                if let livePercent, live != nil, livePercent > 0 {
+                if let livePercent, live != nil, livePercent >= 100 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                        Text(liveMessage.isEmpty ? L10n.t("本轮已完成") : liveMessage)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else if let livePercent, live != nil, livePercent > 0 {
                     HStack(spacing: 8) {
                         ProgressView(value: livePercent, total: 100).frame(width: 100)
                         Text("\(Int(livePercent))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)

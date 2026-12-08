@@ -809,6 +809,8 @@ public sealed partial class MainWindow : Window
     private static string TagOf(object? item) => (item as ComboBoxItem)?.Tag?.ToString()
         ?? (item as RadioButton)?.Tag?.ToString() ?? (item as FrameworkElement)?.Name ?? "";
 
+    private static double? FiniteOrNull(double value) => double.IsFinite(value) ? value : null;
+
     private void SaveSession()
     {
         if (restoringSession) return;
@@ -817,8 +819,8 @@ public sealed partial class MainWindow : Window
         {
             ["name"] = LocationName.Text,
             ["note"] = SpotNoteBox?.Text?.Trim() ?? "",
-            ["lat"] = Latitude.Value, ["lon"] = Longitude.Value,
-            ["elevation_m"] = Elevation.Value,
+            ["lat"] = FiniteOrNull(Latitude.Value), ["lon"] = FiniteOrNull(Longitude.Value),
+            ["elevation_m"] = FiniteOrNull(Elevation.Value),
             ["timezone_name"] = Timezone.Text,
             ["metadata_ready"] = MetadataReady.IsChecked == true,
             ["date"] = TargetDate.Date?.ToUnixTimeSeconds(),
@@ -827,7 +829,8 @@ public sealed partial class MainWindow : Window
             ["page"] = page,
             ["selected_regions"] = new JsonArray(selectedRegions.OrderBy(v => v).Select(v => JsonValue.Create(v)).ToArray<JsonNode>()),
             ["custom_region"] = customRegion,
-            ["west"] = West.Value, ["east"] = East.Value, ["south"] = South.Value, ["north"] = North.Value,
+            ["west"] = FiniteOrNull(West.Value), ["east"] = FiniteOrNull(East.Value),
+            ["south"] = FiniteOrNull(South.Value), ["north"] = FiniteOrNull(North.Value),
         };
         Directory.CreateDirectory(Path.GetDirectoryName(settingsFile)!);
         File.WriteAllText(settingsFile, saved.ToJsonString());
@@ -1490,6 +1493,11 @@ public sealed partial class MainWindow : Window
         if (MetadataReady.IsChecked != true)
         {
             Fail(new InvalidOperationException(L10n.T("请先确认海拔与时区，再收藏该地点。")));
+            return;
+        }
+        if (!double.IsFinite(Latitude.Value) || !double.IsFinite(Longitude.Value) || !double.IsFinite(Elevation.Value))
+        {
+            Fail(new InvalidOperationException(L10n.T("经度、纬度或海拔无效，无法收藏。")));
             return;
         }
         favorites.RemoveAll(favorite =>

@@ -1160,6 +1160,7 @@ fn terrain(
             timeout_seconds: 90.,
             lock_timeout_seconds: 30.,
             download_attempts: 3,
+            include_sounding_levels: None,
         })?;
         for &hour in hours {
             let attempt = || -> Result<Option<GfsGrid>, String> {
@@ -1167,7 +1168,14 @@ fn terrain(
                 // segment must be cached before terrain can be sampled.
                 let mut paths = Vec::new();
                 for part in gfs_data::request_bboxes(bbox, "0p25")? {
-                    let url = gfs_data::build_url(cycle, hour, Some(part), "0p25", false)?;
+                    let url = gfs_data::build_url_with_sounding(
+                        cycle,
+                        hour,
+                        Some(part),
+                        "0p25",
+                        false,
+                        crate::sounding::enabled(None, !input.regional),
+                    )?;
                     match client.find(cycle, hour, Some(part), Some(&url))? {
                         Some(path) => paths.push(path),
                         None => return Ok(None),

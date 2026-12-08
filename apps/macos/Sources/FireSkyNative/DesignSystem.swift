@@ -81,9 +81,14 @@ enum FSDesign {
         }
     }
 
-    /// 卡片阴影使用蓝灰色而非纯黑，避免深色模式出现脏灰边。
+    /// 卡片环境阴影：浅色下保持轻薄通透，避免脏灰晕染；深色下用纯黑提供层次。
     static func cardShadow(dark: Bool) -> Color {
-        dark ? Color.black.opacity(0.30) : Color(0x2A, 0x3C, 0x58).opacity(0.10)
+        dark ? Color.black.opacity(0.24) : Color(0x1E, 0x2B, 0x42).opacity(0.045)
+    }
+
+    /// 卡片紧贴底边的 1pt 接触阴影，让轻阴影下边缘依然利落清晰。
+    static func cardContactShadow(dark: Bool) -> Color {
+        dark ? Color.black.opacity(0.18) : Color(0x1E, 0x2B, 0x42).opacity(0.035)
     }
 
     /// 卡片 hairline 边框（旧调用保留，已改为蓝灰色系）。
@@ -315,35 +320,45 @@ struct FireSkySurface: ViewModifier {
 
     @ViewBuilder
     private var surfaceBackground: some View {
-        let shadowColor = usesShadow ? FSDesign.cardShadow(dark: scheme == .dark) : Color.clear
-        let shadowRadius: CGFloat = usesShadow ? (role == .content ? 14 : 8) : 0
-        let shadowY: CGFloat = usesShadow ? (role == .content ? 5 : 3) : 0
+        let dark = scheme == .dark
+        let shadowColor = usesShadow ? FSDesign.cardShadow(dark: dark) : Color.clear
+        let contactColor = usesShadow ? FSDesign.cardContactShadow(dark: dark) : Color.clear
+        let shadowRadius: CGFloat = usesShadow ? (role == .overlay ? 10 : role == .content ? 6 : 3) : 0
+        let shadowY: CGFloat = usesShadow ? (role == .overlay ? 4 : role == .content ? 2 : 1) : 0
+        let contactRadius: CGFloat = usesShadow ? 1 : 0
+        let contactY: CGFloat = usesShadow ? 0.5 : 0
         if usesSystemMaterial {
             #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 Color.clear.glassEffect(.regular, in: .rect(cornerRadius: radius))
+                    .shadow(color: contactColor, radius: contactRadius, y: contactY)
                     .shadow(color: shadowColor, radius: shadowRadius, y: shadowY)
             } else {
                 RoundedRectangle(cornerRadius: radius).fill(.regularMaterial)
+                    .shadow(color: contactColor, radius: contactRadius, y: contactY)
                     .shadow(color: shadowColor, radius: shadowRadius, y: shadowY)
             }
             #else
             RoundedRectangle(cornerRadius: radius).fill(.regularMaterial)
+                .shadow(color: contactColor, radius: contactRadius, y: contactY)
                 .shadow(color: shadowColor, radius: shadowRadius, y: shadowY)
             #endif
         } else if usesTranslucentContent {
             let tintOpacity: Double = role == .content
-                ? (scheme == .dark ? 0.66 : 0.72)
-                : (scheme == .dark ? 0.56 : 0.64)
+                ? (dark ? 0.68 : 0.78)
+                : (dark ? 0.58 : 0.68)
             RoundedRectangle(cornerRadius: radius)
                 .fill(role == .content ? AnyShapeStyle(.regularMaterial) : AnyShapeStyle(.thinMaterial))
                 .overlay {
                     RoundedRectangle(cornerRadius: radius)
                         .fill(solidFill.opacity(tintOpacity))
                 }
+                .compositingGroup()
+                .shadow(color: contactColor, radius: contactRadius, y: contactY)
                 .shadow(color: shadowColor, radius: shadowRadius, y: shadowY)
         } else {
             RoundedRectangle(cornerRadius: radius).fill(solidFill)
+                .shadow(color: contactColor, radius: contactRadius, y: contactY)
                 .shadow(color: shadowColor, radius: shadowRadius, y: shadowY)
         }
     }
@@ -356,15 +371,15 @@ struct FireSkySurface: ViewModifier {
         } else if usesTranslucentContent && !emphasized {
             let topHighlight = scheme == .dark
                 ? Color.white.opacity(0.14)
-                : Color.white.opacity(0.82)
+                : Color.white.opacity(0.76)
             let bottomStroke = scheme == .dark
-                ? Color(0x4B, 0x5D, 0x78).opacity(0.38)
-                : Color(0xC9, 0xD5, 0xE1).opacity(0.58)
+                ? Color(0x4B, 0x5D, 0x78).opacity(0.42)
+                : Color(0xC2, 0xCE, 0xDC).opacity(0.68)
             RoundedRectangle(cornerRadius: radius)
                 .strokeBorder(
                     LinearGradient(colors: [topHighlight, bottomStroke],
                                    startPoint: .top, endPoint: .bottom),
-                    lineWidth: 0.75
+                    lineWidth: 0.8
                 )
         } else {
             RoundedRectangle(cornerRadius: radius)

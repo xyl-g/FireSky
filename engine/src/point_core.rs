@@ -326,25 +326,22 @@ fn equal_number(v: &Value, expected: f64, field: &str) -> Result<(), String> {
     ensure(number(v, field)? == expected, field)
 }
 fn integer(v: &Value, low: f64, high: Option<f64>, field: &str) -> Result<(), String> {
-    let digits = v
+    let n = v
         .as_number()
         .and_then(json_integer)
         .ok_or_else(|| format!("{field} must be an integer"))?;
-    // Support counts are Python integers, not finite floating-point fields.
-    // Values outside i64 can only satisfy these small bounds when positive
+    // Support counts are integers, not finite floating-point fields.
+    // Values above i64::MAX can only satisfy these small bounds when positive
     // and unbounded above.
-    match digits.parse::<i64>() {
+    match i64::try_from(n) {
         Ok(n) => ensure(n as f64 >= low && high.is_none_or(|h| n as f64 <= h), field),
-        Err(_) => ensure(!digits.starts_with('-') && high.is_none(), field),
+        Err(_) => ensure(n >= 0 && high.is_none(), field),
     }
 }
-fn json_integer(v: &serde_json::Number) -> Option<String> {
-    let s = v.to_string();
-    if s.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
-        None
-    } else {
-        Some(if s == "-0" { "0".into() } else { s })
-    }
+fn json_integer(v: &serde_json::Number) -> Option<i128> {
+    v.as_i64()
+        .map(i128::from)
+        .or_else(|| v.as_u64().map(i128::from))
 }
 fn fields_range(m: &Map<String, Value>, fields: &str, low: f64, high: f64) -> Result<(), String> {
     for k in fields.split_ascii_whitespace() {
@@ -375,19 +372,19 @@ fn python_equal(a: &Value, b: &Value) -> bool {
             (Some(i), None) => b.as_f64().is_some_and(|v| {
                 v.is_finite()
                     && v.fract() == 0.0
-                    && i == if v == 0.0 {
-                        "0".into()
+                    && if v == 0.0 {
+                        i == 0
                     } else {
-                        format!("{v:.0}")
+                        i.to_string() == format!("{v:.0}")
                     }
             }),
             (None, Some(i)) => a.as_f64().is_some_and(|v| {
                 v.is_finite()
                     && v.fract() == 0.0
-                    && i == if v == 0.0 {
-                        "0".into()
+                    && if v == 0.0 {
+                        i == 0
                     } else {
-                        format!("{v:.0}")
+                        i.to_string() == format!("{v:.0}")
                     }
             }),
             (None, None) => a.as_f64() == b.as_f64(),
@@ -1192,8 +1189,10 @@ mod tests {
         fn value(s: &str) -> Value {
             serde_json::from_str(s).unwrap()
         }
+        // Without serde_json/arbitrary_precision, exact integer comparison covers i64..=u64.
         assert!(python_equal(&value("1"), &value("1.0")));
         assert!(python_equal(&value("true"), &value("1.0")));
+        assert!(python_equal(&value("-0"), &value("0")));
         assert!(python_equal(&value("-0"), &value("0.0")));
         assert!(python_equal(
             &value("9007199254740992"),
@@ -1204,12 +1203,13 @@ mod tests {
             &value("9007199254740992.0")
         ));
         assert!(!python_equal(
-            &value("18446744073709551616"),
-            &value("18446744073709551617")
+            &value("18446744073709551614"),
+            &value("18446744073709551615")
         ));
-        let huge = value(&format!("1{}", "0".repeat(400)));
-        assert!(integer(&huge, -1.0, None, "support").is_ok());
-        assert!(integer(&huge, 0.0, Some(8.0), "class").is_err());
+        let u64_max = value("18446744073709551615");
+        assert!(integer(&u64_max, -1.0, None, "support").is_ok());
+        assert!(integer(&u64_max, 0.0, Some(8.0), "class").is_err());
+        assert!(serde_json::from_str::<Value>(&format!("1{}", "0".repeat(400))).is_err());
         assert!(integer(&value("-9223372036854775809"), -1.0, None, "support").is_err());
         assert!(integer(&value("3.0"), -1.0, None, "support").is_err());
         assert!(integer(&value("true"), -1.0, None, "support").is_err());

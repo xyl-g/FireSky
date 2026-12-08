@@ -154,20 +154,53 @@ struct ForecastComparison {
         return true
     }
 
+    private static let formatterLock = NSLock()
+    private static let sharedISO: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private static let sharedISOFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static var localFormatters: [String: DateFormatter] = [:]
+
+    static func parseISO8601(_ raw: String) -> Date? {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return sharedISO.date(from: raw) ?? sharedISOFractional.date(from: raw)
+    }
+
+    private static func parseStepDate(_ step: [String: Any], timezone: String) -> Date? {
+        let utc = step["valid_time_utc"] as? String
+        let label = utc ?? step["valid_time_local"] as? String ?? ""
+        guard !label.isEmpty else { return nil }
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        if let date = sharedISO.date(from: label) ?? sharedISOFractional.date(from: label) {
+            return date
+        }
+        guard utc == nil else { return nil }
+        let local: DateFormatter
+        if let cached = localFormatters[timezone] {
+            local = cached
+        } else {
+            let created = stepLocalFormatter(timezone)
+            if localFormatters.count > 16 { localFormatters.removeAll() }
+            localFormatters[timezone] = created
+            local = created
+        }
+        return local.date(from: label)
+    }
+
     static func curve(report: [String: Any]?, model: String, timezone: String) -> [ForecastCurvePoint] {
-        let iso = ISO8601DateFormatter()
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let local = DateFormatter()
-        local.calendar = Calendar(identifier: .gregorian)
-        local.locale = Locale(identifier: "en_US_POSIX")
-        local.timeZone = TimeZone(identifier: timezone) ?? .current
-        local.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
         var points: [ForecastCurvePoint] = []
         var segment = 0
         var seen: Set<Date> = []
         for step in report?["steps"] as? [[String: Any]] ?? [] {
-            let time = Self.stepDate(step, iso: iso, fractional: fractional, local: local)
+            let time = Self.parseStepDate(step, timezone: timezone)
             guard let time, Self.isStepValid(step),
                   let quality = step["instant_quality_index"] as? NSNumber,
                   quality.doubleValue.isFinite else {
@@ -190,16 +223,13 @@ struct ForecastComparison {
             ("ratio", "forward_burnable_cloud_ratio"),
             ("transmission", "observer_return_transmission"),
         ]
-        let iso = ISO8601DateFormatter()
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let local = Self.stepLocalFormatter(timezone)
+        let steps = report?["steps"] as? [[String: Any]] ?? []
+        let parsedDates = steps.map { Self.parseStepDate($0, timezone: timezone) }
         var points: [ForecastRatioPoint] = []
         for (kind, key) in kinds {
             var segment = 0
             var seen: Set<Date> = []
-            for step in report?["steps"] as? [[String: Any]] ?? [] {
-                let time = Self.stepDate(step, iso: iso, fractional: fractional, local: local)
+            for (step, time) in zip(steps, parsedDates) {
                 guard let time, Self.isStepValid(step),
                       let value = step[key] as? NSNumber, value.doubleValue.isFinite else {
                     segment += 1
@@ -216,15 +246,11 @@ struct ForecastComparison {
     }
 
     static func aodCurve(report: [String: Any]?, model: String, timezone: String) -> [ForecastCurvePoint] {
-        let iso = ISO8601DateFormatter()
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let local = Self.stepLocalFormatter(timezone)
         var points: [ForecastCurvePoint] = []
         var segment = 0
         var seen: Set<Date> = []
         for step in report?["steps"] as? [[String: Any]] ?? [] {
-            let time = Self.stepDate(step, iso: iso, fractional: fractional, local: local)
+            let time = Self.parseStepDate(step, timezone: timezone)
             guard let time, Self.isStepValid(step),
                   let aod = step["quality_aod550"] as? NSNumber,
                   aod.doubleValue.isFinite, aod.doubleValue >= 0 else {

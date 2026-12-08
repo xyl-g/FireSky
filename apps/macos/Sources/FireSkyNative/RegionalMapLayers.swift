@@ -39,6 +39,23 @@ enum RegionalPalette {
         let alpha = t <= 0.001 ? 12 : Int((42 + 190 * sqrt(t)).rounded())
         return RegionalFill(red: red, green: green, blue: blue, alpha: alpha)
     }
+
+    /// Precomputed 512-entry premultiplied RGBA lookup table for quality in [0, 2.5].
+    static let smoothRGBA: [UInt8] = {
+        let count = 512
+        var table = [UInt8](repeating: 0, count: count * 4)
+        for i in 0..<count {
+            let q = Double(i) / Double(count - 1) * 2.5
+            let f = fill(q)
+            let a = Double(f.alpha) / 255.0
+            let idx = i * 4
+            table[idx] = UInt8(min(255, max(0, Int((Double(f.red) * a).rounded()))))
+            table[idx + 1] = UInt8(min(255, max(0, Int((Double(f.green) * a).rounded()))))
+            table[idx + 2] = UInt8(min(255, max(0, Int((Double(f.blue) * a).rounded()))))
+            table[idx + 3] = UInt8(min(255, max(0, f.alpha)))
+        }
+        return table
+    }()
 }
 
 struct RegionalFill: Hashable {
@@ -66,7 +83,8 @@ struct RegionalMapLayers: @unchecked Sendable {
             styles[ObjectIdentifier(overlay)] = style
         }
         var missing: [MKPolygon] = []
-        if smooth, let smoothOverlay = try buildSmoothOverlay(cells: cells) {
+        let wrapsAntimeridian = areas.contains { GridBounds($0).map { $0.east < $0.west } ?? false }
+        if smooth, !wrapsAntimeridian, let smoothOverlay = try buildSmoothOverlay(cells: cells) {
             append(smoothOverlay, .smooth)
             for (index, cell) in cells.enumerated() where cell.quality == nil {
                 if index % 256 == 0 { try Task.checkCancellation() }
@@ -250,6 +268,29 @@ struct RegionalMapLayers: @unchecked Sendable {
         let width = max(16, Int((Double(rawWidth) / scaleDown).rounded()))
         let height = max(16, Int((Double(rawHeight) / scaleDown).rounded()))
 
+        struct ColSample {
+            let cNearest: Int
+            let c0: Int
+            let c1: Int
+            let tx: Double
+            let valid: Bool
+        }
+        let colSamples: [ColSample] = (0..<width).map { px in
+            let fracX = (Double(px) + 0.5) / Double(width)
+            let lon = west + fracX * (east - west)
+            let cFloat = (lon - minLon) / step
+            let cNearest = Int(cFloat.rounded())
+            guard cNearest >= 0, cNearest < cols else {
+                return ColSample(cNearest: 0, c0: 0, c1: 0, tx: 0, valid: false)
+            }
+            let c0 = max(0, min(cols - 1, Int(floor(cFloat))))
+            let c1 = max(0, min(cols - 1, c0 + 1))
+            let tx = max(0, min(1, cFloat - Double(c0)))
+            return ColSample(cNearest: cNearest, c0: c0, c1: c1, tx: tx, valid: true)
+        }
+        let lut = RegionalPalette.smoothRGBA
+        let lutScale = 511.0 / 2.5
+
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         for py in 0..<height {
             if py % 32 == 0 { try Task.checkCancellation() }
@@ -262,44 +303,42 @@ struct RegionalMapLayers: @unchecked Sendable {
             let r0 = max(0, min(rows - 1, Int(floor(rFloat))))
             let r1 = max(0, min(rows - 1, r0 + 1))
             let ty = max(0, min(1, rFloat - Double(r0)))
+            let oneMinusTy = 1 - ty
+            let rowNearestOffset = rNearest * cols
+            let row0Offset = r0 * cols
+            let row1Offset = r1 * cols
+            let pyRowOffset = py * width
 
             for px in 0..<width {
-                let fracX = (Double(px) + 0.5) / Double(width)
-                let lon = west + fracX * (east - west)
-                let cFloat = (lon - minLon) / step
-                let cNearest = Int(cFloat.rounded())
-                guard cNearest >= 0, cNearest < cols else { continue }
+                let cs = colSamples[px]
+                guard cs.valid else { continue }
                 // Preserve missing-cell transparency strictly: never paint over a missing cell.
-                guard !grid[rNearest * cols + cNearest].isNaN else { continue }
+                guard !grid[rowNearestOffset + cs.cNearest].isNaN else { continue }
 
-                let c0 = max(0, min(cols - 1, Int(floor(cFloat))))
-                let c1 = max(0, min(cols - 1, c0 + 1))
-                let tx = max(0, min(1, cFloat - Double(c0)))
-
+                let tx = cs.tx
                 let oneMinusTx = 1 - tx
-                let oneMinusTy = 1 - ty
                 var sum = 0.0
                 var weight = 0.0
-                let v00 = grid[r0 * cols + c0]
+                let v00 = grid[row0Offset + cs.c0]
                 let w00 = oneMinusTx * oneMinusTy
                 if !v00.isNaN && w00 > 0 { sum += v00 * w00; weight += w00 }
-                let v01 = grid[r0 * cols + c1]
+                let v01 = grid[row0Offset + cs.c1]
                 let w01 = tx * oneMinusTy
                 if !v01.isNaN && w01 > 0 { sum += v01 * w01; weight += w01 }
-                let v10 = grid[r1 * cols + c0]
+                let v10 = grid[row1Offset + cs.c0]
                 let w10 = oneMinusTx * ty
                 if !v10.isNaN && w10 > 0 { sum += v10 * w10; weight += w10 }
-                let v11 = grid[r1 * cols + c1]
+                let v11 = grid[row1Offset + cs.c1]
                 let w11 = tx * ty
                 if !v11.isNaN && w11 > 0 { sum += v11 * w11; weight += w11 }
                 guard weight > 0 else { continue }
-                let fill = RegionalPalette.fill(sum / weight)
-                let idx = (py * width + px) * 4
-                let a = Double(fill.alpha) / 255.0
-                pixels[idx] = UInt8(min(255, max(0, Int((Double(fill.red) * a).rounded()))))
-                pixels[idx + 1] = UInt8(min(255, max(0, Int((Double(fill.green) * a).rounded()))))
-                pixels[idx + 2] = UInt8(min(255, max(0, Int((Double(fill.blue) * a).rounded()))))
-                pixels[idx + 3] = UInt8(min(255, max(0, fill.alpha)))
+                let q = sum / weight
+                let lutIdx = min(511, max(0, Int((q * lutScale).rounded()))) * 4
+                let idx = (pyRowOffset + px) * 4
+                pixels[idx] = lut[lutIdx]
+                pixels[idx + 1] = lut[lutIdx + 1]
+                pixels[idx + 2] = lut[lutIdx + 2]
+                pixels[idx + 3] = lut[lutIdx + 3]
             }
         }
 

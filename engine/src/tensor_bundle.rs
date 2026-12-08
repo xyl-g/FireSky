@@ -361,6 +361,12 @@ impl<M: serde::de::DeserializeOwned> F32Bundle<M> {
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         self.manifest.arrays.keys().map(String::as_str)
     }
+    pub(crate) fn shape(&self, name: &str) -> Option<&[u64]> {
+        self.manifest
+            .arrays
+            .get(name)
+            .map(|entry| entry.shape.as_slice())
+    }
     pub(crate) fn rows<const W: usize>(
         &self,
         name: &str,
@@ -424,6 +430,7 @@ pub(crate) struct ProfileTensor {
     identity: SourceIdentity,
     entry: ArrayEntry,
     families_entry: ArrayEntry,
+    sounding_entries: BTreeMap<String, ArrayEntry>,
     metadata: Value,
 }
 
@@ -477,7 +484,16 @@ impl ProfileTensor {
             || manifest.kind != "regional-profiles-v2"
             || !manifest.metadata.is_object()
             || !valid_sha(&manifest.source.sha256)
-            || manifest.arrays.len() != 2
+            || manifest.arrays.keys().any(|name| {
+                !matches!(
+                    name.as_str(),
+                    "profiles"
+                        | "families"
+                        | "sounding_surface"
+                        | "sounding_extra"
+                        | "sounding_extra_levels_hpa"
+                )
+            })
         {
             return Err("incompatible profile manifest".into());
         }
@@ -489,6 +505,39 @@ impl ProfileTensor {
             .arrays
             .remove("families")
             .ok_or("missing families array")?;
+        for (name, optional) in &manifest.arrays {
+            let valid_shape = match name.as_str() {
+                "sounding_surface" => optional.shape == [cells as u64, 5],
+                "sounding_extra_levels_hpa" => {
+                    optional.shape.len() == 1 && (1..=6).contains(&optional.shape[0])
+                }
+                "sounding_extra" => {
+                    optional.shape.len() == 3
+                        && optional.shape[0] == cells as u64
+                        && (1..=6).contains(&optional.shape[1])
+                        && optional.shape[2] == 5
+                }
+                _ => false,
+            };
+            if !valid_shape
+                || optional.file != format!("{name}.npy")
+                || optional.dtype != "<f4"
+                || !valid_sha(&optional.sha256)
+                || optional.bytes > MAX_BUNDLE_BYTES
+            {
+                return Err("invalid optional sounding tensor descriptor".into());
+            }
+        }
+        if manifest.arrays.contains_key("sounding_extra")
+            != manifest.arrays.contains_key("sounding_extra_levels_hpa")
+            || manifest
+                .arrays
+                .get("sounding_extra")
+                .zip(manifest.arrays.get("sounding_extra_levels_hpa"))
+                .is_some_and(|(extra, levels)| extra.shape[1] != levels.shape[0])
+        {
+            return Err("sounding pressure axis does not match extra levels".into());
+        }
         if entry.file != "profiles.npy"
             || entry.dtype != "<f4"
             || entry.shape != [cells as u64, levels as u64, 24]
@@ -509,6 +558,7 @@ impl ProfileTensor {
             identity,
             entry,
             families_entry,
+            sounding_entries: manifest.arrays,
             metadata: manifest.metadata,
         })
     }
@@ -534,6 +584,78 @@ impl ProfileTensor {
             return Err("profile frame does not match its declared time/pressure axes".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn sounding_cells(
+        &self,
+        cells: &[usize],
+    ) -> Result<Option<crate::sounding::Arrays>, String> {
+        if self.sounding_entries.is_empty() {
+            return Ok(None);
+        }
+        if cells.is_empty()
+            || cells.len() > 4
+            || cells
+                .iter()
+                .any(|&cell| cell >= self.entry.shape[0] as usize)
+            || cells.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err("sounding reads require at most four unique origin cells".into());
+        }
+        let read = |name: &str, width: usize| -> Result<Option<Vec<f32>>, String> {
+            let Some(entry) = self.sounding_entries.get(name) else {
+                return Ok(None);
+            };
+            let (mut file, identity) = open_float_array(self.path.parent().unwrap(), entry)?;
+            let mut values = Vec::with_capacity(cells.len() * width);
+            {
+                let mut reader = npyz::NpyFile::new(BufReader::new(&mut file))
+                    .map_err(|e| e.to_string())?
+                    .data::<f32>()
+                    .map_err(|e| e.to_string())?;
+                let indices: Vec<_> = if name == "sounding_extra_levels_hpa" {
+                    vec![0]
+                } else {
+                    cells.to_vec()
+                };
+                for cell in indices {
+                    reader
+                        .seek_to((cell * width) as u64)
+                        .map_err(|e| e.to_string())?;
+                    for _ in 0..width {
+                        values.push(
+                            reader
+                                .next()
+                                .ok_or("truncated sounding array")?
+                                .map_err(|e| e.to_string())?,
+                        );
+                    }
+                }
+            }
+            if file_identity(&mut file)? != identity {
+                return Err("sounding array changed while reading".into());
+            }
+            Ok(Some(values))
+        };
+        let k = self
+            .sounding_entries
+            .get("sounding_extra_levels_hpa")
+            .map_or(0, |entry| entry.shape[0] as usize);
+        let levels = read("sounding_extra_levels_hpa", k)?.unwrap_or_default();
+        if levels
+            .iter()
+            .any(|v| !v.is_finite() || *v <= 0.0 || *v > 1100.0 || v.fract() != 0.0)
+            || levels.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err("invalid sounding pressure axis".into());
+        }
+        let data = crate::sounding::Arrays {
+            surface: read("sounding_surface", 5)?,
+            levels_hpa: levels.iter().map(|v| *v as i32).collect(),
+            extra: read("sounding_extra", k * 5)?.unwrap_or_default(),
+        };
+        self.revalidate_manifest()?;
+        Ok(Some(data))
     }
 
     pub(crate) fn load(&self) -> Result<Vec<f32>, String> {
@@ -659,7 +781,10 @@ impl ProfileTensor {
 
     pub(crate) fn revalidate(&self) -> Result<(), String> {
         self.revalidate_manifest()?;
-        for entry in [&self.entry, &self.families_entry] {
+        for entry in [&self.entry, &self.families_entry]
+            .into_iter()
+            .chain(self.sounding_entries.values())
+        {
             let actual = file_identity(&mut regular_file(
                 &self.path.parent().unwrap().join(&entry.file),
             )?)?;
@@ -872,7 +997,9 @@ impl BundleWriter {
         &mut self,
         name: &str,
         extension: &str,
-        serialize: impl FnOnce(&mut LimitedWriter<BufWriter<File>>) -> Result<(), String>,
+        serialize: impl FnOnce(
+            &mut LimitedWriter<BufWriter<HashingWriter<File>>>,
+        ) -> Result<(), String>,
     ) -> Result<SourceIdentity, String> {
         if name.is_empty()
             || name.len() > 64
@@ -889,19 +1016,18 @@ impl BundleWriter {
             .map_err(|e| e.to_string())?;
         self.created.push(path.clone());
         let mut writer = LimitedWriter {
-            inner: BufWriter::with_capacity(WRITE_BUFFER_BYTES, file),
+            inner: BufWriter::with_capacity(WRITE_BUFFER_BYTES, HashingWriter::new(file)),
             remaining: MAX_BUNDLE_BYTES.saturating_sub(self.total_bytes),
         };
         let result = (|| {
             serialize(&mut writer)?;
             writer.flush().map_err(|e| e.to_string())?;
-            writer
+            let (file, identity) = writer
                 .inner
                 .into_inner()
                 .map_err(|e| e.to_string())?
-                .sync_all()
-                .map_err(|e| e.to_string())?;
-            let identity = source_identity(&path)?;
+                .into_parts();
+            file.sync_all().map_err(|e| e.to_string())?;
             self.total_bytes += identity.bytes;
             Ok(identity)
         })();
@@ -1038,69 +1164,69 @@ impl BundleWriter {
             .open(&path)
             .map_err(|e| e.to_string())?;
         self.created.push(path.clone());
-        let mut file = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
-        {
-            let mut writer = npyz::WriteOptions::new()
-                .default_dtype()
-                .shape(shape)
-                .writer(&mut file)
-                .begin_nd()
-                .map_err(|e| e.to_string())?;
-            // Bound even an incorrectly implemented iterator before it reaches disk.
-            let mut written = 0;
-            for value in values {
-                if written >= count {
-                    return Err("tensor iterator exceeds its shape".into());
+        let result = (|| -> Result<(), String> {
+            let mut file =
+                BufWriter::with_capacity(WRITE_BUFFER_BYTES, HashingWriter::new(file));
+            {
+                let mut writer = npyz::WriteOptions::new()
+                    .default_dtype()
+                    .shape(shape)
+                    .writer(&mut file)
+                    .begin_nd()
+                    .map_err(|e| e.to_string())?;
+                // Bound even an incorrectly implemented iterator before it reaches disk.
+                let mut written = 0;
+                for value in values {
+                    if written >= count {
+                        return Err("tensor iterator exceeds its shape".into());
+                    }
+                    writer.push(&value).map_err(|e| e.to_string())?;
+                    written += 1;
                 }
-                writer.push(&value).map_err(|e| e.to_string())?;
-                written += 1;
+                if written != count {
+                    return Err("tensor iterator does not fill its shape".into());
+                }
+                writer.finish().map_err(|e| e.to_string())?;
             }
-            if written != count {
-                return Err("tensor iterator does not fill its shape".into());
+            self.timings.serialization_ms += start.elapsed().as_secs_f64() * 1000.0;
+            let start = Instant::now();
+            file.flush().map_err(|e| e.to_string())?;
+            let (file, identity) = file.into_inner().map_err(|e| e.to_string())?.into_parts();
+            self.timings.flush_sync_ms += start.elapsed().as_secs_f64() * 1000.0;
+            if self.pending_syncs.len() >= MAX_PENDING_SYNCS {
+                self.join_next_sync()?;
             }
-            writer.finish().map_err(|e| e.to_string())?;
+            // SHA-256 is computed inline during buffered writes, avoiding a second
+            // full-file readback while sync completes in a bounded worker.
+            let job = thread::Builder::new()
+                .name("tensor-sync".into())
+                .spawn(move || {
+                    let start = Instant::now();
+                    file.sync_all().map_err(|e| e.to_string())?;
+                    Ok(start.elapsed().as_secs_f64() * 1000.0)
+                })
+                .map_err(|e| e.to_string())?;
+            self.pending_syncs.push_back(job);
+            self.total_bytes = self.total_bytes.saturating_add(identity.bytes);
+            if self.total_bytes > MAX_BUNDLE_BYTES {
+                return Err("tensor bundle size limit exceeded".into());
+            }
+            self.manifest.arrays.insert(
+                name.into(),
+                ArrayEntry {
+                    file: filename,
+                    dtype: dtype.into(),
+                    shape: shape.to_vec(),
+                    bytes: identity.bytes,
+                    sha256: identity.sha256,
+                },
+            );
+            Ok(())
+        })();
+        if let Err(error) = &result {
+            self.sync_error.get_or_insert_with(|| error.clone());
         }
-        self.timings.serialization_ms += start.elapsed().as_secs_f64() * 1000.0;
-        let start = Instant::now();
-        file.flush().map_err(|e| e.to_string())?;
-        let file = file.into_inner().map_err(|e| e.to_string())?;
-        self.timings.flush_sync_ms += start.elapsed().as_secs_f64() * 1000.0;
-        if self.pending_syncs.len() >= MAX_PENDING_SYNCS {
-            self.join_next_sync()?;
-        }
-        // Hash reads see the fully flushed data while sync completes in a
-        // bounded worker. Publication still waits for every successful sync.
-        let job = thread::Builder::new()
-            .name("tensor-sync".into())
-            .spawn(move || {
-                let start = Instant::now();
-                file.sync_all().map_err(|e| e.to_string())?;
-                Ok(start.elapsed().as_secs_f64() * 1000.0)
-            })
-            .map_err(|e| {
-                let message = e.to_string();
-                self.sync_error.get_or_insert_with(|| message.clone());
-                message
-            })?;
-        self.pending_syncs.push_back(job);
-        let start = Instant::now();
-        let identity = source_identity(&path)?;
-        self.timings.array_hash_ms += start.elapsed().as_secs_f64() * 1000.0;
-        self.total_bytes = self.total_bytes.saturating_add(identity.bytes);
-        if self.total_bytes > MAX_BUNDLE_BYTES {
-            return Err("tensor bundle size limit exceeded".into());
-        }
-        self.manifest.arrays.insert(
-            name.into(),
-            ArrayEntry {
-                file: filename,
-                dtype: dtype.into(),
-                shape: shape.to_vec(),
-                bytes: identity.bytes,
-                sha256: identity.sha256,
-            },
-        );
-        Ok(())
+        result
     }
 
     pub fn commit(self, source_path: &Path) -> Result<PathBuf, String> {
@@ -1136,6 +1262,50 @@ impl BundleWriter {
         self.timings.source_manifest_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.committed = true;
         Ok((path, std::mem::take(&mut self.timings)))
+    }
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hash: Sha256,
+    bytes: u64,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hash: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn into_parts(self) -> (W, SourceIdentity) {
+        let sha256 = self
+            .hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        (
+            self.inner,
+            SourceIdentity {
+                bytes: self.bytes,
+                sha256,
+            },
+        )
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = self.inner.write(bytes)?;
+        self.hash.update(&bytes[..count]);
+        self.bytes += count as u64;
+        Ok(count)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -1234,6 +1404,7 @@ mod tests {
         let path = writer.commit(&source).unwrap();
         let identity = source_identity(&path).unwrap();
         let frame = ProfileTensor::open(&path, identity.clone(), 2, 1).unwrap();
+        assert!(frame.sounding_cells(&[0]).unwrap().is_none());
         frame.validate_axis(0, 24.0, &[249.9]).unwrap();
         assert!(frame.validate_axis(1, 24.0, &[249.9]).is_err());
         assert!(frame.validate_axis(0, 23.0, &[249.9]).is_err());
@@ -1285,6 +1456,58 @@ mod tests {
         assert!(frame.load_cells(&[0]).is_err());
         fs::remove_dir_all(root).unwrap();
         fs::remove_file(source).unwrap();
+    }
+
+    #[test]
+    fn optional_sounding_is_sparse_bounded_and_integrity_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::write(&source, b"model").unwrap();
+        let root = temp.path().join("profiles");
+        let mut writer = BundleWriter::create(
+            &root,
+            "regional-profiles-v2",
+            source_identity(&source).unwrap(),
+            serde_json::json!({}),
+        )
+        .unwrap();
+        writer.f32("profiles", &[6, 1, 24], [0.0; 144]).unwrap();
+        writer.f32("families", &[6, 1], [0.0; 6]).unwrap();
+        writer
+            .f32("sounding_surface", &[6, 5], (0..30).map(|v| v as f32))
+            .unwrap();
+        writer
+            .f32("sounding_extra_levels_hpa", &[2], [100.0, 1000.0])
+            .unwrap();
+        writer
+            .f32("sounding_extra", &[6, 2, 5], (0..60).map(|v| v as f32))
+            .unwrap();
+        let path = writer.commit(&source).unwrap();
+        let frame = ProfileTensor::open(&path, source_identity(&path).unwrap(), 6, 1).unwrap();
+        let data = frame.sounding_cells(&[1, 5]).unwrap().unwrap();
+        assert_eq!(data.levels_hpa, vec![100, 1000]);
+        assert_eq!(
+            data.surface.unwrap(),
+            (5..10).chain(25..30).map(|v| v as f32).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            data.extra,
+            (10..20).chain(50..60).map(|v| v as f32).collect::<Vec<_>>()
+        );
+        for cells in [&[][..], &[0, 1, 2, 3, 4], &[6], &[1, 1], &[5, 1]] {
+            assert!(frame.sounding_cells(cells).is_err());
+        }
+        let payload = root.join("sounding_extra.npy");
+        let mut bytes = fs::read(&payload).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&payload, bytes).unwrap();
+        assert!(frame.sounding_cells(&[1]).is_err());
+        assert!(frame.revalidate().is_err());
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["arrays"]["sounding_extra"]["shape"] = serde_json::json!([6, 3, 5]);
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(ProfileTensor::open(&path, source_identity(&path).unwrap(), 6, 1).is_err());
     }
 
     #[cfg(unix)]

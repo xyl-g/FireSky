@@ -20,6 +20,10 @@ fun JSONObject?.optNum(key: String): Double? =
 fun JSONObject?.optNumAt(path: String, key: String): Double? =
     this?.optJSONObject(path)?.optNum(key)
 
+/** 安全读取字符串字段，将 JSON `null` 视作缺失而非字面量 `"null"`。 */
+fun JSONObject?.optCleanString(key: String, fallback: String = ""): String =
+    if (this == null || isNull(key)) fallback else optString(key, fallback)
+
 /** 数值格式化（同 Swift format(_:digits:)，缺省 "—"）。 */
 fun fmt(value: Double?, digits: Int = 2): String =
     value?.let { "%.${digits}f".format(it) } ?: "—"

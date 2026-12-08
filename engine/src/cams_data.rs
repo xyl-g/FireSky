@@ -458,24 +458,37 @@ fn current_cache(
         source,
     )?;
     let selected = if exact {
-        let mut hits = BTreeMap::new();
-        for &target in targets {
-            let siblings = siblings_by_time.get(&target).cloned().unwrap_or_default();
-            if let Some(selection) = cams_cache::select_with_key_for_source(
+        if siblings_by_time.is_empty() {
+            let required: BTreeSet<_> = targets.iter().copied().collect();
+            cams_cache::select_with_key_for_source(
                 root,
                 area.bounds,
-                &[target].into_iter().collect(),
+                &required,
                 &area.key,
                 coverage.as_ref(),
-                &siblings,
+                &[],
                 source,
             )?
-            .remove(&target)
-            {
-                hits.insert(target, selection);
+        } else {
+            let mut hits = BTreeMap::new();
+            for &target in targets {
+                let siblings = siblings_by_time.get(&target).cloned().unwrap_or_default();
+                if let Some(selection) = cams_cache::select_with_key_for_source(
+                    root,
+                    area.bounds,
+                    &[target].into_iter().collect(),
+                    &area.key,
+                    coverage.as_ref(),
+                    &siblings,
+                    source,
+                )?
+                .remove(&target)
+                {
+                    hits.insert(target, selection);
+                }
             }
+            hits
         }
-        hits
     } else {
         BTreeMap::new()
     };
@@ -1160,7 +1173,9 @@ fn run<'a>(
                                 .iter()
                                 .filter_map(|(target, _)| {
                                     let seconds = (*target - run.time).num_seconds();
-                                    (seconds >= 0).then_some((seconds / 3600) as u32)
+                                    (seconds >= 0)
+                                        .then(|| u32::try_from(seconds / 3600).ok())
+                                        .flatten()
                                 })
                                 .collect();
                             if params.all_leads {
@@ -1200,10 +1215,14 @@ fn run<'a>(
                                         continue;
                                     }
                                     for (target, _) in group {
-                                        let lead =
-                                            ((*target - run.time).num_seconds() / 3600) as u32;
-                                        if let Some(path) = written.get(&lead) {
-                                            results.insert(*target, path.clone());
+                                        let seconds = (*target - run.time).num_seconds();
+                                        if let Some(lead) = (seconds >= 0)
+                                            .then(|| u32::try_from(seconds / 3600).ok())
+                                            .flatten()
+                                        {
+                                            if let Some(path) = written.get(&lead) {
+                                                results.insert(*target, path.clone());
+                                            }
                                         }
                                     }
                                 }

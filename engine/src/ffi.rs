@@ -229,7 +229,7 @@ fn parse_params(pointer: *const c_char) -> Result<Value, FfiError> {
     Ok(value)
 }
 
-fn call_runtime(
+fn call_runtime_value(
     runtime: &Runtime,
     method: &str,
     params: Value,
@@ -237,7 +237,7 @@ fn call_runtime(
     callback: Option<FireskyProgressCallback>,
     user_data: usize,
     task_id: Option<&str>,
-) -> TaskOutcome {
+) -> Result<Value, FfiError> {
     let progress = |event: Value| -> Result<(), String> {
         let Some(callback) = callback else {
             return Ok(());
@@ -255,7 +255,6 @@ fn call_runtime(
     runtime
         .dispatch_cancellable(method, params, cancel, &progress, task_id)
         .map_err(FfiError::runtime)
-        .and_then(|result| success_envelope(method, result))
 }
 
 /// Returns the C ABI and envelope contract version.
@@ -367,7 +366,7 @@ pub unsafe extern "C" fn firesky_engine_start(
         let join = thread::Builder::new()
             .name(format!("firesky-ffi-{method}"))
             .spawn(move || {
-                let mut outcome = call_runtime(
+                let mut value_outcome = call_runtime_value(
                     &runtime,
                     &worker_method,
                     params,
@@ -376,25 +375,29 @@ pub unsafe extern "C" fn firesky_engine_start(
                     callback_data,
                     task.as_ref().map(|task| task.id()),
                 );
-                // Commit the receipt exactly like the JSONL worker: cancelled
-                // rounds never publish a result, and a history commit failure
-                // replaces the outcome with an error.
+                // Commit the receipt directly from the JSON Value before
+                // serializing the FFI envelope, avoiding a redundant parse +
+                // deep clone of large regional forecast payloads.
                 if let Some(task) = task {
                     let cancelled = worker_cancel.load(Ordering::Acquire);
-                    let finish_input = match &outcome {
-                        Ok(response) => serde_json::from_str::<Value>(response)
-                            .ok()
-                            .and_then(|envelope| envelope.get("result").cloned())
-                            .ok_or_else(|| "ffi response envelope is invalid".to_string()),
-                        Err(error) => Err(error.message.clone()),
+                    let original_code = value_outcome.as_ref().err().map(|e| e.code);
+                    let finish_input = match value_outcome {
+                        Ok(result) => Ok(result),
+                        Err(error) => Err(error.message),
                     };
-                    if let Err(message) = task.finish(&finish_input, cancelled) {
-                        outcome = Err(FfiError::runtime(format!(
+                    let commit = task.finish(&finish_input, cancelled);
+                    value_outcome = match (finish_input, commit) {
+                        (_, Err(message)) => Err(FfiError::runtime(format!(
                             "task history commit failed: {message}"
-                        )));
-                    }
+                        ))),
+                        (Ok(result), Ok(())) => Ok(result),
+                        (Err(message), Ok(())) => Err(FfiError::new(
+                            original_code.unwrap_or(FIRESKY_FFI_RUNTIME_ERROR),
+                            message,
+                        )),
+                    };
                 }
-                outcome
+                value_outcome.and_then(|result| success_envelope(&worker_method, result))
             })
             .map_err(|error| FfiError::runtime(error.to_string()))?;
         *out_task = Box::into_raw(Box::new(FireskyTaskHandle {

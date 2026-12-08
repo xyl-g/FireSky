@@ -17,7 +17,12 @@ pub use national::{
     BatchProgressUpdate, NationalAssessmentError, ReusableBatchCaches,
     OUTPUT_FIELDS as NATIONAL_OUTPUT_FIELDS,
 };
-pub(crate) use national::{cloud_optical_depth_increment, cloud_transmission_from_path};
+#[cfg(test)]
+pub(crate) use national::isolate_solar_cloud_model_for_test;
+pub(crate) use national::{
+    cloud_optical_depth_increment, cloud_transmission_from_path, parse_solar_cloud_model,
+    set_solar_cloud_model, solar_cloud_model_name,
+};
 pub mod astronomy;
 pub mod cams;
 pub mod cloud;

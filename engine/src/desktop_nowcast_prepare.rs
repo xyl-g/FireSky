@@ -160,6 +160,7 @@ fn gfs_files(
                 timeout_seconds: 90.0,
                 lock_timeout_seconds: 300.0,
                 download_attempts: 4,
+                include_sounding_levels: None,
             },
             shared,
         )?;

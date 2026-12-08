@@ -26,9 +26,11 @@ import com.firesky.mobile.engine.EngineTransport
 import com.firesky.mobile.engine.RemoteHttpTransport
 import com.firesky.mobile.ui.friendlyEngineMessage
 import com.firesky.mobile.ui.modelReport
+import com.firesky.mobile.ui.optCleanString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -247,6 +249,7 @@ class WorkbenchStore private constructor(
                     state.copy(
                         serverConfigured = true,
                         online = true,
+                        capabilities = capabilities,
                         status = if (workspace.isNotEmpty()) "已连接 · $workspace" else "已连接 FireSky 服务器",
                         error = "",
                         errorPage = null,
@@ -258,16 +261,21 @@ class WorkbenchStore private constructor(
                         remoteTestMessage = remoteMsg,
                     )
                 }
-                if ("data_sync" in capabilities) {
-                    loadDataSyncSettings()
+                coroutineScope {
+                    if ("data_sync" in capabilities) {
+                        launch { fetchDataSyncSettings(activeEngine) }
+                    }
+                    launch { fetchRetentionSettings(activeEngine) }
                 }
-                loadRetentionSettings()
-                loadInventory()
-                if ("terrain_inventory" in capabilities) {
-                    loadTerrain()
+                coroutineScope {
+                    launch { fetchInventory(activeEngine) }
+                    if ("terrain_inventory" in capabilities) {
+                        val loc = _state.value.location
+                        launch { fetchTerrain(activeEngine, loc.lat, loc.lon) }
+                    }
                 }
                 if ("task_history" in capabilities) {
-                    loadTaskHistory()
+                    fetchTaskHistory(activeEngine, older = false)
                 }
                 if (auditOptions?.mockMode == true && injectedTransport is com.firesky.mobile.engine.MockTransport) {
                     val mode = _state.value.workbenchMode
@@ -324,12 +332,17 @@ class WorkbenchStore private constructor(
         val revision = generation
         val modeSelectionRevision = workbenchModeSelectionRevision
         try {
-            val history = activeEngine.call("task_history", JSONObject().put("limit", 20))
-            if (history.optString("schema") != "firesky-task-history-v1") return
-            val tasks = history.optJSONArray("tasks") ?: return
-            for (index in 0 until tasks.length()) {
-                val raw = tasks.optJSONObject(index) ?: continue
-                val item = TaskHistoryItem.parse(raw) ?: continue
+            val candidateItems = if (snapshot.taskHistoryLoaded) {
+                snapshot.taskHistory
+            } else {
+                val history = activeEngine.call("task_history", JSONObject().put("limit", 20))
+                if (history.optString("schema") != "firesky-task-history-v1") return
+                val tasks = history.optJSONArray("tasks") ?: return
+                (0 until tasks.length()).mapNotNull { index ->
+                    tasks.optJSONObject(index)?.let { TaskHistoryItem.parse(it) }
+                }
+            }
+            for (item in candidateItems) {
                 if (item.method != "forecast" || item.status != "done" || !item.canRestoreResult) continue
                 val retry = item.retryPayload ?: continue
                 val kind = retry.optString("kind").ifEmpty { "point" }
@@ -415,6 +428,7 @@ class WorkbenchStore private constructor(
     }
 
     fun openRegionalCellInPointForecast(cell: RegionalCell, model: String) {
+        val shouldLookup = _state.value.online
         _state.update { state ->
             state.copy(
                 location = state.location.copy(
@@ -422,12 +436,15 @@ class WorkbenchStore private constructor(
                     lat = cell.lat,
                     lon = cell.lon,
                     timezone = cell.timezone ?: state.location.timezone,
-                    metadataReady = true,
+                    metadataReady = false,
                 ),
                 workbenchMode = "point",
                 selectedModel = if (model == "ec") "ec" else "gfs",
                 selectedRegionalCell = null,
             )
+        }
+        if (shouldLookup) {
+            lookupMetadata()
         }
     }
 
@@ -775,7 +792,7 @@ class WorkbenchStore private constructor(
         } else null
         val source = report?.optJSONObject("profile_source")
         val model = source?.optString("model_source")?.ifEmpty { null } ?: current.selectedModel
-        val validTime = report?.optString("best_time_local")?.ifEmpty { null }
+        val validTime = report?.optCleanString("best_time_local")?.ifEmpty { null }
             ?: report?.optJSONObject("cross_section")?.optString("valid_time_local")?.ifEmpty { null }
             ?: report?.optString("anchor_local")?.ifEmpty { null }
         if (report == null || source == null || !source.optBoolean("available", false) || validTime.isNullOrBlank()) {
@@ -1770,47 +1787,53 @@ class WorkbenchStore private constructor(
         val current = _state.value
         if (!current.online || current.taskHistoryLoading) return
         if (older && (current.taskHistoryCursor == null || !current.taskHistoryHasMore)) return
-        val requestGeneration = ++taskHistoryRequestGeneration
         taskHistoryJob?.cancel()
         taskHistoryJob = viewModelScope.launch {
-            _state.update { it.copy(taskHistoryLoading = true, taskHistoryError = "") }
-            try {
-                val params = JSONObject().put("limit", 100)
-                if (older) {
-                    current.taskHistoryCursor?.let { params.put("before", it) }
+            fetchTaskHistory(activeEngine, older = older)
+            taskHistoryJob = null
+        }
+    }
+
+    private suspend fun fetchTaskHistory(activeEngine: EngineClient, older: Boolean = false) {
+        val current = _state.value
+        if (older && (current.taskHistoryCursor == null || !current.taskHistoryHasMore)) return
+        val requestGeneration = ++taskHistoryRequestGeneration
+        _state.update { it.copy(taskHistoryLoading = true, taskHistoryError = "") }
+        try {
+            val params = JSONObject().put("limit", 100)
+            if (older) {
+                current.taskHistoryCursor?.let { params.put("before", it) }
+            }
+            val response = activeEngine.call("task_history", params)
+            if (requestGeneration != taskHistoryRequestGeneration) return
+            if (response.optString("schema") != "firesky-task-history-v1") {
+                throw EngineError("任务历史协议不匹配，请重新连接服务器。")
+            }
+            val tasks = (response.optJSONArray("tasks") ?: JSONArray()).let { array ->
+                (0 until array.length()).mapNotNull { index ->
+                    array.optJSONObject(index)?.let { TaskHistoryItem.parse(it) }
                 }
-                val response = activeEngine.call("task_history", params)
-                if (requestGeneration != taskHistoryRequestGeneration) return@launch
-                if (response.optString("schema") != "firesky-task-history-v1") {
-                    throw EngineError("任务历史协议不匹配，请重新连接服务器。")
-                }
-                val tasks = (response.optJSONArray("tasks") ?: JSONArray()).let { array ->
-                    (0 until array.length()).mapNotNull { index ->
-                        array.optJSONObject(index)?.let { TaskHistoryItem.parse(it) }
-                    }
-                }
-                val total = response.optInt("total", tasks.size)
-                _state.update { state ->
-                    state.copy(
-                        taskHistory = if (older) state.taskHistory + tasks else tasks,
-                        taskHistoryTotal = total,
-                        taskHistoryLoaded = true,
-                        taskHistoryHasMore = response.optBoolean("has_more", false),
-                        taskHistoryCursor = response.optString("next_cursor", "").ifEmpty { null },
-                        taskHistoryError = "",
-                    )
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                if (requestGeneration == taskHistoryRequestGeneration) {
-                    _state.update { it.copy(taskHistoryError = error.message ?: "任务历史读取失败") }
-                }
-            } finally {
-                if (requestGeneration == taskHistoryRequestGeneration) {
-                    _state.update { it.copy(taskHistoryLoading = false) }
-                    taskHistoryJob = null
-                }
+            }
+            val total = response.optInt("total", tasks.size)
+            _state.update { state ->
+                state.copy(
+                    taskHistory = if (older) state.taskHistory + tasks else tasks,
+                    taskHistoryTotal = total,
+                    taskHistoryLoaded = true,
+                    taskHistoryHasMore = response.optBoolean("has_more", false),
+                    taskHistoryCursor = response.optCleanString("next_cursor", "").ifEmpty { null },
+                    taskHistoryError = "",
+                )
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (requestGeneration == taskHistoryRequestGeneration) {
+                _state.update { it.copy(taskHistoryError = error.message ?: "任务历史读取失败") }
+            }
+        } finally {
+            if (requestGeneration == taskHistoryRequestGeneration) {
+                _state.update { it.copy(taskHistoryLoading = false) }
             }
         }
     }
@@ -2048,30 +2071,34 @@ class WorkbenchStore private constructor(
     fun loadRetentionSettings() {
         val activeEngine = engine ?: return
         if (!_state.value.online) return
-        viewModelScope.launch {
-            try {
-                val response = activeEngine.call("retention_settings")
-                val settings = response.optJSONObject("settings") ?: JSONObject()
-                _state.update {
-                    it.copy(
-                        retentionGFS = retentionText(settings.opt("gfs_cycles")),
-                        retentionECMWF = retentionText(settings.opt("ecmwf_cycles")),
-                        retentionCAMS = retentionText(settings.opt("cams_cycles")),
-                        retentionSatelliteDays = retentionText(settings.opt("satellite_days")),
-                        retentionReportDays = retentionText(settings.opt("report_days")),
-                        retentionMapDays = retentionText(settings.opt("map_days")),
-                        retentionConfigured = response.optBoolean("configured", false),
-                        retentionMessage = "",
-                        retentionSaveFailed = false,
-                    )
-                }
-            } catch (error: Exception) {
-                _state.update {
-                    it.copy(
-                        retentionMessage = friendlyEngineMessage(error.message ?: "读取保留设置失败"),
-                        retentionSaveFailed = true,
-                    )
-                }
+        viewModelScope.launch { fetchRetentionSettings(activeEngine) }
+    }
+
+    private suspend fun fetchRetentionSettings(activeEngine: EngineClient) {
+        try {
+            val response = activeEngine.call("retention_settings")
+            val settings = response.optJSONObject("settings") ?: JSONObject()
+            _state.update {
+                it.copy(
+                    retentionGFS = retentionText(settings.opt("gfs_cycles")),
+                    retentionECMWF = retentionText(settings.opt("ecmwf_cycles")),
+                    retentionCAMS = retentionText(settings.opt("cams_cycles")),
+                    retentionSatelliteDays = retentionText(settings.opt("satellite_days")),
+                    retentionReportDays = retentionText(settings.opt("report_days")),
+                    retentionMapDays = retentionText(settings.opt("map_days")),
+                    retentionConfigured = response.optBoolean("configured", false),
+                    retentionMessage = "",
+                    retentionSaveFailed = false,
+                )
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            _state.update {
+                it.copy(
+                    retentionMessage = friendlyEngineMessage(error.message ?: "读取保留设置失败"),
+                    retentionSaveFailed = true,
+                )
             }
         }
     }
@@ -2190,17 +2217,21 @@ class WorkbenchStore private constructor(
     fun loadDataSyncSettings() {
         val activeEngine = engine ?: return
         if (!_state.value.online) return
-        viewModelScope.launch {
-            try {
-                val response = activeEngine.call("data_sync_settings")
-                applyDataSyncStatus(response)
-            } catch (error: Exception) {
-                _state.update {
-                    it.copy(
-                        dataSyncMessage = friendlyEngineMessage(error.message ?: "读取同步设置失败"),
-                        dataSyncSaveFailed = true,
-                    )
-                }
+        viewModelScope.launch { fetchDataSyncSettings(activeEngine) }
+    }
+
+    private suspend fun fetchDataSyncSettings(activeEngine: EngineClient) {
+        try {
+            val response = activeEngine.call("data_sync_settings")
+            applyDataSyncStatus(response)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            _state.update {
+                it.copy(
+                    dataSyncMessage = friendlyEngineMessage(error.message ?: "读取同步设置失败"),
+                    dataSyncSaveFailed = true,
+                )
             }
         }
     }
@@ -2211,7 +2242,7 @@ class WorkbenchStore private constructor(
         val interval = (settings.opt("interval_minutes") as? Number)?.toInt()?.toString() ?: "15"
         val horizon = (settings.opt("lead_horizon_hours") as? Number)?.toInt()?.toString() ?: "72"
         val stateSources = response.optJSONObject("state")?.optJSONObject("sources") ?: JSONObject()
-        dataSyncAnchorRegion = settings.optString("anchor_region").takeIf { it.isNotBlank() }
+        dataSyncAnchorRegion = settings.optCleanString("anchor_region").takeIf { it.isNotBlank() }
         _state.update {
             it.copy(
                 dataSyncEnabled = settings.optBoolean("enabled", false),
@@ -2327,29 +2358,33 @@ class WorkbenchStore private constructor(
         val activeEngine = engine ?: return
         val current = _state.value
         if (!current.online) return
-        viewModelScope.launch {
-            try {
-                val response = activeEngine.call("inventory")
-                val datasets = response.optJSONArray("datasets") ?: JSONArray()
-                val categoriesArray = response.optJSONObject("categories")?.optJSONArray("categories")
-                    ?: response.optJSONArray("categories")
-                val categories = if (categoriesArray != null) {
-                    (0 until categoriesArray.length()).mapNotNull { categoriesArray.optJSONObject(it) }
-                } else {
-                    emptyList()
-                }
-                _state.update {
-                    val clearDataError = it.errorPage == "data"
-                    it.copy(
-                        inventory = datasets,
-                        inventoryCategories = categories,
-                        error = if (clearDataError) "" else it.error,
-                        errorPage = if (clearDataError) null else it.errorPage,
-                    )
-                }
-            } catch (error: Exception) {
-                fail(error, page = "data")
+        viewModelScope.launch { fetchInventory(activeEngine) }
+    }
+
+    private suspend fun fetchInventory(activeEngine: EngineClient) {
+        try {
+            val response = activeEngine.call("inventory")
+            val datasets = response.optJSONArray("datasets") ?: JSONArray()
+            val categoriesArray = response.optJSONObject("categories")?.optJSONArray("categories")
+                ?: response.optJSONArray("categories")
+            val categories = if (categoriesArray != null) {
+                (0 until categoriesArray.length()).mapNotNull { categoriesArray.optJSONObject(it) }
+            } else {
+                emptyList()
             }
+            _state.update {
+                val clearDataError = it.errorPage == "data"
+                it.copy(
+                    inventory = datasets,
+                    inventoryCategories = categories,
+                    error = if (clearDataError) "" else it.error,
+                    errorPage = if (clearDataError) null else it.errorPage,
+                )
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            fail(error, page = "data")
         }
     }
 
@@ -2440,26 +2475,30 @@ class WorkbenchStore private constructor(
         val current = _state.value
         if (!current.online || current.terrainLoading || current.terrainDownloading) return
         viewModelScope.launch {
-            _state.update { it.copy(terrainLoading = true) }
-            try {
-                val response = activeEngine.call(
-                    "terrain_inventory",
-                    JSONObject().put("lat", current.location.lat).put("lon", current.location.lon),
+            fetchTerrain(activeEngine, current.location.lat, current.location.lon)
+        }
+    }
+
+    private suspend fun fetchTerrain(activeEngine: EngineClient, lat: Double, lon: Double) {
+        _state.update { it.copy(terrainLoading = true) }
+        try {
+            val response = activeEngine.call(
+                "terrain_inventory",
+                JSONObject().put("lat", lat).put("lon", lon),
+            )
+            _state.update { it.copy(terrain = response) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            _state.update {
+                it.copy(
+                    terrain = null,
+                    terrainMessage = error.message ?: "地形状态读取失败",
+                    terrainMessageFailed = true,
                 )
-                _state.update { it.copy(terrain = response) }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                _state.update {
-                    it.copy(
-                        terrain = null,
-                        terrainMessage = error.message ?: "地形状态读取失败",
-                        terrainMessageFailed = true,
-                    )
-                }
-            } finally {
-                _state.update { it.copy(terrainLoading = false) }
             }
+        } finally {
+            _state.update { it.copy(terrainLoading = false) }
         }
     }
 

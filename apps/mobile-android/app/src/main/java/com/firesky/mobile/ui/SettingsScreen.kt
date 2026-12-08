@@ -1049,14 +1049,14 @@ private fun ReadOnlyStatTile(label: String, value: String, modifier: Modifier = 
 private fun SyncSourceStatusRow(label: String, sourceState: JSONObject) {
     val result = sourceState.optJSONObject("last_result") ?: JSONObject()
     val status = result.optString("status")
-    val cycle = sourceState.optString("last_cycle")
+    val cycle = sourceState.optCleanString("last_cycle")
     val failures = sourceState.optInt("consecutive_failures", 0)
     val suspended = sourceState.optBoolean("suspended", false)
     val inProgress = sourceState.optBoolean("in_progress", false)
     val live = if (inProgress) sourceState.optJSONObject("live_progress") else null
     val livePercent = live?.optDouble("percent", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
-    val liveMessage = live?.optString("message").orEmpty()
-    val nextRetry = sourceState.optString("next_retry_at_utc")
+    val liveMessage = live?.optCleanString("message").orEmpty()
+    val nextRetry = sourceState.optCleanString("next_retry_at_utc")
     val (badge, badgeColor) = when {
         inProgress && livePercent != null ->
             "${stringResource(R.string.sync_status_in_progress)} ${livePercent.roundToInt()}%" to coolAccentColor()
