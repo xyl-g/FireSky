@@ -270,6 +270,8 @@ fn verify_bundle(
         "snapshot main tensor axes mismatch",
     )?;
     let mut files = parent.files;
+    let mut cross_section_source = None;
+    let mut ecmwf_service = None;
     for (key, name) in [
         ("input_plan", "input_plan.json"),
         ("frame_payload", "forecast.json"),
@@ -278,14 +280,19 @@ fn verify_bundle(
         ("cross_section_source", "cross_section_source.json"),
         ("ecmwf_service", "ecmwf_service.json"),
     ] {
-        let (_, actual) = json_file(&root.join(name))?;
+        let (value, actual) = json_file(&root.join(name))?;
         require(
             metadata[key]["file"] == name && identity(&metadata[key]["identity"])? == actual,
             "snapshot artifact descriptor mismatch",
         )?;
         files.insert(name.into(), actual);
+        if key == "cross_section_source" {
+            cross_section_source = Some(value);
+        } else if key == "ecmwf_service" {
+            ecmwf_service = Some(value);
+        }
     }
-    let (source, _) = json_file(&root.join("cross_section_source.json"))?;
+    let source = cross_section_source.ok_or("snapshot cross-section source is missing")?;
     require(
         source["contract"] == "rust-cross-section-source-v2"
             && source["model_source"] == "ec"
@@ -345,7 +352,7 @@ fn verify_bundle(
     let html = regular_identity(&root.join("report.html"))?;
     require(html.bytes <= MAX_JSON, "snapshot HTML exceeds bound")?;
     files.insert("report.html".into(), html.clone());
-    let (service, _) = json_file(&root.join("ecmwf_service.json"))?;
+    let service = ecmwf_service.ok_or("snapshot ecmwf service is missing")?;
     require(
         service["contract"] == "rust-ecmwf-service-v1"
             && service["html_artifact"]["file"] == "report.html"

@@ -582,7 +582,7 @@ fn satellite_scan(path: &Path) -> Option<DateTime<Utc>> {
     } else {
         name
     };
-    if value.len() >= 16 && value.as_bytes().get(8) == Some(&b'T') {
+    if value.is_ascii() && value.len() >= 16 && value.as_bytes().get(8) == Some(&b'T') {
         if let Ok(time) = NaiveDateTime::parse_from_str(&value[..15], "%Y%m%dT%H%M%S") {
             return Some(time.and_utc());
         }

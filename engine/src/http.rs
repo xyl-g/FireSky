@@ -719,13 +719,15 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
             "native workers are busy".into(),
         )
     })?;
-    let mut jobs = app.lock_jobs();
-    jobs.retain(|_, j| j.completed_at.is_none() || j.created.elapsed() <= JOB_TTL);
-    if jobs.len() >= MAX_JOBS {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "native job registry is full".into(),
-        ));
+    {
+        let mut jobs = app.lock_jobs();
+        jobs.retain(|_, j| j.completed_at.is_none() || j.created.elapsed() <= JOB_TTL);
+        if jobs.len() >= MAX_JOBS {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "native job registry is full".into(),
+            ));
+        }
     }
     let request_id = format!(
         "http-{:x}-{:x}",
@@ -744,36 +746,62 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
     };
     let retry = json!({"kind":kind,"payload":payload});
     let request_payload = crate::task_history::retry_request_snapshot(&retry)["payload"].clone();
-    let task = app
-        .runtime
-        .begin_task(&request_id, "forecast", &retry)
-        .map_err(|message| ApiError(StatusCode::INTERNAL_SERVER_ERROR, message))?
-        .ok_or_else(|| {
-            ApiError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "native forecast task history was not created".into(),
-            )
-        })?;
+    let runtime = app.runtime.clone();
+    let req_id = request_id.clone();
+    let retry_for_task = retry.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        runtime.begin_task(&req_id, "forecast", &retry_for_task)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|message| ApiError(StatusCode::INTERNAL_SERVER_ERROR, message))?
+    .ok_or_else(|| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "native forecast task history was not created".into(),
+        )
+    })?;
     let id = task.id().to_owned();
     let cancel = Arc::new(AtomicBool::new(false));
-    jobs.insert(
-        id.clone(),
-        Job {
-            id: id.clone(),
-            request_id: request_id.clone(),
-            defer_result: regional,
-            payload: request_payload,
-            status: "running",
-            finalizing: false,
-            result: None,
-            error: None,
-            created: Instant::now(),
-            created_at: now(),
-            completed_at: None,
-            cancel: cancel.clone(),
-        },
-    );
-    drop(jobs);
+    let inserted = {
+        let mut jobs = app.lock_jobs();
+        jobs.retain(|_, j| j.completed_at.is_none() || j.created.elapsed() <= JOB_TTL);
+        if jobs.len() >= MAX_JOBS {
+            Err(task)
+        } else {
+            jobs.insert(
+                id.clone(),
+                Job {
+                    id: id.clone(),
+                    request_id: request_id.clone(),
+                    defer_result: regional,
+                    payload: request_payload,
+                    status: "running",
+                    finalizing: false,
+                    result: None,
+                    error: None,
+                    created: Instant::now(),
+                    created_at: now(),
+                    completed_at: None,
+                    cancel: cancel.clone(),
+                },
+            );
+            Ok(task)
+        }
+    };
+    let task = match inserted {
+        Ok(task) => task,
+        Err(task) => {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = task.finish(&Err("native job registry is full".into()), false);
+            })
+            .await;
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "native job registry is full".into(),
+            ));
+        }
+    };
     let task_id = id.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -867,9 +895,7 @@ async fn list_jobs(
         })
         .collect();
     filtered.sort_by(|left, right| {
-        right["created_at"]
-            .as_str()
-            .cmp(&left["created_at"].as_str())
+        cmp_rfc3339_or_str(right["created_at"].as_str(), left["created_at"].as_str())
             .then_with(|| right["job_id"].as_str().cmp(&left["job_id"].as_str()))
     });
     let total = filtered.len();
@@ -879,9 +905,19 @@ async fn list_jobs(
     ))
 }
 
+fn cmp_rfc3339_or_str(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
+    match (
+        left.and_then(|value| crate::time_contract::parse_utc(value).ok()),
+        right.and_then(|value| crate::time_contract::parse_utc(value).ok()),
+    ) {
+        (Some(lhs), Some(rhs)) => lhs.cmp(&rhs),
+        _ => left.cmp(&right),
+    }
+}
+
 fn job_is_before_cursor(job: &Value, cursor: &str) -> bool {
     let (cursor_time, cursor_id) = cursor.split_once('|').unwrap_or((cursor, ""));
-    match job["created_at"].as_str().cmp(&Some(cursor_time)) {
+    match cmp_rfc3339_or_str(job["created_at"].as_str(), Some(cursor_time)) {
         std::cmp::Ordering::Less => true,
         std::cmp::Ordering::Equal => {
             !cursor_id.is_empty() && job["job_id"].as_str().is_some_and(|id| id < cursor_id)
@@ -1798,5 +1834,25 @@ mod tests {
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("event: failed"), "{text}");
+    }
+
+    #[test]
+    fn job_is_before_cursor_compares_z_and_plus_zero_timestamps_chronologically() {
+        let earlier_plus = json!({
+            "job_id": "t2",
+            "created_at": "2026-12-08T10:00:00+00:00",
+        });
+        let same_instant_z = json!({
+            "job_id": "t1",
+            "created_at": "2026-12-08T10:00:00Z",
+        });
+        let later_z = json!({
+            "job_id": "t3",
+            "created_at": "2026-12-08T10:00:01Z",
+        });
+        assert!(job_is_before_cursor(&earlier_plus, "2026-12-08T10:00:01Z|t0"));
+        assert!(!job_is_before_cursor(&later_z, "2026-12-08T10:00:00+00:00|t9"));
+        assert!(job_is_before_cursor(&same_instant_z, "2026-12-08T10:00:00+00:00|t2"));
+        assert!(!job_is_before_cursor(&same_instant_z, "2026-12-08T10:00:00+00:00|t1"));
     }
 }

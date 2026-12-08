@@ -353,29 +353,67 @@ fn validate_metadata(
     Ok(Some(valid))
 }
 
+fn validate_earth_coordinates(latitudes: &[f32], longitudes: &[f32]) -> Result<usize, String> {
+    let mut earth_count = 0usize;
+    for (&lat, &lon) in latitudes.iter().zip(longitudes) {
+        match (lat.is_finite(), lon.is_finite()) {
+            (true, true) => {
+                if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                    return Err("HSD compact coordinate arrays are invalid".into());
+                }
+                earth_count += 1;
+            }
+            (false, false) => {
+                if !lat.is_nan() || !lon.is_nan() {
+                    return Err("HSD compact coordinate arrays are invalid".into());
+                }
+            }
+            _ => return Err("HSD compact coordinate arrays are invalid".into()),
+        }
+    }
+    if earth_count == 0 {
+        return Err("HSD compact coordinate arrays are invalid".into());
+    }
+    Ok(earth_count)
+}
+
+fn validate_band_values(
+    name: &str,
+    values: &[f32],
+    latitudes: &[f32],
+    earth_count: usize,
+) -> Result<(), String> {
+    if values.iter().any(|value| value.is_infinite()) {
+        return Err(format!("HSD compact band {name} is invalid"));
+    }
+    let finite = values
+        .iter()
+        .zip(latitudes)
+        .filter(|(value, lat)| lat.is_finite() && value.is_finite())
+        .count();
+    if finite * 100 < earth_count * 95
+        || values
+            .iter()
+            .any(|value| value.is_finite() && !(*value >= 100.0 && *value <= 400.0))
+    {
+        return Err(format!("HSD compact band {name} is invalid"));
+    }
+    Ok(())
+}
+
 fn validate_arrays(archive: &mut NpzArchive<BufReader<File>>) -> Result<(), String> {
     let (coordinate_shape, latitudes) = read_f32_array(archive, "latitudes")?;
     let (longitude_shape, longitudes) = read_f32_array(archive, "longitudes")?;
-    if coordinate_shape.len() != 2
-        || coordinate_shape != longitude_shape
-        || latitudes.iter().any(|value| !value.is_finite())
-        || longitudes.iter().any(|value| !value.is_finite())
-    {
+    if coordinate_shape.len() != 2 || coordinate_shape != longitude_shape {
         return Err("HSD compact coordinate arrays are invalid".into());
     }
+    let earth_count = validate_earth_coordinates(&latitudes, &longitudes)?;
     for name in ["band__B07", "band__B13", "band__B15"] {
         let (shape, values) = read_f32_array(archive, name)?;
-        if shape != coordinate_shape || values.iter().any(|value| value.is_infinite()) {
+        if shape != coordinate_shape {
             return Err(format!("HSD compact band {name} is invalid"));
         }
-        let finite = values.iter().filter(|value| value.is_finite()).count();
-        if finite * 100 < values.len() * 95
-            || values
-                .iter()
-                .any(|value| value.is_finite() && !(*value >= 100.0 && *value <= 400.0))
-        {
-            return Err(format!("HSD compact band {name} is invalid"));
-        }
+        validate_band_values(name, &values, &latitudes, earth_count)?;
     }
     Ok(())
 }
@@ -440,28 +478,18 @@ fn read_frame_payload(
     };
     let (coordinate_shape, latitudes) = read_f32_array(&mut archive, "latitudes")?;
     let (longitude_shape, longitudes) = read_f32_array(&mut archive, "longitudes")?;
-    if coordinate_shape.len() != 2
-        || coordinate_shape != longitude_shape
-        || latitudes.iter().any(|value| !value.is_finite())
-        || longitudes.iter().any(|value| !value.is_finite())
-    {
+    if coordinate_shape.len() != 2 || coordinate_shape != longitude_shape {
         return Err("HSD compact coordinate arrays are invalid".into());
     }
+    let earth_count = validate_earth_coordinates(&latitudes, &longitudes)?;
     let mut bands = BTreeMap::new();
     for name in ["B07", "B13", "B15"] {
         let array_name = format!("band__{name}");
         let (shape, values) = read_f32_array(&mut archive, &array_name)?;
-        if shape != coordinate_shape || values.iter().any(|value| value.is_infinite()) {
+        if shape != coordinate_shape {
             return Err(format!("HSD compact band {name} is invalid"));
         }
-        let finite = values.iter().filter(|value| value.is_finite()).count();
-        if finite * 100 < values.len() * 95
-            || values
-                .iter()
-                .any(|value| value.is_finite() && !(*value >= 100.0 && *value <= 400.0))
-        {
-            return Err(format!("HSD compact band {name} is invalid"));
-        }
+        validate_band_values(name, &values, &latitudes, earth_count)?;
         bands.insert(name.to_string(), values);
     }
     if !same_file_version(path, &version) {

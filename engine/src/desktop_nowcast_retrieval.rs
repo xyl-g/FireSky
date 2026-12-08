@@ -324,10 +324,24 @@ fn load_frame_uncached(path: &std::path::Path) -> Result<HsdFrame, String> {
         .try_into()
         .map_err(|_| "HSD calibrated bands are invalid")?;
     bundle.revalidate()?;
-    if latitudes
-        .iter()
-        .chain(&longitudes)
-        .any(|value| !value.is_finite())
+    let mut earth_count = 0usize;
+    for (&lat, &lon) in latitudes.iter().zip(&longitudes) {
+        match (lat.is_finite(), lon.is_finite()) {
+            (true, true) => {
+                if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                    return Err("HSD calibrated frame contains invalid values".into());
+                }
+                earth_count += 1;
+            }
+            (false, false) => {
+                if !lat.is_nan() || !lon.is_nan() {
+                    return Err("HSD calibrated frame contains invalid values".into());
+                }
+            }
+            _ => return Err("HSD calibrated frame contains invalid values".into()),
+        }
+    }
+    if earth_count == 0
         || bands
             .iter()
             .any(|values| values.iter().any(|value| value.is_infinite()))
@@ -338,11 +352,13 @@ fn load_frame_uncached(path: &std::path::Path) -> Result<HsdFrame, String> {
     let latitude_min = latitudes
         .iter()
         .copied()
+        .filter(|value| value.is_finite())
         .reduce(f32::min)
         .ok_or("HSD calibrated frame has no finite latitudes")?;
     let latitude_max = latitudes
         .iter()
         .copied()
+        .filter(|value| value.is_finite())
         .reduce(f32::max)
         .ok_or("HSD calibrated frame has no finite latitudes")?;
     Ok(HsdFrame {

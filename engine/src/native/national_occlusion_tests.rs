@@ -63,6 +63,7 @@ fn scene(
         spacing: 0.25,
         radius_km: 150.0,
         observer_geometry_templates: None,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
     };
     let mut buffers = SkyBuffers::new();
     let mut expected = vec![0.0; OUTPUT_FIELDS];
@@ -232,6 +233,7 @@ fn checked_frame_for_observer(
         spacing: 0.25,
         radius_km,
         observer_geometry_templates: None,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
     };
     let mut expected = vec![0.0; OUTPUT_FIELDS];
     assess_batch_with_status(
@@ -335,6 +337,7 @@ fn incoming_self_shielding_uses_target_local_solar_geometry() {
         spacing: 0.25,
         radius_km: 200.0,
         observer_geometry_templates: None,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
     };
     let trace = |distance, observer_angle: f32| {
         let mut buffers = SkyBuffers::new();
@@ -583,6 +586,7 @@ fn terrain_crossings_cover_oblique_dateline_and_polar_paths() {
             spacing: 0.25,
             radius_km: 400.0,
             observer_geometry_templates: None,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         for &bearing in bearings {
             let geometry = TerrainPathGeometry::new(latitude, longitude, bearing);
@@ -681,6 +685,7 @@ fn solar_test_batch(grid: &[f32], latitude: f32, spacing: f32) -> Batch<'_> {
         spacing,
         radius_km: 200.0,
         observer_geometry_templates: None,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
     }
 }
 
@@ -1080,6 +1085,7 @@ fn anti_solar_clouds_produce_visible_and_burnable_glow() {
         spacing: 0.25,
         radius_km: 200.0,
         observer_geometry_templates: None,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
     };
     let mut buffers = SkyBuffers::new();
     let mut out = vec![0.0; OUTPUT_FIELDS];
@@ -1125,6 +1131,7 @@ fn distant_anti_solar_clouds_survive_candidate_selection_in_all_directions() {
             spacing: 0.25,
             radius_km: 200.0,
             observer_geometry_templates: None,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
         };
         for fused in [false, true] {
             let mut buffers = SkyBuffers::new();
@@ -1263,6 +1270,7 @@ fn saturated_all_sky_area_does_not_apply_a_second_incoming_cloud_penalty() {
         spacing: 0.25,
         radius_km: 200.0,
         observer_geometry_templates: None,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
     };
     for fused in [true, false] {
         let mut buffers = SkyBuffers::new();
@@ -1343,6 +1351,7 @@ fn identical_stationary_frames_preserve_real_cloud_gaps_at_every_interpolation_w
                 spacing: 0.25,
                 radius_km: 200.0,
                 observer_geometry_templates: None,
+        solar_cloud_model: SolarCloudTransmissionModel::configured(),
             };
             for fused in [true, false] {
                 let mut buffers = SkyBuffers::new();

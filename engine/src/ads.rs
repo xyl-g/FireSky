@@ -508,9 +508,15 @@ impl<'a> Ads<'a> {
         let started = Instant::now();
         // Sleep in short slices so a cancel request interrupts the ADS queue
         // wait instead of blocking until the job finishes.
-        while started.elapsed() < budget {
+        loop {
+            let elapsed = started.elapsed();
+            if elapsed >= budget {
+                break;
+            }
             self.check_cancelled()?;
-            let slice = (budget - started.elapsed()).min(Duration::from_millis(200));
+            let slice = budget
+                .saturating_sub(elapsed)
+                .min(Duration::from_millis(200));
             std::thread::sleep(slice);
         }
         self.check_cancelled()?;

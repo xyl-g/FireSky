@@ -595,30 +595,17 @@ const DERIVED_CACHE_PROBE_MISS: &str = "__firesky_derived_cache_probe_miss__";
 /// Desktop Unix builds (macOS Homebrew / Linux system ecCodes) compile ecCodes
 /// with `GRIB_PTHREADS=1`, so concurrent file handles decoded on independent
 /// `FILE*` streams are thread-safe. Windows (MSVC vcpkg) and mobile static
-/// builds compile without pthreads support, so those targets serialize only the
-/// C decoder calls while still running file hashing, derivation, and CAMS
-/// mapping in parallel.
+/// builds serialize ecCodes calls process-globally inside `grib::EcCodes`.
 struct SharedDecoder<'a> {
     codes: &'a EcCodes,
-    #[cfg(any(windows, mobile_decoder))]
-    lock: std::sync::Mutex<()>,
 }
 
 impl<'a> SharedDecoder<'a> {
     fn new(codes: &'a EcCodes) -> Self {
-        Self {
-            codes,
-            #[cfg(any(windows, mobile_decoder))]
-            lock: std::sync::Mutex::new(()),
-        }
+        Self { codes }
     }
 
     fn call<T>(&self, f: impl FnOnce(&EcCodes) -> Result<T, String>) -> Result<T, String> {
-        #[cfg(any(windows, mobile_decoder))]
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| "ecCodes decoder mutex poisoned".to_string())?;
         f(self.codes)
     }
 }
@@ -2364,9 +2351,9 @@ fn run_input_detailed(
         geom.spacing,
         input.radius_km as f32,
         &mut result[..points.len() * span * NATIONAL_OUTPUT_FIELDS],
-        // AtomicBool::load only needs a shared borrow, so the batch can
-        // observe the desktop cancel flag without taking ownership.
-        &crate::native::BatchCancel::from_ref(cancel),
+        // SAFETY: AtomicBool::load only needs a shared borrow, and `cancel`
+        // outlives this synchronous `assess_batch_*` call.
+        unsafe { &crate::native::BatchCancel::from_ref(cancel) },
         &|update| progress(AssessmentProgress::Batch(update)),
         crate::native::BatchExecutionOptions { skip_veto_ledger },
         shared_cache

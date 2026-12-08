@@ -1173,7 +1173,9 @@ fn run<'a>(
                                 .iter()
                                 .filter_map(|(target, _)| {
                                     let seconds = (*target - run.time).num_seconds();
-                                    (seconds >= 0).then_some((seconds / 3600) as u32)
+                                    (seconds >= 0)
+                                        .then(|| u32::try_from(seconds / 3600).ok())
+                                        .flatten()
                                 })
                                 .collect();
                             if params.all_leads {
@@ -1213,10 +1215,14 @@ fn run<'a>(
                                         continue;
                                     }
                                     for (target, _) in group {
-                                        let lead =
-                                            ((*target - run.time).num_seconds() / 3600) as u32;
-                                        if let Some(path) = written.get(&lead) {
-                                            results.insert(*target, path.clone());
+                                        let seconds = (*target - run.time).num_seconds();
+                                        if let Some(lead) = (seconds >= 0)
+                                            .then(|| u32::try_from(seconds / 3600).ok())
+                                            .flatten()
+                                        {
+                                            if let Some(path) = written.get(&lead) {
+                                                results.insert(*target, path.clone());
+                                            }
                                         }
                                     }
                                 }

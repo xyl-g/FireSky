@@ -1164,66 +1164,69 @@ impl BundleWriter {
             .open(&path)
             .map_err(|e| e.to_string())?;
         self.created.push(path.clone());
-        let mut file = BufWriter::with_capacity(WRITE_BUFFER_BYTES, HashingWriter::new(file));
-        {
-            let mut writer = npyz::WriteOptions::new()
-                .default_dtype()
-                .shape(shape)
-                .writer(&mut file)
-                .begin_nd()
-                .map_err(|e| e.to_string())?;
-            // Bound even an incorrectly implemented iterator before it reaches disk.
-            let mut written = 0;
-            for value in values {
-                if written >= count {
-                    return Err("tensor iterator exceeds its shape".into());
+        let result = (|| -> Result<(), String> {
+            let mut file =
+                BufWriter::with_capacity(WRITE_BUFFER_BYTES, HashingWriter::new(file));
+            {
+                let mut writer = npyz::WriteOptions::new()
+                    .default_dtype()
+                    .shape(shape)
+                    .writer(&mut file)
+                    .begin_nd()
+                    .map_err(|e| e.to_string())?;
+                // Bound even an incorrectly implemented iterator before it reaches disk.
+                let mut written = 0;
+                for value in values {
+                    if written >= count {
+                        return Err("tensor iterator exceeds its shape".into());
+                    }
+                    writer.push(&value).map_err(|e| e.to_string())?;
+                    written += 1;
                 }
-                writer.push(&value).map_err(|e| e.to_string())?;
-                written += 1;
+                if written != count {
+                    return Err("tensor iterator does not fill its shape".into());
+                }
+                writer.finish().map_err(|e| e.to_string())?;
             }
-            if written != count {
-                return Err("tensor iterator does not fill its shape".into());
+            self.timings.serialization_ms += start.elapsed().as_secs_f64() * 1000.0;
+            let start = Instant::now();
+            file.flush().map_err(|e| e.to_string())?;
+            let (file, identity) = file.into_inner().map_err(|e| e.to_string())?.into_parts();
+            self.timings.flush_sync_ms += start.elapsed().as_secs_f64() * 1000.0;
+            if self.pending_syncs.len() >= MAX_PENDING_SYNCS {
+                self.join_next_sync()?;
             }
-            writer.finish().map_err(|e| e.to_string())?;
+            // SHA-256 is computed inline during buffered writes, avoiding a second
+            // full-file readback while sync completes in a bounded worker.
+            let job = thread::Builder::new()
+                .name("tensor-sync".into())
+                .spawn(move || {
+                    let start = Instant::now();
+                    file.sync_all().map_err(|e| e.to_string())?;
+                    Ok(start.elapsed().as_secs_f64() * 1000.0)
+                })
+                .map_err(|e| e.to_string())?;
+            self.pending_syncs.push_back(job);
+            self.total_bytes = self.total_bytes.saturating_add(identity.bytes);
+            if self.total_bytes > MAX_BUNDLE_BYTES {
+                return Err("tensor bundle size limit exceeded".into());
+            }
+            self.manifest.arrays.insert(
+                name.into(),
+                ArrayEntry {
+                    file: filename,
+                    dtype: dtype.into(),
+                    shape: shape.to_vec(),
+                    bytes: identity.bytes,
+                    sha256: identity.sha256,
+                },
+            );
+            Ok(())
+        })();
+        if let Err(error) = &result {
+            self.sync_error.get_or_insert_with(|| error.clone());
         }
-        self.timings.serialization_ms += start.elapsed().as_secs_f64() * 1000.0;
-        let start = Instant::now();
-        file.flush().map_err(|e| e.to_string())?;
-        let (file, identity) = file.into_inner().map_err(|e| e.to_string())?.into_parts();
-        self.timings.flush_sync_ms += start.elapsed().as_secs_f64() * 1000.0;
-        if self.pending_syncs.len() >= MAX_PENDING_SYNCS {
-            self.join_next_sync()?;
-        }
-        // SHA-256 is computed inline during buffered writes, avoiding a second
-        // full-file readback while sync completes in a bounded worker.
-        let job = thread::Builder::new()
-            .name("tensor-sync".into())
-            .spawn(move || {
-                let start = Instant::now();
-                file.sync_all().map_err(|e| e.to_string())?;
-                Ok(start.elapsed().as_secs_f64() * 1000.0)
-            })
-            .map_err(|e| {
-                let message = e.to_string();
-                self.sync_error.get_or_insert_with(|| message.clone());
-                message
-            })?;
-        self.pending_syncs.push_back(job);
-        self.total_bytes = self.total_bytes.saturating_add(identity.bytes);
-        if self.total_bytes > MAX_BUNDLE_BYTES {
-            return Err("tensor bundle size limit exceeded".into());
-        }
-        self.manifest.arrays.insert(
-            name.into(),
-            ArrayEntry {
-                file: filename,
-                dtype: dtype.into(),
-                shape: shape.to_vec(),
-                bytes: identity.bytes,
-                sha256: identity.sha256,
-            },
-        );
-        Ok(())
+        result
     }
 
     pub fn commit(self, source_path: &Path) -> Result<PathBuf, String> {

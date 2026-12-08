@@ -193,8 +193,24 @@ fn materialize_frame(header: FrameHeader) -> Result<Frame, String> {
         bands.push(values);
     }
     bundle.revalidate()?;
-    if latitudes.iter().any(|value| !value.is_finite())
-        || longitudes.iter().any(|value| !value.is_finite())
+    let mut earth_count = 0usize;
+    for (&lat, &lon) in latitudes.iter().zip(&longitudes) {
+        match (lat.is_finite(), lon.is_finite()) {
+            (true, true) => {
+                if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                    return Err("HSD advection arrays contain invalid values".into());
+                }
+                earth_count += 1;
+            }
+            (false, false) => {
+                if !lat.is_nan() || !lon.is_nan() {
+                    return Err("HSD advection arrays contain invalid values".into());
+                }
+            }
+            _ => return Err("HSD advection arrays contain invalid values".into()),
+        }
+    }
+    if earth_count == 0
         || bands
             .iter()
             .any(|values| values.iter().any(|value| value.is_infinite()))

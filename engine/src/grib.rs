@@ -243,6 +243,9 @@ fn loaded_module_path(address: *const c_void) -> Result<std::path::PathBuf, Stri
     }
 }
 
+#[cfg(any(windows, mobile_decoder))]
+static ECCODES_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct EcCodes {
     new_handle: NewHandle,
     delete_handle: DeleteHandle,
@@ -906,6 +909,10 @@ impl EcCodes {
         if !(1..=4096).contains(&max_messages) {
             return Err("max_messages must be 1..4096".into());
         }
+        #[cfg(any(windows, mobile_decoder))]
+        let _eccodes_guard = ECCODES_GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         #[cfg(not(windows))]
         let stream = {
             let name = CString::new(path.as_os_str().as_encoded_bytes())
