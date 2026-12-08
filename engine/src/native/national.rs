@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 #[path = "cloud_compositor.rs"]
 mod cloud_compositor;
@@ -4618,6 +4618,7 @@ struct SkyBuffers {
     motion_scalar_cache: Vec<f32>,
     motion_scalar_cache_generation: Vec<u32>,
     shared_wind_index: Option<usize>,
+    layer_cache_cell_count: usize,
     layer_cache_key: Option<LayerCacheKey>,
     layer_cache_current_generation: u32,
     angular: Vec<AngularAccum>,
@@ -4733,6 +4734,7 @@ impl SkyBuffers {
             motion_scalar_cache: Vec::new(),
             motion_scalar_cache_generation: Vec::new(),
             shared_wind_index: None,
+            layer_cache_cell_count: 0,
             layer_cache_key: None,
             layer_cache_current_generation: 0,
             angular: vec![AngularAccum::default(); VIEW_ANGULAR_CELLS],
@@ -5058,17 +5060,19 @@ impl SkyBuffers {
         });
     }
 
-    fn begin_layer_cache_with_key(&mut self, cell_count: usize, key: Option<LayerCacheKey>) {
-        self.shared_wind_index = None;
-        let required = cell_count.saturating_mul(3);
-        let mut resized = false;
+    #[inline]
+    fn ensure_layer_cache(&mut self) {
+        let required = self.layer_cache_cell_count.saturating_mul(3);
         if self.layer_cache.len() != required {
             self.layer_cache
                 .resize(required, CloudLayerSample::default());
             self.layer_cache_generation.resize(required, 0);
-            self.layer_cache_current_generation = 0;
-            resized = true;
         }
+    }
+
+    #[inline]
+    fn ensure_aerosol_column_cache(&mut self) {
+        let cell_count = self.layer_cache_cell_count;
         if self.aerosol_column_cache.len() != cell_count {
             self.aerosol_column_cache.resize(
                 cell_count,
@@ -5078,37 +5082,86 @@ impl SkyBuffers {
                 },
             );
             self.aerosol_column_cache_generation.resize(cell_count, 0);
-            self.layer_cache_current_generation = 0;
-            resized = true;
         }
+    }
+
+    #[inline]
+    fn ensure_terrain_cache(&mut self) {
+        let cell_count = self.layer_cache_cell_count;
         if self.terrain_cache.len() != cell_count {
             self.terrain_cache.resize(cell_count, 0.0);
             self.terrain_cache_generation.resize(cell_count, 0);
-            self.layer_cache_current_generation = 0;
-            resized = true;
         }
-        if self.motion_layer_cache.len() != required {
-            self.motion_layer_cache
-                .resize(required, CloudLayerSample::default());
-            self.motion_layer_cache_generation.resize(required, 0);
+    }
+
+    #[inline]
+    fn ensure_motion_wind_cache(&mut self) {
+        let cell_count = self.layer_cache_cell_count;
+        let required = cell_count.saturating_mul(3);
+        if self.motion_wind_all_generation.len() != cell_count
+            || self.motion_state_cache.len() != required
+        {
+            self.motion_wind_all_generation.resize(cell_count, 0);
             self.motion_state_cache.resize(required, 0);
             self.motion_state_cache_generation.resize(required, 0);
             self.motion_wind_cache.resize(required, [0.0; 4]);
-            self.motion_position_cache.resize(required, [0.0; 4]);
-            self.motion_position_cache_generation.resize(required, 0);
-            let scalar_required = required.saturating_mul(2);
+        }
+    }
+
+    #[inline]
+    fn ensure_motion_layer_cache(&mut self) {
+        let required = self.layer_cache_cell_count.saturating_mul(3);
+        let scalar_required = required.saturating_mul(2);
+        if self.motion_layer_cache.len() != required
+            || self.motion_scalar_cache.len() != scalar_required
+        {
+            self.motion_layer_cache
+                .resize(required, CloudLayerSample::default());
+            self.motion_layer_cache_generation.resize(required, 0);
             self.motion_scalar_cache.resize(scalar_required, 0.0);
             self.motion_scalar_cache_generation
                 .resize(scalar_required, 0);
-            self.layer_cache_current_generation = 0;
-            resized = true;
         }
-        if self.motion_wind_all_generation.len() != cell_count {
-            self.motion_wind_all_generation.resize(cell_count, 0);
-            self.layer_cache_current_generation = 0;
-            resized = true;
+    }
+
+    #[inline]
+    fn ensure_motion_position_cache(&mut self) {
+        let required = self.layer_cache_cell_count.saturating_mul(3);
+        if self.motion_position_cache.len() != required {
+            self.motion_position_cache.resize(required, [0.0; 4]);
+            self.motion_position_cache_generation.resize(required, 0);
         }
-        if resized || key.is_none() || self.layer_cache_key != key {
+    }
+
+    fn clear_lazy_layer_caches(&mut self) {
+        self.layer_cache.clear();
+        self.layer_cache_generation.clear();
+        self.aerosol_column_cache.clear();
+        self.aerosol_column_cache_generation.clear();
+        self.terrain_cache.clear();
+        self.terrain_cache_generation.clear();
+        self.motion_layer_cache.clear();
+        self.motion_layer_cache_generation.clear();
+        self.motion_state_cache.clear();
+        self.motion_state_cache_generation.clear();
+        self.motion_wind_all_generation.clear();
+        self.motion_wind_cache.clear();
+        self.motion_position_cache.clear();
+        self.motion_position_cache_generation.clear();
+        self.motion_scalar_cache.clear();
+        self.motion_scalar_cache_generation.clear();
+    }
+
+    fn begin_layer_cache_with_key(&mut self, cell_count: usize, key: Option<LayerCacheKey>) {
+        self.shared_wind_index = None;
+        if self.layer_cache_cell_count != cell_count {
+            self.layer_cache_cell_count = cell_count;
+            self.clear_lazy_layer_caches();
+            self.layer_cache_current_generation = 1;
+            self.layer_cache_key = key;
+            return;
+        }
+        if key.is_none() || self.layer_cache_key != key {
             self.layer_cache_current_generation =
                 self.layer_cache_current_generation.wrapping_add(1).max(1);
             self.layer_cache_key = key;
@@ -5239,11 +5292,14 @@ impl SkyBuffers {
             // cloud-layer path.
             return;
         }
-        let max_entries = std::env::var("FIRESKY_NATIVE_SOLAR_PATH_CLOUD_CACHE_ENTRIES")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(262_144);
+        static SOLAR_PATH_CLOUD_CACHE_MAX_ENTRIES: OnceLock<usize> = OnceLock::new();
+        let max_entries = *SOLAR_PATH_CLOUD_CACHE_MAX_ENTRIES.get_or_init(|| {
+            std::env::var("FIRESKY_NATIVE_SOLAR_PATH_CLOUD_CACHE_ENTRIES")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(262_144)
+        });
         if self.solar_path_cloud_cache.len() >= max_entries
             && !self.solar_path_cloud_cache.contains_key(&key)
         {
@@ -7945,6 +8001,7 @@ impl Batch<'_> {
         {
             return *value;
         }
+        buffers.ensure_terrain_cache();
         if cell >= buffers.terrain_cache.len() || cell >= buffers.terrain_cache_generation.len() {
             return self.interpolated(left, right, weight, cell, TERRAIN_ELEVATION);
         }
@@ -8380,6 +8437,7 @@ impl Batch<'_> {
             };
         }
         let has_profiles = !self.aerosol_profiles.is_empty();
+        buffers.ensure_aerosol_column_cache();
         if horizontal[0].1 == 1.0
             && !(horizontal[1].1 > 0.0)
             && !(horizontal[2].1 > 0.0)
@@ -9384,6 +9442,7 @@ impl Batch<'_> {
         if cell >= self.cell_count || layer >= 3 || self.cols == 0 {
             return [0.0; 4];
         }
+        buffers.ensure_motion_wind_cache();
         let cache_index = cell * 3 + layer;
         if buffers.motion_state_cache_generation[cache_index]
             == buffers.layer_cache_current_generation
@@ -9412,6 +9471,7 @@ impl Batch<'_> {
         layer: usize,
         winds: [f32; 4],
     ) -> [f32; 4] {
+        buffers.ensure_motion_position_cache();
         let cache_index = cell * 3 + layer;
         if buffers.motion_position_cache_generation[cache_index]
             == buffers.layer_cache_current_generation
@@ -9490,7 +9550,11 @@ impl Batch<'_> {
         right_seconds: f32,
         cell: usize,
     ) {
-        if cell >= self.cell_count || self.cols == 0 {
+        if cell >= self.cell_count {
+            return;
+        }
+        buffers.ensure_motion_wind_cache();
+        if self.cols == 0 {
             return;
         }
         let generation = buffers.layer_cache_current_generation;
@@ -9566,6 +9630,7 @@ impl Batch<'_> {
         if cell >= self.cell_count || layer >= 3 || self.cols == 0 {
             return false;
         }
+        buffers.ensure_motion_wind_cache();
         let cache_index = cell * 3 + layer;
         if buffers.motion_state_cache_generation[cache_index]
             == buffers.layer_cache_current_generation
@@ -9725,6 +9790,9 @@ impl Batch<'_> {
                 active[layer] |= buffers.motion_state_cache[cache_base + layer] != 0;
             }
         }
+        if active.iter().any(|&a| a) {
+            buffers.ensure_motion_layer_cache();
+        }
         let mut amount = [0.0f32; 3];
         let mut material_weight = [0.0f32; 3];
         let mut material = [[0.0f32; 4]; 3];
@@ -9862,6 +9930,9 @@ impl Batch<'_> {
             }
         }
 
+        if active.iter().any(|&a| a) {
+            buffers.ensure_motion_layer_cache();
+        }
         let mut amount = [0.0f32; 3];
         let mut material_weight = [0.0f32; 3];
         let mut opacity = [0.0f32; 3];
@@ -9972,6 +10043,7 @@ impl Batch<'_> {
                 buffers, left, right, weight, horizontal, layer,
             );
         }
+        buffers.ensure_motion_layer_cache();
         let mut amount = 0.0f32;
         let mut material_weight = 0.0f32;
         let mut opacity = 0.0f32;
@@ -10072,6 +10144,7 @@ impl Batch<'_> {
         if buffers.motion_state_cache[cell * 3 + layer] == 0 {
             return self.cached_cloud_layer_sample(buffers, left, right, weight, cell, layer);
         }
+        buffers.ensure_motion_layer_cache();
         let cache_index = cell * 3 + layer;
         if buffers.motion_layer_cache_generation[cache_index]
             == buffers.layer_cache_current_generation
@@ -10132,6 +10205,9 @@ impl Batch<'_> {
             buffers.motion_state_cache[cache_base + 1] != 0,
             buffers.motion_state_cache[cache_base + 2] != 0,
         ];
+        if active.iter().any(|&a| a) {
+            buffers.ensure_motion_layer_cache();
+        }
         std::array::from_fn(|layer| {
             if !active[layer] {
                 return self.cached_cloud_layer_sample(buffers, left, right, weight, cell, layer);
@@ -10326,6 +10402,7 @@ impl Batch<'_> {
             }
             return value;
         }
+        buffers.ensure_motion_layer_cache();
         let mut value = 0.0f32;
         for &(cell, horizontal_weight) in &horizontal {
             if horizontal_weight <= 0.0 || cell >= self.cell_count || layer >= 3 {
@@ -10411,6 +10488,7 @@ impl Batch<'_> {
                 self.motion_family_scalar_at_grid_cell(left, right, weight, layer, field, cell),
             );
         }
+        buffers.ensure_motion_layer_cache();
         let cache_index = cell * 3 + layer;
         let scalar_index = cache_index * 2 + scalar_slot;
         if buffers.motion_scalar_cache_generation[scalar_index]
@@ -11578,6 +11656,7 @@ impl Batch<'_> {
         layer: usize,
     ) -> CloudLayerSample {
         if cell < self.cell_count && layer < 3 {
+            buffers.ensure_layer_cache();
             let cache_index = cell * 3 + layer;
             if buffers.layer_cache_generation[cache_index] == buffers.layer_cache_current_generation
             {
@@ -16778,6 +16857,8 @@ mod tests {
             let weight = (scenario % 4) as f32 * 0.25;
             for current in [&mut buffers, &mut original_buffers] {
                 current.begin_layer_cache_for_sample(4, 0, 1, weight, 600.0, 900.0);
+                current.ensure_motion_wind_cache();
+                current.ensure_motion_layer_cache();
                 let generation = current.layer_cache_current_generation;
                 current.motion_wind_all_generation.fill(generation);
                 current.motion_state_cache_generation.fill(generation);
@@ -24751,5 +24832,28 @@ mod tests {
             SolarCloudTransmissionModel::ErMarkov.transmission(f32::INFINITY, 0.0),
             0.0
         );
+    }
+
+    #[test]
+    fn sky_buffers_lazy_allocation_defers_resizes_and_clears_generations() {
+        let mut buffers = SkyBuffers::new();
+        buffers.begin_layer_cache(1024);
+        assert!(buffers.layer_cache.is_empty());
+        assert!(buffers.terrain_cache.is_empty());
+        assert!(buffers.aerosol_column_cache.is_empty());
+        assert!(buffers.motion_layer_cache.is_empty());
+        assert!(buffers.motion_wind_cache.is_empty());
+        assert!(buffers.motion_position_cache.is_empty());
+
+        buffers.begin_layer_cache(4);
+        buffers.ensure_terrain_cache();
+        buffers.terrain_cache_generation[2] = buffers.layer_cache_current_generation;
+
+        buffers.begin_layer_cache(8);
+        assert!(buffers.terrain_cache.is_empty());
+
+        buffers.begin_layer_cache(4);
+        buffers.ensure_terrain_cache();
+        assert_eq!(buffers.terrain_cache_generation, vec![0; 4]);
     }
 }

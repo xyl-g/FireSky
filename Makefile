@@ -66,7 +66,7 @@ serve: engine
 	@engine/target/release/firesky-engine http --workspace "$(PROJECT_DIR)" --host 127.0.0.1 --port 8765
 
 serve-frontend:
-	cd apps/shared-web && npm run dev -- --host 5173
+	cd apps/shared-web && npm run dev -- --port 5173
 
 health:
 	@curl -fsS http://127.0.0.1:8765/api/v1/firesky/health && echo

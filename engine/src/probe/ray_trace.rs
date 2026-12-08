@@ -54,9 +54,9 @@ impl SortedColumn {
 }
 
 pub(crate) struct Section<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub value: &'a Value,
     pub distances: Vec<f64>,
-    pub pressures: Vec<f64>,
     pub terrain: Vec<f64>,
     columns: Vec<SortedColumn>,
     max_height_m: f64,
@@ -202,7 +202,6 @@ impl<'a> Section<'a> {
         Ok(Self {
             value,
             distances,
-            pressures,
             terrain,
             columns,
             max_height_m,
@@ -227,12 +226,7 @@ impl<'a> Section<'a> {
         Some((left, right, w))
     }
 
-    #[inline]
-    pub fn terrain_at(&self, x: f64) -> Option<f64> {
-        let (a, b, w) = self.horizontal(x)?;
-        Some(self.terrain[a] + (self.terrain[b] - self.terrain[a]) * w)
-    }
-
+    #[cfg(test)]
     #[inline]
     fn column_value(&self, column: usize, z: f64, key: &str) -> Option<f64> {
         let col = &self.columns[column];
@@ -296,6 +290,7 @@ impl<'a> Section<'a> {
         Some(lo + (hi - lo) * w)
     }
 
+    #[cfg(test)]
     pub fn field_at(&self, x: f64, z: f64, key: &str) -> Option<f64> {
         let (a, b, w) = self.horizontal(x)?;
         if w <= 0.0 {

@@ -10,7 +10,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 firesky-engine = { path = "../engine" }
-serde_json = { version = "1", features = ["float_roundtrip", "arbitrary_precision"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [profile.release]
 lto = true

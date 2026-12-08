@@ -262,20 +262,117 @@ pub struct EcCodes {
     _library: Library,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DecoderIdentityKey {
+    library_path: std::path::PathBuf,
+    library_len: u64,
+    library_modified: Option<std::time::SystemTime>,
+    resource_paths: Vec<String>,
+    root_mtimes: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
+    env: Vec<(String, String)>,
+}
+
+static DECODER_IDENTITY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(DecoderIdentityKey, String)>>,
+> = std::sync::OnceLock::new();
+
 impl EcCodes {
     /// Bind derived results to the loaded decoder and the actual definitions
-    /// and samples. Hash resources on each cache-enabled request, not just
-    /// their version string or mutable directory timestamps.
+    /// and samples. Hash resources cryptographically on cache miss and memoize
+    /// the digest per process against library metadata, active resource paths,
+    /// search-root modification times, and `ECCODES_*`/`GRIB_*` env vars.
     pub(crate) fn cache_identity(&self) -> Result<String, String> {
         use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
         let library_path = loaded_module_path(self.new_handle as *const c_void)?;
+        let library_meta = std::fs::metadata(&library_path).map_err(|e| e.to_string())?;
+        #[cfg(not(mobile_decoder))]
+        type ResourcePath = unsafe extern "C" fn(*const c_void) -> *const c_char;
+        let symbols = [
+            b"codes_definition_path\0".as_slice(),
+            b"codes_samples_path\0".as_slice(),
+        ];
+        let mut resource_paths = Vec::with_capacity(symbols.len());
+        let mut root_mtimes = Vec::new();
+        for symbol in symbols {
+            #[cfg(not(mobile_decoder))]
+            let pointer = {
+                let function = unsafe { self._library.get::<ResourcePath>(symbol) }
+                    .map_err(|e| e.to_string())?;
+                unsafe { function(ptr::null()) }
+            };
+            #[cfg(mobile_decoder)]
+            let pointer = unsafe {
+                if symbol == b"codes_definition_path\0" {
+                    codes_definition_path(ptr::null())
+                } else {
+                    codes_samples_path(ptr::null())
+                }
+            };
+            if pointer.is_null() {
+                return Err("missing decoder resource path".into());
+            }
+            let paths = unsafe { CStr::from_ptr(pointer) }
+                .to_str()
+                .map_err(|e| e.to_string())?
+                .to_owned();
+            for path in std::env::split_paths(&paths) {
+                if matches!(path.to_str(), Some("/MEMFS/definitions" | "/MEMFS/samples")) {
+                    continue;
+                }
+                if path.exists() {
+                    let canonical = path.canonicalize().map_err(|e| {
+                        format!(
+                            "cannot fingerprint decoder resource {}: {e}",
+                            path.display()
+                        )
+                    })?;
+                    let modified = std::fs::metadata(&canonical)
+                        .ok()
+                        .and_then(|meta| meta.modified().ok());
+                    root_mtimes.push((canonical, modified));
+                }
+            }
+            resource_paths.push(paths);
+        }
+        let mut env: Vec<(String, String)> = std::env::vars_os()
+            .filter(|(name, _)| {
+                name.to_string_lossy().starts_with("ECCODES_")
+                    || name.to_string_lossy().starts_with("GRIB_")
+            })
+            .map(|(name, value)| {
+                let name = name
+                    .into_string()
+                    .map_err(|_| "decoder environment is not UTF-8".to_string())?;
+                let value = value
+                    .into_string()
+                    .map_err(|_| "decoder environment is not UTF-8".to_string())?;
+                Ok((name, value))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        env.sort();
+        let cache_key = DecoderIdentityKey {
+            library_path: library_path.clone(),
+            library_len: library_meta.len(),
+            library_modified: library_meta.modified().ok(),
+            resource_paths: resource_paths.clone(),
+            root_mtimes,
+            env: env.clone(),
+        };
+        if let Some(digest) = DECODER_IDENTITY_CACHE
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|(key, digest)| (*key == cache_key).then(|| digest.clone()))
+        {
+            return Ok(digest);
+        }
+
+        let mut hash = Sha256::new();
         let identity = crate::tensor_bundle::source_identity(&library_path)?;
         hash.update(serde_json::to_vec(&identity).map_err(|e| e.to_string())?);
         let mut modules = std::collections::BTreeMap::new();
         modules.insert(library_path.clone(), identity);
-        #[cfg(not(mobile_decoder))]
-        type ResourcePath = unsafe extern "C" fn(*const c_void) -> *const c_char;
         let mut total = 0u64;
         let mut seen = std::collections::BTreeSet::new();
         let mut files = std::collections::BTreeMap::new();
@@ -328,30 +425,7 @@ impl EcCodes {
             }
             Ok(())
         }
-        for symbol in [
-            b"codes_definition_path\0".as_slice(),
-            b"codes_samples_path\0".as_slice(),
-        ] {
-            #[cfg(not(mobile_decoder))]
-            let pointer = {
-                let function = unsafe { self._library.get::<ResourcePath>(symbol) }
-                    .map_err(|e| e.to_string())?;
-                unsafe { function(ptr::null()) }
-            };
-            #[cfg(mobile_decoder)]
-            let pointer = unsafe {
-                if symbol == b"codes_definition_path\0" {
-                    codes_definition_path(ptr::null())
-                } else {
-                    codes_samples_path(ptr::null())
-                }
-            };
-            if pointer.is_null() {
-                return Err("missing decoder resource path".into());
-            }
-            let paths = unsafe { CStr::from_ptr(pointer) }
-                .to_str()
-                .map_err(|e| e.to_string())?;
+        for (symbol, paths) in symbols.iter().zip(resource_paths.iter()) {
             hash.update(symbol);
             for path in std::env::split_paths(paths) {
                 if matches!(path.to_str(), Some("/MEMFS/definitions" | "/MEMFS/samples")) {
@@ -473,22 +547,18 @@ impl EcCodes {
             }
             Ok(())
         })?;
-        let mut env: Vec<_> = std::env::vars_os()
-            .filter(|(name, _)| {
-                name.to_string_lossy().starts_with("ECCODES_")
-                    || name.to_string_lossy().starts_with("GRIB_")
-            })
-            .collect();
-        env.sort();
-        for (name, value) in env {
-            let name = name.to_str().ok_or("decoder environment is not UTF-8")?;
-            let value = value.to_str().ok_or("decoder environment is not UTF-8")?;
+        for (name, value) in &env {
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name);
             hash.update((value.len() as u64).to_le_bytes());
             hash.update(value);
         }
-        Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+        let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        *DECODER_IDENTITY_CACHE
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((cache_key, digest.clone()));
+        Ok(digest)
     }
 
     pub fn load() -> Result<Self, String> {
@@ -1300,9 +1370,35 @@ mod tests {
         let identity = decoder.cache_identity().unwrap();
         assert_eq!(identity.len(), 64);
         assert!(identity.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(decoder.cache_identity().unwrap(), identity);
         assert!(loaded_module_path(decoder.new_handle as *const c_void)
             .unwrap()
             .is_file());
+    }
+
+    #[test]
+    fn decoder_identity_key_detects_env_length_and_mtime_changes() {
+        let base_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let key = DecoderIdentityKey {
+            library_path: std::path::PathBuf::from("/usr/lib/libeccodes.so"),
+            library_len: 1024,
+            library_modified: Some(base_time),
+            resource_paths: vec!["/defs".into(), "/samples".into()],
+            root_mtimes: vec![(std::path::PathBuf::from("/defs"), Some(base_time))],
+            env: vec![("ECCODES_DEFINITION_PATH".into(), "/defs".into())],
+        };
+        let mut diff_env = key.clone();
+        diff_env.env[0].1 = "/other-defs".into();
+        assert!(diff_env != key);
+
+        let mut diff_len = key.clone();
+        diff_len.library_len = 2048;
+        assert!(diff_len != key);
+
+        let mut diff_mtime = key.clone();
+        diff_mtime.root_mtimes[0].1 =
+            Some(base_time + std::time::Duration::from_secs(1));
+        assert!(diff_mtime != key);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 .git
+.cargo
 .cache
 .firesky
 .venv
@@ -11,12 +12,17 @@
 frontend/.svelte-kit
 frontend/build
 apps/**/.build
+apps/mobile-android/app/build
+apps/mobile-android/.gradle
+apps/mobile-ios/Resources
 apps/shared-web/dist
 apps/shared-web/test-results
 apps/shared-web/playwright-report
+docs
 dist
 logs
 reports
+test-results-*
 *.dmg
 *.zip
 **/.cdsapirc

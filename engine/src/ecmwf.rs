@@ -1237,47 +1237,65 @@ impl InputTensor {
             writer.f32(name, &[values.len() as u64], values.iter().copied())?;
         }
         let mut sounding = crate::sounding::Arrays::default();
-        let field = |kind: &str, level: i32, name: &str, cell: usize| {
+        let cell_count = cells as usize;
+        let sample = |slice: Option<&[f32]>, cell: usize| slice.map_or(f32::NAN, |values| values[cell]);
+        let record_values = |kind: &str, level: i32, name: &str| {
             self.records
                 .get(&key(kind, level, name))
-                .map_or(f32::NAN, |r| r.values()[cell])
+                .map(|r| r.values())
         };
-        let surface: Vec<_> = (0..cells as usize)
-            .flat_map(|cell| {
-                [
-                    self.surface_pressure.as_ref().map_or(f32::NAN, |p| p[cell]),
-                    field("surface", 0, "2t", cell),
-                    field("surface", 0, "2d", cell),
-                    field("surface", 0, "10u", cell),
-                    field("surface", 0, "10v", cell),
-                ]
-            })
-            .collect();
+        let surface_sp = self.surface_pressure.as_deref();
+        let surface_2t = record_values("surface", 0, "2t");
+        let surface_2d = record_values("surface", 0, "2d");
+        let surface_10u = record_values("surface", 0, "10u");
+        let surface_10v = record_values("surface", 0, "10v");
+        let mut surface = Vec::with_capacity(cell_count.saturating_mul(5));
+        for cell in 0..cell_count {
+            surface.extend_from_slice(&[
+                sample(surface_sp, cell),
+                sample(surface_2t, cell),
+                sample(surface_2d, cell),
+                sample(surface_10u, cell),
+                sample(surface_10v, cell),
+            ]);
+        }
         sounding.surface = surface.iter().any(|v| v.is_finite()).then_some(surface);
-        sounding.levels_hpa = SOUNDING_EXTRA_LEVELS
+        let extra_levels: Vec<(i32, [Option<&[f32]>; 5])> = SOUNDING_EXTRA_LEVELS
             .into_iter()
-            .filter(|&p| {
-                ["gh", "t", "r", "u", "v"]
-                    .iter()
-                    .any(|name| self.records.contains_key(&key("isobaricInhPa", p, name)))
+            .filter_map(|p| {
+                let slices = [
+                    record_values("isobaricInhPa", p, "gh"),
+                    record_values("isobaricInhPa", p, "t"),
+                    record_values("isobaricInhPa", p, "r"),
+                    record_values("isobaricInhPa", p, "u"),
+                    record_values("isobaricInhPa", p, "v"),
+                ];
+                slices.iter().any(Option::is_some).then_some((p, slices))
             })
             .collect();
-        for cell in 0..cells as usize {
-            for &p in &sounding.levels_hpa {
-                let temp_k = field("isobaricInhPa", p, "t", cell);
-                for name in ["gh", "t", "r", "u", "v"] {
-                    let raw = field("isobaricInhPa", p, name, cell);
-                    let value = if name == "r" && raw.is_finite() && temp_k.is_finite() {
-                        crate::native::cloud::normalize_rh_to_water(
-                            raw,
-                            temp_k,
-                            crate::native::cloud::RhReference::MixedOrIce,
-                        )
-                    } else {
-                        raw
-                    };
-                    sounding.extra.push(value);
-                }
+        sounding.levels_hpa = extra_levels.iter().map(|(p, _)| *p).collect();
+        sounding.extra.reserve(
+            cell_count
+                .saturating_mul(extra_levels.len())
+                .saturating_mul(5),
+        );
+        for cell in 0..cell_count {
+            for (_, slices) in &extra_levels {
+                let gh = sample(slices[0], cell);
+                let temp_k = sample(slices[1], cell);
+                let raw_rh = sample(slices[2], cell);
+                let rh = if raw_rh.is_finite() && temp_k.is_finite() {
+                    crate::native::cloud::normalize_rh_to_water(
+                        raw_rh,
+                        temp_k,
+                        crate::native::cloud::RhReference::MixedOrIce,
+                    )
+                } else {
+                    raw_rh
+                };
+                let u = sample(slices[3], cell);
+                let v = sample(slices[4], cell);
+                sounding.extra.extend_from_slice(&[gh, temp_k, rh, u, v]);
             }
         }
         sounding.write(&mut writer, cells as usize)?;
