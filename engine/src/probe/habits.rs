@@ -2,9 +2,7 @@
 // Copyright (c) 2026 SedimentaryCloud
 // Attribution and license: third_party/windy-plugin-fire-cloud-probe-LICENSE.
 
-use super::thermo::{
-    saturation_vapor_pressure_ice_pa, saturation_vapor_pressure_pa, SoundingLevel,
-};
+use super::thermo::SoundingLevel;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +17,8 @@ pub struct SchemeHabit {
 
 pub fn scheme_habits(t: f64, si: f64) -> Vec<SchemeHabit> {
     let mut result = Vec::new();
-    let wet = si >= saturation_vapor_pressure_pa(t) / saturation_vapor_pressure_ice_pa(t) - 1.0;
+    let ratio = crate::native::cloud::buck_water_to_ice_ratio(t);
+    let wet = si >= ratio - 1.0;
     for scheme in [
         "Nakaya/Hallett-Mason",
         "Bailey & Hallett 2009",
@@ -186,9 +185,8 @@ pub fn possible_habits(levels: &[SoundingLevel]) -> Value {
                 continue;
             }
             let rh = pair[0].rh_pct + (pair[1].rh_pct - pair[0].rh_pct) * f;
-            let si = rh / 100.0 * saturation_vapor_pressure_pa(t)
-                / saturation_vapor_pressure_ice_pa(t)
-                - 1.0;
+            let ratio = crate::native::cloud::buck_water_to_ice_ratio(t);
+            let si = rh / 100.0 * ratio - 1.0;
             let habits = scheme_habits(t, si);
             let mut unique = BTreeSet::new();
             for h in &habits {
@@ -243,5 +241,54 @@ mod tests {
         assert!(scheme_habits(-15.0, -0.1)
             .iter()
             .all(|h| h.broad == "uncertain"));
+    }
+
+    #[test]
+    fn ec_normalized_cold_cirrus_activates_ttl_habit_regime() {
+        for t in [-40.0_f64, -50.0, -60.0, -70.0] {
+            let rh_water = f64::from(crate::native::cloud::normalize_rh_to_water(
+                100.0,
+                (273.15 + t) as f32,
+                crate::native::cloud::RhReference::MixedOrIce,
+            ));
+            let levels = [
+                SoundingLevel {
+                    p_hpa: 250.0,
+                    z_asl_m: 10_000.0,
+                    z_agl_m: 10_000.0,
+                    t_c: t,
+                    td_c: t,
+                    rh_pct: rh_water,
+                    cloud_pct: 100.0,
+                    u_ms: 10.0,
+                    v_ms: 0.0,
+                    is_surface: false,
+                },
+                SoundingLevel {
+                    p_hpa: 200.0,
+                    z_asl_m: 10_500.0,
+                    z_agl_m: 10_500.0,
+                    t_c: t,
+                    td_c: t,
+                    rh_pct: rh_water,
+                    cloud_pct: 100.0,
+                    u_ms: 10.0,
+                    v_ms: 0.0,
+                    is_surface: false,
+                },
+            ];
+            let result = possible_habits(&levels);
+            let segments = result["segments"].as_array().unwrap();
+            assert!(!segments.is_empty(), "t={t}");
+            let seg = &segments[0];
+            let si = seg["ice_supersaturation_fraction"].as_f64().unwrap();
+            assert!(si >= -0.001, "t={t} si={si} should stay saturated wrt ice");
+            let schemes = seg["schemes"].as_array().unwrap();
+            let ttl = schemes
+                .iter()
+                .find(|s| s["scheme"] == "TTL cirrus (Woods 2018)")
+                .unwrap_or_else(|| panic!("t={t} missing TTL scheme: {schemes:?}"));
+            assert_ne!(ttl["broad"], "uncertain", "t={t} got TTL uncertain: {ttl:?}");
+        }
     }
 }

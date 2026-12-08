@@ -650,6 +650,7 @@ struct CachedPreparedGrid {
     cycle: DateTime<Utc>,
     frame_hours: Vec<u32>,
     bbox: Option<[f64; 4]>,
+    has_sounding: bool,
     frame_input_identities: Vec<Vec<SourceIdentity>>,
     grid_hash: [u8; 32],
     levels: Vec<i32>,
@@ -676,6 +677,7 @@ struct CachedOpticalProfile {
 #[derive(Clone)]
 struct CachedProfileManifest {
     hour: u32,
+    has_sounding: bool,
     input_identities: Vec<SourceIdentity>,
     manifest: PathBuf,
     manifest_identity: SourceIdentity,
@@ -708,9 +710,12 @@ fn profile_cache_header_matches(
 fn profile_manifest_matches(
     cached: &CachedProfileManifest,
     hour: u32,
+    want_sounding: bool,
     input_identities: &[SourceIdentity],
 ) -> bool {
-    cached.hour == hour && cached.input_identities == input_identities
+    cached.hour == hour
+        && (!want_sounding || cached.has_sounding)
+        && cached.input_identities == input_identities
 }
 
 fn restore_cached_optical_source(
@@ -1315,6 +1320,7 @@ fn run_input_detailed(
         }
         input.include_point_core = true;
     }
+    let want_sounding = crate::sounding::enabled(None, input.include_point_core);
     if input.points.is_empty()
         || input.points.len() > timeline::MAX_POINTS
         || input.frames.is_empty()
@@ -1477,6 +1483,7 @@ fn run_input_detailed(
                     && p.cycle == cycle
                     && p.frame_hours == frame_hours
                     && p.bbox == input.bbox
+                    && (!want_sounding || p.has_sounding)
                     && p.frame_input_identities.len() == total_frames
                     && (!with_profiles || p.boundary_semantics.is_some())
             }) {
@@ -1533,7 +1540,7 @@ fn run_input_detailed(
                         .enumerate()
                         .all(|(idx, (frame, ids))| {
                             cache.profile_manifests.get(idx).is_some_and(|manifest| {
-                                profile_manifest_matches(manifest, frame.hour, ids)
+                                profile_manifest_matches(manifest, frame.hour, want_sounding, ids)
                                     && manifest.manifest.is_file()
                             })
                         })
@@ -1657,7 +1664,6 @@ fn run_input_detailed(
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             cancelled(cancel)?;
-            let want_sounding = crate::sounding::enabled(None, input.include_point_core);
             let mut prepared: Vec<Option<(crate::derived_cache::Data, f64, f64, bool)>> =
                 (0..chunk.len()).map(|_| None).collect();
             let mut missed_offsets = Vec::new();
@@ -1875,8 +1881,12 @@ fn run_input_detailed(
                         })
                         .flatten()
                         .filter(|cached| {
-                            profile_manifest_matches(cached, frame.hour, &input_identities)
-                                && cached.manifest.is_file()
+                            profile_manifest_matches(
+                                cached,
+                                frame.hour,
+                                want_sounding,
+                                &input_identities,
+                            ) && cached.manifest.is_file()
                         });
                     if let Some(cached) = cached_profile {
                         source.revalidate()?;
@@ -1918,8 +1928,10 @@ fn run_input_detailed(
                             &[latitudes.len() as u64, levels.len() as u64],
                             derived.families.iter().map(|&f| f32::from(f)),
                         )?;
-                        if let Some(sounding) = &data.sounding {
-                            sounding.write(&mut profile, latitudes.len())?;
+                        if want_sounding {
+                            if let Some(sounding) = &data.sounding {
+                                sounding.write(&mut profile, latitudes.len())?;
+                            }
                         }
                         source.revalidate()?;
                         for extra in &extra_sources {
@@ -1939,6 +1951,7 @@ fn run_input_detailed(
                         if shared_cache.is_some() {
                             current_profile_manifests.push(CachedProfileManifest {
                                 hour: frame.hour,
+                                has_sounding: want_sounding && data.sounding.is_some(),
                                 input_identities: input_identities.clone(),
                                 manifest,
                                 manifest_identity: identity.clone(),
@@ -2240,6 +2253,7 @@ fn run_input_detailed(
                     cycle,
                     frame_hours: frame_hours.clone(),
                     bbox: input.bbox,
+                    has_sounding: want_sounding,
                     frame_input_identities,
                     grid_hash: computed_hash,
                     levels: levels.clone(),
@@ -2800,12 +2814,14 @@ mod tests {
         cache.profile_hours = vec![0, 3];
         cache.profile_manifests.push(CachedProfileManifest {
             hour: 0,
+            has_sounding: false,
             input_identities: vec![source_identity("frame-0")],
             manifest: PathBuf::from("profiles_000/manifest.json"),
             manifest_identity: source_identity("manifest-0"),
         });
         cache.profile_manifests.push(CachedProfileManifest {
             hour: 3,
+            has_sounding: false,
             input_identities: vec![source_identity("frame-3")],
             manifest: PathBuf::from("profiles_001/manifest.json"),
             manifest_identity: source_identity("manifest-1"),
@@ -2846,8 +2862,9 @@ mod tests {
 
     #[test]
     fn profile_cache_rejects_changed_source_contents_for_same_frame() {
-        let cached = CachedProfileManifest {
+        let mut cached = CachedProfileManifest {
             hour: 3,
+            has_sounding: false,
             input_identities: vec![source_identity("old-frame")],
             manifest: PathBuf::from("profiles_001/manifest.json"),
             manifest_identity: source_identity("manifest"),
@@ -2855,16 +2872,32 @@ mod tests {
         assert!(profile_manifest_matches(
             &cached,
             3,
+            false,
             &[source_identity("old-frame")]
         ));
         assert!(!profile_manifest_matches(
             &cached,
             3,
+            true,
+            &[source_identity("old-frame")]
+        ));
+        cached.has_sounding = true;
+        assert!(profile_manifest_matches(
+            &cached,
+            3,
+            true,
+            &[source_identity("old-frame")]
+        ));
+        assert!(!profile_manifest_matches(
+            &cached,
+            3,
+            false,
             &[source_identity("new-frame")]
         ));
         assert!(!profile_manifest_matches(
             &cached,
             6,
+            false,
             &[source_identity("old-frame")]
         ));
     }

@@ -39,6 +39,18 @@ pub enum RhReference {
 /// vapor pressure (`e_s,mix = alpha * e_s,w + (1 - alpha) * e_s,i`), which inflates
 /// upper-tropospheric cirrus RH relative to GFS's over-water RH. Converting to
 /// over-water RH removes the systematic EC-vs-GFS high-cirrus bias.
+pub fn buck_es_water_ice_hpa(t_c: f64) -> (f64, f64) {
+    // Buck / WMO saturation vapor pressures over water and ice (hPa).
+    let es_water = 6.1121 * ((18.678 - t_c / 234.5) * (t_c / (257.14 + t_c))).exp();
+    let es_ice = 6.1115 * ((23.036 - t_c / 333.7) * (t_c / (279.82 + t_c))).exp();
+    (es_water, es_ice)
+}
+
+pub fn buck_water_to_ice_ratio(t_c: f64) -> f64 {
+    let (es_water, es_ice) = buck_es_water_ice_hpa(t_c);
+    es_water / es_ice.max(1e-12)
+}
+
 pub fn normalize_rh_to_water(rh_percent: f32, temperature_k: f32, reference: RhReference) -> f32 {
     if !rh_percent.is_finite()
         || reference == RhReference::Water
@@ -48,9 +60,7 @@ pub fn normalize_rh_to_water(rh_percent: f32, temperature_k: f32, reference: RhR
         return rh_percent;
     }
     let t_c = f64::from(temperature_k) - 273.15;
-    // Buck / WMO saturation vapor pressures over water and ice (hPa).
-    let es_water = 6.1121 * ((18.678 - t_c / 234.5) * (t_c / (257.14 + t_c))).exp();
-    let es_ice = 6.1115 * ((23.036 - t_c / 333.7) * (t_c / (279.82 + t_c))).exp();
+    let (es_water, es_ice) = buck_es_water_ice_hpa(t_c);
     // ECMWF IFS Cycle 47r1/48r1 mixed-phase liquid fraction alpha(T).
     let alpha = ((f64::from(temperature_k) - 250.16) / (273.16 - 250.16))
         .clamp(0.0, 1.0)

@@ -1387,7 +1387,7 @@ fn gfs_cache_complete(
     })?
     .with_sounding_levels(crate::sounding::enabled(None, true));
     Ok(client
-        .find_missing_hours(cycle, &hours, &segments, false)?
+        .find_missing_hours_strict(cycle, &hours, &segments, false)?
         .is_empty())
 }
 

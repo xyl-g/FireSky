@@ -260,13 +260,18 @@ pub fn build_url_with_sounding(
     if let Some(bbox) = bbox {
         let [west, east, north, south] = canonical_bbox(bbox, resolution)?;
         // NOMADS expects longitudes in 0..360 with rightlon >= leftlon. A
-        // wrapped request (west > east) is served as the complementary span
-        // when sent as negative leftlon, so express it as west..east+360.
-        let left = if west < 0.0 { west + 360.0 } else { west };
-        let mut right = if east < 0.0 { east + 360.0 } else { east };
-        if right < left {
-            right += 360.0;
-        }
+        // full-longitude span ([-180, 180]) maps to 0..360, while a wrapped
+        // request (west > east) is expressed as west..east+360.
+        let (left, right) = if (east - west) >= 360.0 - 1e-6 {
+            (0.0, 360.0)
+        } else {
+            let left = if west < 0.0 { west + 360.0 } else { west };
+            let mut right = if east < 0.0 { east + 360.0 } else { east };
+            if right < left {
+                right += 360.0;
+            }
+            (left, right)
+        };
         let longitude = |v: f64| format!("{v:.3}");
         for (key, value) in [
             ("subregion", String::new()),
@@ -456,7 +461,7 @@ fn schema_matches_without_optional_sounding(
 enum CacheMatchPolicy {
     ExactOrSuperset,
     PreferSuperset,
-    PreferLegacyUniform,
+    ExactLegacyOnly,
 }
 
 fn is_cancelled_error(error: &str) -> bool {
@@ -958,6 +963,39 @@ impl GfsClient {
         segments: &[[f64; 4]],
         diagnostic: bool,
     ) -> Result<Vec<u32>, String> {
+        self.find_missing_hours_with_policy(
+            cycle,
+            hours,
+            segments,
+            diagnostic,
+            CacheMatchPolicy::PreferSuperset,
+        )
+    }
+
+    pub fn find_missing_hours_strict(
+        &self,
+        cycle: DateTime<Utc>,
+        hours: &[u32],
+        segments: &[[f64; 4]],
+        diagnostic: bool,
+    ) -> Result<Vec<u32>, String> {
+        self.find_missing_hours_with_policy(
+            cycle,
+            hours,
+            segments,
+            diagnostic,
+            CacheMatchPolicy::ExactOrSuperset,
+        )
+    }
+
+    fn find_missing_hours_with_policy(
+        &self,
+        cycle: DateTime<Utc>,
+        hours: &[u32],
+        segments: &[[f64; 4]],
+        diagnostic: bool,
+        policy: CacheMatchPolicy,
+    ) -> Result<Vec<u32>, String> {
         let mut index = load_index(
             &self.config.cache_dir,
             self.config.lock_timeout_seconds,
@@ -970,14 +1008,7 @@ impl GfsClient {
             for &part in segments {
                 let url = self.request_url(cycle, hour, Some(part), diagnostic)?;
                 if self
-                    .find_with_index(
-                        &mut index,
-                        cycle,
-                        hour,
-                        Some(part),
-                        Some(&url),
-                        CacheMatchPolicy::PreferSuperset,
-                    )?
+                    .find_with_index(&mut index, cycle, hour, Some(part), Some(&url), policy)?
                     .is_none()
                 {
                     covered = false;
@@ -1044,18 +1075,13 @@ impl GfsClient {
                                 (false, false)
                             }
                         }
-                        (CacheMatchPolicy::PreferLegacyUniform, Some(s)) => {
-                            if !schema_contains(&entry.request_schema, s) {
-                                (false, false)
-                            } else if entry
-                                .request_schema
-                                .binary_search(&("lev_2_m_above_ground".into(), "on".into()))
-                                .is_err()
-                            {
-                                (true, false)
-                            } else {
-                                (false, true)
-                            }
+                        (CacheMatchPolicy::ExactLegacyOnly, Some(s)) => {
+                            let matched = schema_contains(&entry.request_schema, s)
+                                && entry
+                                    .request_schema
+                                    .binary_search(&("lev_2_m_above_ground".into(), "on".into()))
+                                    .is_err();
+                            (matched, false)
                         }
                     };
                 if !matched_primary && !matched_fallback {
@@ -1090,7 +1116,10 @@ impl GfsClient {
                     self.cancel.as_deref(),
                 )?;
             } else {
-                return Ok(if matches!(policy, CacheMatchPolicy::ExactOrSuperset) {
+                return Ok(if matches!(
+                    policy,
+                    CacheMatchPolicy::ExactOrSuperset | CacheMatchPolicy::ExactLegacyOnly
+                ) {
                     None
                 } else {
                     fallback_file
@@ -1141,6 +1170,7 @@ impl GfsClient {
         match download_fn(&url, bbox) {
             Ok(row) => Ok(Some(row)),
             Err(error) => {
+                self.check_cancelled()?;
                 if is_cancelled_error(&error) {
                     return Err(error);
                 }
@@ -1197,19 +1227,57 @@ impl GfsClient {
             );
         };
         let parts = request_bboxes(bbox, &self.config.resolution)?;
-        if !allow_download {
-            let mut rows = Vec::with_capacity(parts.len());
-            for part in parts {
-                let url = self.request_url(cycle, hour, Some(part), diagnostic)?;
-                let Some(path) = self.find_with_policy(
+        if parts.len() == 1 {
+            return Ok(
+                match self.resolve_with(
                     cycle,
                     hour,
-                    Some(part),
-                    Some(&url),
-                    CacheMatchPolicy::PreferSuperset,
-                )?
+                    Some(parts[0]),
+                    diagnostic,
+                    allow_download,
+                    download_fn,
+                )? {
+                    Some(row) => vec![row],
+                    None => vec![],
+                },
+            );
+        }
+        let mut sounding_urls = Vec::with_capacity(parts.len());
+        let mut legacy_urls = Vec::with_capacity(parts.len());
+        for &part in &parts {
+            sounding_urls.push(build_url_with_sounding(
+                cycle,
+                hour,
+                Some(part),
+                &self.config.resolution,
+                diagnostic,
+                true,
+            )?);
+            legacy_urls.push(build_url_with_sounding(
+                cycle,
+                hour,
+                Some(part),
+                &self.config.resolution,
+                diagnostic,
+                false,
+            )?);
+        }
+        let mut index = load_index(
+            &self.config.cache_dir,
+            self.config.lock_timeout_seconds,
+            false,
+            self.cancel.as_deref(),
+        )?;
+        let try_uniform_cache = |index: &mut Arc<Index>,
+                                 urls: &[String],
+                                 policy: CacheMatchPolicy|
+         -> Result<Option<Vec<Value>>, String> {
+            let mut rows = Vec::with_capacity(parts.len());
+            for (&part, url) in parts.iter().zip(urls) {
+                let Some(path) =
+                    self.find_with_index(index, cycle, hour, Some(part), Some(url), policy)?
                 else {
-                    return Ok(vec![]);
+                    return Ok(None);
                 };
                 rows.push(json!({
                     "path": path,
@@ -1218,17 +1286,65 @@ impl GfsClient {
                     "content_verified": false,
                 }));
             }
+            Ok(Some(rows))
+        };
+        if !allow_download {
+            if let Some(rows) =
+                try_uniform_cache(&mut index, &sounding_urls, CacheMatchPolicy::ExactOrSuperset)?
+            {
+                return Ok(rows);
+            }
+            return Ok(try_uniform_cache(
+                &mut index,
+                &legacy_urls,
+                CacheMatchPolicy::ExactLegacyOnly,
+            )?
+            .unwrap_or_default());
+        }
+        if !self.include_sounding_levels {
+            if let Some(rows) = try_uniform_cache(
+                &mut index,
+                &legacy_urls,
+                CacheMatchPolicy::ExactLegacyOnly,
+            )? {
+                return Ok(rows);
+            }
+            if let Some(rows) =
+                try_uniform_cache(&mut index, &sounding_urls, CacheMatchPolicy::ExactOrSuperset)?
+            {
+                return Ok(rows);
+            }
+            let mut rows = Vec::with_capacity(parts.len());
+            for (&part, url) in parts.iter().zip(&legacy_urls) {
+                if let Some(path) = self.find_with_index(
+                    &mut index,
+                    cycle,
+                    hour,
+                    Some(part),
+                    Some(url),
+                    CacheMatchPolicy::ExactLegacyOnly,
+                )? {
+                    rows.push(json!({
+                        "path": path,
+                        "status": "covering_cache",
+                        "url": url,
+                        "content_verified": false,
+                    }));
+                    continue;
+                }
+                rows.push(download_fn(url, Some(part))?);
+            }
             return Ok(rows);
         }
         let mut rows = Vec::with_capacity(parts.len());
         let mut download_error: Option<String> = None;
-        for &part in &parts {
-            let url = self.request_url(cycle, hour, Some(part), diagnostic)?;
-            if let Some(path) = self.find_with_policy(
+        for (&part, url) in parts.iter().zip(&sounding_urls) {
+            if let Some(path) = self.find_with_index(
+                &mut index,
                 cycle,
                 hour,
                 Some(part),
-                Some(&url),
+                Some(url),
                 CacheMatchPolicy::ExactOrSuperset,
             )? {
                 rows.push(json!({
@@ -1239,9 +1355,10 @@ impl GfsClient {
                 }));
                 continue;
             }
-            match download_fn(&url, Some(part)) {
+            match download_fn(url, Some(part)) {
                 Ok(row) => rows.push(row),
                 Err(error) => {
+                    self.check_cancelled()?;
                     if is_cancelled_error(&error) {
                         return Err(error);
                     }
@@ -1253,49 +1370,14 @@ impl GfsClient {
         let Some(error) = download_error else {
             return Ok(rows);
         };
-        if !self.include_sounding_levels {
-            return Err(error);
-        }
-        let mut fallback_rows = Vec::with_capacity(parts.len());
-        for part in parts {
-            let legacy_url = build_url_with_sounding(
-                cycle,
-                hour,
-                Some(part),
-                &self.config.resolution,
-                diagnostic,
-                false,
-            )?;
-            let path = if let Some(path) = self.find_with_policy(
-                cycle,
-                hour,
-                Some(part),
-                Some(&legacy_url),
-                CacheMatchPolicy::PreferLegacyUniform,
-            )? {
-                path
-            } else {
-                let url = self.request_url(cycle, hour, Some(part), diagnostic)?;
-                let Some(path) = self.find_with_policy(
-                    cycle,
-                    hour,
-                    Some(part),
-                    Some(&url),
-                    CacheMatchPolicy::PreferSuperset,
-                )?
-                else {
-                    return Err(error);
-                };
-                path
-            };
-            fallback_rows.push(json!({
-                "path": path,
-                "status": "covering_cache",
-                "url": legacy_url,
-                "content_verified": false,
-            }));
-        }
-        Ok(fallback_rows)
+        index = load_index(
+            &self.config.cache_dir,
+            self.config.lock_timeout_seconds,
+            false,
+            self.cancel.as_deref(),
+        )?;
+        try_uniform_cache(&mut index, &legacy_urls, CacheMatchPolicy::ExactLegacyOnly)?
+            .ok_or(error)
     }
     fn target(&self, url: &str, cycle: Option<DateTime<Utc>>) -> PathBuf {
         let digest: String = Sha256::digest(url.as_bytes())
@@ -2138,5 +2220,80 @@ mod tests {
             })
             .unwrap_err();
         assert!(incomplete_err.contains("network error"));
+
+        // Mixed [p0 sounding-only, p1 legacy-only] must fail online and return empty offline,
+        // never mixing fields across wrapped segments.
+        std::fs::remove_file(&legacy_paths[0]).unwrap();
+        std::fs::write(
+            &legacy_paths[1],
+            b"GRIB12347777",
+        )
+        .unwrap();
+        assert!(wrap_client
+            .resolve_parts_with(cycle, 9, Some(wrapped_bbox), false, false, |_, _| {
+                panic!("offline must not download")
+            })
+            .unwrap()
+            .is_empty());
+        assert!(wrap_client
+            .resolve_parts_with(cycle, 9, Some(wrapped_bbox), false, true, |_, _| {
+                Err("network error".into())
+            })
+            .is_err());
+
+        // Non-sounding client (`include_sounding_levels: false`) must not mix [p0_sounding, p1_legacy].
+        let non_sounding_client = GfsClient::new(Config {
+            cache_dir: wrap_dir.path().to_path_buf(),
+            resolution: "0p25".into(),
+            region: None,
+            timeout_seconds: 10.0,
+            lock_timeout_seconds: 10.0,
+            download_attempts: 1,
+            include_sounding_levels: Some(false),
+        })
+        .unwrap();
+        let non_sounding_rows = non_sounding_client
+            .resolve_parts_with(cycle, 9, Some(wrapped_bbox), false, true, |url, part| {
+                assert_eq!(part, Some(parts[0]));
+                assert!(!url.contains("lev_2_m_above_ground"));
+                Ok(serde_json::json!({
+                    "path": wrap_dir.path().join("downloaded_legacy_p0.grib2"),
+                    "status": "downloaded",
+                    "url": url,
+                }))
+            })
+            .unwrap();
+        assert_eq!(non_sounding_rows.len(), 2);
+        assert!(non_sounding_rows[0]["url"]
+            .as_str()
+            .unwrap()
+            .contains("downloaded_legacy_p0")
+            || non_sounding_rows[0]["path"]
+                .as_str()
+                .unwrap()
+                .contains("downloaded_legacy_p0"));
+        assert_eq!(
+            non_sounding_rows[1]["path"],
+            legacy_paths[1].to_string_lossy().as_ref()
+        );
+
+        // find_missing_hours_strict flags legacy-only hours when sounding is enabled.
+        assert_eq!(
+            wrap_client
+                .find_missing_hours_strict(cycle, &[9], &[parts[1]], false)
+                .unwrap(),
+            vec![9]
+        );
+        assert!(wrap_client
+            .find_missing_hours(cycle, &[9], &[parts[1]], false)
+            .unwrap()
+            .is_empty());
+
+        // Full-longitude [-180, 180] maps to 0.000..360.000 rather than 180.000..180.000.
+        let global_url =
+            build_url_with_sounding(cycle, 9, Some([-180.0, 180.0, 60.0, -60.0]), "0p25", false, false)
+                .unwrap();
+        assert!(global_url.contains("leftlon=0.000"), "{global_url}");
+        assert!(global_url.contains("rightlon=360.000"), "{global_url}");
     }
 }

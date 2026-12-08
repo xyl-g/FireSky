@@ -213,6 +213,20 @@ export function onDesktopAction(_handler: (action: DesktopAction) => void): Prom
  * /api/v1/firesky/reports/{sha256}.html；不接受任意路径。
  * 远端模式下携带 Bearer Token 拉取 HTML 后通过 Blob URL 打开。
  */
+function escapeHtmlAttribute(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("\"", "&quot;")
+    .replaceAll("'", "&#39;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function buildSandboxedReportHtml(html: string): string {
+  const escaped = escapeHtmlAttribute(html);
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; base-uri 'none';"><style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;display:block;}</style></head><body><iframe sandbox="" referrerpolicy="no-referrer" srcdoc="${escaped}"></iframe></body></html>`;
+}
+
 export async function openReport(path: string): Promise<void> {
   if (!/^\/api\/v1\/firesky\/reports\/[a-f0-9]{64}(?:\.html)?$/.test(path)) {
     throw new RpcError("invalid_request", "只能打开当前 Rust 服务发布的报告。");
@@ -246,7 +260,8 @@ export async function openReport(path: string): Promise<void> {
       );
     }
     const html = await response.text();
-    const blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+    const sandboxed = buildSandboxedReportHtml(html);
+    const blobUrl = URL.createObjectURL(new Blob([sandboxed], { type: "text/html;charset=utf-8" }));
     window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
     opened.location.replace(blobUrl);
   } catch (error) {

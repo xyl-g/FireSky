@@ -164,22 +164,36 @@ pub fn cloud_clear_transition(c0: f64, c1: f64, alpha: f64) -> Transition {
     let c1 = c1.clamp(0.0, 1.0);
     let alpha = alpha.clamp(0.0, 1.0);
     let p11 = c0 * c1 + alpha * (c0.min(c1) - c0 * c1);
-    let clear_to_cloud = if c0 >= 1.0 - 1e-9 {
-        1.0
-    } else {
-        ((c1 - p11) / (1.0 - c0)).clamp(0.0, 1.0)
-    };
-    let cloud_to_clear = if c0 <= 1e-9 {
-        0.0
-    } else {
-        ((c0 - p11) / c0).clamp(0.0, 1.0)
-    };
-    Transition {
-        cloud_to_cloud: if c0 <= 0.0 {
-            c1
+    if c0 >= 1.0 - 1e-9 {
+        let clear_to_cloud = if c1 >= 1.0 - 1e-9 {
+            1.0
         } else {
-            (p11 / c0).clamp(0.0, 1.0)
-        },
+            (c1 * (1.0 - alpha)).clamp(0.0, 1.0)
+        };
+        let cloud_to_cloud = c1;
+        return Transition {
+            cloud_to_cloud,
+            clear_to_cloud,
+            cloud_to_clear: (1.0 - cloud_to_cloud).clamp(0.0, 1.0),
+        };
+    }
+    if c0 <= 1e-9 {
+        let cloud_to_cloud = if c1 <= 1e-9 {
+            0.0
+        } else {
+            (c1 + alpha * (1.0 - c1)).clamp(0.0, 1.0)
+        };
+        return Transition {
+            cloud_to_cloud,
+            clear_to_cloud: c1,
+            cloud_to_clear: (1.0 - cloud_to_cloud).clamp(0.0, 1.0),
+        };
+    }
+    let cloud_to_cloud = (p11 / c0).clamp(0.0, 1.0);
+    let cloud_to_clear = ((c0 - p11) / c0).clamp(0.0, 1.0);
+    let clear_to_cloud = ((c1 - p11) / (1.0 - c0)).clamp(0.0, 1.0);
+    Transition {
+        cloud_to_cloud,
         clear_to_cloud,
         cloud_to_clear,
     }
@@ -252,13 +266,15 @@ impl TwoStateMarkov {
         let c0 = c0.clamp(0.0, 1.0);
         let c1 = c1.clamp(0.0, 1.0);
         let path_km = distance_km.hypot(vertical_km);
+        if !path_km.is_finite() {
+            return;
+        }
         let ext = extinction_per_km.max(0.0);
 
         // Exact O(1) fast path for clear-air segments.
         if c0 <= 1e-9 && c1 <= 1e-9 {
-            if self.cloud > 0.0 && ext > 0.0 && path_km > 0.0 {
-                self.cloud *= (-ext * path_km).exp();
-            }
+            self.clear += self.cloud;
+            self.cloud = 0.0;
             return;
         }
         // Exact O(1) fast path for overcast segments.
@@ -371,6 +387,8 @@ mod tests {
             (0.35, 0.35, 35.0, 0.8, 40.0, 2.0, 1.0),
             (0.1, 0.85, 28.0, 0.5, 20.0, 2.0, 5.0),
             (0.9, 0.0, 24.0, -0.3, 10.0, 2.0, 12.0),
+            (1.0, 0.0, 25.0, 0.2, 20.0, 2.0, 15.0),
+            (0.0, 1.0, 25.0, 0.2, 20.0, 2.0, 15.0),
         ];
         for (c0, c1, dist, vert, lh, lv, ext) in cases {
             for start in [
@@ -408,5 +426,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn boundary_transitions_preserve_probability_and_clear_air_releases_ghost_cloud() {
+        for (c0, c1) in [
+            (0.0, 0.0),
+            (0.0, 0.5),
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (1.0, 0.5),
+            (1.0, 1.0),
+        ] {
+            for alpha in [0.0, 0.5, 1.0] {
+                let tr = cloud_clear_transition(c0, c1, alpha);
+                assert!(
+                    (tr.cloud_to_cloud + tr.cloud_to_clear - 1.0).abs() < 1e-12,
+                    "c0={c0} c1={c1} alpha={alpha}: {tr:?}"
+                );
+            }
+        }
+
+        // Stepping from overcast (1.0) into clear air (0.0) must not trap clear_start flux in cloud.
+        let mut exit = TwoStateMarkov::clear_start();
+        exit.step(1.0, 0.0, 1.0, 0.0, 20.0, 2.0, 15.0);
+        assert!(exit.transmission() > 0.99, "got {}", exit.transmission());
+
+        // Clear-air segments release residual cloud probability instead of attenuating forever.
+        let mut clear = TwoStateMarkov::stationary_start(0.5);
+        clear.step_uniform_subdivided(0.0, 0.0, 50.0, 0.0, 20.0, 2.0, 1.0, 15.0);
+        assert_eq!(clear.cloud_probability(), 0.0);
+        assert_eq!(clear.transmission(), 1.0);
     }
 }

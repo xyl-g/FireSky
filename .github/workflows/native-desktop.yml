@@ -288,6 +288,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set +x
           set -euo pipefail
@@ -304,8 +305,8 @@ jobs:
           EOF
             chmod 600 "$HOME/.firesky-release/keystore.properties"
             echo "ANDROID_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
-          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* || "${GITHUB_REF}" == refs/tags/mobile-v* ]]; then
-            echo "Missing ANDROID_KEYSTORE_* secrets for tagged release; refusing to publish ephemeral debug-signed APK." >&2
+          elif ( [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* || "${GITHUB_REF}" == refs/tags/mobile-v* ]] ) || ( [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${RELEASE_TAG:-}" ] ); then
+            echo "Missing ANDROID_KEYSTORE_* secrets for tagged or patched release; refusing to publish ephemeral debug-signed APK." >&2
             exit 1
           else
             echo "ANDROID_RELEASE_SIGNING=false" >> "$GITHUB_ENV"
