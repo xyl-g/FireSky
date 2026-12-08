@@ -454,8 +454,8 @@ private struct WorkReminderControl: View {
                 if isCurrentScheduled, let scheduled = reminders.scheduled {
                     HStack(spacing: 6) {
                         Image(systemName: "bell.badge.fill").foregroundStyle(warm)
-                        Text(String(format: L10n.text("已设置提醒 · %1$@ 前 %2$d 分钟",
-                                                       "Reminder set · %1$@ · %2$d min before"),
+                        Text(String(format: L10n.text("已设置提醒 · %1$@ 通知（提前 %2$d 分钟）",
+                                                       "Reminder set · %1$@ (%2$d min before)"),
                                     scheduledTime(scheduled.fireDate), minutesBefore))
                             .font(.system(size: 10))
                         Button(L10n.text("取消提醒", "Cancel reminder")) { reminders.cancel() }
@@ -556,11 +556,11 @@ struct WorkHeroView: View {
     private var comparison: ForecastComparison { store.pointComparison }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if store.result != nil && store.resultTab != "概览" {
+            if comparison.result != nil && store.resultTab != "概览" {
                 analysisContext
             } else {
                 WorkActionSummaryView(comparison: comparison)
-                if store.result != nil {
+                if comparison.result != nil {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(L10n.t("模式结果")).fireSkyFont(size: 12, weight: .semibold)

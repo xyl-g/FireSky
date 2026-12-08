@@ -1115,7 +1115,7 @@ struct SettingsView: View {
                     NSWorkspace.shared.open(URL(fileURLWithPath: store.workspace))
                 }
                 Spacer()
-                Button(L10n.t("重新连接"), systemImage: "arrow.clockwise") { Task { await store.connect() } }
+                Button(L10n.t("重新连接"), systemImage: "arrow.clockwise") { Task { await store.reconnect() } }
                     .disabled(store.busy || store.probingDownloads)
                     .help(L10n.t("重新连接引擎"))
             }
@@ -1271,7 +1271,7 @@ struct SettingsView: View {
                         : L10n.text("当前未连接，可尝试重新建立连接", "Offline — reconnect to restore engine")
                 ) {
                     Button(L10n.t("重新连接")) {
-                        Task { await store.connect() }
+                        Task { await store.reconnect() }
                     }
                     .disabled(store.busy || store.probingDownloads)
                 }

@@ -326,17 +326,18 @@ public sealed partial class MainWindow
             grid.Children.Add(text);
             detail.Children.Add(grid);
         }
+        var comps = row["quality_components"] as JsonObject;
         var quality = DoubleValue(row["peak_quality_index"] ?? row["quality_index"]);
         Line(L10n.T("峰值质量"), quality is { } value ? $"{value:0.000} / 2.5" : L10n.T("未计算"));
         Line(L10n.T("峰值档位"), Text(row, "peak_quality_level") is { Length: > 0 } level ? level : "—");
         Line(L10n.T("最佳时刻"), Text(row, "best_time_local") is { Length: > 0 } best ? TimeLabel(best) : "—");
-        Line(L10n.T("事件窗质量"), DoubleValue(row["event_window_quality"]) is { } window
+        Line(L10n.T("事件窗质量"), DoubleValue(row["event_window_quality"] ?? row["quality_index"]) is { } window
             ? $"{window:0.000} / 2.5" : L10n.T("未计算"));
-        Line(L10n.T("主导压力族"), FamilyLabel(row["pressure_family"]) is { Length: > 0 } family
+        Line(L10n.T("主导压力族"), FamilyLabel(row["dominant_burnable_pressure_family"] ?? row["dominant_pressure_family"] ?? row["pressure_family"]) is { Length: > 0 } family
             ? family : L10n.T("未提供"));
         Line(L10n.T("高/中/低云"),
-            $"{PercentText(row["high_cloud_fraction"])} / {PercentText(row["mid_cloud_fraction"])} / {PercentText(row["low_cloud_fraction"])}");
-        Line(L10n.T("AOD 修正"), DoubleValue(row["aod550"]) is { } aod ? aod.ToString("0.000") : L10n.T("未提供"));
+            $"{PercentText(row["high_cloud"] ?? row["high_cloud_fraction"])} / {PercentText(row["mid_cloud"] ?? row["mid_cloud_fraction"])} / {PercentText(row["low_cloud"] ?? row["low_cloud_fraction"])}");
+        Line(L10n.T("AOD 修正"), DoubleValue(row["aod550"] ?? comps?["quality_aod550"] ?? comps?["aod"]) is { } aod ? aod.ToString("0.000") : L10n.T("未提供"));
         Line(L10n.T("置信度"), L10n.T("未提供（区域格点不发布置信度）"));
         if (Text(row, "reason") is { Length: > 0 } reason)
             detail.Children.Add(new TextBlock
@@ -463,7 +464,7 @@ public sealed partial class MainWindow
         summary.Children.Add(new TextBlock
         {
             Text = $"云量样本 {NestedArrayCount(fields?["cloud_fraction_percent"])} · 温度样本 {NestedArrayCount(fields?["temperature_c"])}"
-                   + $" · 湿度样本 {NestedArrayCount(fields?["relative_humidity_percent"])} · 消光样本 {NestedArrayCount(fields?["extinction_coefficient"])}",
+                   + $" · 湿度样本 {NestedArrayCount(fields?["rh_percent"] ?? fields?["relative_humidity_percent"])} · 透射样本 {NestedArrayCount(fields?["cloud_path_transmission"] ?? fields?["extinction_coefficient"])}",
             FontSize = 11, Opacity = .8,
         });
         RegionalProfileRows.Items.Add(summary);

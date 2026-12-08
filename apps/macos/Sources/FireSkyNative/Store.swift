@@ -286,7 +286,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     @Published var defaultRegionalPreset: [String] = ["china"]
     @Published var customRegion = false { didSet { sessionChanged() } }
     @Published var workspace: String
-    @Published var engineBinary: String
+    @Published var engineBinary: String {
+        didSet {
+            guard sessionPersistenceEnabled else { return }
+            UserDefaults.standard.set(engineBinary, forKey: "engineBinary")
+        }
+    }
     @Published var appearance: String
     @Published var appLanguage: L10n.Language = L10n.language {
         didSet {
@@ -548,8 +553,23 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         }
     }
 
+    private var connecting = false
+
+    func reconnect() async {
+        guard !busy, !probingDownloads, !connecting else { return }
+        if sessionPersistenceEnabled {
+            UserDefaults.standard.set(engineBinary, forKey: "engineBinary")
+        }
+        engine.stop()
+        online = false
+        engine.connected = false
+        await connect()
+    }
+
     func connect() async {
-        guard !online, !busy, !probingDownloads else { return }
+        guard !online, !busy, !probingDownloads, !connecting else { return }
+        connecting = true
+        defer { connecting = false }
         online = false
         downloadProbeRows = initialProbes()
         downloadProbeDate = nil
@@ -1262,6 +1282,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                     : friendlyEngineMessage(error.localizedDescription)
                 terrainMessageFailed = !Task.isCancelled
             }
+            terrainDownloading = false
+            terrainCancelling = false
+            terrainDownloadTask = nil
             loadTerrain()
         }
     }
@@ -1389,8 +1412,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                     layoutMessage = "迁移完成（\(migrated.count) 项），正在按新布局重连引擎…"
                     layoutMessageFailed = false
                     engine.stop()
+                    online = false
+                    engine.connected = false
                     await connect()
                 }
+                layoutMigrating = false
                 loadLayout()
             } catch {
                 layoutMessage = friendlyEngineMessage(error.localizedDescription)
@@ -2161,7 +2187,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     private func retentionNumber(_ value: String) -> Any {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? NSNull() : (Double(trimmed) ?? -1)
+        if trimmed.isEmpty { return NSNull() }
+        guard let parsed = Double(trimmed), parsed.isFinite else { return -1 }
+        return parsed
     }
 
     // MARK: 后台数据同步（设计 11 节）

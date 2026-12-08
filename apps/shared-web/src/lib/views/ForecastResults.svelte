@@ -113,7 +113,7 @@
   const coverageText = $derived(typeof satelliteProfile.coverage === "number" ? `${Math.round(satelliteProfile.coverage * 100)}%` : "--");
   const groupSpecs = (index: number) => nowcast
     ? index === 0 ? specs.slice(0, observation.cloud_type_label ? 7 : 6) : index === 1 ? specs.slice(7, 11) : [specs[14], ...specs.slice(11, 14)]
-    : specs.slice(index * 3, index * 3 + 3);
+    : index === 0 ? specs.slice(0, 4) : index === 1 ? specs.slice(4, 7) : specs.slice(7, 10);
   const isSpecActive = (spec: string[]) => models.some((id) => {
     const val = metricValue(spec[0], reportFor(id), nowcast);
     return val !== "--" && val !== "未计算";
@@ -304,13 +304,13 @@
             <article class="metric">
               <h3>{spec[1]}</h3>
               <div class="metric-values">
-                {#each models as id}
-                  {#if spec[0] === "aod"}
-                    <div class="shared-reading"><span>{sharedAod.source}</span><strong>{sharedAod.value}</strong></div>
-                  {:else}
+                {#if spec[0] === "aod"}
+                  <div class="shared-reading"><span>{sharedAod.source}</span><strong>{sharedAod.value}</strong></div>
+                {:else}
+                  {#each models as id}
                     <div><span class:ec={id === "ec"}>{nowcast ? "" : id.toUpperCase()}</span><strong class:compact-value={spec[0] === "cloud_layer"}>{metricValue(spec[0], reportFor(id), nowcast)}</strong></div>
-                  {/if}
-                {/each}
+                  {/each}
+                {/if}
               </div>
               <p>{spec[2]}</p>
             </article>

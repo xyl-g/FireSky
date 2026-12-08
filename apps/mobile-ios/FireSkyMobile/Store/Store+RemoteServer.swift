@@ -111,8 +111,9 @@ extension Store {
             }
 
             resetModeSessionState()
+            engine.stop()
             status = L10n.text("正在连接远程服务器", "Connecting to remote server")
-            await connect()
+            await connect(force: true)
 
             if online {
                 remoteTestOK = true

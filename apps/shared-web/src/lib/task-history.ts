@@ -157,8 +157,10 @@ export class TaskHistoryController {
     } catch (error) {
       if (current()) this.update({ error: errorText(error) });
     } finally {
-      this.refreshing = false;
-      if (current() && !background) this.update({ loading: false });
+      if (current()) {
+        this.refreshing = false;
+        if (!background) this.update({ loading: false });
+      }
     }
   }
 

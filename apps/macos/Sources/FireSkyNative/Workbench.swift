@@ -100,8 +100,10 @@ struct WorkbenchRootView: View {
         }
         .task { await store.connect() }
         .onAppear {
-            store.onRecentAlertsReceived = { alerts in
-                guard store.alertNotifyDesktop else { return }
+            let storeRef = store
+            let remindersRef = reminders
+            storeRef.onRecentAlertsReceived = { [weak storeRef, weak remindersRef] alerts in
+                guard let storeRef, let remindersRef, storeRef.alertNotifyDesktop else { return }
                 let key = "firesky.lastDeliveredAlertID"
                 let lastSeen = UserDefaults.standard.string(forKey: key) ?? ""
                 for alert in alerts {
@@ -109,7 +111,7 @@ struct WorkbenchRootView: View {
                     if id == lastSeen { break }
                     let title = alert["title"] as? String ?? "FireSky 火烧云预警"
                     let body = alert["body"] as? String ?? ""
-                    reminders.deliverImmediate(id: id, title: title, body: body)
+                    remindersRef.deliverImmediate(id: id, title: title, body: body)
                 }
                 if let newest = alerts.first?["id"] as? String, !newest.isEmpty {
                     UserDefaults.standard.set(newest, forKey: key)

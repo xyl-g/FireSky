@@ -75,6 +75,12 @@ public sealed partial class MainWindow
 
     private async void OnRefreshCams(object sender, RoutedEventArgs args) => await LoadCamsConfiguration();
 
+    private void OnCamKeyPasswordChanged(object sender, RoutedEventArgs args)
+    {
+        camsKeyDraft = CamKeyBox.Password;
+        ApplyCamsState();
+    }
+
     private void ApplyCamsState()
     {
         camsConfigured = BoolValue(camsConfiguration, "configured") == true;

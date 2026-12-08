@@ -297,7 +297,12 @@ final class RemoteHttpTransport: EngineTransport {
             }
 
             if cancelledIDs.contains(id) {
-                await sendCancel(requestID: id, instanceID: currentInstance)
+                let instance = currentInstance
+                Task.detached { @MainActor [weak self] in
+                    await self?.sendCancel(requestID: id, instanceID: instance)
+                }
+                emitCancelled(id: id)
+                return
             }
 
             let streamOutcome = try await streamEventsUntilTerminal(

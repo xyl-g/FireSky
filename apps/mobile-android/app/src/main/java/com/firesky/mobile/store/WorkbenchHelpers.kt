@@ -1,5 +1,6 @@
 package com.firesky.mobile.store
 
+import com.firesky.mobile.ui.optCleanString
 import com.firesky.mobile.ui.optNum
 import org.json.JSONArray
 import org.json.JSONObject
@@ -70,8 +71,8 @@ internal fun parseTaskEvents(response: JSONObject): List<TaskEventRow> {
             seq = item.optInt("seq", 0),
             at = item.optString("at_utc"),
             event = item.optString("event"),
-            stage = data?.optString("stage").orEmpty(),
-            message = data?.optString("message").orEmpty(),
+            stage = data?.optCleanString("stage").orEmpty(),
+            message = data?.optCleanString("message").orEmpty(),
             percent = data?.optDouble("percent")?.takeUnless { it.isNaN() },
         )
     }
@@ -349,7 +350,7 @@ fun parseRegionalCell(row: JSONObject, isError: Boolean): RegionalCell? {
     val level = row.optString("peak_quality_level", "").ifEmpty {
         row.optString("quality_level", "").ifEmpty { "—" }
     }
-    val bestTime = row.optString("best_time_local", "").ifEmpty { null }
+    val bestTime = row.optCleanString("best_time_local", "").ifEmpty { null }
     val errorText = if (quality == null) row.optString("error", "").ifEmpty { "缺测" } else null
     return RegionalCell(
         lat = lat,
@@ -510,7 +511,7 @@ private fun resolveNowcastBearing(report: JSONObject, bearings: List<Double>): D
     val section = report.optJSONObject("cross_section")
     val stepsArr = report.optJSONArray("steps") ?: JSONArray()
     val steps = (0 until stepsArr.length()).mapNotNull { stepsArr.optJSONObject(it) }
-    val bestTime = report.optString("best_time_local", "").ifEmpty { null }
+    val bestTime = report.optCleanString("best_time_local", "").ifEmpty { null }
     val best = bestTime?.let { t -> steps.firstOrNull { it.optString("valid_time_local") == t } }
     val diagnostic = steps.firstOrNull {
         isStepValid(it) && it.optNum("solar_azimuth_deg") != null

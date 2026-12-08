@@ -607,9 +607,22 @@ private struct RegionalMKMapView: UIViewRepresentable {
         coordinator.onTapCoordinate = onTapCoordinate
 
         let boundsKey = bounds?.map { String(format: "%.2f", $0) }.joined(separator: ",") ?? "auto"
-        let firstKey = cells.first.map { "\($0.coordinate.lat),\($0.coordinate.lon),\($0.quality ?? -1)" } ?? "empty"
-        let lastKey = cells.last.map { "\($0.coordinate.lat),\($0.coordinate.lon),\($0.quality ?? -1)" } ?? "empty"
-        let dataSignature = "\(boundsKey)|\(cells.count)|\(cities.count)|\(firstKey)|\(lastKey)"
+        var hasher = Hasher()
+        hasher.combine(boundsKey)
+        hasher.combine(cells.count)
+        hasher.combine(cities.count)
+        for cell in cells {
+            hasher.combine(cell.coordinate.lat.bitPattern)
+            hasher.combine(cell.coordinate.lon.bitPattern)
+            hasher.combine(cell.quality?.bitPattern)
+        }
+        for city in cities {
+            hasher.combine(city.name)
+            hasher.combine(city.coordinate.lat.bitPattern)
+            hasher.combine(city.coordinate.lon.bitPattern)
+            hasher.combine(city.quality?.bitPattern)
+        }
+        let dataSignature = "\(boundsKey)|\(cells.count)|\(cities.count)|\(hasher.finalize())"
 
         if dataSignature != coordinator.dataSignature {
             let boundsChanged = boundsKey != coordinator.boundsKey || (coordinator.hadCells != !cells.isEmpty)

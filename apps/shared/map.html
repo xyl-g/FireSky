@@ -58,7 +58,8 @@ legend.onAdd=()=>{
   return div;
 };
 legend.addTo(map);
-let lastKey='',regionalMode=false,drawing=false,drawStart=null,drawRect=null,dragWasDisabled=false;
+let lastKey='',regionalMode=false,drawing=false,drawStart=null,drawRect=null,dragWasDisabled=false,suppressNextClick=false;
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function cell(lat,lon,value){
   const valid=typeof value==='number'&&Number.isFinite(value)&&value>=0;
   return L.rectangle([[lat-.125,lon-.125],[lat+.125,lon+.125]],{
@@ -67,10 +68,15 @@ function cell(lat,lon,value){
   }).addTo(grid);
 }
 function areaOutline(west,south,east,north){
-  // 覆盖边界常显；west>east 为跨 180° 短弧（引擎短弧语义）。
-  return L.rectangle([[south,west],[north,east]],{
-    color:'#198d98',weight:1.2,fill:false,interactive:false
-  }).addTo(grid);
+  // 覆盖边界常显；west>east 为跨 180° 短弧（拆分两段避免 340° 长弧）。
+  const style={color:'#198d98',weight:1.2,fill:false,interactive:false};
+  if(west>east){
+    return L.layerGroup([
+      L.rectangle([[south,west],[north,180]],style),
+      L.rectangle([[south,-180],[north,east]],style)
+    ]).addTo(grid);
+  }
+  return L.rectangle([[south,west],[north,east]],style).addTo(grid);
 }
 function gridLines(west,south,east,north){
   // west<east 为普通区域；跨 180°（west>east）拆成两段 180 以内的分段。
@@ -99,8 +105,9 @@ function gridLines(west,south,east,north){
   return lines;
 }
 function fitWrapped(south,west,north,east,padding){
-  // 跨 180° 时 Leaflet 直接以两个角点构造 bounds，可表达短弧视图。
-  map.fitBounds([[south,west],[north,east]],{padding:padding||[35,35]});
+  // 跨 180° 时将东边界展开为 east+360，确保视口落在短弧内。
+  const eastFit=west>east?east+360:east;
+  map.fitBounds([[south,west],[north,eastFit]],{padding:padding||[35,35]});
 }
 window.fireSky={update(state){
   const {lat,lon,west,east,south,north,regional,points,samples:sampleRows,selected_time:selectedTime}=state;
@@ -114,22 +121,23 @@ window.fireSky={update(state){
     if(hasBounds){
       if(key!==lastKey&&!drawing)fitWrapped(south,west,north,east);
       areaOutline(west,south,east,north);
-      if(state.show_grid!==false)gridLines(west,south,east,north);
+      if(state.show_grid!==false)gridLines(west,south,east,north).addTo(grid);
     }
     if(Array.isArray(sampleRows)){
       for(const p of sampleRows){
         if(!Number.isFinite(p.lat)||!Number.isFinite(p.lon))continue;
         const value=p.peak_quality_index??p.quality_index;
         const valid=typeof value==='number'&&Number.isFinite(value);
-        const family=p.pressure_family==='high'?'高云压力族':p.pressure_family==='middle'?'中云压力族'
-          :p.pressure_family==='low'?'低云压力族':'无';
+        const rawFamily=p.dominant_burnable_pressure_family??p.dominant_pressure_family??p.pressure_family;
+        const family=rawFamily==='high'?'高云压力族':rawFamily==='middle'?'中云压力族'
+          :rawFamily==='low'?'低云压力族':'无';
         const percent=v=>Number.isFinite(v)?`${Math.round(v*100)}`:'—';
         const quality=valid?value.toFixed(3):'未计算';
         const color=valid?sampleColor(value):'#8a8a8a73';
         L.circleMarker([p.lat,p.lon],{
           radius:4,color:'#ffffff',weight:1,fillColor:color,fillOpacity:.9,className:'sample'
-        }).bindTooltip(`${p.peak_quality_level??'—'} · ${quality}/2.5\n主导可烧压力族 ${family}`
-          +`\n高/中/低云 ${percent(p.high_cloud)}/${percent(p.mid_cloud)}/${percent(p.low_cloud)}%`)
+        }).bindTooltip(`${esc(p.peak_quality_level??'—')} · ${esc(quality)}/2.5<br>主导可烧压力族 ${esc(family)}`
+          +`<br>高/中/低云 ${esc(percent(p.high_cloud))}/${esc(percent(p.mid_cloud))}/${esc(percent(p.low_cloud))}%`)
           .addTo(samples);
       }
     }
@@ -141,6 +149,12 @@ window.fireSky={update(state){
 }};
 // 区域拖拽绘制（regional 模式）：按下拖动超过阈值即绘制，松开发送范围。
 // 跨 180° 取短弧：east>180 时折回，west>east 表达跨线。
+function cancelDraw(){
+  if(drawRect){grid.removeLayer(drawRect);drawRect=null;}
+  drawing=false;
+  drawStart=null;
+  if(dragWasDisabled){map.dragging.enable();dragWasDisabled=false;}
+}
 map.on('mousedown',e=>{
   if(!regionalMode||drawing)return;
   drawing=true;drawStart=e.latlng;
@@ -154,27 +168,32 @@ map.on('mousemove',e=>{
 });
 map.on('mouseup',e=>{
   if(!drawing||!drawStart)return;
-  if(drawRect){grid.removeLayer(drawRect);drawRect=null;}
-  const end=e.latlng;
-  drawing=false;
-  if(dragWasDisabled){map.dragging.enable();dragWasDisabled=false;}
-  const moved=Math.abs(end.lat-drawStart.lat)+Math.abs(end.lng-drawStart.lng);
-  if(moved<.05){drawStart=null;return;}
+  const start=drawStart,end=e.latlng;
+  cancelDraw();
+  const moved=Math.abs(end.lat-start.lat)+Math.abs(end.lng-start.lng);
+  if(moved<.05)return;
   // 短弧语义：取拖动方向上的短弧，端点归一化到 (-180,180]。
   const norm=v=>{let x=v;while(x<=-180)x+=360;while(x>180)x-=360;return x;};
-  let west=norm(drawStart.lng),east=norm(end.lng);
+  let west=norm(start.lng),east=norm(end.lng);
   let arc=east-west;
   while(arc>180)arc-=360;
   while(arc<=-180)arc+=360;
-  if(arc>=0){east=west+arc;}else{const w=west;west=east;east=w-arc;}
+  if(arc>=0){east=west+arc;}else{const prevWest=west;west=east;east=prevWest;}
   east=norm(east);west=norm(west);
-  const south=Math.min(drawStart.lat,end.lat),north=Math.max(drawStart.lat,end.lat);
+  const south=Math.min(start.lat,end.lat),north=Math.max(start.lat,end.lat);
+  suppressNextClick=true;
   window.chrome?.webview?.postMessage({type:'region',
     west:Math.round(west*1e6)/1e6,east:Math.round(east*1e6)/1e6,
     south:Math.round(south*1e6)/1e6,north:Math.round(north*1e6)/1e6});
-  drawStart=null;
 });
-map.on('click',e=>window.chrome?.webview?.postMessage({type:'point',lat:e.latlng.lat,lon:e.latlng.lng}));
+window.addEventListener('mouseup',e=>{
+  if(drawing&&(!map.getContainer().contains(e.target)))cancelDraw();
+});
+window.addEventListener('blur',()=>{if(drawing)cancelDraw();});
+map.on('click',e=>{
+  if(suppressNextClick){suppressNextClick=false;return;}
+  window.chrome?.webview?.postMessage({type:'point',lat:e.latlng.lat,lon:e.latlng.lng});
+});
 window.chrome?.webview?.postMessage({type:'ready'});
 </script>
 </body>

@@ -429,7 +429,7 @@ struct SkyTimeline: View {
                                 .fill(FSDesign.accentGradient(dark: scheme == .dark))
                                 .frame(width: geo.size.width)
                             if let bestMin {
-                                let offsetRatio = CGFloat((bestMin - startMin <= 0 ? bestMin + 1440 : bestMin) - startMin) / CGFloat(max(span, 1))
+                                let offsetRatio = CGFloat((bestMin < startMin ? bestMin + 1440 : bestMin) - startMin) / CGFloat(max(span, 1))
                                 Circle()
                                     .fill(Color.white)
                                     .frame(width: 9, height: 9)

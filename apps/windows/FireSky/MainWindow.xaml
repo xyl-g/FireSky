@@ -1262,7 +1262,7 @@
                                                 </StackPanel>
                                                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                                     <PasswordBox x:Name="CamKeyBox" PlaceholderText="粘贴 ADS Personal Access Token"
-                                                                 Width="340"/>
+                                                                 PasswordChanged="OnCamKeyPasswordChanged" Width="340"/>
                                                     <Button x:Name="SaveCamKeyButton" Content="保存 Key" Click="OnSaveCamsKey" Padding="10,5"/>
                                                     <ProgressRing x:Name="CamSavingRing" Width="16" Height="16" IsActive="False"/>
                                                 </StackPanel>

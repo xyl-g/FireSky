@@ -368,7 +368,7 @@
         {#if rankingKind === "city"}
           {@const filteredCities = cityItems.filter((item) => !query.trim() || String(item.name ?? "").toLowerCase().includes(query.trim().toLowerCase())).slice(0, 2000)}
           <div class="ranking-list" aria-label="城市排行">
-            {#each filteredCities as city (String(city.name ?? city.rank))}
+            {#each filteredCities as city, idx (`${city.rank ?? idx}:${city.name ?? ""}:${city.lat ?? ""},${city.lon ?? ""}`)}
               <button class="ranking-row city-ranking-row" class:selected={selected?.[0] === city.lat && selected?.[1] === city.lon} type="button" onclick={() => focusCity(city)}>
                 <span><span class="coordinate">{String(city.name ?? "未命名城市")}</span><small>{timeLabel(city.best_time_local)} · {String(city.lat ?? "--")}°, {String(city.lon ?? "--")}°</small></span>
                 <strong>{format(city.peak_quality_index ?? city.quality_index)}</strong>

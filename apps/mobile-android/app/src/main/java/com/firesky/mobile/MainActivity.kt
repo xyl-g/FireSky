@@ -23,7 +23,8 @@ import com.firesky.mobile.ui.WorkbenchApp
 class MainActivity : ComponentActivity() {
 
     private val store: WorkbenchStore by lazy {
-        val options = parseAuditLaunchOptions(intent)
+        val isDebuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val options = if (isDebuggable) parseAuditLaunchOptions(intent) else null
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {

@@ -108,6 +108,7 @@
     : "当前：跟随系统外观（点击切换浅色）",
   );
   let alive = false;
+  let storageHydrated = $state(false);
   let connectionAttempt = 0;
   let generation = -1;
 
@@ -331,7 +332,10 @@
   $effect(() => { saveEcSource(localStorage, ecSource); });
   $effect(() => { saveAerosolSource(localStorage, aerosolSource); });
   $effect(() => { saveElevationSource(localStorage, elevationSource); });
-  $effect(() => { try { localStorage.setItem("firesky.mapProvider", mapProvider); localStorage.setItem("firesky.mapBase", mapBase); } catch { /* Credentials remain in memory. */ } });
+  $effect(() => {
+    if (!storageHydrated) return;
+    try { localStorage.setItem("firesky.mapProvider", mapProvider); localStorage.setItem("firesky.mapBase", mapBase); } catch { /* Credentials remain in memory. */ }
+  });
   $effect(() => { if (showMap) { mapVisited = true; mapDialog?.showModal(); } else mapDialog?.close(); });
   $effect(() => { if (exitRequested) exitDialog?.showModal(); else exitDialog?.close(); });
   $effect(() => {
@@ -355,6 +359,7 @@
       const savedBase = localStorage.getItem("firesky.mapBase");
       if (savedBase === "imagery" || savedBase === "vector" || savedBase === "terrain") mapBase = savedBase;
     } catch { /* Keep the system appearance when storage is unavailable. */ }
+    storageHydrated = true;
     const listeners: Array<() => void> = [];
     const subscribe = async (subscription: Promise<() => void>) => {
       try {
@@ -545,7 +550,7 @@
 <dialog bind:this={mapDialog} class="map-dialog" aria-labelledby="map-picker-title" oncancel={() => { showMap = false; }} onclose={() => { showMap = false; }}>
   <header><div><h2 id="map-picker-title">地图选点</h2><span class="coordinates">{spot.lat.toFixed(5)}°, {spot.lon.toFixed(5)}°</span></div><button onclick={() => { showMap = false; }}>完成</button></header>
   {#if mapVisited}<div class="persistent-map"><MapView {...mapOptions} {spot}
-    onPick={(lat, lon) => { spot = { ...spot, lat, lon, name: "地图选点", metadataReady: false, metadataSource: undefined }; void workbench?.fetchMetadata(); }}
+    onPick={(lat, lon) => { spot = { ...spot, lat, lon, name: "地图选点", metadataReady: false, metadataSource: undefined }; void tick().then(() => workbench?.fetchMetadata()); }}
     onReady={() => { mapState = ""; mapError = ""; }}
     onError={(error) => { if (error.kind === "initialization") mapState = "地图初始化失败"; if (error.kind !== "tiles") mapError = error.message; }} /></div>{/if}
   {#if mapState || mapError}<footer aria-live="polite">{mapState}{mapError ? ` · ${mapError}` : ""}</footer>{/if}
