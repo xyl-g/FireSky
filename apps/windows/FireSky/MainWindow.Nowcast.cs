@@ -56,8 +56,8 @@ public sealed partial class MainWindow
                 or "radar_reliability_score" or "radar_local_precip_ratio" or "radar_path_precip_ratio"
                 or "cloud_blanket_score" or "cloud_texture_score" or "horizon_clearance_score"
                 or "effective_convective_risk" or "effective_path_blocking_risk"
-                => $"{number * 100:0}%",
-            _ => number.ToString("0.00", CultureInfo.InvariantCulture),
+                => $"{(Math.Abs(number * 100.0) < 0.5 ? 0.0 : number * 100.0):0}%",
+            _ => (Math.Abs(number) < 0.005 ? 0.0 : number).ToString("0.00", CultureInfo.InvariantCulture),
         };
     }
 
@@ -110,11 +110,14 @@ public sealed partial class MainWindow
         card.Score.Foreground = quality is { }
             ? ModelBrush("gfs")
             : (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
-        card.Level.Text = Text(report, "peak_quality_level") is { Length: > 0 } pLevel ? pLevel
-            : Text(report, "quality_level") is { Length: > 0 } level ? level : L10n.T("峰值质量指数");
+        card.Level.Text = Text(report, "peak_quality_level") is { Length: > 0 } pLevel ? L10n.T(pLevel)
+            : Text(report, "quality_level") is { Length: > 0 } level ? L10n.T(level) : L10n.T("峰值质量指数");
         card.Best.Text = TimeLabel(Text(report, "best_time_local"));
-        card.Window.Text =
-            $"推荐窗口 {TimeLabel(Text(report?["timing_window"], "start_time_local"))} – {TimeLabel(Text(report?["timing_window"], "end_time_local"))}";
+        var winStart = TimeLabel(Text(report?["timing_window"], "start_time_local"));
+        var winEnd = TimeLabel(Text(report?["timing_window"], "end_time_local"));
+        card.Window.Text = L10n.IsEnglish
+            ? $"Window {winStart} – {winEnd}"
+            : $"推荐窗口 {winStart} – {winEnd}";
         var source = Text(observation, "source");
         var bands = Text(observation, "bands");
         var channel = Text(observation, "image_channel");
@@ -160,11 +163,14 @@ public sealed partial class MainWindow
             if (spec.Key == "aod") return aod.Caption;
             if (spec.Key == "geometric_path_blocking_risk")
             {
-                return DoubleValue(observation["geometric_path_samples"]) is { } samples
-                    ? (L10n.IsEnglish
-                        ? $"Solar path · {(int)samples} light-path samples"
-                        : $"太阳入射路径 · 基于 {(int)samples} 个光路样本")
-                    : L10n.T("光路样本数未提供");
+                if (DoubleValue(observation["geometric_path_samples"]) is { } samples && samples >= 0)
+                {
+                    var sampleCount = (long)Math.Clamp(Math.Round(samples), 0, 1_000_000);
+                    return L10n.IsEnglish
+                        ? $"Solar path · {sampleCount} light-path samples"
+                        : $"太阳入射路径 · 基于 {sampleCount} 个光路样本";
+                }
+                return L10n.T("光路样本数未提供");
             }
             return L10n.T(spec.Caption);
         }
@@ -314,9 +320,13 @@ public sealed partial class MainWindow
         var radarSource = Text(observation, "radar_source");
         var radarUtc = Text(observation, "radar_valid_time_utc");
         var radarLocal = radarUtc.Length > 0 ? HistoryTime.Text(radarUtc) : "--";
+        var ageText = DoubleValue(observation["radar_age_minutes"]) is { } age && age >= 0
+            ? $"{Math.Max(0, age):0}" : "—";
         var radarTimeliness = string.IsNullOrEmpty(radarSource)
             ? L10n.T("雷达：后端未接入雷达观测")
-            : $"雷达 {radarSource} · 观测 {radarLocal} · 帧龄 {(DoubleValue(observation["radar_age_minutes"]) is { } age ? $"{age:0}" : "—")} 分钟";
+            : (L10n.IsEnglish
+                ? $"Radar {radarSource} · Obs {radarLocal} · Age {ageText} min"
+                : $"雷达 {radarSource} · 观测 {radarLocal} · 帧龄 {ageText} 分钟");
         var radarTip = radarUtc.Length > 0 ? $"{radarTimeliness}\nUTC：{radarUtc}" : radarTimeliness;
 
         var split = new Grid { ColumnSpacing = 12 };
@@ -331,84 +341,139 @@ public sealed partial class MainWindow
         MetricHost.Children.Add(split);
     }
 
-    private sealed record NowcastProfileCell(double StartKm, double EndKm, double BottomKm, double TopKm, double? Probability);
+    private sealed record NowcastProfileCell(int ColumnIndex, double StartKm, double EndKm, double BottomKm, double TopKm, double? Probability);
     private sealed record NowcastPressureRow(int Pressure, double HeightKm);
-    private sealed record NowcastColumnSlice(double StartKm, double EndKm, List<NowcastProfileCell> Cells)
+    private sealed record NowcastColumnSlice(int ColumnIndex, double StartKm, double EndKm, List<NowcastProfileCell> Cells)
     {
         public bool IsFullyUnknown => Cells.All(c => c.Probability == null);
+    }
+
+    private static long? BoundedCount(JsonNode? node, long max = 1_000_000)
+    {
+        if (DoubleValue(node) is not { } number || number < 0) return null;
+        return (long)Math.Clamp(Math.Round(number), 0, max);
+    }
+
+    private static double? ResolveNowcastBearing(JsonObject profile, JsonObject? report, IReadOnlyList<JsonObject> samples)
+    {
+        static double AngularDistance(double a, double b) =>
+            Math.Abs(((a - b) % 360.0 + 540.0) % 360.0 - 180.0);
+
+        double? target = DoubleValue(profile["solar_azimuth_deg"] ?? profile["bearing_deg"])
+            ?? DoubleValue(report?["cross_section"]?["solar_azimuth_deg"]);
+        if (target == null)
+        {
+            var validSteps = (report?["steps"] as JsonArray ?? [])
+                .OfType<JsonObject>()
+                .Where(IsStepValid)
+                .ToList();
+            var bestLocal = Text(report, "best_time_local");
+            if (bestLocal.Length > 0
+                && validSteps.FirstOrDefault(s => Text(s, "valid_time_local") == bestLocal) is { } bestStep
+                && DoubleValue(bestStep["solar_azimuth_deg"]) is { } bestAz)
+                target = bestAz;
+            else
+                target = validSteps.Select(s => DoubleValue(s["solar_azimuth_deg"])).FirstOrDefault(v => v.HasValue);
+        }
+
+        var sampleBearings = samples.Select(s => DoubleValue(s["bearing_deg"])).Where(v => v.HasValue).Select(v => v!.Value).Distinct().ToList();
+        if (target is { } t)
+            return sampleBearings.Count > 0 ? sampleBearings.MinBy(b => AngularDistance(b, t)) : t;
+        return sampleBearings.Count == 1 ? sampleBearings[0] : null;
     }
 
     private static (List<NowcastProfileCell> Cells, List<NowcastPressureRow> Rows, List<string> Bands, double? Bearing)
         ParseNowcastProfile(JsonObject profile, JsonObject? report)
     {
         var cells = new List<NowcastProfileCell>();
-        var samples = (profile["samples"] as JsonArray ?? [])
+        var rawSamples = (profile["samples"] as JsonArray ?? [])
             .OfType<JsonObject>()
-            .Where(s => double.IsFinite(Number(s, "distance_km")))
-            .OrderBy(s => Number(s, "distance_km"))
+            .Where(s => DoubleValue(s["distance_km"]) is { } d && d >= 0)
+            .ToList();
+        double? bearing = ResolveNowcastBearing(profile, report, rawSamples);
+        var distinctSampleBearings = rawSamples
+            .Select(s => DoubleValue(s["bearing_deg"]))
+            .Where(v => v.HasValue)
+            .Select(v => v!.Value)
+            .Distinct()
+            .Count();
+        if (bearing == null && distinctSampleBearings > 1)
+            return ([], [], [], null);
+
+        var samples = rawSamples
+            .Where(s =>
+            {
+                if (bearing is not { } targetBearing) return true;
+                if (DoubleValue(s["bearing_deg"]) is not { } sb) return distinctSampleBearings == 0;
+                var diff = Math.Abs(((sb - targetBearing) % 360.0 + 540.0) % 360.0 - 180.0);
+                return diff < 0.5;
+            })
+            .GroupBy(s => DoubleValue(s["distance_km"])!.Value)
+            .Select(g => g.First())
+            .OrderBy(s => DoubleValue(s["distance_km"])!.Value)
             .ToList();
 
-        var allLevels = new List<JsonObject>();
+        var firstHeightByPressure = new Dictionary<int, double>();
+        var maxLevelH = 10_000.0;
         for (var i = 0; i < samples.Count; i++)
         {
             var sample = samples[i];
-            var distance = Number(sample, "distance_km");
-            var before = i > 0 ? Number(samples[i - 1], "distance_km") : distance - 10;
-            var after = i + 1 < samples.Count ? Number(samples[i + 1], "distance_km") : distance + 10;
+            var distance = DoubleValue(sample["distance_km"])!.Value;
+            var before = i > 0 ? DoubleValue(samples[i - 1]["distance_km"])!.Value : distance - 10;
+            var after = i + 1 < samples.Count ? DoubleValue(samples[i + 1]["distance_km"])!.Value : distance + 10;
             var startKm = Math.Max(0, (before + distance) * 0.5);
-            var endKm = (distance + after) * 0.5;
+            var endKm = Math.Max(startKm, (distance + after) * 0.5);
             var levels = (sample["levels"] as JsonArray ?? [])
                 .OfType<JsonObject>()
-                .Where(l => (DoubleValue(l["height_m"]) ?? -1) >= 0)
-                .OrderBy(l => DoubleValue(l["height_m"]) ?? 0)
+                .Where(l => DoubleValue(l["height_m"]) is { } hm && hm >= 0)
+                .OrderBy(l => DoubleValue(l["height_m"])!.Value)
                 .ToList();
-            allLevels.AddRange(levels);
+            foreach (var l in levels)
+            {
+                var hm = DoubleValue(l["height_m"])!.Value;
+                if (hm > maxLevelH) maxLevelH = hm;
+                if (DoubleValue(l["pressure_hpa"]) is { } pRaw && pRaw >= 1 && pRaw <= 2000)
+                {
+                    var pKey = (int)Math.Round(pRaw);
+                    if (Math.Abs(pRaw - pKey) < 0.5)
+                        firstHeightByPressure.TryAdd(pKey, hm);
+                }
+            }
             for (var layer = 0; layer < levels.Count; layer++)
             {
                 var lvl = levels[layer];
-                var h = DoubleValue(lvl["height_m"]) ?? 0;
-                var lower = layer > 0 ? DoubleValue(levels[layer - 1]["height_m"]) ?? 0 : 0;
-                var upper = layer + 1 < levels.Count ? DoubleValue(levels[layer + 1]["height_m"]) ?? h + 1000 : h + 1000;
+                var h = DoubleValue(lvl["height_m"])!.Value;
+                var lower = layer > 0 ? DoubleValue(levels[layer - 1]["height_m"])!.Value : 0;
+                var upper = layer + 1 < levels.Count ? DoubleValue(levels[layer + 1]["height_m"])!.Value : h + 1000;
                 var retrieved = Text(sample, "status") == "retrieved" && Text(lvl, "status") != "unknown";
                 var prob = retrieved
                     ? DoubleValue(lvl["hsd_posterior_percent"] ?? lvl["cloud_probability_percent"])
                     : null;
-                if (prob.HasValue) prob = Math.Clamp(prob.Value, 0, 100);
-                cells.Add(new NowcastProfileCell(
-                    startKm, endKm,
-                    Math.Max(0, (lower + h) / 2000.0),
-                    (h + upper) / 2000.0,
-                    prob));
+                if (prob.HasValue && (prob.Value < 0 || prob.Value > 100)) prob = null;
+                var bottomKm = Math.Max(0, (lower + h) / 2000.0);
+                var topKm = Math.Max(bottomKm, (h + upper) / 2000.0);
+                cells.Add(new NowcastProfileCell(i, startKm, endKm, bottomKm, topKm, prob));
             }
         }
 
-        var maxLevelH = Math.Max(10_000.0, allLevels
-            .Select(l => DoubleValue(l["height_m"]))
-            .Where(v => v.HasValue)
-            .Select(v => v!.Value)
-            .DefaultIfEmpty(10_000.0)
-            .Max());
         var pressures = (profile["pressure_levels_hpa"] as JsonArray ?? [])
-            .Select(node => (int?)DoubleValue(node))
-            .Where(v => v.HasValue)
-            .Select(v => v!.Value)
+            .Select(DoubleValue)
+            .Where(v => v is >= 1 and <= 2000)
+            .Select(v => (int)Math.Round(v!.Value))
+            .Distinct()
             .ToList();
         var rows = new List<NowcastPressureRow>();
         for (var idx = 0; idx < pressures.Count; idx++)
         {
             var p = pressures[idx];
-            var matched = allLevels.FirstOrDefault(l =>
-                Math.Abs((DoubleValue(l["pressure_hpa"]) ?? -1) - p) < 0.5 && DoubleValue(l["height_m"]) != null);
-            var hM = matched != null
-                ? DoubleValue(matched["height_m"])!.Value
+            var hM = firstHeightByPressure.TryGetValue(p, out var matchedH)
+                ? matchedH
                 : maxLevelH * (0.08 + idx / (double)Math.Max(1, pressures.Count - 1) * 0.84);
             rows.Add(new NowcastPressureRow(p, hM / 1000.0));
         }
 
         var bands = (profile["bands"] as JsonArray ?? [])
             .Select(StringOrNull).Where(s => !string.IsNullOrEmpty(s)).Cast<string>().ToList();
-        double? bearing = samples.Select(s => DoubleValue(s["bearing_deg"])).FirstOrDefault(v => v.HasValue)
-            ?? DoubleValue(report?["cross_section"]?["solar_azimuth_deg"]);
 
         return (cells, rows, bands, bearing);
     }
@@ -427,11 +492,12 @@ public sealed partial class MainWindow
         }
         ProfileStatus.Text = L10n.T("周期 ") + Text(report, "cycle_time_utc");
 
-        // 折叠冻结剖面查询面板
+        // 折叠冻结剖面查询面板（仅列出有效时次）
         if (NowcastFrozenExpander != null && NowcastProfileStepPicker != null)
         {
             var stepTimes = (report?["steps"] as JsonArray ?? [])
                 .OfType<JsonObject>()
+                .Where(IsStepValid)
                 .Select(s => Text(s, "valid_time_local"))
                 .Where(t => t.Length > 0)
                 .ToList();
@@ -468,16 +534,18 @@ public sealed partial class MainWindow
         var (cells, rows, bands, bearing) = ParseNowcastProfile(profile, report);
         var status = Text(profile, "status");
         var samples = profile["samples"] as JsonArray ?? [];
-        var sampleCount = (long?)DoubleValue(profile["sample_count"]) ?? samples.Count;
-        var usable = (long?)DoubleValue(profile["usable_sample_count"]) ?? sampleCount;
-        var unknownCount = (long?)DoubleValue(profile["unknown_sample_count"]);
-        var coverage = DoubleValue(profile["coverage"]);
+        var sampleCount = BoundedCount(profile["sample_count"]) ?? samples.Count;
+        var usable = Math.Min(sampleCount, BoundedCount(profile["usable_sample_count"]) ?? sampleCount);
+        var unknownCount = BoundedCount(profile["unknown_sample_count"]);
+        var coverage = DoubleValue(profile["coverage"]) is { } rawCov && rawCov is >= 0.0 and <= 1.0 ? rawCov : (double?)null;
         var statusLabel = status switch
         {
             "available" => L10n.T("完整覆盖"), "partial_unknown" => L10n.T("部分未知"), _ => L10n.T("不可用"),
         };
-        var coverageText = coverage is { } cov ? $"{cov * 100:0}%" : "—";
-        ProfileStatus.Text = (bearing is { } b ? $"方位 {b:0.0}° · " : "") + "卫星证据 / GFS 高度先验";
+        var coverageText = coverage is { } cov ? $"{(Math.Abs(cov * 100.0) < 0.5 ? 0.0 : cov * 100.0):0}%" : "—";
+        ProfileStatus.Text = L10n.IsEnglish
+            ? (bearing is { } bEn ? $"Bearing {bEn:0.0}° · " : "") + "Satellite evidence / GFS height prior"
+            : (bearing is { } bZh ? $"方位 {bZh:0.0}° · " : "") + "卫星证据 / GFS 高度先验";
 
         if (cells.Count == 0)
         {
@@ -759,11 +827,11 @@ public sealed partial class MainWindow
             });
         }
 
-        // 归组列
+        // 归组列（按采样列序号归组，避免大距离四舍五入溢出或碰撞）
         var columns = cells
-            .GroupBy(c => $"{(int)Math.Round(c.StartKm * 100)}-{(int)Math.Round(c.EndKm * 100)}")
+            .GroupBy(c => c.ColumnIndex)
             .Select(g => new NowcastColumnSlice(
-                g.First().StartKm, g.First().EndKm,
+                g.Key, g.First().StartKm, g.First().EndKm,
                 g.OrderBy(c => c.BottomKm).ToList()))
             .OrderBy(col => col.StartKm)
             .ToList();
@@ -861,7 +929,10 @@ public sealed partial class MainWindow
             }
 
             var runEnd = colIdx;
-            while (runEnd + 1 < columns.Count && !columns[runEnd + 1].IsFullyUnknown) runEnd++;
+            while (runEnd + 1 < columns.Count
+                   && !columns[runEnd + 1].IsFullyUnknown
+                   && columns[runEnd + 1].StartKm - columns[runEnd].EndKm <= 1.0)
+                runEnd++;
             var runCols = columns.GetRange(colIdx, runEnd - colIdx + 1);
             var maxLayers = runCols.Max(c => c.Cells.Count);
 
@@ -878,7 +949,9 @@ public sealed partial class MainWindow
                     var segEnd = segStart;
                     while (segEnd + 1 < runCols.Count
                            && layerIdx < runCols[segEnd + 1].Cells.Count
-                           && runCols[segEnd + 1].Cells[layerIdx].Probability != null)
+                           && runCols[segEnd + 1].Cells[layerIdx].Probability != null
+                           && Math.Min(runCols[segEnd].Cells[layerIdx].TopKm, runCols[segEnd + 1].Cells[layerIdx].TopKm)
+                              > Math.Max(runCols[segEnd].Cells[layerIdx].BottomKm, runCols[segEnd + 1].Cells[layerIdx].BottomKm))
                         segEnd++;
 
                     var bandCells = Enumerable.Range(segStart, segEnd - segStart + 1)
@@ -1128,6 +1201,14 @@ public sealed partial class MainWindow
         }
         var queryLat = DoubleValue(resultParams?["lat"]) ?? Latitude.Value;
         var queryLon = DoubleValue(resultParams?["lon"]) ?? Longitude.Value;
+        if (!double.IsFinite(queryLat) || !double.IsFinite(queryLon)
+            || Math.Abs(queryLat) > 90 || Math.Abs(queryLon) > 180)
+        {
+            frozenProfileState = "unavailable";
+            frozenProfileError = L10n.IsEnglish ? "Observer coordinates are invalid." : "当前观测坐标无效。";
+            RenderFrozenProfile();
+            return;
+        }
         await RunFrozenProfileQuery("satellite", queryLat, queryLon,
             validTimeLocal, report);
     }

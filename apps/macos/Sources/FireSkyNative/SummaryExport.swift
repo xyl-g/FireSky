@@ -1,7 +1,47 @@
 import AppKit
+import CoreFoundation
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
+
+private func finiteExportDouble(_ value: Any?) -> Double? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          number.doubleValue.isFinite else { return nil }
+    return number.doubleValue
+}
+
+private func verifyExportDestination(_ url: URL) throws {
+    let fm = FileManager.default
+    if let attrs = try? fm.attributesOfItem(atPath: url.path) {
+        let fileType = attrs[.type] as? FileAttributeType
+        guard fileType == .typeRegular else {
+            throw NSError(
+                domain: "FireSkyExport",
+                code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey: L10n.text(
+                        "目标路径不是普通文件（拒绝覆盖符号链接或目录）。",
+                        "Destination is not a regular file (refusing to overwrite symlinks or directories)."
+                    ),
+                ]
+            )
+        }
+    }
+    if let parentAttrs = try? fm.attributesOfItem(atPath: url.deletingLastPathComponent().path),
+       (parentAttrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+        throw NSError(
+            domain: "FireSkyExport",
+            code: 2,
+            userInfo: [
+                NSLocalizedDescriptionKey: L10n.text(
+                    "目标父目录不能为符号链接。",
+                    "Destination parent directory must not be a symbolic link."
+                ),
+            ]
+        )
+    }
+}
 
 /// 原生文本导出：使用 NSSavePanel / NSPasteboard，不引入外部服务。
 /// 导出内容全部来自已发布的 Rust 报告与 Store 参数，不在 SwiftUI 重算科学结论。
@@ -12,10 +52,15 @@ enum SummaryExport {
         panel.nameFieldStringValue = suggestedFilename
         panel.allowedContentTypes = [.plainText]
         panel.canCreateDirectories = true
-        panel.message = "选择保存 FireSky 观测摘要的位置"
+        panel.message = L10n.text("选择保存 FireSky 观测摘要的位置", "Choose where to save the FireSky observation summary")
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            try? text.write(to: url, atomically: true, encoding: .utf8)
+            do {
+                try verifyExportDestination(url)
+                try text.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                NSAlert(error: error).runModal()
+            }
         }
     }
 
@@ -27,27 +72,47 @@ enum SummaryExport {
     }
 
     @MainActor
+    private static func sanitizedBaseName(_ store: Store) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|")
+            .union(.whitespacesAndNewlines)
+            .union(.controlCharacters)
+        var raw = store.resultTitle
+            .components(separatedBy: invalid)
+            .filter { !$0.isEmpty }
+            .joined(separator: "_")
+        while raw.hasPrefix(".") {
+            raw.removeFirst()
+        }
+        if raw.count > 80 {
+            raw = String(raw.prefix(80))
+        }
+        return raw.isEmpty ? "Forecast" : raw
+    }
+
+    @MainActor
     static func suggestedFilename(_ store: Store) -> String {
-        let invalid = CharacterSet(charactersIn: "/\\:").union(.whitespacesAndNewlines)
-        let base = store.resultTitle.components(separatedBy: invalid).joined(separator: "_")
-        return "FireSky_\(base)_摘要.txt"
+        let base = sanitizedBaseName(store)
+        return L10n.text("FireSky_\(base)_摘要.txt", "FireSky_\(base)_summary.txt")
     }
 
     @MainActor
     static func summaryText(store: Store, comparison: ForecastComparison) -> String {
         var lines: [String] = []
+        let colon = L10n.text("：", ": ")
+        let semi = L10n.text("；", "; ")
         lines.append(L10n.text("FireSky 观测摘要", "FireSky observation summary"))
         lines.append(String(format: L10n.text("导出时间：%@", "Exported: %@"),
                             ISO8601DateFormatter().string(from: Date())))
         let exportParams = store.resultKind == .point ? store.resultParams : nil
         let exportName = (exportParams?["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? store.name
-        let exportLat = (exportParams?["lat"] as? NSNumber)?.doubleValue ?? store.lat
-        let exportLon = (exportParams?["lon"] as? NSNumber)?.doubleValue ?? store.lon
+        let exportLat = finiteExportDouble(exportParams?["lat"]) ?? store.lat
+        let exportLon = finiteExportDouble(exportParams?["lon"]) ?? store.lon
         let exportTimezone = (exportParams?["timezone_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? store.timezone
-        lines.append(String(format: L10n.text("地点：%@ · 纬度 %.4f · 经度 %.4f", "Location: %@ · lat %.4f · lon %.4f"),
-                            exportName, exportLat, exportLon))
+        let coordSummary = formatLatLon(exportLat, exportLon, digits: 4)
+        lines.append(String(format: L10n.text("地点：%@ · %@", "Location: %@ · %@"),
+                            exportName, coordSummary))
         lines.append(String(format: L10n.text("目标日期与现象：%@ · %@", "Target date and phenomenon: %@ · %@"),
-                            store.resultTitle, store.resultPhenomenonLabel))
+                            store.resultTitle, L10n.t(store.resultPhenomenonLabel)))
         lines.append(String(format: L10n.text("时区：%@", "Time zone: %@"), exportTimezone))
         lines.append("")
         lines.append(L10n.text("结论", "Conclusion"))
@@ -66,25 +131,26 @@ enum SummaryExport {
         lines.append(L10n.text("模型状态", "Model status"))
         for model in ForecastComparison.models {
             if let report = comparison.report(model) {
-                let level = report["peak_quality_level"] as? String
+                let rawLevel = report["peak_quality_level"] as? String
                     ?? report["quality_level"] as? String
+                let level = rawLevel.map(L10n.qualityLevel)
                     ?? comparison.peak(model).map { String(format: "%.2f", $0) }
                     ?? "—"
                 let quality = comparison.peak(model).map { String(format: "%.2f", $0) } ?? "—"
                 let best = timeText(report["best_time_local"] as? String)
                 let window = windowText(report)
-                let status = comparison.status(model)
+                let status = L10n.status(comparison.status(model))
                 let indexLabel = L10n.text("指数", "Index")
                 let bestLabel = L10n.text("最佳", "Best")
                 let windowLabel = L10n.text("窗口", "Window")
-                let line = "\(model.uppercased())：\(status) · \(level) · \(indexLabel) \(quality)/2.5 · \(bestLabel) \(best) · \(windowLabel) \(window)"
+                let line = "\(model.uppercased())\(colon)\(status) · \(level) · \(indexLabel) \(quality)/2.5 · \(bestLabel) \(best) · \(windowLabel) \(window)"
                 lines.append(line)
                 if let limit = (report["quality_components"] as? [String: Any])?["quality_limiting_factor"] as? String,
                    !limit.isEmpty {
-                    lines.append("  - \(L10n.text("主要限制", "Main limit"))：\(limit)")
+                    lines.append("  - \(L10n.text("主要限制", "Main limit"))\(colon)\(L10n.qualityLimit(limit))")
                 }
             } else {
-                lines.append("\(model.uppercased())：\(comparison.status(model)) · "
+                lines.append("\(model.uppercased())\(colon)\(L10n.status(comparison.status(model))) · "
                              + (comparison.error(model) ?? L10n.text("无可用报告", "No available report")))
             }
         }
@@ -107,11 +173,11 @@ enum SummaryExport {
                 parts.append("\(L10n.text("数据来源", "Provenance")) \(detail)")
             }
             if let source = report["profile_source"] as? [String: Any],
-               source["available"] as? Bool == false {
+               strictBool(source["available"]) == false {
                 let reason = source["reason"] as? String ?? "—"
-                parts.append("\(L10n.text("冻结剖面不可用", "Frozen profile unavailable"))：\(reason)")
+                parts.append("\(L10n.text("冻结剖面不可用", "Frozen profile unavailable"))\(colon)\(reason)")
             }
-            return parts.isEmpty ? nil : "\(model.uppercased())：\(parts.joined(separator: "；"))"
+            return parts.isEmpty ? nil : "\(model.uppercased())\(colon)\(parts.joined(separator: semi))"
         }
         lines.append(contentsOf: timeliness.isEmpty
                      ? [L10n.text("未提供来源时效字段。", "No source-timeliness fields provided.")]
@@ -120,7 +186,7 @@ enum SummaryExport {
         lines.append(L10n.text("缺测与限制", "Missing data and limits"))
         var missing: [String] = []
         for model in ForecastComparison.models {
-            if let error = comparison.error(model) { missing.append("\(model.uppercased())：\(error)") }
+            if let error = comparison.error(model) { missing.append("\(model.uppercased())\(colon)\(error)") }
         }
         if store.resultParametersStale {
             missing.append(L10n.text("当前结果对应旧参数，可点「按新参数重算」更新。",
@@ -132,11 +198,6 @@ enum SummaryExport {
         } else {
             lines.append(contentsOf: missing.map { "- \($0)" })
         }
-        if let reportPath = ForecastComparison.models.compactMap({ comparison.report($0)?["html_report_path"] as? String }).first,
-           !reportPath.isEmpty {
-            lines.append("")
-            lines.append("\(L10n.text("完整报告", "Full report"))：\(reportPath)")
-        }
         return lines.joined(separator: "\n")
     }
 
@@ -144,7 +205,8 @@ enum SummaryExport {
     private static func conclusion(_ comparison: ForecastComparison) -> String {
         let available = ForecastComparison.models.compactMap { model -> (String, String)? in
             guard let report = comparison.report(model) else { return nil }
-            let level = report["peak_quality_level"] as? String ?? report["quality_level"] as? String ?? "—"
+            let rawLevel = report["peak_quality_level"] as? String ?? report["quality_level"] as? String
+            let level = rawLevel.map(L10n.qualityLevel) ?? "—"
             return (model.uppercased(), level)
         }
         if available.isEmpty { return L10n.text("尚无可用模型结果。", "No model result is available yet.") }
@@ -159,8 +221,9 @@ enum SummaryExport {
     }
 
     private static func timeText(_ value: String?) -> String {
-        guard let value, !value.isEmpty else { return "—" }
-        let replaced = value.replacingOccurrences(of: "T", with: " ")
+        guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              extractClockHHMM(raw) != nil else { return "—" }
+        let replaced = raw.replacingOccurrences(of: "T", with: " ")
         return String(replaced.prefix(16))
     }
 
@@ -168,17 +231,19 @@ enum SummaryExport {
         guard let timing = report["timing_window"] as? [String: Any],
               let start = timing["start_time_local"] as? String,
               let end = timing["end_time_local"] as? String else { return "—" }
-        return "\(timeText(start)) – \(timeText(end))"
+        let startLabel = timeText(start)
+        let endLabel = timeText(end)
+        guard startLabel != "—" || endLabel != "—" else { return "—" }
+        return "\(startLabel) – \(endLabel)"
     }
 
     private static func lightWindowsText(_ report: [String: Any]) -> String? {
         guard let windows = report["light_windows"] as? [String: Any] else { return nil }
         func range(_ key: String) -> String? {
             guard let obj = windows[key] as? [String: Any],
-                  let start = obj["start_local"] as? String,
-                  let end = obj["end_local"] as? String,
-                  start.count >= 16, end.count >= 16 else { return nil }
-            return "\(String(start.dropFirst(11).prefix(5)))–\(String(end.dropFirst(11).prefix(5)))"
+                  let start = extractClockHHMM(obj["start_local"] as? String),
+                  let end = extractClockHHMM(obj["end_local"] as? String) else { return nil }
+            return "\(start)–\(end)"
         }
         var parts: [String] = []
         if let golden = range("golden_hour") {
@@ -213,15 +278,19 @@ enum SummaryExport {
               let bitmap = NSBitmapImageRep(data: tiff),
               let png = bitmap.representation(using: .png, properties: [:]) else { return }
         let panel = NSSavePanel()
-        let invalid = CharacterSet(charactersIn: "/\\:").union(.whitespacesAndNewlines)
-        let base = store.resultTitle.components(separatedBy: invalid).joined(separator: "_")
-        panel.nameFieldStringValue = "FireSky_\(base)_追霞卡.png"
+        let base = sanitizedBaseName(store)
+        panel.nameFieldStringValue = L10n.text("FireSky_\(base)_追霞卡.png", "FireSky_\(base)_glow_card.png")
         panel.allowedContentTypes = [.png]
         panel.canCreateDirectories = true
         panel.message = L10n.text("选择保存追霞海报卡片 PNG 的位置", "Choose where to save the FireSky glow poster PNG")
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            try? png.write(to: url, options: .atomic)
+            do {
+                try verifyExportDestination(url)
+                try png.write(to: url, options: .atomic)
+            } catch {
+                NSAlert(error: error).runModal()
+            }
         }
     }
 }
@@ -230,14 +299,19 @@ private struct GlowPosterCardView: View {
     let store: Store
     let comparison: ForecastComparison
 
+    private var primaryModel: String? {
+        for candidate in [store.selectedModel, "ec", "gfs"] where comparison.report(candidate) != nil {
+            return candidate
+        }
+        return nil
+    }
+
     private var primaryReport: JSONObject? {
-        comparison.report(store.selectedModel)
-            ?? comparison.report("ec")
-            ?? comparison.report("gfs")
+        primaryModel.flatMap { comparison.report($0) }
     }
 
     private var peakScore: Double? {
-        ForecastComparison.models.compactMap { comparison.peak($0) }.max()
+        primaryModel.flatMap { comparison.peak($0) }
     }
 
     private var spectral: JSONObject? {
@@ -249,39 +323,60 @@ private struct GlowPosterCardView: View {
     }
 
     private var skyColors: [Color] {
-        if let hexes = spectral?["sky_gradient_hex"] as? [String], !hexes.isEmpty {
-            return hexes.compactMap { Color(hexString: $0) }
+        if let hexes = spectral?["sky_gradient_hex"] as? [String] {
+            let parsed = hexes.compactMap { Color(hexString: $0) }
+            if !parsed.isEmpty { return parsed }
         }
-        return [Color(red: 0.08, green: 0.14, blue: 0.30), Color(red: 0.88, green: 0.42, blue: 0.22)]
+        return [Color(.sRGB, red: 0.08, green: 0.14, blue: 0.30, opacity: 1),
+                Color(.sRGB, red: 0.88, green: 0.42, blue: 0.22, opacity: 1)]
     }
 
-    private var stepScores: [Double] {
+    /// 硬规则 2：缺测或无效时步保持 nil，不伪造为 0 分柱。
+    private var stepScores: [Double?] {
         let steps = primaryReport?["steps"] as? [JSONObject] ?? []
-        return steps.map { ($0["instant_quality_index"] as? NSNumber)?.doubleValue ?? 0.0 }
+        return steps.map { step in
+            guard ForecastComparison.isStepValid(step),
+                  let raw = finiteExportDouble(step["instant_quality_index"]) else { return nil }
+            return max(0.0, raw)
+        }
     }
 
     var body: some View {
+        let exportParams = store.resultKind == .point ? store.resultParams : nil
+        let exportName = (exportParams?["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? store.name
+        let exportDate = (exportParams?["target_date"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? store.targetDateLabel
+        let exportLat = finiteExportDouble(exportParams?["lat"]) ?? store.lat
+        let exportLon = finiteExportDouble(exportParams?["lon"]) ?? store.lon
         let grade = primaryReport?["peak_quality_level"] as? String
             ?? primaryReport?["quality_level"] as? String
             ?? L10n.text("火烧云预报", "Glow Forecast")
-        let bestTime = (primaryReport?["best_time_local"] as? String).map {
-            String($0.replacingOccurrences(of: "T", with: " ").prefix(16))
-        } ?? "—"
+        let bestTime: String = {
+            guard let raw = primaryReport?["best_time_local"] as? String,
+                  extractClockHHMM(raw) != nil else { return "—" }
+            return String(raw.replacingOccurrences(of: "T", with: " ").prefix(16))
+        }()
         let colorHex = spectral?["peak_hex"] as? String ?? "#E8703A"
+        let zhColor = spectral?["peak_label_zh"] as? String ?? ""
+        let enColor = spectral?["peak_label_en"] as? String ?? ""
         let colorLabel = L10n.text(
-            spectral?["peak_label_zh"] as? String ?? "",
-            spectral?["peak_label_en"] as? String ?? ""
+            zhColor.isEmpty ? enColor : zhColor,
+            enColor.isEmpty ? zhColor : enColor
         )
-        let note = store.spotNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawNote = (exportParams?["note"] as? String)
+            ?? (store.resultParametersStale ? nil : store.spotNote)
+            ?? ""
+        let note = rawNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cardTitle = L10n.text("追霞预报卡", "GLOW CARD")
+        let headerTitle = primaryModel.map { "FIRESKY · \(cardTitle) · \($0.uppercased())" } ?? "FIRESKY · \(cardTitle)"
 
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("FIRESKY · 追霞预报卡")
+                Text(headerTitle)
                     .font(.system(size: 11, weight: .bold))
                     .tracking(1.2)
                     .foregroundStyle(.white.opacity(0.85))
                 Spacer()
-                Text(store.resultPhenomenonLabel)
+                Text(L10n.t(store.resultPhenomenonLabel))
                     .font(.system(size: 11, weight: .semibold))
                     .padding(.horizontal, 10).padding(.vertical, 4)
                     .background(.white.opacity(0.18), in: Capsule())
@@ -289,10 +384,10 @@ private struct GlowPosterCardView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(store.name)
+                Text(exportName)
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(.white)
-                Text(String(format: "%@ · %@%@", store.resultTitle, formatLatLon(store.lat, store.lon, digits: 3),
+                Text(String(format: "%@ · %@%@", exportDate, formatLatLon(exportLat, exportLon, digits: 3),
                             note.isEmpty ? "" : " · \(note)"))
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.82))
@@ -306,7 +401,7 @@ private struct GlowPosterCardView: View {
                     Text("/ 2.5 · \(L10n.qualityLevel(grade))")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text("最佳时刻 \(bestTime)")
+                    Text(L10n.text("最佳时刻 \(bestTime)", "Best time \(bestTime)"))
                         .font(.system(size: 12).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.85))
                 }
@@ -326,9 +421,15 @@ private struct GlowPosterCardView: View {
                     }
                 }
                 Spacer()
-                if let dir = radar?["best_direction_zh"] as? String,
-                   let deg = (radar?["best_azimuth_deg"] as? NSNumber)?.doubleValue {
-                    Text(String(format: "推荐朝向 %@（%.0f°）", dir, deg))
+                let zhDir = radar?["best_direction_zh"] as? String ?? ""
+                let enDir = radar?["best_direction_en"] as? String ?? ""
+                let dir = L10n.text(
+                    zhDir.isEmpty ? enDir : zhDir,
+                    enDir.isEmpty ? zhDir : enDir
+                )
+                if !dir.isEmpty,
+                   let deg = finiteExportDouble(radar?["best_azimuth_deg"]) {
+                    Text(String(format: L10n.text("推荐朝向 %@（%.0f°）", "Best bearing %@ (%.0f°)"), dir, deg))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.92))
                 }
@@ -345,7 +446,7 @@ private struct GlowPosterCardView: View {
 
     @ViewBuilder
     private var posterBarsSection: some View {
-        if !stepScores.isEmpty {
+        if stepScores.contains(where: { $0 != nil }) {
             HStack(alignment: .bottom, spacing: 3) {
                 ForEach(Array(stepScores.enumerated()), id: \.offset) { _, val in
                     posterBar(val)
@@ -357,23 +458,38 @@ private struct GlowPosterCardView: View {
         }
     }
 
-    private func posterBar(_ val: Double) -> some View {
-        let opacity: Double = min(1.0, max(0.28, val / 2.2))
-        let ratio: Double = min(val, 2.5) / 2.5
-        let barHeight: CGFloat = max(4.0, CGFloat(ratio) * 34.0)
-        return RoundedRectangle(cornerRadius: 2)
-            .fill(Color.white.opacity(opacity))
-            .frame(maxWidth: .infinity, minHeight: barHeight, maxHeight: barHeight)
+    @ViewBuilder
+    private func posterBar(_ val: Double?) -> some View {
+        if let val, val.isFinite {
+            let safe = max(0.0, val)
+            let opacity: Double = min(1.0, max(0.28, safe / 2.2))
+            let ratio: Double = min(safe, 2.5) / 2.5
+            let barHeight: CGFloat = max(4.0, CGFloat(ratio) * 34.0)
+            RoundedRectangle(cornerRadius: 2)
+                .fill(Color.white.opacity(opacity))
+                .frame(maxWidth: .infinity, minHeight: barHeight, maxHeight: barHeight)
+        } else {
+            RoundedRectangle(cornerRadius: 1)
+                .fill(Color.white.opacity(0.08))
+                .frame(maxWidth: .infinity, minHeight: 2, maxHeight: 2)
+        }
     }
 }
 
 private extension Color {
     init?(hexString: String) {
-        let cleaned = hexString.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        guard cleaned.count == 6, let val = UInt64(cleaned, radix: 16) else { return nil }
+        let trimmed = hexString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hex = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+        guard hex.utf8.count == 6,
+              hex.utf8.allSatisfy({
+                  ($0 >= 0x30 && $0 <= 0x39)
+                      || ($0 >= 0x41 && $0 <= 0x46)
+                      || ($0 >= 0x61 && $0 <= 0x66)
+              }),
+              let val = UInt64(hex, radix: 16) else { return nil }
         let r = Double((val >> 16) & 0xFF) / 255.0
         let g = Double((val >> 8) & 0xFF) / 255.0
         let b = Double(val & 0xFF) / 255.0
-        self.init(red: r, green: g, blue: b)
+        self.init(.sRGB, red: r, green: g, blue: b, opacity: 1.0)
     }
 }

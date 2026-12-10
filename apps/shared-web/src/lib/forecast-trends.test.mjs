@@ -114,3 +114,20 @@ test("summary keeps zero peaks and AOD and excludes invalid steps without changi
   assert.equal(exports.trendSummary([]).peakIndex, null);
   assert.equal(exports.trendSummary([]).aodMin, null);
 });
+
+test("invalid selected_regime and malformed offset timestamps break lines without NaN axis corruption", () => {
+  const samples = exports.trendSamples({ steps: [
+    step(0, { burnable_cloud_coverage: 0.3, instant_quality_index: 0.6 }),
+    { selected_regime: "invalid", valid_time_local: "2026-11-11T18:05:00+08:00", burnable_cloud_coverage: 0, instant_quality_index: 0 },
+    { valid: true, valid_time_utc: "2026-99-99T99:99:99Z", burnable_cloud_coverage: 0.5, instant_quality_index: 1.2 },
+    step(15, { burnable_cloud_coverage: 0.4, instant_quality_index: 0.8 }),
+  ] });
+  assert.equal(samples[1].valid, false);
+  assert.equal(samples[2].time, null);
+  assert.equal(samples[2].valid, false);
+  assert.deepEqual(plain(exports.trendSegments(samples, "coverage").map((line) => line.map((point) => point.value))), [[0.3], [0.4]]);
+  const summary = exports.trendSummary(samples);
+  assert.equal(summary.validCount, 2);
+  assert.equal(Number.isFinite(summary.firstTime), true);
+  assert.equal(Number.isFinite(summary.lastTime), true);
+});

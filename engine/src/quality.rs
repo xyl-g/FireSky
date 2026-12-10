@@ -118,7 +118,9 @@ fn instant_values(
     rows.iter()
         .enumerate()
         .map(|(index, row)| {
-            let weather_gate = surface_weather_gates.map_or(row[6], |gates| gates[index]);
+            let weather_gate = surface_weather_gates
+                .and_then(|gates| gates.get(index).copied())
+                .unwrap_or(row[6]);
             let allowed = (force_valid || row[17] >= 0.5)
                 && row[6] >= quality::SURFACE_WEATHER_VETO_THRESHOLD
                 && weather_gate >= quality::SURFACE_WEATHER_VETO_THRESHOLD
@@ -206,6 +208,19 @@ pub fn execute_nowcast(params: NowcastParams) -> Result<Value, String> {
     if params.rows.len() > 32_768 {
         return Err("nowcast scoring requires <=32768 samples".into());
     }
+    if !params.radius_km.is_finite() || params.radius_km <= 0.0 {
+        return Err("nowcast scoring requires a positive finite radius_km".into());
+    }
+    if let Some(gates) = &params.surface_weather_gates {
+        if gates.len() != params.rows.len()
+            || gates.iter().any(|g| !g.is_finite() || !(0.0..=1.0).contains(g))
+        {
+            return Err(
+                "surface_weather_gates must match rows length and contain finite values in 0..=1"
+                    .into(),
+            );
+        }
+    }
     let options = Options {
         mode: Mode::Scalar,
         apply_duration: params.apply_duration,
@@ -286,6 +301,9 @@ pub fn execute_nowcast(params: NowcastParams) -> Result<Value, String> {
 }
 
 pub fn execute(params: Params) -> Result<Value, String> {
+    if !params.radius_km.is_finite() || params.radius_km <= 0.0 {
+        return Err("debug scoring requires a positive finite radius_km".into());
+    }
     if params.rows.len() > 4096
         || params.rows.iter().map(Vec::len).sum::<usize>() > 32_768
         || params
@@ -414,8 +432,13 @@ pub(crate) fn append_with_data(
     radius: f64,
     retain: bool,
 ) -> Result<(Value, Option<Retained>), String> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err("quality tensor output requires a positive finite radius".into());
+    }
     let assessment_stride = 20 * crate::native::NATIONAL_OUTPUT_FIELDS;
-    if assessment.len() != points * assessment_stride || samples.len() != points * 20 * 9 {
+    if points.checked_mul(assessment_stride) != Some(assessment.len())
+        || points.checked_mul(20 * 9) != Some(samples.len())
+    {
         return Err("quality source tensors have invalid dimensions".into());
     }
     let options = Options {
@@ -642,5 +665,46 @@ mod tests {
             out["event"]["components"]["quality_limiting_factor"],
             "不可烧云挡光"
         );
+    }
+
+    #[test]
+    fn nowcast_rejects_mismatched_or_nonfinite_weather_gates_and_invalid_radius() {
+        let row: Row = [
+            0.8, 0.8, 2.0, 2.0, 2.0, 0.0, 1.0, 0.8, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5,
+            1.0,
+        ];
+        assert!(execute_nowcast(NowcastParams {
+            rows: vec![row, row],
+            surface_weather_gates: Some(vec![1.0]),
+            apply_duration: false,
+            local_columns: false,
+            score_ceiling: false,
+            apply_blocker_cap: true,
+            radius_km: 200.0,
+            parallel_instants: false,
+        })
+        .is_err());
+        assert!(execute_nowcast(NowcastParams {
+            rows: vec![row],
+            surface_weather_gates: Some(vec![f64::NAN]),
+            apply_duration: false,
+            local_columns: false,
+            score_ceiling: false,
+            apply_blocker_cap: true,
+            radius_km: 200.0,
+            parallel_instants: false,
+        })
+        .is_err());
+        assert!(execute_nowcast(NowcastParams {
+            rows: vec![row],
+            surface_weather_gates: None,
+            apply_duration: false,
+            local_columns: false,
+            score_ceiling: false,
+            apply_blocker_cap: true,
+            radius_km: 0.0,
+            parallel_instants: false,
+        })
+        .is_err());
     }
 }

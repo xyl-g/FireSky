@@ -33,7 +33,10 @@ struct ForecastMap: NSViewRepresentable {
         }
         if store.page == .regional {
             let initialAreas = store.previewAreas.isEmpty ? [[73.0, 18.0, 136.0, 54.0]] : store.previewAreas
-            if let target = store.regionalCamera, target.distance.isFinite, target.distance >= 100 {
+            if let target = store.regionalCamera,
+               target.distance.isFinite, target.distance >= 100,
+               target.lat.isFinite, target.lon.isFinite,
+               (-90.0...90.0).contains(target.lat), (-180.0...180.0).contains(target.lon) {
                 map.setCamera(MKMapCamera(lookingAtCenter: CLLocationCoordinate2D(latitude: target.lat, longitude: target.lon),
                                           fromDistance: target.distance, pitch: 0, heading: 0), animated: false)
             } else if let rect = RegionalMapLayers.fitMapRect(areas: initialAreas) {
@@ -42,12 +45,15 @@ struct ForecastMap: NSViewRepresentable {
                 map.setRegion(region, animated: false)
             }
         } else {
+            let safeLat = store.lat.isFinite ? min(85.0, max(-85.0, store.lat)) : 30.2741
+            let safeLon = store.lon.isFinite ? min(180.0, max(-180.0, store.lon)) : 120.1551
             map.setRegion(MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: store.lat, longitude: store.lon),
+                center: CLLocationCoordinate2D(latitude: safeLat, longitude: safeLon),
                 span: MKCoordinateSpan(latitudeDelta: mini ? 0.025 : 3, longitudeDelta: mini ? 0.035 : 4)
             ), animated: false)
         }
         let coordinator = context.coordinator
+        coordinator.regionalZoomRangeApplied = store.page == .regional
         map.onLayoutReady = { [weak coordinator, weak map] in
             guard let coordinator, let map,
                   coordinator.store.page == .regional,
@@ -91,9 +97,26 @@ struct ForecastMap: NSViewRepresentable {
             return bounds.longitudeSpan > 0 && bounds.north > bounds.south
         }
         if store.page == .regional {
+            if !coordinator.regionalZoomRangeApplied {
+                map.cameraZoomRange = MKMapView.CameraZoomRange(minCenterCoordinateDistance: 5_000,
+                                                               maxCenterCoordinateDistance: 30_000_000)
+                coordinator.regionalZoomRangeApplied = true
+            }
             coordinator.updateRegional(map, areas: areas)
             return
         }
+        if coordinator.regionalZoomRangeApplied {
+            map.cameraZoomRange = nil
+            coordinator.regionalZoomRangeApplied = false
+        }
+        coordinator.renderTask?.cancel()
+        coordinator.renderTask = nil
+        if !map.overlays.isEmpty {
+            map.removeOverlays(map.overlays)
+        }
+        coordinator.styles = [:]
+        coordinator.selectionOverlay = nil
+        coordinator.lastBounds = ""
         let signature = "\(store.page)-\(store.lat)-\(store.lon)"
         if signature == coordinator.signature {
             if let pin = map.annotations.first as? MKPointAnnotation, pin.title != store.name {
@@ -101,8 +124,11 @@ struct ForecastMap: NSViewRepresentable {
             }
             return
         }
+        guard store.lat.isFinite, store.lon.isFinite,
+              (-90.0...90.0).contains(store.lat), (-180.0...180.0).contains(store.lon) else { return }
         coordinator.signature = signature
         let point = CLLocationCoordinate2D(latitude: store.lat, longitude: store.lon)
+        guard CLLocationCoordinate2DIsValid(point) else { return }
         map.removeAnnotations(map.annotations)
         let pin = MKPointAnnotation()
         pin.coordinate = point
@@ -135,12 +161,17 @@ struct ForecastMap: NSViewRepresentable {
         var selection: GridCoordinate?
         var selectionOverlay: MKPolygon?
         var cameraReady = false
+        var regionalZoomRangeApplied = false
         var pendingFitAreas: [[Double]]?
         init(_ store: Store) { self.store = store }
 
         @objc func click(_ gesture: NSClickGestureRecognizer) {
             guard let map = gesture.view as? MKMapView, !store.busy else { return }
             let coordinate = map.convert(gesture.location(in: map), toCoordinateFrom: map)
+            guard CLLocationCoordinate2DIsValid(coordinate),
+                  coordinate.latitude.isFinite, coordinate.longitude.isFinite,
+                  (-90.0...90.0).contains(coordinate.latitude),
+                  (-180.0...180.0).contains(coordinate.longitude) else { return }
             if store.page == .regional {
                 guard !store.editingRegionOnMap else { return }
                 if let hit = store.regionalForecast.model(model).hit(lat: coordinate.latitude, lon: coordinate.longitude) {
@@ -196,9 +227,13 @@ struct ForecastMap: NSViewRepresentable {
             }
             if focusVersion != store.regionalFocusVersion {
                 focusVersion = store.regionalFocusVersion
-                if let coordinate = store.selectedRegionalCoordinate {
+                if let coordinate = store.selectedRegionalCoordinate,
+                   coordinate.lat.isFinite, coordinate.lon.isFinite,
+                   (-90.0...90.0).contains(coordinate.lat), (-180.0...180.0).contains(coordinate.lon) {
+                    let currentDist = map.camera.centerCoordinateDistance
+                    let safeDist = (currentDist.isFinite && currentDist >= 5_000) ? min(currentDist, 350_000) : 350_000
                     map.setCamera(MKMapCamera(lookingAtCenter: CLLocationCoordinate2D(latitude: coordinate.lat, longitude: coordinate.lon),
-                                              fromDistance: min(map.camera.centerCoordinateDistance, 350_000), pitch: 0, heading: 0), animated: false)
+                                              fromDistance: safeDist, pitch: 0, heading: 0), animated: false)
                     publishCamera(map)
                 }
             }

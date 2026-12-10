@@ -30,7 +30,13 @@ test("history restoration copies exact form parameters including genuine zeros",
 });
 test("history restoration rejects incompatible views and malformed parameters atomically", () => {
   assert.equal(restoredRequest("point", "nowcast", payload), null);
-  for (const patch of [{ target_date: "2026-02-30" }, { target_date: "2026-1-1" }, { lat: 91 }, { lon: NaN }, { elevation_m: -1 }, { timezone_name: "invalid" }, { phenomenon: "sunset" }]) {
+  assert.equal(parseRestoredRequest("point", null), null);
+  for (const patch of [
+    { target_date: "2026-02-30" }, { target_date: "2026-1-1" }, { lat: 91 }, { lon: NaN },
+    { elevation_m: -1 }, { elevation_m: -9999 }, { elevation_m: 50000 },
+    { timezone_name: "invalid" }, { timezone_name: "   " },
+    { phenomenon: "sunset" }, { phenomenon: ["dawn"] },
+  ]) {
     assert.equal(restoredRequest("point", "point", { ...payload, ...patch }), null);
   }
 });
@@ -54,4 +60,5 @@ test("regional restoration keeps the single-model selection and defaults legacy 
   assert.equal(restoredRequest("regional", "regional", input).regionalModel, "ec");
   assert.equal(restoredRequest("regional", "regional", { ...input, model_source: "both" }).regionalModel, "gfs");
   assert.equal(restoredRequest("regional", "regional", { ...payload, regions: ["east-asia"] }).regionalModel, "gfs");
+  assert.equal(restoredRequest("regional", "regional", { ...input, model_source: "unknown" }), null);
 });

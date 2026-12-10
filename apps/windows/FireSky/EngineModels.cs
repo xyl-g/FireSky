@@ -12,7 +12,7 @@ public sealed class ProbeRow
     public required string Source { get; init; }
     public required string Title { get; init; }
     public string State { get; set; } = "waiting";
-    public string Detail { get; set; } = "尚未探测";
+    public string Detail { get; set; } = L10n.T("尚未探测");
     public string Host { get; set; } = "";
     public long Bytes { get; set; }
     public long ElapsedMs { get; set; }
@@ -21,17 +21,19 @@ public sealed class ProbeRow
     public bool Active => State == "testing";
     public string Label => State switch
     {
-        "waiting" => "未探测",
-        "testing" => "探测中",
-        "passed" => "下载验证通过",
-        "not_configured" => "未配置",
-        "timeout" => "超时，未验证",
-        "cancelled" => "已取消",
-        _ => "未通过",
+        "waiting" => L10n.T("未探测"),
+        "testing" => L10n.T("探测中"),
+        "passed" => L10n.T("下载验证通过"),
+        "not_configured" => L10n.T("未配置"),
+        "timeout" => L10n.T("超时，未验证"),
+        "cancelled" => L10n.T("已取消"),
+        _ => L10n.T("未通过"),
     };
 
     public string Measurement =>
-        $"{Bytes / 1024d:0.#} KB · {ElapsedMs / 1000d:0.0} 秒";
+        L10n.IsEnglish
+            ? $"{Bytes / 1024d:0.#} KB · {ElapsedMs / 1000d:0.0} s"
+            : $"{Bytes / 1024d:0.#} KB · {ElapsedMs / 1000d:0.0} 秒";
 
     public static ProbeRow[] Initial(string aerosolSource = "cams") =>
     [
@@ -57,8 +59,8 @@ public sealed class ProbeRow
             State = StringOrNull(json["state"]) ?? "error",
             Detail = StringOrNull(json["detail"]) ?? "",
             Host = StringOrNull(json["host"]) ?? "",
-            Bytes = (long?)DoubleOf(json["bytes_received"]) ?? 0,
-            ElapsedMs = (long?)DoubleOf(json["elapsed_ms"]) ?? 0,
+            Bytes = NonNegativeLong(json["bytes_received"]),
+            ElapsedMs = NonNegativeLong(json["elapsed_ms"]),
         };
     }
 
@@ -69,8 +71,16 @@ public sealed class ProbeRow
 
     private static double? DoubleOf(JsonNode? node) =>
         node is System.Text.Json.Nodes.JsonValue value
+        && value.GetValueKind() == System.Text.Json.JsonValueKind.Number
         && value.TryGetValue<double>(out var number) && double.IsFinite(number)
             ? number : null;
+
+    private static long NonNegativeLong(JsonNode? node)
+    {
+        if (DoubleOf(node) is not { } number || number <= 0) return 0;
+        var rounded = Math.Round(number);
+        return rounded >= 9_223_372_036_854_775_808.0 ? long.MaxValue : (long)rounded;
+    }
 }
 
 /// <summary>

@@ -44,7 +44,17 @@ pub fn generation(workspace: &Path) -> Generation {
     Generation::Visible
 }
 
+pub fn non_empty_env(key: &str) -> Option<PathBuf> {
+    if key.is_empty() {
+        return None;
+    }
+    env::var_os(key)
+        .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+}
+
 fn write_marker(workspace: &Path) -> Result<(), String> {
+    use std::io::Write;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|v| v.as_secs())
@@ -58,15 +68,22 @@ fn write_marker(workspace: &Path) -> Result<(), String> {
     if path.exists() {
         return Ok(());
     }
-    serde_json::to_writer(fs::File::create(&path).map_err(|e| e.to_string())?, &marker)
-        .map_err(|e| e.to_string())
+    let bytes = serde_json::to_vec(&marker).map_err(|e| e.to_string())?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".data-layout-")
+        .suffix(".tmp")
+        .tempfile_in(workspace)
+        .map_err(|e| e.to_string())?;
+    temp.write_all(&bytes).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp.persist(&path).map_err(|e| e.error.to_string())?;
+    Ok(())
 }
 
 /// Resolve one path: explicit environment variable first, then the
 /// generation-specific default (relative paths join the workspace).
 pub fn resolve(workspace: &Path, env_key: &str, legacy: &str, visible: &str) -> PathBuf {
-    if let Some(value) = env::var_os(env_key) {
-        let value = PathBuf::from(value);
+    if let Some(value) = non_empty_env(env_key) {
         return if value.is_absolute() {
             value
         } else {
@@ -169,6 +186,11 @@ const MIGRATION_MOVES: &[Move] = &[
         env_keys: &["FIRESKY_STATE_DIR"],
     },
     Move {
+        from: ".firesky/state/helper-status.json",
+        to: "state/helper-status.json",
+        env_keys: &["FIRESKY_STATE_DIR"],
+    },
+    Move {
         from: ".firesky/settings",
         to: "settings",
         env_keys: &["FIRESKY_SETTINGS_DIR"],
@@ -207,16 +229,23 @@ fn dir_contents(path: &Path) -> Vec<PathBuf> {
 }
 
 fn count_entries(path: &Path) -> usize {
-    if !path.is_dir() {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => return 0,
+    };
+    if metadata.file_type().is_symlink() {
+        return 0;
+    }
+    if metadata.is_file() {
+        return 1;
+    }
+    if !metadata.is_dir() {
         return 0;
     }
     let mut count = 0usize;
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
-            count += 1;
-            if entry.file_type().map(|v| v.is_dir()).unwrap_or(false) {
-                count += count_entries(&entry.path());
-            }
+            count = count.saturating_add(count_entries(&entry.path()));
         }
     }
     count
@@ -229,7 +258,8 @@ pub fn status(workspace: &Path) -> Value {
         .iter()
         .map(|item| {
             let from = workspace.join(item.from);
-            let exists = from.exists();
+            let exists = fs::symlink_metadata(&from)
+                .is_ok_and(|meta| !meta.file_type().is_symlink());
             json!({
                 "from": item.from,
                 "to": item.to,
@@ -257,7 +287,7 @@ pub fn status(workspace: &Path) -> Value {
         "FIRESKY_STATE_DIR",
     ]
     .iter()
-    .filter(|key| env::var_os(key).is_some())
+    .filter(|key| non_empty_env(key).is_some())
     .copied()
     .collect();
     json!({
@@ -289,7 +319,7 @@ fn recover_staged_reports(workspace: &Path) -> Result<Option<Value>, String> {
         Err(error) => return Err(error.to_string()),
     };
     let report_source = reports.join("web");
-    if reports_exists || env::var_os("FIRESKY_REPORT_DIR").is_some() {
+    if reports_exists || non_empty_env("FIRESKY_REPORT_DIR").is_some() {
         match fs::symlink_metadata(&report_source) {
             Ok(_) => return Err("reports migration staging path conflicts with reports/web".into()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -327,7 +357,11 @@ pub fn migrate(workspace: &Path) -> Result<Value, String> {
     let mut skipped = Vec::new();
     let mut failure: Option<String> = None;
     for item in MIGRATION_MOVES {
-        if let Some(env_key) = item.env_keys.iter().find(|key| env::var_os(key).is_some()) {
+        if let Some(env_key) = item
+            .env_keys
+            .iter()
+            .find(|key| non_empty_env(key).is_some())
+        {
             skipped.push(json!({
                 "from": item.from,
                 "to": item.to,
@@ -337,9 +371,20 @@ pub fn migrate(workspace: &Path) -> Result<Value, String> {
         }
         let from = workspace.join(item.from);
         let to = workspace.join(item.to);
-        if !from.exists() {
-            skipped.push(json!({"from": item.from, "to": item.to, "reason": "source missing"}));
-            continue;
+        match fs::symlink_metadata(&from) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                failure = Some(format!("{}: source cannot be a symbolic link", item.from));
+                break;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                skipped.push(json!({"from": item.from, "to": item.to, "reason": "source missing"}));
+                continue;
+            }
+            Err(error) => {
+                failure = Some(format!("{}: {error}", item.from));
+                break;
+            }
         }
         // 特例：reports/web → reports（父目录壳）。reports/ 若仅含 web/（历史
         // 布局的必然形态），三步上移：web→临时、删壳、临时→reports。
@@ -377,9 +422,11 @@ pub fn migrate(workspace: &Path) -> Result<Value, String> {
                 }
             }
         }
-        if to.exists() {
-            // 目标已存在：非空视为冲突（不静默合并）；空目录先移除再收。
-            let empty = to.is_dir()
+        if to.exists() || fs::symlink_metadata(&to).is_ok() {
+            // 目标已存在（含失效符号链接）：非空视为冲突（不静默合并）；空真实目录先移除再收。
+            let empty = fs::symlink_metadata(&to)
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false)
                 && fs::read_dir(&to)
                     .map(|mut d| d.next().is_none())
                     .unwrap_or(false);
@@ -493,6 +540,16 @@ mod tests {
             resolve(dir.path(), "FIRESKY_TEST_PATH", ".cache/gfs", "gfs"),
             dir.path().join("custom")
         );
+        // 空字符串或空白 env 不得退化为 workspace 根目录。
+        env::set_var("FIRESKY_TEST_PATH", "");
+        assert_eq!(
+            resolve(dir.path(), "FIRESKY_TEST_PATH", ".cache/gfs", "gfs"),
+            dir.path().join("gfs")
+        );
+        assert_eq!(
+            resolve(dir.path(), "", ".cache/gfs", "gfs"),
+            dir.path().join("gfs")
+        );
         remove_env("FIRESKY_TEST_PATH");
         // Legacy 工作区 → 旧默认。
         fs::create_dir_all(dir.path().join(".cache")).unwrap();
@@ -515,6 +572,7 @@ mod tests {
         fs::write(workspace.join(".firesky/state/data-sync.json"), b"{}").unwrap();
         fs::write(workspace.join(".firesky/state/ads-jobs.json"), b"{}").unwrap();
         fs::write(workspace.join(".firesky/state/alert-sent.json"), b"{}").unwrap();
+        fs::write(workspace.join(".firesky/state/helper-status.json"), b"{}").unwrap();
         let result = migrate(workspace).unwrap();
         assert_eq!(result["status"], "migrated");
         assert!(workspace.join("gfs/2026111100.grib2").is_file());
@@ -524,6 +582,7 @@ mod tests {
         assert!(workspace.join("state/data-sync.json").is_file());
         assert!(workspace.join("state/ads-jobs.json").is_file());
         assert!(workspace.join("state/alert-sent.json").is_file());
+        assert!(workspace.join("state/helper-status.json").is_file());
         assert!(workspace.join(MARKER_FILE).is_file());
         // 残壳保留（确认后的清理交给用户）。
         assert!(workspace.join(".cache").is_dir());
@@ -583,6 +642,8 @@ mod tests {
         fs::create_dir_all(dir.path().join(".cache/gfs")).unwrap();
         fs::write(dir.path().join(".cache/gfs/a.grib2"), b"a").unwrap();
         remove_env("FIRESKY_GFS_CACHE_DIR");
+        // 单文件迁移项也应正确报告 file_count = 1。
+        fs::write(dir.path().join(".cache/locations.json"), b"{}").unwrap();
         let value = status(dir.path());
         assert_eq!(value["generation"], "legacy");
         let items = value["items"].as_array().unwrap();
@@ -593,6 +654,13 @@ mod tests {
         assert_eq!(gfs["exists"], true);
         assert_eq!(gfs["file_count"], 1);
         assert_eq!(gfs["bytes"], 1);
+        let locations = items
+            .iter()
+            .find(|item| item["from"] == ".cache/locations.json")
+            .unwrap();
+        assert_eq!(locations["exists"], true);
+        assert_eq!(locations["file_count"], 1);
+        assert_eq!(locations["bytes"], 2);
         // env 覆盖出现在状态里（迁移拒绝被 env 锁定的路径）。
         env::set_var("FIRESKY_GFS_CACHE_DIR", "/tmp/locked");
         let value = status(dir.path());
@@ -625,6 +693,27 @@ mod tests {
         assert_eq!(row["file_count"], 1);
         assert_eq!(row["bytes"], 4);
     }
+
+    #[test]
+    fn inventory_categories_excludes_lock_part_and_lease_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let sat = dir.path().join("himawari-hsd/compact");
+        fs::create_dir_all(&sat).unwrap();
+        fs::write(sat.join("frame.npz"), b"12345").unwrap();
+        fs::write(sat.join("frame.npz.lock"), b"").unwrap();
+        fs::write(sat.join("next.npz.part"), b"partial").unwrap();
+        fs::write(sat.join("snap.lease"), b"").unwrap();
+
+        let value = inventory_categories(dir.path(), &AtomicBool::new(false)).unwrap();
+        let row = value["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["category"] == "satellite")
+            .unwrap();
+        assert_eq!(row["file_count"], 1);
+        assert_eq!(row["bytes"], 5);
+    }
 }
 
 /// 数据管理页的类目扫描（v1.9.2，方案 §5.1 完整表格）：模型源之外的四类
@@ -639,6 +728,14 @@ pub fn inventory_categories(workspace: &Path, cancel: &AtomicBool) -> Result<Val
             Ok(())
         }
     }
+    fn is_transient_or_lock_marker(path: &Path) -> bool {
+        let lower = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        lower.ends_with(".lock") || lower.ends_with(".part") || lower.ends_with(".lease")
+    }
     fn scan(path: &Path, cancel: &AtomicBool) -> Result<(usize, u64), String> {
         check(cancel)?;
         let metadata = match fs::symlink_metadata(path) {
@@ -649,6 +746,9 @@ pub fn inventory_categories(workspace: &Path, cancel: &AtomicBool) -> Result<Val
             return Ok((0, 0));
         }
         if metadata.is_file() {
+            if is_transient_or_lock_marker(path) {
+                return Ok((0, 0));
+            }
             return Ok((1, metadata.len()));
         }
         if !metadata.is_dir() {
@@ -668,7 +768,11 @@ pub fn inventory_categories(workspace: &Path, cancel: &AtomicBool) -> Result<Val
                 if file_type.is_dir() {
                     pending.push(entry.path());
                 } else if file_type.is_file() {
-                    let metadata = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+                    let entry_path = entry.path();
+                    if is_transient_or_lock_marker(&entry_path) {
+                        continue;
+                    }
+                    let metadata = fs::symlink_metadata(&entry_path).map_err(|e| e.to_string())?;
                     if metadata.file_type().is_symlink() || !metadata.is_file() {
                         continue;
                     }
@@ -685,7 +789,7 @@ pub fn inventory_categories(workspace: &Path, cancel: &AtomicBool) -> Result<Val
     let categories: Vec<(&str, PathBuf)> = vec![
         (
             "satellite",
-            if env::var_os("FIRESKY_HSD_CACHE_DIR").is_some() {
+            if non_empty_env("FIRESKY_HSD_CACHE_DIR").is_some() {
                 resolve(
                     workspace,
                     "FIRESKY_HSD_CACHE_DIR",

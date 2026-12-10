@@ -212,6 +212,46 @@ fn cache_path(directory: &Path, token: &str) -> Result<PathBuf, String> {
         .join(format!("map-frame-v25-{token}.json.gz")))
 }
 
+fn ensure_map_dir(directory: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    if !fs::symlink_metadata(directory)
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_dir()
+    {
+        return Err("native map cache root must not be a symlink".into());
+    }
+    let native_dir = directory.join("native-map-v1");
+    fs::create_dir_all(&native_dir).map_err(|e| e.to_string())?;
+    if !fs::symlink_metadata(&native_dir)
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_dir()
+    {
+        return Err("native map cache directory must not be a symlink".into());
+    }
+    Ok(native_dir)
+}
+
+fn verify_map_dir(directory: &Path) -> Result<(), String> {
+    if !fs::symlink_metadata(directory)
+        .map_err(|e| format!("map cache not found: {e}"))?
+        .file_type()
+        .is_dir()
+    {
+        return Err("native map cache root must not be a symlink".into());
+    }
+    let native_dir = directory.join("native-map-v1");
+    if !fs::symlink_metadata(&native_dir)
+        .map_err(|e| format!("map cache not found: {e}"))?
+        .file_type()
+        .is_dir()
+    {
+        return Err("native map cache directory must not be a symlink".into());
+    }
+    Ok(())
+}
+
 /// Project native assessment steps onto the public 16-field/13-field map contract.
 pub fn publish(directory: &Path, report: &mut Value, lat: f64, lon: f64) -> Result<(), String> {
     object(report, "report")?;
@@ -270,9 +310,14 @@ pub fn publish(directory: &Path, report: &mut Value, lat: f64, lon: f64) -> Resu
     }
     let token = digest(&bytes)[..24].to_owned();
     let path = cache_path(directory, &token)?;
-    fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    let native_dir = ensure_map_dir(directory)?;
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("native map cache target must be a regular file".into());
+        }
+    }
     let mut temporary =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        tempfile::NamedTempFile::new_in(&native_dir).map_err(|e| e.to_string())?;
     {
         let mut gzip = GzEncoder::new(temporary.as_file_mut(), Compression::new(3));
         gzip.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -319,6 +364,7 @@ fn decode(reader: impl Read, limit: u64) -> Result<Value, String> {
 pub fn read(directory: &Path, token: &str, time: &str) -> Result<Value, String> {
     let path = cache_path(directory, token)?;
     crate::time_contract::parse_zoned(time)?;
+    verify_map_dir(directory)?;
     let metadata = fs::symlink_metadata(&path).map_err(|e| format!("map cache not found: {e}"))?;
     if !metadata.file_type().is_file() || metadata.len() == 0 || metadata.len() > MAX_COMPRESSED {
         return Err("invalid native map cache file".into());
@@ -466,5 +512,24 @@ mod tests {
         assert_eq!(report["map_times"], json!([]));
         assert_eq!(report["map_capability"]["available"], false);
         assert!(!directory.path().join("native-map-v1").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_map_directory_and_file() {
+        let outside = tempfile::tempdir().unwrap();
+        let mut valid_report = report();
+        publish(outside.path(), &mut valid_report, 30.0, 120.0).unwrap();
+        let token = valid_report["map_token"].as_str().unwrap().to_owned();
+
+        let linked_root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("native-map-v1"),
+            linked_root.path().join("native-map-v1"),
+        )
+        .unwrap();
+        let mut attempt = report();
+        assert!(publish(linked_root.path(), &mut attempt, 30.0, 120.0).is_err());
+        assert!(read(linked_root.path(), &token, "2026-11-11T17:00:00+08:00").is_err());
     }
 }

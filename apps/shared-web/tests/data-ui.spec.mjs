@@ -145,8 +145,6 @@ test("data inventory mirrors native terrain, cycles and auxiliary caches without
 test("history restores a published snapshot and original parameters without new computation", async ({ page }) => {
   await fixture(page);
   await page.evaluate(() => {
-    window.__openedReports = [];
-    window.open = (path) => { window.__openedReports.push(path); return null; };
     const payload = { name: "历史观测点", lat: 30, lon: 120, elevation_m: 0, timezone_name: "Asia/Shanghai", target_date: "2026-11-15", phenomenon: "dusk", model_source: "both", forecast_mode: "model", ecmwf_source: "google", aerosol_source: "geos-fp" };
     window.__rpcFixture.setHistory([{
       task_id: "c".repeat(64), method: "forecast", status: "done", created_at_utc: "2026-11-11T08:00:00Z", updated_at_utc: "2026-11-11T08:02:00Z", cancel_requested: false, event_seq: 1, progress: {}, retry_request: { kind: "point", payload }, result_ref: { snapshot: { contract: "firesky-result-snapshot-v1" } }, events: [],
@@ -157,8 +155,7 @@ test("history restores a published snapshot and original parameters without new 
   const detail = page.getByRole("region", { name: "历史预测结果" });
   await expect(detail).toContainText("0.000 / 2.5");
   await expect(detail).toContainText("fixture EC unavailable");
-  await page.getByRole("button", { name: "完整GFS 诊断报告", exact: true }).click();
-  expect(await page.evaluate(() => window.__openedReports)).toEqual([`/api/v1/firesky/reports/${"a".repeat(64)}`]);
+  await expect(page.getByRole("button", { name: /诊断报告/ })).toHaveCount(0);
   await page.getByRole("button", { name: "查看该次结果", exact: true }).click();
   await page.getByRole("button", { name: "恢复并查看", exact: true }).click();
   await expect(page.getByRole("heading", { name: "单点预测", exact: true })).toBeVisible();

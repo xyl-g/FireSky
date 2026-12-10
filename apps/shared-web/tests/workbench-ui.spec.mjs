@@ -277,10 +277,6 @@ test("automatic forecast stops for an older cycle and after cancellation", async
 });
 
 test("published identity and report survive edited parameters and failure until a full successful replacement", async ({ page }, testInfo) => {
-  await page.addInitScript(() => {
-    window.__openedReports = [];
-    window.open = (path) => { window.__openedReports.push(path); return null; };
-  });
   await fixture(page);
   await page.evaluate(() => { window.__workFixture.partialResult.html_report_url = `/api/v1/firesky/reports/${"a".repeat(64)}`; });
   await forecast(page);
@@ -324,8 +320,7 @@ test("published identity and report survive edited parameters and failure until 
   await expect(page.getByRole("alert")).toContainText("fixture second forecast failed");
   await expect(context).toHaveText(firstContext);
   await expect(page.locator(".score b").first()).toHaveText("0.00");
-  await page.getByRole("button", { name: "打开完整诊断报告", exact: true }).click();
-  expect(await page.evaluate(() => window.__openedReports.at(-1))).toBe(`/api/v1/firesky/reports/${"a".repeat(64)}`);
+  await expect(page.getByRole("button", { name: /诊断报告/ })).toHaveCount(0);
   await beginNext();
   await expect.poll(() => page.evaluate(() => window.__workFixture.hasPending("forecast"))).toBe(true);
   await page.evaluate(() => window.__workFixture.finishForecast({
@@ -336,8 +331,7 @@ test("published identity and report survive edited parameters and failure until 
   await expect(page.locator(".score b").first()).toHaveText("1.25");
   await expect(page.getByText("fixture EC upstream unavailable", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
-  await page.getByRole("button", { name: "打开完整诊断报告", exact: true }).click();
-  expect(await page.evaluate(() => window.__openedReports.at(-1))).toBe(`/api/v1/firesky/reports/${"b".repeat(64)}`);
+  await expect(page.getByRole("button", { name: /诊断报告/ })).toHaveCount(0);
   for (const width of [390, 1440]) {
     await page.setViewportSize({ width, height: 720 });
     for (const theme of ["light", "dark"]) {

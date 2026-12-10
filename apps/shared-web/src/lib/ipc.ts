@@ -14,12 +14,12 @@
 
 import { BrowserTransport } from "./browser-transport";
 import {
-  buildApiUrl,
   clearRemoteConfig,
   isMixedContentBlocked,
   loadRemoteConfig,
   normalizeServerUrl,
   parsePairingUri,
+  sanitizeToken,
   saveRemoteConfig,
   type RemoteServerConfig,
 } from "./remote-connection";
@@ -54,7 +54,7 @@ export function clearRemoteServerConfig(): RemoteServerConfig {
 
 export async function testRemoteServerConnection(config: RemoteServerConfig): Promise<{ workspace: string }> {
   const url = normalizeServerUrl(config.url);
-  const token = config.token.trim();
+  const token = url ? sanitizeToken(config.token, true) : "";
   const probe = new BrowserTransport(undefined, undefined, () => ({ url, token }));
   const status = await probe.status();
   return { workspace: status.workspace ?? "" };
@@ -206,68 +206,6 @@ export type CacheSource = "gfs" | "ecmwf" | "cams" | "satellite" | "map" | "poin
 /** 浏览器没有宿主菜单事件源；保留 no-op 订阅兼容既有调用方。 */
 export function onDesktopAction(_handler: (action: DesktopAction) => void): Promise<() => void> {
   return Promise.resolve(() => {});
-}
-
-/**
- * 打开服务端发布的报告。浏览器只能打开当前 Rust 服务发布的
- * /api/v1/firesky/reports/{sha256}.html；不接受任意路径。
- * 远端模式下携带 Bearer Token 拉取 HTML 后通过 Blob URL 打开。
- */
-function escapeHtmlAttribute(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("\"", "&quot;")
-    .replaceAll("'", "&#39;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
-}
-
-function buildSandboxedReportHtml(html: string): string {
-  const escaped = escapeHtmlAttribute(html);
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; base-uri 'none';"><style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;display:block;}</style></head><body><iframe sandbox="" referrerpolicy="no-referrer" srcdoc="${escaped}"></iframe></body></html>`;
-}
-
-export async function openReport(path: string): Promise<void> {
-  if (!/^\/api\/v1\/firesky\/reports\/[a-f0-9]{64}(?:\.html)?$/.test(path)) {
-    throw new RpcError("invalid_request", "只能打开当前 Rust 服务发布的报告。");
-  }
-  const { url, token } = remoteConfig;
-  if (!url && !token) {
-    window.open(path, "_blank", "noopener,noreferrer");
-    return;
-  }
-  const opened = window.open("about:blank", "_blank");
-  if (!opened) {
-    throw new RpcError("operation_failed", "浏览器拦截了新标签页弹窗，请允许弹窗后重试。");
-  }
-  opened.opener = null;
-  try {
-    const target = buildApiUrl(url, path);
-    const headers: Record<string, string> = { Accept: "text/html" };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    const response = await fetch(target, {
-      method: "GET",
-      credentials: url ? "omit" : "same-origin",
-      cache: "no-store",
-      headers,
-    });
-    if (!response.ok) {
-      throw new RpcError(
-        "operation_failed",
-        response.status === 401
-          ? "访问令牌无效，无法打开报告。"
-          : `无法打开报告 (${response.status})。`,
-      );
-    }
-    const html = await response.text();
-    const sandboxed = buildSandboxedReportHtml(html);
-    const blobUrl = URL.createObjectURL(new Blob([sandboxed], { type: "text/html;charset=utf-8" }));
-    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
-    opened.location.replace(blobUrl);
-  } catch (error) {
-    opened.close();
-    throw error;
-  }
 }
 
 /** 浏览器不能打开服务端本地缓存目录（桌面宿主能力，由原生 UI 提供）。 */

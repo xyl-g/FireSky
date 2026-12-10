@@ -19,15 +19,58 @@ fn take_option(args: &mut Vec<String>, key: &str) -> Result<Option<String>, Stri
             return Err(format!("{key} requires a value"));
         }
         args.remove(index);
-        return Ok(Some(args.remove(index)));
+        let value = args.remove(index);
+        if args.iter().any(|v| v == key) {
+            return Err(format!("duplicate {key} option"));
+        }
+        return Ok(Some(value));
     }
     Ok(None)
 }
 fn workspace(args: &mut Vec<String>) -> Result<PathBuf, String> {
-    Ok(take_option(args, "--workspace")?
+    if let Some(explicit) = take_option(args, "--workspace")?
+        .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("FIRESKY_WORKSPACE").map(PathBuf::from))
-        .unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?))
+    {
+        return Ok(explicit);
+    }
+    if let Some(configured) =
+        firesky_engine::paths::non_empty_env("FIRESKY_WORKSPACE").map(PathBuf::from)
+    {
+        return Ok(configured);
+    }
+    std::env::current_dir().map_err(|e| e.to_string())
+}
+fn open_regular_input_file(path: &std::path::Path) -> Result<std::fs::File, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("JSON input path must be a regular file (symlinks are not allowed)".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    let opened = file.metadata().map_err(|e| e.to_string())?;
+    if !opened.is_file() {
+        return Err("JSON input path must be a regular file".into());
+    }
+    Ok(file)
+}
+fn format_http_bind_address(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
 }
 fn input(args: &mut Vec<String>) -> Result<Value, String> {
     let path = take_option(args, "--input")?;
@@ -38,7 +81,7 @@ fn input(args: &mut Vec<String>) -> Result<Value, String> {
     let text = match (path, params) {
         (_, Some(text)) => text,
         (Some(path), _) => {
-            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let file = open_regular_input_file(std::path::Path::new(&path))?;
             let mut text = String::new();
             file.take(1024 * 1024 + 1)
                 .read_to_string(&mut text)
@@ -67,15 +110,13 @@ async fn run(mut args: Vec<String>) -> Result<(), String> {
     };
     if command == "http" {
         let root = workspace(&mut args)?;
-        let host = take_option(&mut args, "--host")?.unwrap_or_else(|| "127.0.0.1".into());
+        let host = take_option(&mut args, "--host")?
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "127.0.0.1".into());
         let port = take_option(&mut args, "--port")?.unwrap_or_else(|| "8765".into());
         let port = port.parse::<u16>().map_err(|_| "invalid HTTP port")?;
         no_extra(&args)?;
-        let address = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
+        let address = format_http_bind_address(&host, port);
         return firesky_engine::http::serve(&root, &address).await;
     }
     tokio::task::spawn_blocking(move || run_sync(command, args))
@@ -132,6 +173,9 @@ fn run_sync(command: String, mut args: Vec<String>) -> Result<(), String> {
                 .position(|v| v == "--regional")
                 .map(|i| args.remove(i))
                 .is_some();
+            if args.iter().any(|v| v == "--regional") {
+                return Err("duplicate --regional option".into());
+            }
             let payload = input(&mut args)?;
             no_extra(&args)?;
             let value =

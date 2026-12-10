@@ -265,9 +265,20 @@ pub fn start(workspace: &Path, sink: FrameSink) -> Result<Started, String> {
         buffer: Vec::new(),
         read_pos: 0,
     };
+    let active_for_exit = active.clone();
     let thread = std::thread::Builder::new()
         .name("fsmobile-desktop".into())
         .spawn(move || {
+            struct ActiveCleanup(Arc<Mutex<BTreeMap<String, usize>>>);
+            impl Drop for ActiveCleanup {
+                fn drop(&mut self) {
+                    self.0
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clear();
+                }
+            }
+            let _cleanup = ActiveCleanup(active_for_exit);
             if let Err(error) =
                 firesky_engine::desktop_runtime::serve_runtime(reader, output, runtime)
             {
@@ -283,21 +294,15 @@ pub fn start(workspace: &Path, sink: FrameSink) -> Result<Started, String> {
     })
 }
 
+fn tracked_inbound_request_id(bytes: &[u8]) -> Option<String> {
+    firesky_engine::desktop_runtime::tracked_request_id(bytes)
+}
+
 impl Started {
     /// Feed one request frame (newline-terminated), mirroring its id for the
     /// synchronous cancel contract before the wire loop admits it.
     pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        const MAX_FRAME_BYTES: usize = 1024 * 1024;
-        let tracked_id = if bytes.len() <= MAX_FRAME_BYTES {
-            std::str::from_utf8(bytes).ok().and_then(|text| {
-                let (method, id) = extract_top_level_str_fields(text, "method", "id");
-                let method = method.as_deref().unwrap_or_default();
-                let id = id.as_deref()?;
-                (!id.is_empty() && !matches!(method, "hello" | "cancel")).then(|| id.to_string())
-            })
-        } else {
-            None
-        };
+        let tracked_id = tracked_inbound_request_id(bytes);
         if let Some(ref id) = tracked_id {
             let mut active = self
                 .active
@@ -356,8 +361,10 @@ impl Started {
     pub fn stop(&mut self) {
         self.writer.close();
         if let Some(thread) = self.thread.take() {
-            if let Err(error) = thread.join() {
-                eprintln!("engine-mobile: service thread join failed: {error:?}");
+            if thread.thread().id() != std::thread::current().id() {
+                if let Err(error) = thread.join() {
+                    eprintln!("engine-mobile: service thread join failed: {error:?}");
+                }
             }
         }
         self.active
@@ -369,8 +376,8 @@ impl Started {
 
 impl Drop for Started {
     fn drop(&mut self) {
-        // EOF unblocks the wire loop even if `stop` was never called.
-        self.writer.close();
+        // EOF unblocks the wire loop and joins worker threads deterministically.
+        self.stop();
     }
 }
 
@@ -384,6 +391,24 @@ mod tests {
         let (kind, id) = extract_top_level_str_fields(frame, "type", "id");
         assert_eq!(kind.as_deref(), Some("result"));
         assert_eq!(id.as_deref(), Some(r#"req"1"#));
+    }
+
+    #[test]
+    fn tracked_inbound_request_id_rejects_malformed_or_unknown_field_frames() {
+        assert_eq!(
+            tracked_inbound_request_id(br#"{"id":"req-1","method":"search","params":{"query":"hz"}}"#),
+            Some("req-1".to_owned())
+        );
+        for rejected in [
+            &b"{\"id\":\"req-bad\",\"method\":\"search\",\"params\":{broken}}"[..],
+            &b"{\"id\":\"req-missing-method\",\"params\":{}}"[..],
+            &b"{\"id\":\"req-extra\",\"method\":\"search\",\"unknown\":1}"[..],
+            &b"{\"id\":\"req-bad-params\",\"method\":\"search\",\"params\":[]}"[..],
+            &b"{\"id\":\"req-hello\",\"method\":\"hello\"}"[..],
+            &b"{\"id\":\"req-1\",\"id\":\"req-2\",\"method\":\"search\"}"[..],
+        ] {
+            assert_eq!(tracked_inbound_request_id(rejected), None);
+        }
     }
 
     #[test]

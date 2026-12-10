@@ -30,7 +30,7 @@ final class EngineClient: ObservableObject {
         if !(transport is RemoteHttpTransport) {
             let root = URL(fileURLWithPath: workspace)
             guard FileManager.default.fileExists(atPath: root.path) else {
-                throw EngineError(message: "请选择有效的 FireSky 数据目录。")
+                throw EngineError(message: L10n.text("请选择有效的 FireSky 数据目录。", "Please select a valid FireSky data directory."))
             }
         }
         transport.onFrame = { [weak self] data in
@@ -49,14 +49,14 @@ final class EngineClient: ObservableObject {
               progress onProgress: ((JSONObject) -> Void)? = nil) async throws -> JSONObject {
         try Task.checkCancellation()
         guard let transport else {
-            throw EngineError(message: "引擎未连接，请检查设置。")
+            throw EngineError(message: L10n.text("引擎未连接，请检查设置。", "Engine is not connected; check Settings."))
         }
         let id = UUID().uuidString
         let request: JSONObject = ["id": id, "method": method, "params": params]
         var data = try JSONSerialization.data(withJSONObject: request)
         data.append(10)
         guard data.count <= 1024 * 1024 else {
-            throw EngineError(message: "请求过大，请缩小输入内容。")
+            throw EngineError(message: L10n.text("请求过大，请缩小输入内容。", "Request is too large; reduce the input size."))
         }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -82,18 +82,24 @@ final class EngineClient: ObservableObject {
 
     private func receive(_ bytes: Data) {
         guard let object = try? JSONSerialization.jsonObject(with: bytes) as? JSONObject,
-              let id = object["id"] as? String else { return }
-        if object["type"] as? String == "progress" {
+              let id = object["id"] as? String,
+              let type = object["type"] as? String else { return }
+        switch type {
+        case "progress":
             progress[id]?(object["event"] as? JSONObject ?? [:])
-            return
-        }
-        guard let continuation = pending.removeValue(forKey: id) else { return }
-        progress.removeValue(forKey: id)
-        if object["type"] as? String == "error" {
+        case "error":
+            guard let continuation = pending.removeValue(forKey: id) else { return }
+            progress.removeValue(forKey: id)
             let error = object["error"] as? JSONObject ?? [:]
-            continuation.resume(throwing: EngineError(message: error["message"] as? String ?? "操作失败"))
-        } else {
+            continuation.resume(throwing: EngineError(
+                message: error["message"] as? String ?? L10n.text("操作失败", "Operation failed")
+            ))
+        case "result":
+            guard let continuation = pending.removeValue(forKey: id) else { return }
+            progress.removeValue(forKey: id)
             continuation.resume(returning: object["result"] as? JSONObject ?? [:])
+        default:
+            return
         }
     }
 
@@ -111,6 +117,6 @@ final class EngineClient: ObservableObject {
         let transport = self.transport
         self.transport = nil
         transport?.stop()
-        failAll("引擎连接已关闭。")
+        failAll(L10n.text("引擎连接已关闭。", "Engine connection closed."))
     }
 }

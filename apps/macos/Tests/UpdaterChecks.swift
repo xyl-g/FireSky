@@ -160,5 +160,27 @@ struct UpdaterChecks {
         precondition((socksProxy?["SOCKSProxy"] as? String) == "127.0.0.1")
         precondition((socksProxy?["SOCKSPort"] as? Int) == 7891)
         precondition(socksProxy?["HTTPSEnable"] == nil)
+        let boolSizeRelease: [String: Any] = [
+            "tag_name": "v1.5.0",
+            "assets": [[
+                "name": "FireSky-1.5.0-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/xyl-g/FireSky/releases/download/v1.5.0/FireSky-1.5.0-macos-arm64.dmg",
+                "size": NSNumber(value: true),
+            ]],
+        ]
+        precondition(Updater.parseRelease(boolSizeRelease, architecture: "arm64")?.assetBytes == 0)
+        // CRLF、制表符、二进制 `*` 前缀与相对目录路径前缀校验和解析
+        let validHash = String(repeating: "a4dcddae", count: 8)
+        let crlfSums = "deadbeef  other-archive\r\n\(validHash.uppercased())\t*./dist/FireSky-1.5.0-macos-arm64.dmg\r\n"
+        precondition(Updater.checksumRow(in: crlfSums, assetName: "FireSky-1.5.0-macos-arm64.dmg") == validHash)
+        precondition(Updater.checksumRow(in: crlfSums, assetName: "FireSky-1.5.0-macos-x86_64.dmg") == nil)
+        // 路径穿越与非 443 端口校验
+        let dotdotAsset = URL(string: "https://github.com/xyl-g/FireSky/releases/download/../../../../attacker/repo/releases/download/v1.0/a.dmg")!
+        precondition(!Updater.isTrustedReleaseAssetURL(dotdotAsset))
+        let portAsset = URL(string: "https://github.com:8443/xyl-g/FireSky/releases/download/v1.5.0/a.dmg")!
+        precondition(!Updater.isTrustedReleaseAssetURL(portAsset))
+        precondition(!Updater.isTrustedGitHubRedirectURL(portAsset))
+        let validRedirect = URL(string: "https://release-assets.githubusercontent.com/some/path?sig=abc")!
+        precondition(Updater.isTrustedGitHubRedirectURL(validRedirect))
     }
 }

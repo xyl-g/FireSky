@@ -31,16 +31,19 @@ function fieldBytes(frame: RecordValue, name: string, pointCount: number): Uint8
   const spec = fields[name];
   const encoded = frame[name];
   if (!spec || typeof encoded !== "string") return null;
+  const width = spec.encoding === "u16" ? 2 : 1;
+  const expectedBytes = pointCount * width;
+  const maxBase64Chars = Math.ceil(expectedBytes / 3) * 4 + 64;
+  if (encoded.length > maxBase64Chars) return null;
   let cache = decoded.get(frame);
   if (!cache) { cache = new Map(); decoded.set(frame, cache); }
   const existing = cache.get(name);
   if (existing) return existing;
   try {
     const binary = atob(encoded);
+    if (binary.length !== expectedBytes) return null;
     const bytes = new Uint8Array(binary.length);
     for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-    const width = spec.encoding === "u16" ? 2 : 1;
-    if (bytes.length !== pointCount * width) return null;
     cache.set(name, bytes);
     return bytes;
   } catch {
@@ -81,8 +84,8 @@ function selectedFrames(pointValue: unknown, frameDataValue: unknown) {
     previousOffset = offset;
     const valid = fieldValue(frame, "valid", pointIndex as number, pointCount as number);
     const utc = offsetUtcTime(anchor, offset);
-    if (valid === null || !utc) return null;
-    selected.push({ frame, valid: valid > 0, valid_time_utc: utc });
+    if ((valid !== 0 && valid !== 1) || !utc) return null;
+    selected.push({ frame, valid: valid === 1, valid_time_utc: utc });
   }
   return { selected, pointIndex: pointIndex as number, pointCount: pointCount as number };
 }

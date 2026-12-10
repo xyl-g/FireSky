@@ -30,6 +30,11 @@ struct ECProvenanceChecks {
         ], text: english)
         precondition(legacy[0].1.contains("layer cloud cover unavailable"))
         precondition(legacy[3].1.contains("Legacy cache"))
+        // Regression: numeric 1 bridged via NSNumber must not masquerade as Bool true for cams_cache_used.
+        let numericFlagRows = ECReportProvenance.rows([
+            "data_provenance": ["cams_cache_used": NSNumber(value: 1)],
+        ], text: english)
+        precondition(numericFlagRows[4].1 == "Not recorded")
         print("EC provenance: layered/legacy/missing/precedence/aerosol checks passed")
     }
 }

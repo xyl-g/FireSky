@@ -349,14 +349,9 @@ fn verify_bundle(
             files.insert(format!("{folder}/{file}"), actual);
         }
     }
-    let html = regular_identity(&root.join("report.html"))?;
-    require(html.bytes <= MAX_JSON, "snapshot HTML exceeds bound")?;
-    files.insert("report.html".into(), html.clone());
     let service = ecmwf_service.ok_or("snapshot ecmwf service is missing")?;
     require(
         service["contract"] == "rust-ecmwf-service-v1"
-            && service["html_artifact"]["file"] == "report.html"
-            && identity(&service["html_artifact"]["identity"])? == html
             && service["provenance"]["native_profile_source"]["file"]
                 == "cross_section_source.json"
             && identity(&service["provenance"]["native_profile_source"]["identity"])?
@@ -499,7 +494,6 @@ fn view(
         "elapsed_ms":elapsed,"native_response_cache_available":true,"production_http_complete":false,
     });
     let mut service = snapshot.service;
-    service["report"]["html_report_path"] = json!(snapshot.root.join("report.html"));
     service["response"]["response_cache"] = metadata.clone();
     service["response"]["cross_section_request"]["response_key"] = json!(response_key);
     service["native_response_cache_available"] = json!(true);
@@ -669,6 +663,7 @@ pub(crate) fn execute(params: Params) -> Result<Value, String> {
     }
     publish_json(&key_root, &index_path, &next, MAX_RECEIPT)?;
     let retained = pending.keep();
+    prune_key_root(&key_root, &next.generation);
     sync_dir(&key_root)?;
     sync_dir(&root)?;
     let snapshot = Snapshot {
@@ -684,6 +679,51 @@ pub(crate) fn execute(params: Params) -> Result<Value, String> {
         request_source,
         started.elapsed().as_secs_f64() * 1000.0,
     ))
+}
+
+fn prune_key_root(key_root: &Path, active_generation: &str) {
+    const GRACE: std::time::Duration = std::time::Duration::from_secs(900);
+    let Ok(entries) = fs::read_dir(key_root) else {
+        return;
+    };
+    let now_sys = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if file_type.is_dir() && generation(&name) && name != active_generation {
+            let receipt_path = entry.path().join("receipt.json");
+            let keep_recent = match fs::symlink_metadata(&receipt_path) {
+                Ok(meta) if meta.file_type().is_file() => !meta
+                    .modified()
+                    .ok()
+                    .and_then(|mtime| now_sys.duration_since(mtime).ok())
+                    .is_some_and(|age| age > GRACE),
+                _ => false,
+            };
+            if !keep_recent {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        } else if file_type.is_file()
+            && (name.starts_with(".invalid-index-") || name.starts_with(".index-pending-"))
+        {
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|mtime| now_sys.duration_since(mtime).ok())
+                .is_some_and(|age| age > GRACE);
+            if stale {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 pub(crate) fn read(params: ReadParams) -> Result<Value, String> {
     require(
@@ -817,5 +857,20 @@ mod tests {
             .filter(|name| name.starts_with(".index-pending-"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+    #[test]
+    fn prune_key_root_reclaims_uncommitted_generations_and_preserves_recent() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = "A1".repeat(16);
+        let recent = "B2".repeat(16);
+        let crashed = "C3".repeat(16);
+        fs::create_dir(dir.path().join(&active)).unwrap();
+        fs::create_dir(dir.path().join(&recent)).unwrap();
+        fs::write(dir.path().join(&recent).join("receipt.json"), b"{}").unwrap();
+        fs::create_dir(dir.path().join(&crashed)).unwrap();
+        prune_key_root(dir.path(), &active);
+        assert!(dir.path().join(&active).is_dir());
+        assert!(dir.path().join(&recent).is_dir());
+        assert!(!dir.path().join(&crashed).exists());
     }
 }

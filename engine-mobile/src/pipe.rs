@@ -143,6 +143,20 @@ impl BufRead for PipeReader {
     }
 }
 
+impl Drop for PipeReader {
+    fn drop(&mut self) {
+        let mut chunks = self
+            .shared
+            .chunks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.shared.closed.store(true, Ordering::Release);
+        chunks.clear();
+        drop(chunks);
+        self.shared.signal.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +171,14 @@ mod tests {
         let mut text = String::new();
         reader.read_to_string(&mut text).unwrap();
         assert_eq!(text, "hello\nwor");
+    }
+
+    #[test]
+    fn dropping_reader_closes_pipe_and_rejects_further_pushes() {
+        let (writer, reader) = channel();
+        writer.push(b"queued\n").unwrap();
+        drop(reader);
+        let err = writer.push(b"after-reader-drop\n").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
     }
 }

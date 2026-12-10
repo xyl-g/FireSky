@@ -1,3 +1,6 @@
+import CoreFoundation
+import Foundation
+
 struct PreparationActions {
     enum Primary { case download, forecast }
     let ready: Bool
@@ -7,7 +10,11 @@ struct PreparationActions {
 
     var primary: Primary { ready ? .forecast : .download }
     var canDownload: Bool { hasSession && !busy && !historicalCacheMissing }
-    var downloadTitle: String { historicalCacheMissing ? "历史缓存不完整" : "下载缺失数据" }
+    var downloadTitle: String {
+        historicalCacheMissing
+            ? L10n.text("历史缓存不完整", "Historical cache incomplete")
+            : L10n.text("下载缺失数据", "Download Missing Data")
+    }
     var canForecast: Bool { hasSession && ready && !busy }
 }
 
@@ -24,22 +31,39 @@ struct DataRow: Identifiable {
     var aerosolSource: String = ""
     var localCycle: String = ""
     var latestCycle: String = ""
+
+    private static func strictBoolValue(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+
     static func fromReport(_ dataset: [String: Any]) -> Self {
-        let verified = dataset["verified"] as? Bool ?? false
-        let latest = dataset["is_latest"] as? Bool ?? false
+        let verified = strictBoolValue(dataset["verified"]) ?? false
+        let latest = strictBoolValue(dataset["is_latest"]) ?? false
         let requested = (dataset["request_cycle"] as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let missingCount: Int = {
+            guard let num = dataset["missing_count"] as? NSNumber,
+                  CFGetTypeID(num) != CFBooleanGetTypeID() else { return 0 }
+            let val = num.doubleValue
+            guard val.isFinite, val >= 0, val <= Double(Int.max / 2) else { return 0 }
+            let rounded = val.rounded()
+            guard abs(val - rounded) < 1e-6 else { return 0 }
+            return Int(rounded)
+        }()
+        let policy = dataset["policy"] as? String ?? ""
         return Self(
             source: dataset["source"] as? String ?? "",
-            ready: dataset["ready"] as? Bool ?? false,
+            ready: strictBoolValue(dataset["ready"]) ?? false,
             old: verified && !latest,
             verified: verified,
             latest: latest,
-            missing: dataset["missing_count"] as? Int ?? 0,
-            policy: dataset["policy"] as? String ?? "",
-            historicalLocalOnly: dataset["historical_local_only"] as? Bool == true
-                || dataset["policy"] as? String == "past-local-cache-only"
-                || dataset["policy"] as? String == "past_local_only",
+            missing: missingCount,
+            policy: policy,
+            historicalLocalOnly: strictBoolValue(dataset["historical_local_only"]) == true
+                || policy == "past-local-cache-only"
+                || policy == "past_local_only",
             aerosolSource: dataset["aerosol_source"] as? String ?? "",
             localCycle: requested.isEmpty ? dataset["latest_local_cycle"] as? String ?? "" : requested,
             latestCycle: dataset["latest_available_cycle_utc"] as? String ?? ""
@@ -48,7 +72,11 @@ struct DataRow: Identifiable {
     var id: String { source }
     var title: String {
         if source == "cams" && aerosolSource == "geos-fp" { return "GEOS-FP" }
-        return source == "ecmwf" ? "EC" : source == "hsd" ? "卫星帧" : source.uppercased()
+        return source == "ecmwf"
+            ? "EC"
+            : source == "hsd"
+                ? L10n.text("卫星帧", "Satellite Frames")
+                : source.uppercased()
     }
     var needsCycleAgeConfirmation: Bool {
         ready && !historicalLocalOnly && (!verified || !latest)
@@ -57,56 +85,89 @@ struct DataRow: Identifiable {
         ready && !historicalLocalOnly && verified && !latest
     }
     var status: String {
-        if !ready { return historicalLocalOnly ? "历史缓存缺失" : "需下载" }
-        if historicalLocalOnly { return "历史缓存" }
-        return updateAvailable ? "可更新" : verified ? "已下载" : "待核验"
+        if !ready {
+            return historicalLocalOnly
+                ? L10n.text("历史缓存缺失", "Historical cache missing")
+                : L10n.text("需下载", "Download needed")
+        }
+        if historicalLocalOnly { return L10n.text("历史缓存", "Historical cache") }
+        return updateAvailable
+            ? L10n.text("可更新", "Update available")
+            : verified
+                ? L10n.text("已下载", "Downloaded")
+                : L10n.text("待核验", "Unverified")
     }
     var detail: String {
         let base: String
         if historicalLocalOnly {
             if !ready {
-                base = "本地历史缓存不完整，无法联网补齐"
+                base = L10n.text("本地历史缓存不完整，无法联网补齐",
+                                 "Local historical cache is incomplete and cannot be fetched online")
             } else if !verified {
-                base = "已找到历史缓存，发布周期未核验"
+                base = L10n.text("已找到历史缓存，发布周期未核验",
+                                 "Historical cache found; publication cycle unverified")
             } else if !latest {
-                base = "已找到历史缓存，但存在较新发布周期"
+                base = L10n.text("已找到历史缓存，但存在较新发布周期",
+                                 "Historical cache found; newer publication cycle exists")
             } else {
-                base = "已找到历史缓存，发布周期已核验"
+                base = L10n.text("已找到历史缓存，发布周期已核验",
+                                 "Historical cache found; publication cycle verified")
             }
         } else {
             base = !ready
-                ? (missing > 0 ? "本次预测数据不完整" : "尚未下载本次预测数据")
-                : updateAvailable ? "有新发布的数据可更新"
-                : verified ? "发布周期已核验" : "更新待核验"
+                ? (missing > 0
+                    ? L10n.text("本次预测数据不完整", "Forecast inputs are incomplete")
+                    : L10n.text("尚未下载本次预测数据", "Forecast inputs not downloaded yet"))
+                : updateAvailable
+                    ? L10n.text("有新发布的数据可更新", "A newer published cycle is available")
+                    : verified
+                        ? L10n.text("发布周期已核验", "Publication cycle verified")
+                        : L10n.text("更新待核验", "Publication check pending")
         }
-        let withPolicy = historicalLocalOnly ? "旧日期仅本地缓存 · \(base)" : base
+        let withPolicy = historicalLocalOnly
+            ? L10n.text("旧日期仅本地缓存 · \(base)", "Historical local-cache only · \(base)")
+            : base
         let cycleHint = Self.cycleHint(local: localCycle, latest: latestCycle)
         return cycleHint.isEmpty ? withPolicy : "\(withPolicy) · \(cycleHint)"
     }
 
-    static func shortCycle(_ raw: String) -> String {
+    private static func isISOCyclePrefix(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count >= 13 else { return false }
+        let digitIndices = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12]
+        guard bytes[4] == 0x2D, bytes[7] == 0x2D,
+              bytes[10] == 0x54 || bytes[10] == 0x20 else { return false }
+        return digitIndices.allSatisfy { bytes[$0] >= 0x30 && bytes[$0] <= 0x39 }
+    }
+
+    static func shortCycle(_ raw: String, includeYear: Bool = false) -> String {
         raw.components(separatedBy: " / ").map { part in
             let s = part.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard s.count >= 13 else { return s }
+            let utf8 = Array(s.utf8)
+            guard isISOCyclePrefix(utf8) else { return s }
             // Keep every selected cycle when an event needs multiple runs.
-            let monthDay = String(s.dropFirst(5).prefix(5))
+            let datePrefix = includeYear ? String(s.prefix(10)) : String(s.dropFirst(5).prefix(5))
             let hour = String(s.dropFirst(11).prefix(2))
-            return "\(monthDay) \(hour)Z"
+            return "\(datePrefix) \(hour)Z"
         }.joined(separator: " / ")
     }
 
     static func cycleHint(local: String, latest: String) -> String {
-        let l = shortCycle(local)
-        let r = shortCycle(latest)
-        if !l.isEmpty && !r.isEmpty && l != r {
+        let trimmedLocal = local.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLatest = latest.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortLocal = shortCycle(trimmedLocal)
+        let shortLatest = shortCycle(trimmedLatest)
+        if !shortLocal.isEmpty && !shortLatest.isEmpty && trimmedLocal != trimmedLatest {
+            let needYear = shortLocal == shortLatest
+            let l = needYear ? shortCycle(trimmedLocal, includeYear: true) : shortLocal
+            let r = needYear ? shortCycle(trimmedLatest, includeYear: true) : shortLatest
             return L10n.text("本次预测周期 \(l) / 最新发布周期 \(r)",
                              "Selected forecast cycle \(l) / Latest published cycle \(r)")
         }
-        if !l.isEmpty {
-            return L10n.text("本次预测周期 \(l)", "Selected forecast cycle \(l)")
+        if !shortLocal.isEmpty {
+            return L10n.text("本次预测周期 \(shortLocal)", "Selected forecast cycle \(shortLocal)")
         }
-        if !r.isEmpty {
-            return L10n.text("最新发布周期 \(r)", "Latest published cycle \(r)")
+        if !shortLatest.isEmpty {
+            return L10n.text("最新发布周期 \(shortLatest)", "Latest published cycle \(shortLatest)")
         }
         return ""
     }

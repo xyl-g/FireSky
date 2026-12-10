@@ -86,10 +86,6 @@ async function startForecast(page) {
 test("Web details and complete hourly fields use three tabs and a separate diagnostic dialog", async ({ page }, testInfo) => {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.addInitScript(() => {
-    window.__openedReports = [];
-    window.open = (path) => { window.__openedReports.push(path); return null; };
-  });
   await fixture(page);
   await startForecast(page);
   await expect(page.getByRole("tab")).toHaveText(["概览", "大气剖面", "逐时台账"]);
@@ -97,8 +93,7 @@ test("Web details and complete hourly fields use three tabs and a separate diagn
   await expect(page.getByRole("region", { name: "云场与色彩诊断" })).toContainText("橙红");
   await expect(page.getByRole("region", { name: "云场与色彩诊断" })).toContainText("冰比例 0%");
   await expect(page.getByRole("region", { name: "物理与气象分析结论" }).getByRole("listitem")).toHaveCount(2);
-  await page.getByRole("button", { name: "打开GFS 诊断报告", exact: true }).click();
-  await expect.poll(() => page.evaluate(() => window.__openedReports)).toHaveLength(1);
+  await expect(page.getByRole("button", { name: /诊断报告/ })).toHaveCount(0);
   await page.getByRole("button", { name: "诊断", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "诊断与时间窗", exact: true })).toBeVisible();
   const boundary = page.getByRole("region", { name: "目标云边界位置敏感度" });

@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 enum ECReportProvenance {
@@ -7,6 +8,12 @@ enum ECReportProvenance {
             result[key] = value
         }
         return result
+    }
+
+    private static func strictBoolValue(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
     }
 
     static func rows(_ report: [String: Any], text: (String, String) -> String) -> [(String, String)] {
@@ -40,7 +47,7 @@ enum ECReportProvenance {
             }
         }.joined(separator: " · ")
         let aerosol = (report["aerosol"] as? [String: Any])?["source"] as? String
-            ?? ((p["cams_cache_used"] as? Bool) == true ? "CAMS" : missing)
+            ?? (strictBoolValue(p["cams_cache_used"]) == true ? "CAMS" : missing)
         return [
             (text("云场来源", "Cloud source"), clouds),
             (text("云相限制", "Cloud phase limitation"), phase),

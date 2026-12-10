@@ -1,4 +1,5 @@
 import { cloudFieldScopeLabel } from "./forecast-display";
+import { stepUtc } from "./forecast-time";
 
 export type TrendKey = "cloud" | "coverage" | "burnable" | "ratio" | "transmission" | "blocking";
 export type TrendValueKey = TrendKey | "aod";
@@ -63,16 +64,20 @@ export function trendSamples(report: Record<string, unknown> | null, aodField = 
     const step = raw !== null && typeof raw === "object" && !Array.isArray(raw)
       ? raw as Record<string, unknown> : {};
     const utc = stepUtc(step);
-    const time = utc === null ? null : Date.parse(utc);
-    if (utc !== null && seen.has(utc)) continue;
-    if (utc !== null) seen.add(utc);
-    const valid = step.valid !== false && time !== null;
+    const parsedTime = utc === null ? Number.NaN : Date.parse(utc);
+    const time = Number.isFinite(parsedTime) ? parsedTime : null;
+    if (utc !== null && time !== null && seen.has(utc)) continue;
+    if (utc !== null && time !== null) seen.add(utc);
+    const valid = step.valid !== false && step.selected_regime !== "invalid" && time !== null;
     const values = Object.fromEntries(TREND_SERIES.map(({ key, field }) =>
       [key, valid ? ratio(step[field]) : null])) as Record<TrendKey, number | null>;
     const quality = finiteTrend(step.instant_quality_index);
     const aod = finiteTrend(step[aodField]);
     samples.push({
-      utc, time, valid, values,
+      utc: time !== null ? utc : null,
+      time,
+      valid,
+      values,
       quality: valid && quality !== null && quality >= 0 && quality <= 2.5 ? quality : null,
       aod: valid && aod !== null && aod >= 0 ? aod : null,
     });
@@ -90,7 +95,7 @@ export function trendSegments(samples: TrendSample[], key: TrendValueKey): Trend
   const flush = () => { if (current.length) segments.push(current); current = []; };
   for (const sample of samples) {
     const value = trendValue(sample, key);
-    if (!sample.valid || sample.time === null || value === null) {
+    if (!sample.valid || sample.time === null || !Number.isFinite(sample.time) || value === null) {
       flush();
       continue;
     }
@@ -104,13 +109,21 @@ export function trendSegments(samples: TrendSample[], key: TrendValueKey): Trend
 export function trendSummary(samples: TrendSample[]) {
   let peakIndex: number | null = null;
   let validCount = 0;
-  const aod: number[] = [];
-  const times: number[] = [];
+  let firstTime: number | null = null;
+  let lastTime: number | null = null;
+  let aodMin: number | null = null;
+  let aodMax: number | null = null;
   for (const [index, sample] of samples.entries()) {
-    if (sample.time !== null) times.push(sample.time);
+    if (sample.time !== null && Number.isFinite(sample.time)) {
+      if (firstTime === null || sample.time < firstTime) firstTime = sample.time;
+      if (lastTime === null || sample.time > lastTime) lastTime = sample.time;
+    }
     if (!sample.valid) continue;
     validCount += 1;
-    if (sample.aod !== null) aod.push(sample.aod);
+    if (sample.aod !== null && Number.isFinite(sample.aod)) {
+      if (aodMin === null || sample.aod < aodMin) aodMin = sample.aod;
+      if (aodMax === null || sample.aod > aodMax) aodMax = sample.aod;
+    }
     if (sample.quality !== null
       && (peakIndex === null || sample.quality > (samples[peakIndex].quality ?? -Infinity))) {
       peakIndex = index;
@@ -118,10 +131,10 @@ export function trendSummary(samples: TrendSample[]) {
   }
   return {
     validCount, peakIndex,
-    firstTime: times.length ? Math.min(...times) : null,
-    lastTime: times.length ? Math.max(...times) : null,
-    aodMin: aod.length ? Math.min(...aod) : null,
-    aodMax: aod.length ? Math.max(...aod) : null,
+    firstTime,
+    lastTime,
+    aodMin,
+    aodMax,
   };
 }
 
@@ -133,5 +146,3 @@ export function trendTime(time: number | null, timezone: string): string {
     }).format(time);
   } catch { return "--"; }
 }
-import { stepUtc } from "./forecast-time";
-

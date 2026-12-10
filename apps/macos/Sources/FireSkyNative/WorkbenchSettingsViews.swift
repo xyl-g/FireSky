@@ -508,15 +508,24 @@ struct SettingsView: View {
             if updater.phase == .downloading {
                 Divider().opacity(0.5).padding(.leading, 46)
                 VStack(alignment: .leading, spacing: 6) {
-                    ProgressView(value: max(Double(updater.receivedBytes), 1),
-                                 total: max(Double(updater.totalBytes), 1))
+                    if updater.totalBytes > 0 {
+                        ProgressView(value: min(max(Double(updater.receivedBytes), 0), Double(updater.totalBytes)),
+                                     total: Double(updater.totalBytes))
+                    } else {
+                        ProgressView()
+                    }
                     HStack {
-                        let receivedText = ByteCountFormatter.string(fromByteCount: updater.receivedBytes, countStyle: .file)
-                        let totalText = ByteCountFormatter.string(fromByteCount: updater.totalBytes, countStyle: .file)
-                        let speedSuffix = updater.bytesPerSecond > 0
-                            ? " · \(ByteCountFormatter.string(fromByteCount: Int64(updater.bytesPerSecond), countStyle: .file))/s"
+                        let receivedText = ByteCountFormatter.string(fromByteCount: max(updater.receivedBytes, 0), countStyle: .file)
+                        let speedBytes: Int64 = (updater.bytesPerSecond.isFinite && updater.bytesPerSecond > 0)
+                            ? Int64(min(updater.bytesPerSecond, Double(Int64.max / 2)).rounded())
+                            : 0
+                        let speedSuffix = speedBytes > 0
+                            ? " · \(ByteCountFormatter.string(fromByteCount: speedBytes, countStyle: .file))/s"
                             : ""
-                        Text(L10n.tf("已下载 %@ / %@", receivedText, totalText) + speedSuffix)
+                        let progressLabel: String = updater.totalBytes > 0
+                            ? L10n.tf("已下载 %@ / %@", receivedText, ByteCountFormatter.string(fromByteCount: updater.totalBytes, countStyle: .file))
+                            : L10n.text("已下载 \(receivedText)", "Downloaded \(receivedText)")
+                        Text(progressLabel + speedSuffix)
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         Spacer()
                         Button(L10n.text("浏览器下载", "Browser")) { updater.openDownloadInBrowser() }
@@ -739,16 +748,28 @@ struct SettingsView: View {
             }
             DisclosureGroup(L10n.t("配置教程"), isExpanded: $store.showCAMSTutorial) {
                 VStack(alignment: .leading, spacing: 12) {
-                    tutorialStep("1", "注册并登录 ADS", detail: "使用 ECMWF 账号登录 Atmosphere Data Store。") {
-                        Link("打开 ADS", destination: URL(string: "https://ads.atmosphere.copernicus.eu/")!)
+                    tutorialStep("1",
+                                 L10n.text("注册并登录 ADS", "Sign in to ADS"),
+                                 detail: L10n.text("使用 ECMWF 账号登录 Atmosphere Data Store。",
+                                                   "Sign in to Atmosphere Data Store with your ECMWF account.")) {
+                        Link(L10n.text("打开 ADS", "Open ADS"), destination: URL(string: "https://ads.atmosphere.copernicus.eu/")!)
                     }
-                    tutorialStep("2", "复制 Personal Access Token", detail: "在官方 API 配置页复制 key 后面的 Token，不要复制 url 或整段配置。") {
-                        Link("获取 Token", destination: URL(string: "https://ads.atmosphere.copernicus.eu/how-to-api")!)
+                    tutorialStep("2",
+                                 L10n.text("复制 Personal Access Token", "Copy Personal Access Token"),
+                                 detail: L10n.text("在官方 API 配置页复制 key 后面的 Token，不要复制 url 或整段配置。",
+                                                   "Copy only the token after 'key:' on the API setup page (not url or full YAML).")) {
+                        Link(L10n.text("获取 Token", "Get Token"), destination: URL(string: "https://ads.atmosphere.copernicus.eu/how-to-api")!)
                     }
-                    tutorialStep("3", "接受 CAMS 数据集条款", detail: "在数据集 Download 页底部接受 Terms of Use，完成网页端授权。") {
-                        Link("打开数据集", destination: URL(string: "https://ads.atmosphere.copernicus.eu/datasets/cams-global-atmospheric-composition-forecasts?tab=download")!)
+                    tutorialStep("3",
+                                 L10n.text("接受 CAMS 数据集条款", "Accept CAMS Terms of Use"),
+                                 detail: L10n.text("在数据集 Download 页底部接受 Terms of Use，完成网页端授权。",
+                                                   "Accept the Terms of Use at the bottom of the dataset Download tab.")) {
+                        Link(L10n.text("打开数据集", "Open Dataset"), destination: URL(string: "https://ads.atmosphere.copernicus.eu/datasets/cams-global-atmospheric-composition-forecasts?tab=download")!)
                     }
-                    tutorialStep("4", "返回 FireSky 保存 Key", detail: "粘贴到上方输入框并保存，再到预测准备窗口下载数据。") {
+                    tutorialStep("4",
+                                 L10n.text("返回 FireSky 保存 Key", "Save Key in FireSky"),
+                                 detail: L10n.text("粘贴到上方输入框并保存，再到预测准备窗口下载数据。",
+                                                   "Paste the token above and click Save Key before preparing forecast data.")) {
                         EmptyView()
                     }
                     Text(L10n.t("这里只检查本地配置是否完整；Token 是否有效、数据集是否已授权，在实际下载时验证。"))
@@ -790,8 +811,8 @@ struct SettingsView: View {
                     .disabled(!store.dataSyncEnabled)
             }
             HStack(spacing: 12) {
-                dataSyncField("同步间隔", text: $store.dataSyncInterval, suffix: "分钟")
-                dataSyncField("GFS/EC 时效上限", text: $store.dataSyncLeadHorizon, suffix: "小时")
+                dataSyncField(L10n.text("同步间隔", "Sync interval"), text: $store.dataSyncInterval, suffix: L10n.text("分钟", "min"))
+                dataSyncField(L10n.text("GFS/EC 时效上限", "GFS/EC lead horizon"), text: $store.dataSyncLeadHorizon, suffix: L10n.text("小时", "h"))
             }
             Picker(L10n.t("锚定区域"), selection: $store.dataSyncAnchor) {
                 Text(L10n.t("未设置")).tag("")
@@ -844,7 +865,8 @@ struct SettingsView: View {
                 settingsBlockTitle(L10n.t("后台助手（关闭应用后仍同步）"))
                 // v1.9.8 一致性校验：plist 工作区与当前数据目录不一致。
                 if store.helperWorkspaceMismatch {
-                    Text("后台助手配置的工作区与当前数据目录不一致，请重新安装助手（上次同步可能写入了别的目录）。")
+                    Text(L10n.text("后台助手配置的工作区与当前数据目录不一致，请重新安装助手（上次同步可能写入了别的目录）。",
+                                   "Background helper workspace differs from the active data directory; reinstall the helper."))
                         .font(.caption).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -854,7 +876,9 @@ struct SettingsView: View {
                 if store.helperAvailable {
                     HStack(spacing: 8) {
                         if store.helperInstalled {
-                            Label(store.helperLoaded ? "已安装并运行" : "已安装（未加载）",
+                            Label(store.helperLoaded
+                                  ? L10n.text("已安装并运行", "Installed & running")
+                                  : L10n.text("已安装（未加载）", "Installed (not loaded)"),
                                   systemImage: store.helperLoaded ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                                 .font(.caption)
                                 .foregroundStyle(store.helperLoaded ? Color.green : Color.orange)
@@ -865,7 +889,10 @@ struct SettingsView: View {
                         }
                         Spacer()
                         if store.helperBusy { ProgressView().controlSize(.small) }
-                        Button(store.helperInstalled ? "重新安装" : "安装助手", systemImage: "arrow.down.app") {
+                        Button(store.helperInstalled
+                               ? L10n.text("重新安装", "Reinstall")
+                               : L10n.text("安装助手", "Install Helper"),
+                               systemImage: "arrow.down.app") {
                             store.installHelper()
                         }
                         .disabled(store.helperBusy || store.workspace.isEmpty)
@@ -878,7 +905,9 @@ struct SettingsView: View {
                     }
                     if let summary = store.helperStatus["summary"] as? String, !summary.isEmpty {
                         let run = store.helperStatus["last_run_utc"] as? String ?? ""
-                        let prefix = store.helperInstalled ? "上次后台运行" : "卸载前最后一次后台运行"
+                        let prefix = store.helperInstalled
+                            ? L10n.text("上次后台运行", "Last background run")
+                            : L10n.text("卸载前最后一次后台运行", "Last run before uninstall")
                         Text("\(prefix) \(dataSyncTimeText(run))：\(summary)")
                             .font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -922,10 +951,10 @@ struct SettingsView: View {
                 Text(L10n.text("触发阈值", "Trigger threshold"))
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("", selection: $store.alertThreshold) {
-                    Text("1.2 (较佳)").tag(1.2)
-                    Text("1.5 (大烧)").tag(1.5)
-                    Text("1.8 (罕见)").tag(1.8)
-                    Text("2.0 (世纪)").tag(2.0)
+                    Text(L10n.text("1.2 (较佳)", "1.2 (Good)")).tag(1.2)
+                    Text(L10n.text("1.5 (大烧)", "1.5 (Vivid)")).tag(1.5)
+                    Text(L10n.text("1.8 (罕见)", "1.8 (Rare)")).tag(1.8)
+                    Text(L10n.text("2.0 (世纪)", "2.0 (Epic)")).tag(2.0)
                 }
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 340)
@@ -941,10 +970,10 @@ struct SettingsView: View {
                         "name": store.name,
                         "lat": store.lat,
                         "lon": store.lon,
-                        "elevation_m": store.elevation,
+                        "elevation_m": store.elevation.isFinite ? store.elevation : 0,
                         "note": store.spotNote,
                     ]
-                    if store.metadataReady && !store.isSpotWatched(currentCandidate) {
+                    if store.metadataReady && store.lat.isFinite && store.lon.isFinite && !store.isSpotWatched(currentCandidate) {
                         Button(L10n.text("+ 加入当前位置", "+ Add Current")) {
                             store.toggleAlertSpot(currentCandidate)
                         }
@@ -957,13 +986,12 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     let combinedSpots: [JSONObject] = {
-                        var list = store.alertSpots
+                        var list = store.alertSpots.filter { number($0["lat"]) != nil && number($0["lon"]) != nil }
                         for fav in store.favorites {
-                            let fLat = (fav["lat"] as? NSNumber)?.doubleValue ?? 999
-                            let fLon = (fav["lon"] as? NSNumber)?.doubleValue ?? 999
+                            guard let fLat = number(fav["lat"]), let fLon = number(fav["lon"]) else { continue }
                             if !list.contains(where: {
-                                abs((($0["lat"] as? NSNumber)?.doubleValue ?? 999) - fLat) < 0.001
-                                    && abs((($0["lon"] as? NSNumber)?.doubleValue ?? 999) - fLon) < 0.001
+                                guard let sLat = number($0["lat"]), let sLon = number($0["lon"]) else { return false }
+                                return abs(sLat - fLat) < 0.001 && abs(sLon - fLon) < 0.001
                             }) {
                                 list.append(fav)
                             }
@@ -979,7 +1007,7 @@ struct SettingsView: View {
                                 } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: active ? "checkmark.circle.fill" : "circle")
-                                        Text(spot["name"] as? String ?? "位置")
+                                        Text(spot["name"] as? String ?? L10n.text("位置", "Spot"))
                                     }
                                     .font(.caption)
                                     .padding(.horizontal, 9).padding(.vertical, 4)
@@ -1061,14 +1089,14 @@ struct SettingsView: View {
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 12) {
-                retentionField("GFS 周期", text: $store.retentionGFS, suffix: "个")
-                retentionField("EC 周期", text: $store.retentionECMWF, suffix: "个")
-                retentionField("CAMS 周期", text: $store.retentionCAMS, suffix: "个")
+                retentionField(L10n.text("GFS 周期", "GFS cycles"), text: $store.retentionGFS, suffix: L10n.text("个", "runs"))
+                retentionField(L10n.text("EC 周期", "EC cycles"), text: $store.retentionECMWF, suffix: L10n.text("个", "runs"))
+                retentionField(L10n.text("CAMS 周期", "CAMS cycles"), text: $store.retentionCAMS, suffix: L10n.text("个", "runs"))
             }
             HStack(spacing: 12) {
-                retentionField("卫星数据", text: $store.retentionSatelliteDays, suffix: "天")
-                retentionField("历史报告", text: $store.retentionReportDays, suffix: "天")
-                retentionField("报告地图", text: $store.retentionMapDays, suffix: "天")
+                retentionField(L10n.text("卫星数据", "Satellite"), text: $store.retentionSatelliteDays, suffix: L10n.text("天", "days"))
+                retentionField(L10n.text("历史报告", "Reports"), text: $store.retentionReportDays, suffix: L10n.text("天", "days"))
+                retentionField(L10n.text("报告地图", "Map frames"), text: $store.retentionMapDays, suffix: L10n.text("天", "days"))
             }
             HStack(spacing: 10) {
                 if store.savingRetention || store.applyingRetention { ProgressView().controlSize(.small) }
@@ -1365,9 +1393,9 @@ struct SettingsView: View {
         let state = store.dataSyncState[name] as? JSONObject ?? [:]
         let result = state["last_result"] as? JSONObject ?? [:]
         let status = result["status"] as? String ?? ""
-        let files = (result["files"] as? NSNumber)?.intValue ?? 0
+        let files = number(result["files"]).flatMap { $0 >= 0 && $0 <= Double(Int.max / 2) ? Int($0.rounded()) : nil } ?? 0
         let cycle = state["last_cycle"] as? String ?? ""
-        let failures = (state["consecutive_failures"] as? NSNumber)?.intValue ?? 0
+        let failures = number(state["consecutive_failures"]).flatMap { $0 >= 0 && $0 <= Double(Int.max / 2) ? Int($0.rounded()) : nil } ?? 0
         let suspended = state["suspended"] as? Bool ?? false
         let inProgress = state["in_progress"] as? Bool ?? false
         let nextRetry = state["next_retry_at_utc"] as? String ?? ""
@@ -1387,18 +1415,17 @@ struct SettingsView: View {
         }
         var details: [String] = []
         if !cycle.isEmpty { details.append(L10n.tf("最近周期 %@", cycle)) }
-        if files > 0 { details.append("\(files) 个文件") }
+        if files > 0 { details.append(L10n.text("\(files) 个文件", "\(files) files")) }
         if let attempt = state["last_attempt_utc"] as? String, !attempt.isEmpty {
             details.append(L10n.tf("上次同步 %@", dataSyncTimeText(attempt)))
         }
         // v1.9.6：显示上一轮实际耗时——串行时代 GFS 一轮 20+ 分钟，用户
         // 需要知道"慢"的具体量级（引擎 elapsed_ms）。
-        if let elapsed = (result["elapsed_ms"] as? NSNumber)?.doubleValue, elapsed > 0 {
-            let seconds = elapsed / 1000
-            details.append(seconds >= 60
-                ? L10n.text(String(format: "耗时 %.0f 分 %.0f 秒", seconds / 60, seconds.truncatingRemainder(dividingBy: 60)),
-                            String(format: "Took %.0f min %.0f s", seconds / 60, seconds.truncatingRemainder(dividingBy: 60)))
-                : L10n.text(String(format: "耗时 %.0f 秒", seconds), String(format: "Took %.0f s", seconds)))
+        if let elapsed = number(result["elapsed_ms"]), elapsed > 0 {
+            let totalSec = Int(min((elapsed / 1000).rounded(), Double(Int.max / 2)))
+            details.append(totalSec >= 60
+                ? L10n.text("耗时 \(totalSec / 60) 分 \(totalSec % 60) 秒", "Took \(totalSec / 60) min \(totalSec % 60) s")
+                : L10n.text("耗时 \(totalSec) 秒", "Took \(totalSec) s"))
         }
         let live = store.dataSyncRunning
             ? (store.dataSyncProgress[name] as? JSONObject)
@@ -1419,7 +1446,7 @@ struct SettingsView: View {
                 details.append(L10n.t("退避冷却中（立即同步或重新保存设置可马上重试）"))
             }
         }
-        let livePercent = (live?["percent"] as? NSNumber)?.doubleValue
+        let livePercent = number(live?["percent"]).map { min(max($0, 0), 100) }
         let liveMessage = live?["message"] as? String ?? ""
         return HStack(alignment: .top, spacing: 12) {
             Text(label).font(.callout.weight(.medium)).frame(width: 108, alignment: .leading)
@@ -1436,7 +1463,7 @@ struct SettingsView: View {
                 } else if let livePercent, live != nil, livePercent > 0 {
                     HStack(spacing: 8) {
                         ProgressView(value: livePercent, total: 100).frame(width: 100)
-                        Text("\(Int(livePercent))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Text("\(Int(livePercent.rounded()))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
                     if !liveMessage.isEmpty {
                         Text(liveMessage).font(.caption).foregroundStyle(.secondary)

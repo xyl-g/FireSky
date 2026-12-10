@@ -58,7 +58,7 @@ enum PreflightWorkflowChecks {
     private static func runEngineFixture() {
         let outputLock = NSLock()
         func reply(_ id: String, _ result: [String: Any]) {
-            let data = try! JSONSerialization.data(withJSONObject: ["id": id, "result": result])
+            let data = try! JSONSerialization.data(withJSONObject: ["id": id, "type": "result", "result": result])
             outputLock.lock()
             FileHandle.standardOutput.write(data + Data([10]))
             outputLock.unlock()

@@ -113,7 +113,27 @@ final class LocalServerController: ObservableObject {
     var pairingServerURL: String {
         let custom = tunnelURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !custom.isEmpty {
-            return custom.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            var candidate = custom
+            if !candidate.contains("://") {
+                let lowerHost = candidate.split(separator: "/").first?.lowercased() ?? ""
+                let isLoopback = lowerHost == "localhost"
+                    || lowerHost.hasPrefix("localhost:")
+                    || lowerHost.hasPrefix("127.")
+                    || lowerHost == "::1"
+                    || lowerHost.hasPrefix("[::1]")
+                candidate = (isLoopback ? "http://" : "https://") + candidate
+            }
+            while candidate.hasSuffix("/") {
+                candidate.removeLast()
+            }
+            let apiSuffix = "/api/v1/firesky"
+            if candidate.lowercased().hasSuffix(apiSuffix) {
+                candidate.removeLast(apiSuffix.count)
+                while candidate.hasSuffix("/") {
+                    candidate.removeLast()
+                }
+            }
+            return candidate
         }
         return lanURL ?? localURL
     }
@@ -175,7 +195,7 @@ final class LocalServerController: ObservableObject {
             let text = String(line)
             guard text.contains("firesky-engine"),
                   text.contains(" http "),
-                  text.contains(wsNeedle),
+                  text.hasSuffix(wsNeedle) || text.contains("\(wsNeedle) --"),
                   text.hasSuffix(portNeedle) || text.contains("\(portNeedle) ") else { continue }
             let trimmed = text.trimmingCharacters(in: .whitespaces)
             guard let token = trimmed.split(separator: " ").first,
@@ -258,7 +278,7 @@ final class LocalServerController: ObservableObject {
               FileManager.default.fileExists(atPath: trimmedWorkspace, isDirectory: &isDirectory),
               isDirectory.boolValue else {
             statusMessage = ""
-            errorMessage = "请选择有效的 FireSky 数据目录。"
+            errorMessage = L10n.text("请选择有效的 FireSky 数据目录。", "Please select a valid FireSky data directory.")
             return
         }
         activeWorkspace = trimmedWorkspace
@@ -267,7 +287,8 @@ final class LocalServerController: ObservableObject {
         guard let enginePath = resolveEngineBinary(workspace: trimmedWorkspace,
                                                    customEngineBinary: customEngineBinary) else {
             statusMessage = ""
-            errorMessage = "未找到可执行的 firesky-engine，请检查引擎路径或重新安装 FireSky。"
+            errorMessage = L10n.text("未找到可执行的 firesky-engine，请检查引擎路径或重新安装 FireSky。",
+                                     "Executable firesky-engine not found; check the engine path or reinstall FireSky.")
             return
         }
 
@@ -278,7 +299,8 @@ final class LocalServerController: ObservableObject {
                 token = try ensureTokenFile(workspace: trimmedWorkspace)
             } catch {
                 statusMessage = ""
-                errorMessage = "无法创建或读取访问令牌：\(error.localizedDescription)"
+                errorMessage = L10n.text("无法创建或读取访问令牌：\(error.localizedDescription)",
+                                         "Cannot create or read access token: \(error.localizedDescription)")
                 return
             }
         } else {
@@ -288,7 +310,7 @@ final class LocalServerController: ObservableObject {
         lanAddress = Self.detectLANAddress()
         starting = true
         running = false
-        statusMessage = "正在启动本地服务…"
+        statusMessage = L10n.text("正在启动本地服务…", "Starting local server…")
 
         let host = bindLAN ? "0.0.0.0" : "127.0.0.1"
         let targetPort = port
@@ -339,18 +361,35 @@ final class LocalServerController: ObservableObject {
                     self.starting = false
                     if !intentional {
                         self.statusMessage = ""
-                        self.errorMessage = "本地 HTTP 服务已退出（退出码 \(terminated.terminationStatus)）。"
+                        self.errorMessage = L10n.text(
+                            "本地 HTTP 服务已退出（退出码 \(terminated.terminationStatus)）。",
+                            "Local HTTP server exited (code \(terminated.terminationStatus))."
+                        )
                     }
                 }
             }
 
-            do {
-                try child.run()
-            } catch {
+            let spawnError: Error? = {
+                defer {
+                    if logHandle !== FileHandle.nullDevice {
+                        try? logHandle.close()
+                    }
+                }
+                do {
+                    try child.run()
+                    return nil
+                } catch {
+                    return error
+                }
+            }()
+            if let error = spawnError {
                 self.starting = false
                 self.running = false
                 self.statusMessage = ""
-                self.errorMessage = "启动本地 HTTP 服务失败：\(error.localizedDescription)"
+                self.errorMessage = L10n.text(
+                    "启动本地 HTTP 服务失败：\(error.localizedDescription)",
+                    "Failed to start local HTTP server: \(error.localizedDescription)"
+                )
                 return
             }
 
@@ -366,8 +405,10 @@ final class LocalServerController: ObservableObject {
                 self.errorMessage = ""
                 self.lanAddress = Self.detectLANAddress()
                 self.statusMessage = self.bindLAN
-                    ? "正在局域网与本机端口 \(targetPort) 提供服务"
-                    : "正在本机 127.0.0.1:\(targetPort) 提供服务"
+                    ? L10n.text("正在局域网与本机端口 \(targetPort) 提供服务",
+                                "Serving LAN & localhost on port \(targetPort)")
+                    : L10n.text("正在本机 127.0.0.1:\(targetPort) 提供服务",
+                                "Serving 127.0.0.1:\(targetPort)")
             } else {
                 self.stopping = true
                 self.process = nil
@@ -379,7 +420,10 @@ final class LocalServerController: ObservableObject {
                 self.running = false
                 self.statusMessage = ""
                 if self.errorMessage.isEmpty {
-                    self.errorMessage = "本地 HTTP 服务未在 3 秒内就绪，请检查端口 \(targetPort) 是否已被占用。"
+                    self.errorMessage = L10n.text(
+                        "本地 HTTP 服务未在 3 秒内就绪，请检查端口 \(targetPort) 是否已被占用。",
+                        "Local HTTP server was not ready within 3s; check if port \(targetPort) is already in use."
+                    )
                 }
             }
         }
@@ -419,7 +463,7 @@ final class LocalServerController: ObservableObject {
     func regenerateToken(workspace: String) {
         let trimmed = workspace.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            errorMessage = "请先选择 FireSky 数据目录。"
+            errorMessage = L10n.text("请先选择 FireSky 数据目录。", "Please select a FireSky data directory first.")
             return
         }
         activeWorkspace = trimmed
@@ -433,7 +477,8 @@ final class LocalServerController: ObservableObject {
                 start(workspace: trimmed, customEngineBinary: activeCustomEngineBinary)
             }
         } catch {
-            errorMessage = "重新生成访问令牌失败：\(error.localizedDescription)"
+            errorMessage = L10n.text("重新生成访问令牌失败：\(error.localizedDescription)",
+                                     "Failed to regenerate access token: \(error.localizedDescription)")
         }
     }
 
@@ -455,11 +500,13 @@ final class LocalServerController: ObservableObject {
 
     private func resolveEngineBinary(workspace: String, customEngineBinary: String) -> String? {
         let fileManager = FileManager.default
-        let envBin = ProcessInfo.processInfo.environment["FIRESKY_RUST_ENGINE_BIN"]
+        let customTrimmed = customEngineBinary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let envBin = ProcessInfo.processInfo.environment["FIRESKY_RUST_ENGINE_BIN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let cwd = fileManager.currentDirectoryPath
         let candidates: [String?] = [
-            customEngineBinary.isEmpty ? nil : customEngineBinary,
-            envBin?.isEmpty == true ? nil : envBin,
+            customTrimmed.isEmpty ? nil : customTrimmed,
+            envBin?.isEmpty == false ? envBin : nil,
             Bundle.main.resourceURL?.appendingPathComponent("firesky-engine").path,
             URL(fileURLWithPath: workspace)
                 .appendingPathComponent("engine/target/release/firesky-engine").path,
@@ -516,7 +563,8 @@ final class LocalServerController: ObservableObject {
                 env["FIRESKY_REQUIRE_APP_RESOURCES"] = "1"
             }
             let decoder = resources.appendingPathComponent("lib/libeccodes.dylib").path
-            if env["FIRESKY_ECCODES_LIBRARY"] == nil,
+            let existingEccodes = env["FIRESKY_ECCODES_LIBRARY"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if existingEccodes.isEmpty,
                fileManager.fileExists(atPath: decoder) {
                 env["FIRESKY_ECCODES_LIBRARY"] = decoder
                 env["ECCODES_DEFINITION_PATH"] = resources
@@ -552,12 +600,27 @@ final class LocalServerController: ObservableObject {
 
     private func openLogFileHandle(environment: [String: String]) -> FileHandle {
         let fileManager = FileManager.default
-        let logRoot = environment["FIRESKY_NATIVE_LOG_DIR"].map { URL(fileURLWithPath: $0) }
+        let customLogDir = environment["FIRESKY_NATIVE_LOG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let logRoot = (customLogDir?.isEmpty == false ? customLogDir : nil).map { URL(fileURLWithPath: $0) }
             ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("FireSky", isDirectory: true)
         do {
             try fileManager.createDirectory(at: logRoot, withIntermediateDirectories: true)
+            guard let rootAttrs = try? fileManager.attributesOfItem(atPath: logRoot.path),
+                  rootAttrs[.type] as? FileAttributeType == .typeDirectory else {
+                return FileHandle.nullDevice
+            }
             let logURL = logRoot.appendingPathComponent("http-server.log")
+            if let attrs = try? fileManager.attributesOfItem(atPath: logURL.path) {
+                guard attrs[.type] as? FileAttributeType == .typeRegular else {
+                    return FileHandle.nullDevice
+                }
+                if let size = attrs[.size] as? UInt64, size >= 4 * 1024 * 1024 {
+                    let rotated = logRoot.appendingPathComponent("http-server.log.1")
+                    try? fileManager.removeItem(at: rotated)
+                    try? fileManager.moveItem(at: logURL, to: rotated)
+                }
+            }
             if !fileManager.fileExists(atPath: logURL.path) {
                 fileManager.createFile(atPath: logURL.path, contents: nil)
             }
@@ -618,7 +681,10 @@ final class LocalServerController: ObservableObject {
 
     private func loadExistingToken(workspace: String) -> String? {
         let url = tokenFileURL(workspace: workspace)
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+        let directory = url.deletingLastPathComponent()
+        guard let dirAttrs = try? FileManager.default.attributesOfItem(atPath: directory.path),
+              dirAttrs[.type] as? FileAttributeType == .typeDirectory,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               attrs[.type] as? FileAttributeType == .typeRegular,
               let data = try? Data(contentsOf: url),
               data.count <= 4097 else {
@@ -635,6 +701,14 @@ final class LocalServerController: ObservableObject {
         let directory = url.deletingLastPathComponent()
         let fileManager = FileManager.default
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let dirAttrs = try fileManager.attributesOfItem(atPath: directory.path)
+        guard dirAttrs[.type] as? FileAttributeType == .typeDirectory else {
+            throw POSIXError(.ENOTDIR)
+        }
+        if let targetAttrs = try? fileManager.attributesOfItem(atPath: url.path),
+           targetAttrs[.type] as? FileAttributeType != .typeRegular {
+            throw POSIXError(.EINVAL)
+        }
 
         let tempURL = directory.appendingPathComponent(".http-token.tmp.\(UUID().uuidString)")
         let payload = Data((value + "\n").utf8)
@@ -666,6 +740,13 @@ final class LocalServerController: ObservableObject {
             throw POSIXError(code)
         }
         fchmod(fd, S_IRUSR | S_IWUSR)
+        guard fsync(fd) == 0 else {
+            let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+            close(fd)
+            closed = true
+            try? fileManager.removeItem(at: tempURL)
+            throw POSIXError(code)
+        }
         close(fd)
         closed = true
 

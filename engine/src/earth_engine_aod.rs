@@ -139,7 +139,8 @@ fn validate(input: &Input, params: &Params) -> Result<(), String> {
         return Err("invalid Earth Engine AOD source contract".into());
     }
     let transform = input.crs_transform;
-    if transform[0] * transform[4] - transform[1] * transform[3] == 0.0 {
+    let det = transform[0] * transform[4] - transform[1] * transform[3];
+    if !det.is_finite() || det == 0.0 {
         return Err("Earth Engine affine transform is singular".into());
     }
     let valid = time_contract::parse_utc(&input.valid_time_utc)?;
@@ -247,11 +248,27 @@ pub fn execute(params: Params) -> Result<Value, String> {
         "quality":{"aod550":"CAMS forecast distributed by Earth Engine","aod532":"Angstrom spectral estimate",
         "vertical_profile":"explicit assumed exponential scenarios only","usable_as_cams_profile":false,
         "strict_forecast_inputs_complete":false},"heights_agl_m":params.heights_agl_m,"cells":cells,"point":point});
-    if params.output_dir.as_os_str().is_empty() {
+    if params.output_dir.as_os_str().is_empty()
+        || params.output_dir.to_string_lossy().trim().is_empty()
+    {
         return Err("Earth Engine calculation requires an output directory".into());
     }
+    if let Ok(existing_dir) = std::fs::symlink_metadata(&params.output_dir) {
+        if existing_dir.file_type().is_symlink() || !existing_dir.is_dir() {
+            return Err("Earth Engine output directory must be a non-symlink directory".into());
+        }
+    }
     std::fs::create_dir_all(&params.output_dir).map_err(|e| e.to_string())?;
+    let dir_meta = std::fs::symlink_metadata(&params.output_dir).map_err(|e| e.to_string())?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("Earth Engine output directory must be a non-symlink directory".into());
+    }
     let path = params.output_dir.join("aod-calculated.json");
+    if let Ok(existing_file) = std::fs::symlink_metadata(&path) {
+        if existing_file.file_type().is_symlink() || !existing_file.is_file() {
+            return Err("Earth Engine output file must be a regular non-symlink file".into());
+        }
+    }
     let mut temporary = tempfile::Builder::new()
         .prefix(".gee-aod-")
         .tempfile_in(&params.output_dir)
@@ -334,6 +351,9 @@ mod tests {
             heights_agl_m: vec![],
         };
         assert!(validate(&input, &params).is_ok());
+        input.crs_transform = [1e200, 0.0, 120.0, 0.0, 1e200, 31.0];
+        assert!(validate(&input, &params).unwrap_err().contains("singular"));
+        input.crs_transform = [0.4, 0.0, 120.0, 0.0, -0.4, 31.0];
         input.forecast_hour = 117;
         assert!(validate(&input, &params).unwrap_err().contains("disagree"));
         input.forecast_hour = 21;
@@ -341,6 +361,46 @@ mod tests {
         assert!(validate(&input, &params).is_err());
         params.heights_agl_m = vec![1000.0, 0.0];
         assert!(validate(&input, &params).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_output_dir_and_output_file_are_rejected() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("aod.npy");
+        std::fs::write(&raw, b"raw bytes").unwrap();
+        let input_path = dir.path().join("input.json");
+        std::fs::write(
+            &input_path,
+            serde_json::to_vec(&fixture(&source_identity(&raw).unwrap())).unwrap(),
+        )
+        .unwrap();
+        let real_out = dir.path().join("real_out");
+        std::fs::create_dir_all(&real_out).unwrap();
+        let link_out = dir.path().join("link_out");
+        symlink(&real_out, &link_out).unwrap();
+        assert!(execute(Params {
+            input_path: input_path.clone(),
+            output_dir: link_out,
+            scale_heights_m: vec![],
+            heights_agl_m: vec![],
+        })
+        .unwrap_err()
+        .contains("non-symlink directory"));
+
+        let victim = dir.path().join("victim.json");
+        std::fs::write(&victim, b"keep").unwrap();
+        symlink(&victim, real_out.join("aod-calculated.json")).unwrap();
+        assert!(execute(Params {
+            input_path,
+            output_dir: real_out,
+            scale_heights_m: vec![],
+            heights_agl_m: vec![],
+        })
+        .unwrap_err()
+        .contains("non-symlink file"));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
     }
 
     #[test]

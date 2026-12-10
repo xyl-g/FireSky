@@ -84,9 +84,16 @@ impl FfiError {
 
     fn runtime(message: impl Into<String>) -> Self {
         let message = message.into();
-        let code = if message.to_ascii_lowercase().contains("cancel") {
+        let lower = message.to_ascii_lowercase();
+        let code = if lower.contains("cancel") {
             FIRESKY_FFI_CANCELLED
-        } else if message.contains("busy") || message.contains("active") {
+        } else if lower.contains("busy")
+            || lower.contains("is active")
+            || lower.contains("already active")
+            || lower.contains("lock timed out")
+            || lower.contains("lease timed out")
+            || lower.contains("slot timed out")
+        {
             FIRESKY_FFI_BUSY
         } else {
             FIRESKY_FFI_RUNTIME_ERROR
@@ -509,8 +516,9 @@ mod tests {
 
     #[test]
     fn busy_and_cancelled_messages_map_to_dedicated_codes() {
-        // Design 7.1: a yielding sync round reports "active" so the FFI maps
-        // it to FIRESKY_FFI_BUSY instead of a generic runtime error.
+        // Design 7.1: a yielding sync round reports "is active" / "already active"
+        // so the FFI maps it to FIRESKY_FFI_BUSY instead of a generic runtime error,
+        // without misclassifying unrelated "inactive" / "interactive" messages.
         assert_eq!(
             FfiError::runtime("data sync skipped because another prepare/forecast is active").code,
             FIRESKY_FFI_BUSY
@@ -518,6 +526,18 @@ mod tests {
         assert_eq!(
             FfiError::runtime("another data sync is active").code,
             FIRESKY_FFI_BUSY
+        );
+        assert_eq!(
+            FfiError::runtime("network probe is already active").code,
+            FIRESKY_FFI_BUSY
+        );
+        assert_eq!(
+            FfiError::runtime("API token is inactive").code,
+            FIRESKY_FFI_RUNTIME_ERROR
+        );
+        assert_eq!(
+            FfiError::runtime("non-interactive session failed").code,
+            FIRESKY_FFI_RUNTIME_ERROR
         );
         assert_eq!(
             FfiError::runtime("desktop operation cancelled").code,
@@ -766,5 +786,25 @@ mod tests {
         unsafe { drop(Arc::from_raw(marker_ptr as *const AtomicUsize)) };
         assert_eq!(CALLS.load(Ordering::Relaxed), 0);
         unsafe { firesky_engine_free(handle) };
+    }
+
+    #[test]
+    fn ffi_error_runtime_distinguishes_lock_contention_from_invalid_timeout_config() {
+        assert_eq!(
+            FfiError::runtime("GFS cache lock timed out").code,
+            FIRESKY_FFI_BUSY
+        );
+        assert_eq!(
+            FfiError::runtime("result snapshot read lease timed out").code,
+            FIRESKY_FFI_BUSY
+        );
+        assert_eq!(
+            FfiError::runtime("CAMS download slot timed out").code,
+            FIRESKY_FFI_BUSY
+        );
+        assert_eq!(
+            FfiError::runtime("cache lock timeout must be within 0..3600 seconds").code,
+            FIRESKY_FFI_RUNTIME_ERROR
+        );
     }
 }

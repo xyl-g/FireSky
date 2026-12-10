@@ -213,32 +213,26 @@ public sealed partial class MainWindow : Window
         }
         return "";
     }
-    private static bool Flag(JsonNode? node, string key) => node?[key]?.GetValue<bool>() ?? false;
+    private static bool Flag(JsonNode? node, string key) => BoolValue(node, key) == true;
     internal static double Number(JsonNode? node, string key)
     {
-        if (node?[key] is not System.Text.Json.Nodes.JsonValue value) return double.NaN;
-        try
-        {
-            var number = value.GetValue<double>();
-            return double.IsFinite(number) ? number : double.NaN;
-        }
-        catch (InvalidOperationException) { return double.NaN; }
+        if (node?[key] is not System.Text.Json.Nodes.JsonValue value
+            || value.GetValueKind() != JsonValueKind.Number) return double.NaN;
+        return value.TryGetValue<double>(out var number) && double.IsFinite(number) ? number : double.NaN;
     }
     internal static long? Integer(JsonNode? node, string key)
     {
-        if (node?[key] is not System.Text.Json.Nodes.JsonValue value) return null;
+        if (node?[key] is not System.Text.Json.Nodes.JsonValue value
+            || value.GetValueKind() != JsonValueKind.Number) return null;
         if (value.TryGetValue<long>(out var whole)) return whole;
         if (value.TryGetValue<int>(out var intVal)) return intVal;
-        try
-        {
-            var number = value.GetValue<double>();
-            if (!double.IsFinite(number) || number != Math.Truncate(number)
-                || number < long.MinValue || number > long.MaxValue) return null;
+        if (value.TryGetValue<double>(out var number)
+            && double.IsFinite(number) && number == Math.Truncate(number)
+            && number >= long.MinValue && number < 9_223_372_036_854_775_808.0)
             return (long)number;
-        }
-        catch (InvalidOperationException) { return null; }
+        return null;
     }
-    private static bool IsHex64(string value) =>
+    internal static bool IsHex64(string value) =>
         value.Length == 64 && value.All(character =>
             character is >= '0' and <= '9' or >= 'a' and <= 'f');
 
@@ -268,16 +262,8 @@ public sealed partial class MainWindow : Window
         return Math.Abs((a - b).TotalSeconds) <= 0.000001;
     }
 
-    internal static double Score(JsonNode? node)
-    {
-        var value = node?["peak_quality_index"] ?? node?["quality_index"];
-        try
-        {
-            var score = value?.GetValue<double>() ?? double.NaN;
-            return double.IsFinite(score) ? score : -1;
-        }
-        catch (InvalidOperationException) { return -1; }
-    }
+    internal static double Score(JsonNode? node) =>
+        DoubleValue(node?["peak_quality_index"] ?? node?["quality_index"]) ?? -1;
 
     internal static string TimeLabel(string value) => value.Length >= 16 ? value.Substring(11, 5) : "--";
 
@@ -303,7 +289,9 @@ public sealed partial class MainWindow : Window
             : value.GetValueKind() == System.Text.Json.JsonValueKind.False ? false : null;
     }
     internal static double? DoubleValue(JsonNode? node) =>
-        node is System.Text.Json.Nodes.JsonValue value && value.TryGetValue<double>(out var number)
+        node is System.Text.Json.Nodes.JsonValue value
+        && value.GetValueKind() == System.Text.Json.JsonValueKind.Number
+        && value.TryGetValue<double>(out var number)
         && double.IsFinite(number) ? number : null;
     internal static bool IsTaskId(string value) =>
         value.Length == 64 && value.All(Uri.IsHexDigit);
@@ -530,9 +518,11 @@ public sealed partial class MainWindow : Window
             var capabilities = hello["capabilities"] as JsonArray ?? [];
             foreach (var required in new[] { "profile_query", "task_history", "task_events", "result_restore" })
             {
-                if (!capabilities.Any(item => string.Equals(item?.GetValue<string>(), required,
+                if (!capabilities.Any(item => string.Equals(StringOrNull(item), required,
                         StringComparison.Ordinal)))
-                    throw new InvalidOperationException($"Rust 引擎缺少 {required} 能力。");
+                    throw new InvalidOperationException(L10n.IsEnglish
+                        ? $"Rust engine is missing required capability '{required}'."
+                        : $"Rust 引擎缺少 {required} 能力。");
             }
             regionDefinitions = (hello["regions"] as JsonArray ?? [])
                 .OfType<JsonObject>().Select(node => node.DeepClone() as JsonObject ?? node).ToList();
@@ -788,6 +778,132 @@ public sealed partial class MainWindow : Window
         ApplySettingsCategory();
     }
 
+    private void WriteSettingsAtomically(JsonObject payload)
+    {
+        var dir = Path.GetDirectoryName(settingsFile)!;
+        Directory.CreateDirectory(dir);
+        var dirInfo = new DirectoryInfo(dir);
+        if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Refusing to write settings into a reparse-point directory.");
+        if (File.Exists(settingsFile))
+        {
+            var existing = new FileInfo(settingsFile);
+            if ((existing.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Refusing to overwrite a reparse-point settings file.");
+        }
+        var tempPath = Path.Combine(dir, $".settings-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(payload.ToJsonString());
+            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(tempPath, settingsFile, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+        }
+    }
+
+    private static string? StripLocalVerbatimPrefix(string path)
+    {
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            var rest = path[4..];
+            if (rest.StartsWith("UNC\\", StringComparison.OrdinalIgnoreCase)
+                || rest.StartsWith(@"\\", StringComparison.Ordinal))
+                return null;
+            if (rest.Length >= 3
+                && rest[0] is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z')
+                && rest[1] == ':'
+                && (rest[2] == '\\' || rest[2] == '/'))
+                return rest;
+            return null;
+        }
+        if (path.StartsWith(@"\\", StringComparison.Ordinal)
+            || path.StartsWith("//", StringComparison.Ordinal))
+            return null;
+        return path;
+    }
+
+    private static string NormalizeDirectoryPath(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(full);
+        if (!string.IsNullOrEmpty(root)
+            && string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+            return root;
+        return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    internal bool TryResolveSafeWorkspaceDirectory(string? rawPath, bool allowWorkspaceRoot, out string fullPath)
+    {
+        fullPath = "";
+        if (string.IsNullOrWhiteSpace(rawPath)) return false;
+        if (StripLocalVerbatimPrefix(rawPath.Trim()) is not { } trimmed) return false;
+        try
+        {
+            if (!Path.IsPathFullyQualified(trimmed)) return false;
+            var candidate = NormalizeDirectoryPath(trimmed);
+            var rawWorkspaceRoot = string.IsNullOrWhiteSpace(WorkspacePath?.Text)
+                ? DefaultWorkspaceDirectory()
+                : WorkspacePath.Text.Trim();
+            if (StripLocalVerbatimPrefix(rawWorkspaceRoot) is not { } workspaceRoot) return false;
+            var normalizedRoot = NormalizeDirectoryPath(workspaceRoot);
+            var rootPrefix = normalizedRoot.EndsWith(Path.DirectorySeparatorChar)
+                ? normalizedRoot
+                : normalizedRoot + Path.DirectorySeparatorChar;
+            var isRoot = string.Equals(candidate, normalizedRoot, StringComparison.OrdinalIgnoreCase);
+            var isChild = candidate.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase);
+            if (!(isChild || (allowWorkspaceRoot && isRoot))) return false;
+            var dirInfo = new DirectoryInfo(candidate);
+            if (!dirInfo.Exists || (dirInfo.Attributes & FileAttributes.Directory) == 0) return false;
+            for (var dir = dirInfo; dir != null; dir = dir.Parent)
+            {
+                if ((dir.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+                if (string.Equals(
+                        NormalizeDirectoryPath(dir.FullName),
+                        normalizedRoot,
+                        StringComparison.OrdinalIgnoreCase))
+                    break;
+            }
+            fullPath = candidate;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal void OpenDirectoryInExplorerSafely(string? rawPath, bool allowWorkspaceRoot = false,
+        string? errorTargetPage = "data")
+    {
+        if (!TryResolveSafeWorkspaceDirectory(rawPath, allowWorkspaceRoot, out var safePath))
+        {
+            Fail(new InvalidOperationException(L10n.IsEnglish
+                ? "Directory is missing or lies outside the configured data directory."
+                : "目录不存在或不在当前配置的数据目录范围内。"), errorTargetPage);
+            return;
+        }
+        try
+        {
+            var startInfo = new System.Diagnostics.ProcessStartInfo("explorer.exe")
+            {
+                UseShellExecute = false,
+            };
+            startInfo.ArgumentList.Add(safePath);
+            System.Diagnostics.Process.Start(startInfo);
+        }
+        catch (Exception error)
+        {
+            Fail(error, errorTargetPage);
+        }
+    }
+
     private void SaveSettings()
     {
         var saved = LoadSettingsJson();
@@ -802,8 +918,7 @@ public sealed partial class MainWindow : Window
         saved["showRegionalSmooth"] = showRegionalSmooth;
         saved["defaultRegionalPreset"] = new JsonArray(defaultRegionalPreset.Select(code => (JsonNode)JsonValue.Create(code)!).ToArray());
         saved["favorites"] = new JsonArray(favorites.Select(node => (JsonNode)node.DeepClone()).ToArray());
-        Directory.CreateDirectory(Path.GetDirectoryName(settingsFile)!);
-        File.WriteAllText(settingsFile, saved.ToJsonString());
+        try { WriteSettingsAtomically(saved); } catch { }
     }
 
     private static string TagOf(object? item) => (item as ComboBoxItem)?.Tag?.ToString()
@@ -832,8 +947,7 @@ public sealed partial class MainWindow : Window
             ["west"] = FiniteOrNull(West.Value), ["east"] = FiniteOrNull(East.Value),
             ["south"] = FiniteOrNull(South.Value), ["north"] = FiniteOrNull(North.Value),
         };
-        Directory.CreateDirectory(Path.GetDirectoryName(settingsFile)!);
-        File.WriteAllText(settingsFile, saved.ToJsonString());
+        try { WriteSettingsAtomically(saved); } catch { }
     }
 
     private void ScheduleSessionSave()
@@ -864,19 +978,19 @@ public sealed partial class MainWindow : Window
         {
             if (Text(saved, "name") is { Length: > 0 } name) LocationName.Text = name;
             if (SpotNoteBox != null) SpotNoteBox.Text = Text(saved, "note");
-            if (Number(saved, "lat") is { } lat && double.IsFinite(lat)) Latitude.Value = lat;
-            if (Number(saved, "lon") is { } lon && double.IsFinite(lon)) Longitude.Value = lon;
-            if (Number(saved, "elevation_m") is { } elevation && double.IsFinite(elevation)) Elevation.Value = elevation;
+            if (Number(saved, "lat") is var lat && double.IsFinite(lat) && lat is >= -90 and <= 90) Latitude.Value = lat;
+            if (Number(saved, "lon") is var lon && double.IsFinite(lon) && lon is >= -180 and <= 180) Longitude.Value = lon;
+            if (Number(saved, "elevation_m") is var elevation && double.IsFinite(elevation) && elevation is >= -500 and <= 10_000) Elevation.Value = elevation;
             if (Text(saved, "timezone_name") is { Length: > 0 } timezone) Timezone.Text = timezone;
             if (Flag(saved, "metadata_ready")) MetadataReady.IsChecked = true;
-            if (Integer(saved, "date") is { } epoch)
+            if (Integer(saved, "date") is { } epoch && epoch is >= -62_135_596_800L and <= 253_402_300_799L)
                 TargetDate.Date = DateTimeOffset.FromUnixTimeSeconds(epoch);
             dateTab = Text(saved, "date_tab") is { Length: > 0 } tab && tab is "今天" or "明天" or "自定义" ? tab : "今天";
             if (Text(saved, "phenomenon") is { Length: > 0 } savedPhenomenon && savedPhenomenon is "dawn" or "dusk")
                 SetPhenomenon(savedPhenomenon, save: false);
             selectedRegions.Clear();
             foreach (var region in saved["selected_regions"] as JsonArray ?? [])
-                if (region?.GetValue<string>() is { Length: > 0 } code) selectedRegions.Add(code);
+                if (StringOrNull(region) is { Length: > 0 } code) selectedRegions.Add(code);
             customRegion = Flag(saved, "custom_region");
             if (selectedRegions.Count == 0 && !customRegion)
             {
@@ -884,10 +998,10 @@ public sealed partial class MainWindow : Window
             }
             CustomRegionToggle.IsChecked = customRegion;
             CustomBoundsFields.Visibility = customRegion ? Visibility.Visible : Visibility.Collapsed;
-            if (Number(saved, "west") is { } west && double.IsFinite(west)) West.Value = west;
-            if (Number(saved, "east") is { } east && double.IsFinite(east)) East.Value = east;
-            if (Number(saved, "south") is { } south && double.IsFinite(south)) South.Value = south;
-            if (Number(saved, "north") is { } north && double.IsFinite(north)) North.Value = north;
+            if (Number(saved, "west") is var west && double.IsFinite(west) && west is >= -180 and <= 180) West.Value = west;
+            if (Number(saved, "east") is var east && double.IsFinite(east) && east is >= -180 and <= 180) East.Value = east;
+            if (Number(saved, "south") is var south && double.IsFinite(south) && south is >= -90 and <= 90) South.Value = south;
+            if (Number(saved, "north") is var north && double.IsFinite(north) && north is >= -90 and <= 90) North.Value = north;
             SyncDateTab();
         }
         finally { restoringSession = false; }
@@ -1399,13 +1513,17 @@ public sealed partial class MainWindow : Window
         var name = LocationName?.Text?.Trim() ?? "";
         LocationSummaryName.Text = name.Length > 0 ? name : L10n.T("观测点");
         if (LocationSummaryCoords != null)
-            LocationSummaryCoords.Text = LatLonLabel(Latitude.Value, Longitude.Value);
+            LocationSummaryCoords.Text = double.IsFinite(Latitude.Value) && double.IsFinite(Longitude.Value)
+                ? LatLonLabel(Latitude.Value, Longitude.Value)
+                : "--";
         if (LocationSummaryMeta != null)
         {
             var ready = MetadataReady?.IsChecked == true ? L10n.T("位置已确认") : L10n.T("未确认海拔/时区");
-            var elev = double.IsFinite(Elevation.Value) ? $"{(int)Math.Round(Elevation.Value)} m" : "--";
+            var elev = double.IsFinite(Elevation.Value) ? $"{(long)Math.Round(Math.Clamp(Elevation.Value, -500, 10_000))} m" : "--";
             var tz = string.IsNullOrWhiteSpace(Timezone?.Text) ? "--" : Timezone.Text.Trim();
-            LocationSummaryMeta.Text = $"{ready} · 海拔 {elev} · {tz}";
+            LocationSummaryMeta.Text = L10n.IsEnglish
+                ? $"{ready} · Elev {elev} · {tz}"
+                : $"{ready} · 海拔 {elev} · {tz}";
         }
     }
 
@@ -1466,8 +1584,9 @@ public sealed partial class MainWindow : Window
 
     private void RenderElevationSourceNote()
     {
-        ElevationSourceNote.Text =
-            $"海拔来源策略 {ElevationSourceLabel()} · 实际 {ElevationSourceActualLabel()}";
+        ElevationSourceNote.Text = L10n.IsEnglish
+            ? $"Elevation policy: {ElevationSourceLabel()} · Active: {ElevationSourceActualLabel()}"
+            : $"海拔来源策略 {ElevationSourceLabel()} · 实际 {ElevationSourceActualLabel()}";
     }
 
     internal string ElevationSourceLabel() => elevationSource switch
@@ -1722,14 +1841,24 @@ public sealed partial class MainWindow : Window
     private JsonObject Payload()
     {
         if (TargetDate.Date == null) throw new InvalidOperationException(L10n.T("请选择日期。"));
-        if (page != "regional" && MetadataReady.IsChecked != true)
-            throw new InvalidOperationException(L10n.T("请获取海拔与时区，或手动确认位置数据。"));
+        if (page != "regional")
+        {
+            if (MetadataReady.IsChecked != true)
+                throw new InvalidOperationException(L10n.T("请获取海拔与时区，或手动确认位置数据。"));
+            if (!double.IsFinite(Latitude.Value) || !double.IsFinite(Longitude.Value)
+                || !double.IsFinite(Elevation.Value)
+                || Math.Abs(Latitude.Value) > 90 || Math.Abs(Longitude.Value) > 180
+                || Elevation.Value < -500 || Elevation.Value > 10_000)
+                throw new InvalidOperationException(L10n.IsEnglish
+                    ? "Latitude, longitude, or elevation is invalid."
+                    : "经度、纬度或海拔无效。");
+        }
         var validRegionalLongitudes = double.IsFinite(West.Value) && double.IsFinite(East.Value)
             && West.Value >= -180 && West.Value <= 180
             && East.Value >= -180 && East.Value <= 180
             && West.Value != East.Value
             && !(West.Value == 180 && East.Value == -180);
-        if (page == "regional" &&
+        if (page == "regional" && customRegion &&
             (!validRegionalLongitudes || !double.IsFinite(South.Value) || !double.IsFinite(North.Value)
              || South.Value < -90 || South.Value > 90
              || North.Value < -90 || North.Value > 90
@@ -1739,8 +1868,9 @@ public sealed partial class MainWindow : Window
             throw new InvalidOperationException(L10n.T("请至少选择一个预设区域或勾选自定义范围。"));
         var payload = new JsonObject
         {
-            ["name"] = LocationName.Text, ["lat"] = Latitude.Value, ["lon"] = Longitude.Value,
-            ["elevation_m"] = Elevation.Value, ["timezone_name"] = Timezone.Text,
+            ["name"] = LocationName.Text,
+            ["lat"] = FiniteOrNull(Latitude.Value), ["lon"] = FiniteOrNull(Longitude.Value),
+            ["elevation_m"] = FiniteOrNull(Elevation.Value), ["timezone_name"] = Timezone.Text,
             ["target_date"] = TargetDateLabel(),
             ["phenomenon"] = phenomenon,
             ["model_source"] = "both", ["workers"] = 1,
@@ -1815,9 +1945,11 @@ public sealed partial class MainWindow : Window
                 {
                     var progressPercent = DoubleValue(e["percent"]) is { } p
                         ? Math.Clamp(p, 0, 100) : 0;
-                    Status.Text = e["message"]?.GetValue<string>() is { Length: > 0 } message
+                    Status.Text = StringOrNull(e["message"]) is { Length: > 0 } message
                         ? message
-                        : $"正在计算 {Text(e, "source")} · {progressPercent:0}%";
+                        : (L10n.IsEnglish
+                            ? $"Computing {Text(e, "source")} · {progressPercent:0}%"
+                            : $"正在计算 {Text(e, "source")} · {progressPercent:0}%");
                 }),
                 cancellation: operation.Token);
             operation.Token.ThrowIfCancellationRequested();
@@ -1867,9 +1999,8 @@ public sealed partial class MainWindow : Window
                 || value.GetValueKind() != System.Text.Json.JsonValueKind.String
                 || value.GetValue<string>() == current;
             bool SameNumber(string key, double current) =>
-                resultParams![key] is not System.Text.Json.Nodes.JsonValue value
-                || !value.TryGetValue<double>(out var saved)
-                || Math.Abs(saved - current) < 1e-9;
+                DoubleValue(resultParams![key]) is not { } saved
+                || (double.IsFinite(current) && Math.Abs(saved - current) < 1e-9);
             if (!SameString("target_date", TargetDateLabel())) return true;
             if (!SameString("phenomenon", phenomenon)) return true;
             if (!SameString("ecmwf_source", ecmwfSource)) return true;
@@ -1881,7 +2012,7 @@ public sealed partial class MainWindow : Window
                 {
                     var current = selectedRegions.OrderBy(v => v).ToList();
                     if (customRegion) current.Add("custom");
-                    var saved = regions.Select(node => node?.GetValue<string>() ?? "").OrderBy(v => v).ToList();
+                    var saved = regions.Select(StringOf).Where(v => v.Length > 0).OrderBy(v => v).ToList();
                     if (!saved.SequenceEqual(current)) return true;
                 }
                 if (customRegion && resultParams["custom_bounds"] is JsonObject bounds)
@@ -1903,9 +2034,8 @@ public sealed partial class MainWindow : Window
     }
 
     private static bool SameNumberNested(JsonObject node, string key, double current) =>
-        node[key] is not System.Text.Json.Nodes.JsonValue value
-        || !value.TryGetValue<double>(out var saved)
-        || Math.Abs(saved - current) < 1e-9;
+        DoubleValue(node[key]) is not { } saved
+        || (double.IsFinite(current) && Math.Abs(saved - current) < 1e-9);
 
     /// <summary>结果区标题：仅在结果归属当前页面时以结果原始参数为准，不跨页串标题。</summary>
     private string ResultTitle()
@@ -1930,22 +2060,33 @@ public sealed partial class MainWindow : Window
     private string ResultParamsSummary()
     {
         if (resultParams == null) return "";
+        var en = L10n.IsEnglish;
         var parts = new List<string>();
-        if (Text(resultParams, "name") is { Length: > 0 } name) parts.Add($"地点：{name}");
-        if (Number(resultParams, "lat") is { } lat && double.IsFinite(lat)
-            && Number(resultParams, "lon") is { } lon && double.IsFinite(lon))
-            parts.Add($"坐标：{lat:0.0000}, {lon:0.0000}");
-        if (Text(resultParams, "target_date") is { Length: > 0 } date) parts.Add($"日期：{date}");
-        if (Text(resultParams, "phenomenon") is { Length: > 0 } phenomenon)
-            parts.Add($"现象：{(phenomenon == "dawn" ? L10n.T("朝霞") : L10n.T("晚霞"))}");
+        if (Text(resultParams, "name") is { Length: > 0 } name)
+            parts.Add(en ? $"Location: {name}" : $"地点：{name}");
+        if (Number(resultParams, "lat") is var lat && double.IsFinite(lat)
+            && Number(resultParams, "lon") is var lon && double.IsFinite(lon))
+            parts.Add(en ? $"Coords: {lat:0.0000}, {lon:0.0000}" : $"坐标：{lat:0.0000}, {lon:0.0000}");
+        if (Text(resultParams, "target_date") is { Length: > 0 } date)
+            parts.Add(en ? $"Date: {date}" : $"日期：{date}");
+        if (Text(resultParams, "phenomenon") is { Length: > 0 } p)
+        {
+            var pLabel = p == "dawn" ? L10n.T("朝霞") : L10n.T("晚霞");
+            parts.Add(en ? $"Event: {pLabel}" : $"现象：{pLabel}");
+        }
         if (resultKind == "regional")
         {
             if (Text(resultParams, "model_source") is { Length: > 0 } model)
-                parts.Add($"模式：{(model == "ec" ? "ECMWF" : "GFS")}");
+                parts.Add((en ? "Model: " : "模式：") + (model == "ec" ? "ECMWF" : "GFS"));
             if (resultParams["regions"] is JsonArray regions && regions.Count > 0)
-                parts.Add($"区域：{string.Join("、", regions.Select(node => node?.GetValue<string>() ?? ""))}");
+            {
+                var sep = en ? ", " : "、";
+                var regList = string.Join(sep, regions.Select(StringOf).Where(v => v.Length > 0));
+                if (regList.Length > 0)
+                    parts.Add((en ? "Regions: " : "区域：") + regList);
+            }
         }
-        return L10n.T("结果原始参数 — ") + string.Join("；", parts);
+        return (en ? "Original parameters — " : L10n.T("结果原始参数 — ")) + string.Join(en ? "; " : "；", parts);
     }
 
     // ---------- 设置分类 ----------
@@ -2101,9 +2242,13 @@ public sealed partial class MainWindow : Window
         _ = SyncDownloadSourcesToDataSyncAsync();
     }
 
-    internal string ProbeSourceNote() => aerosolSource == "geos-fp"
-        ? $"当前使用 EC {EcmwfSourceLabel()}，AOD 使用 NASA GEOS-FP（免密钥）。GFS 使用 NOAA NOMADS。"
-        : $"当前使用 EC {EcmwfSourceLabel()}。GFS 与 CAMS 使用各自官方入口。";
+    internal string ProbeSourceNote() => L10n.IsEnglish
+        ? (aerosolSource == "geos-fp"
+            ? $"Active EC source: {EcmwfSourceLabel()}; AOD uses NASA GEOS-FP (keyless). GFS uses NOAA NOMADS."
+            : $"Active EC source: {EcmwfSourceLabel()}. GFS and CAMS use their official endpoints.")
+        : (aerosolSource == "geos-fp"
+            ? $"当前使用 EC {EcmwfSourceLabel()}，AOD 使用 NASA GEOS-FP（免密钥）。GFS 使用 NOAA NOMADS。"
+            : $"当前使用 EC {EcmwfSourceLabel()}。GFS 与 CAMS 使用各自官方入口。");
 
     internal string EcmwfSourceLabel() => ecmwfSource switch
     {

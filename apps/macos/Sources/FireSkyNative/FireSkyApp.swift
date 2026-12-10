@@ -156,16 +156,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             ) { [weak self] notification in
                 let userInfo = notification.userInfo
                 let workspace = userInfo?["workspace"] as? String ?? ""
-                let id = userInfo?["id"] as? String ?? UUID().uuidString
-                let title = userInfo?["title"] as? String ?? ""
-                let body = userInfo?["body"] as? String ?? ""
+                let id = userInfo?["id"] as? String ?? ""
                 Task { @MainActor [weak self] in
-                    guard let self, workspace == self.store?.workspace else { return }
-                    self.store?.refreshHelperStatus()
-                    Task { await self.store?.refreshDataSyncState() }
-                    if !title.isEmpty, !body.isEmpty {
-                        self.reminders?.deliverSyncNotification(id: id, title: title, body: body)
+                    guard let self, let store = self.store, workspace == store.workspace else { return }
+                    store.refreshHelperStatus()
+                    Task { await store.refreshDataSyncState() }
+                    // Authenticate unprivileged DistributedNotificationCenter messages against
+                    // the verified 0600 on-disk helper-status.json written by FireSkySyncHelper.
+                    guard !id.isEmpty,
+                          (store.helperStatus["last_run_utc"] as? String) == id,
+                          let outcome = store.helperStatus["outcome"] as? String,
+                          outcome == "synced" || outcome == "failed" else {
+                        return
                     }
+                    let summary = (store.helperStatus["summary"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let errText = (store.helperStatus["error"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let verifiedBody: String
+                    if outcome == "failed", !errText.isEmpty, !summary.contains(errText) {
+                        verifiedBody = String(L10n.text("后台同步失败：\(errText)", "Background sync failed: \(errText)").prefix(256))
+                    } else {
+                        verifiedBody = String(summary.prefix(256))
+                    }
+                    guard !verifiedBody.isEmpty else { return }
+                    let verifiedTitle = L10n.text("FireSky 数据同步", "FireSky Data Sync")
+                    self.reminders?.deliverSyncNotification(id: id, title: verifiedTitle, body: verifiedBody)
                 }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
@@ -312,37 +328,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if let installed = installedVersion,
                Updater.compareVersions(installed, currentVersion) != .orderedAscending {
             let alert = NSAlert()
-            alert.messageText = "从磁盘映像启动了 FireSky"
-            alert.informativeText = "「应用程序」中已安装相同或更新版本（\(installed)）。打开已安装版本并退出这份磁盘映像副本？"
-            alert.addButton(withTitle: "打开已安装版本")
-            alert.addButton(withTitle: "保持现状")
+            alert.messageText = L10n.text("从磁盘映像启动了 FireSky", "FireSky Launched from Disk Image")
+            alert.informativeText = L10n.text(
+                "「应用程序」中已安装相同或更新版本（\(installed)）。打开已安装版本并退出这份磁盘映像副本？",
+                "An equal or newer version (\(installed)) is already installed in Applications. Open the installed copy and quit this disk-image instance?"
+            )
+            alert.addButton(withTitle: L10n.text("打开已安装版本", "Open Installed App"))
+            alert.addButton(withTitle: L10n.text("保持现状", "Keep Current"))
             if alert.runModal() == .alertFirstButtonReturn {
-                NSWorkspace.shared.openApplication(at: destination, configuration: .init())
-                NSApp.terminate(nil)
+                NSWorkspace.shared.openApplication(at: destination, configuration: .init()) { _, error in
+                    guard error == nil else { return }
+                    DispatchQueue.main.async {
+                        NSApp.terminate(nil)
+                    }
+                }
             }
             return
         }
         let alert = NSAlert()
-        alert.messageText = "将 FireSky 安装到「应用程序」文件夹？"
-        alert.informativeText = "当前应用还在磁盘映像里运行。安装后可从启动台正常打开；设置与已下载数据不受影响。"
-        alert.addButton(withTitle: "安装到「应用程序」")
-        alert.addButton(withTitle: "保持现状")
+        alert.messageText = L10n.text("将 FireSky 安装到「应用程序」文件夹？", "Move FireSky to Applications?")
+        alert.informativeText = L10n.text(
+            "当前应用还在磁盘映像里运行。安装后可从启动台正常打开；设置与已下载数据不受影响。",
+            "FireSky is running from a mounted disk image. Installing into Applications lets you launch it normally; settings and downloaded data are preserved."
+        )
+        alert.addButton(withTitle: L10n.text("安装到「应用程序」", "Install in Applications"))
+        alert.addButton(withTitle: L10n.text("保持现状", "Not Now"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         var trashedURL: NSURL?
-        if fileManager.fileExists(atPath: destination.path) {
-            // 旧版本先移入废纸篓，拷贝失败时可回滚。
-            try? fileManager.trashItem(at: destination, resultingItemURL: &trashedURL)
-        }
         do {
+            if (try? fileManager.attributesOfItem(atPath: destination.path)) != nil {
+                // 旧版本（或悬空软链）先移入废纸篓，拷贝失败时可清理残余并回滚。
+                try fileManager.trashItem(at: destination, resultingItemURL: &trashedURL)
+            }
             try fileManager.copyItem(at: Bundle.main.bundleURL, to: destination)
             try Updater.relaunchApplication(at: destination) { beginUpdaterRelaunch() }
         } catch {
             if let backup = trashedURL as URL? {
+                if (try? fileManager.attributesOfItem(atPath: destination.path)) != nil {
+                    try? fileManager.removeItem(at: destination)
+                }
                 try? fileManager.moveItem(at: backup, to: destination)
             }
             let failure = NSAlert()
-            failure.messageText = "安装未完成"
-            failure.informativeText = "无法拷贝到「应用程序」：\(error.localizedDescription)。可将磁盘映像里的 FireSky 拖到「应用程序」文件夹完成手动安装。"
+            failure.messageText = L10n.text("安装未完成", "Installation Incomplete")
+            failure.informativeText = L10n.text(
+                "无法拷贝到「应用程序」：\(error.localizedDescription)。可将磁盘映像里的 FireSky 拖到「应用程序」文件夹完成手动安装。",
+                "Could not copy FireSky into Applications: \(error.localizedDescription). You can drag FireSky into Applications manually."
+            )
             failure.runModal()
         }
     }
@@ -360,11 +392,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return .terminateCancel
         }
         let alert = NSAlert()
-        alert.messageText = "任务仍在运行，确定退出？"
-        alert.informativeText = "当前状态：\(store.status)。退出会中断正在进行的预测、下载或同步；已完成的上一份有效结果不会丢失。"
+        alert.messageText = L10n.text("任务仍在运行，确定退出？", "A Task Is Still Running — Quit FireSky?")
+        alert.informativeText = L10n.text(
+            "当前状态：\(store.status)。退出会中断正在进行的预测、下载或同步；已完成的上一份有效结果不会丢失。",
+            "Current status: \(store.status). Quitting interrupts active forecasts, downloads, or sync; previously completed results remain intact."
+        )
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "继续运行")
-        alert.addButton(withTitle: "仍要退出")
+        alert.addButton(withTitle: L10n.text("继续运行", "Keep Running"))
+        alert.addButton(withTitle: L10n.text("仍要退出", "Quit Anyway"))
         lastConfirmTime = Date()
         let choice = alert.runModal()
         if choice == .alertSecondButtonReturn {

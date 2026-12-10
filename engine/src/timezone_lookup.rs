@@ -125,7 +125,7 @@ fn array<T: npyz::Deserialize>(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = options.open(&path).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
@@ -481,7 +481,7 @@ fn resident(path: &Path) -> Result<Arc<Data>, String> {
     let mut slot = RESIDENT
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .map_err(|_| "timezone source lock poisoned")?;
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let data = match slot
         .as_ref()
         .filter(|v| v.root == root && v.identity == identity)

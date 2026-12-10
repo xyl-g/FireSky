@@ -153,19 +153,6 @@ export function nowcastSections(report: RecordValue | null): DetailSection[] {
     ]) },
   ];
 }
-export function reportPaths(result: RecordValue | null, browser = false): Array<{ label: string; path: string }> {
-  if (!result) return [];
-  const candidates: Array<[string, RecordValue]> = [["完整诊断报告", result]];
-  for (const [id, value] of Object.entries(record(result.model_results))) candidates.push([`${id.toUpperCase()} 诊断报告`, record(value)]);
-  const seen = new Set<string>();
-  return candidates.flatMap(([name, report]) => {
-    const path = browser ? report.html_report_url : report.html_report_path;
-    if (typeof path !== "string" || !path || seen.has(path)) return [];
-    if (browser && !/^\/api\/v1\/firesky\/reports\/[a-f0-9]{64}(?:\.html)?$/.test(path)) return [];
-    seen.add(path);
-    return [{ label: name, path }];
-  });
-}
 
 export interface SpectralColorSummary {
   peakHex: string;

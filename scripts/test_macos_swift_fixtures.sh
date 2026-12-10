@@ -49,6 +49,7 @@ for check in \
 done
 
 swiftc -parse-as-library -swift-version 5 -target "$TARGET" \
+    "$ROOT/apps/macos/Sources/FireSkyNative/L10n.swift" \
     "$ROOT/apps/macos/Sources/FireSkyNative/JSONTypes.swift" \
     "$ROOT/apps/macos/Sources/FireSkyNative/EngineClient.swift" \
     "$ROOT/apps/macos/Sources/FireSkyNative/FFIEngineClient.swift" \
@@ -59,6 +60,7 @@ swiftc -parse-as-library -swift-version 5 -target "$TARGET" \
 "$FIXTURE_DIR/sync-helper-checks" >/dev/null
 
 swiftc -parse-as-library -swift-version 5 -target "$TARGET" \
+    "$ROOT/apps/macos/Sources/FireSkyNative/L10n.swift" \
     "$ROOT/apps/macos/Sources/FireSkyNative/JSONTypes.swift" \
     "$ROOT/apps/macos/Sources/FireSkyNative/Updater.swift" \
     "$ROOT/apps/macos/Tests/UpdaterChecks.swift" \
@@ -69,6 +71,7 @@ if [ "${FIRESKY_TEST_RELAUNCH:-0}" = "1" ]; then
 fi
 
 swiftc -parse-as-library -swift-version 5 -target "$TARGET" \
+    "$ROOT/apps/macos/Sources/FireSkyNative/L10n.swift" \
     "$ROOT/apps/macos/Sources/FireSkyNative/JSONTypes.swift" \
     "$ROOT/apps/macos/Sources/FireSkyNative/EngineClient.swift" \
     "$ROOT/apps/macos/Sources/FireSkyNative/FFIEngineClient.swift" \

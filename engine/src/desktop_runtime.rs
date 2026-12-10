@@ -113,7 +113,7 @@ fn json_file(path: &Path, value: &Value) -> Result<(), String> {
 }
 
 fn hsd_cache_dir(workspace: &Path) -> PathBuf {
-    if std::env::var_os("FIRESKY_HSD_CACHE_DIR").is_some() {
+    if crate::paths::non_empty_env("FIRESKY_HSD_CACHE_DIR").is_some() {
         crate::paths::resolve(
             workspace,
             "FIRESKY_HSD_CACHE_DIR",
@@ -198,10 +198,17 @@ impl Runtime {
         })
     }
 
+    fn context_now_utc() -> Option<String> {
+        std::env::var("FIRESKY_CONTEXT_NOW_UTC")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
     fn context_input(&self, payload: &Value, regional: bool, fast: bool) -> Value {
         json!({
             "payload":payload,"regional":regional,"fast":fast,
-            "now_utc":std::env::var("FIRESKY_CONTEXT_NOW_UTC").ok(),
+            "now_utc":Self::context_now_utc(),
             "config":{
                 "gfs_cache_dir":self.inventory.gfs_cache_dir,
                 "ecmwf_cache_dir":self.inventory.ecmwf_cache_dir,
@@ -297,7 +304,7 @@ impl Runtime {
     ) -> Result<Value, String> {
         // 日期策略（v1.8.0 用户裁定）：BeyondCams 在预检入口即明确拒绝；
         // Past 标注 cache-only（旧日期仅本地缓存，不重新下载）。
-        let now_utc = std::env::var("FIRESKY_CONTEXT_NOW_UTC").ok();
+        let now_utc = Self::context_now_utc();
         let policy = crate::desktop_prepare::date_policy(
             payload["target_date"].as_str().unwrap_or(""),
             payload["timezone_name"].as_str().unwrap_or("UTC"),
@@ -505,7 +512,6 @@ impl Runtime {
         let mut result = crate::nowcast_runtime::compute_with_cancel(&payload, cancel)?;
         result["profile_source"] =
             crate::desktop_profiles::retain_satellite(&self.workspace, &payload, &result, cancel)?;
-        crate::report_publication::publish(&self.report_dir, &mut result)?;
         check(cancel)?;
         Ok(result)
     }
@@ -767,9 +773,7 @@ impl Runtime {
             }
             "result_restore" => {
                 let id = params["task_id"].as_str().ok_or("task_id is required")?;
-                let result = self.history.restore(id)?;
-                self.verify_restore_dependencies(&result)?;
-                Ok(result)
+                self.history.restore(id)
             }
             "task_forget" => self
                 .history
@@ -1363,13 +1367,6 @@ impl Runtime {
             .as_object()
             .ok_or("cached model results missing")?
         {
-            if !regional {
-                let id = result["html_report_url"]
-                    .as_str()
-                    .and_then(|url| url.strip_prefix("/api/v1/firesky/reports/"))
-                    .ok_or("cached point HTML report identity missing")?;
-                crate::report_publication::read(&self.report_dir, id)?;
-            }
             // Forecast results can outlive the bounded, evictable profile store.
             crate::desktop_profiles::verify_cached_source(
                 &self.workspace,
@@ -1436,31 +1433,6 @@ impl Runtime {
         self.read_cache(json!({"key":key,"regional":regional}))
     }
 
-    /// Verify that a restored snapshot's external HTML report artifacts still
-    /// resolve. Raw meteorological inputs are deliberately not revalidated, and
-    /// regional map frames travel inside the snapshot itself, so a historical
-    /// result remains restorable after the original inputs have been evicted.
-    fn verify_restore_dependencies(&self, result: &Value) -> Result<(), String> {
-        let mut urls = Vec::new();
-        if let Some(url) = result["html_report_url"].as_str() {
-            urls.push(url);
-        }
-        if let Some(models) = result["model_results"].as_object() {
-            for model in models.values() {
-                if let Some(url) = model["html_report_url"].as_str() {
-                    urls.push(url);
-                }
-            }
-        }
-        for url in urls {
-            let id = url
-                .strip_prefix("/api/v1/firesky/reports/")
-                .ok_or("restored result has an invalid report identity")?;
-            crate::report_publication::read(&self.report_dir, id)
-                .map_err(|_| "restored historical report artifact is no longer available")?;
-        }
-        Ok(())
-    }
 
     fn publish_cache(
         &self,
@@ -1795,7 +1767,6 @@ impl Runtime {
             point["lat"].as_f64().ok_or("point latitude is missing")?,
             point["lon"].as_f64().ok_or("point longitude is missing")?,
         )?;
-        crate::report_publication::publish(&self.report_dir, &mut result)?;
         Ok(result)
     }
 
@@ -2605,6 +2576,28 @@ struct Request {
 }
 fn empty_params() -> Value {
     json!({})
+}
+
+/// Parse one inbound desktop JSON-lines request frame using the exact wire
+/// schema (`#[serde(deny_unknown_fields)]`) and return its tracked request ID
+/// when it enters the active request table (excluding `"hello"` and `"cancel"`).
+pub fn tracked_request_id(bytes: &[u8]) -> Option<String> {
+    const MAX_FRAME_BYTES: usize = 1024 * 1024;
+    if bytes.len() > MAX_FRAME_BYTES {
+        return None;
+    }
+    let request: Request = serde_json::from_slice(bytes).ok()?;
+    if request.id.trim().is_empty()
+        || request.id.len() > 128
+        || request.id.chars().any(char::is_control)
+        || request.method.trim().is_empty()
+        || request.method.len() > 64
+        || matches!(request.method.as_str(), "hello" | "cancel")
+        || !request.params.is_object()
+    {
+        return None;
+    }
+    Some(request.id)
 }
 fn error(id: Value, code: &str, message: &str) -> Value {
     json!({"id":id,"type":"error","error":{"code":code,"message":message}})

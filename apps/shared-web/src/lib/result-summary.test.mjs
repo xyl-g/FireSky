@@ -28,3 +28,10 @@ test("missing scores do not become zero and matching levels retain independent t
   assert.equal(summary.models[0].best, "17:00");
   assert.equal(summary.models[1].best, "17:20");
 });
+test("out-of-range or invalid reports are excluded while peak_quality_level and nowcast footer resolve", () => {
+  assert.equal(resultSummary({ model_results: { gfs: { peak_quality_index: -0.5, quality_level: "错误" }, ec: { selected_regime: "invalid", quality_index: 0 } } }, false, "UTC").models.every((m) => !m.available), true);
+  const nowcastReport = { peak_quality_index: 1.5, peak_quality_level: "典型大烧", best_time_local: "2026-11-30T17:15:00+08:00" };
+  const nowcastSummary = resultSummary(nowcastReport, true, "Asia/Shanghai");
+  assert.equal(nowcastSummary.models[0].level, "典型大烧");
+  assert.match(resultSummaryText(nowcastReport, true, "杭州", "2026-11-30", "dusk", "Asia/Shanghai"), /卫星实况分析；实况支持度不代表命中概率/);
+});

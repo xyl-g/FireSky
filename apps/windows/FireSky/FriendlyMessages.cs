@@ -1,7 +1,7 @@
 namespace FireSky;
 
 /// <summary>
-/// 引擎锁/让路等机器可读错误串映射为中文 + 可操作建议，界面不透传裸英文。
+/// 引擎锁/让路等机器可读错误串映射为可读双语提示 + 可操作建议，界面不透传裸英文。
 /// 仅映射已知的协议级错误；未知错误保留原文以便排查。与 macOS
 /// Store.friendlyEngineMessage 保持同一份映射。
 /// </summary>
@@ -65,22 +65,28 @@ public static class FriendlyMessages
         };
         if (mapped is not null) return mapped;
         if (text.StartsWith("data sync source ", StringComparison.Ordinal)
-            && text.EndsWith(" is not enabled in settings", StringComparison.Ordinal))
+            && text.EndsWith(" is not enabled in settings", StringComparison.Ordinal)
+            && text.Length > "data sync source ".Length + " is not enabled in settings".Length)
         {
-            var name = text["data sync source ".Length..^" is not enabled in settings".Length];
-            return $"数据源 {name.ToUpperInvariant()} 未在设置中启用，请先勾选后再同步。";
+            var name = text["data sync source ".Length..^" is not enabled in settings".Length].ToUpperInvariant();
+            return L10n.IsEnglish
+                ? $"Data source {name} is not enabled in Settings; enable it before syncing."
+                : $"数据源 {name} 未在设置中启用，请先勾选后再同步。";
         }
         if (text.StartsWith("all model forecasts failed", StringComparison.Ordinal)
-            && (text.Contains("wrapped GFS segments overlap")
-                || text.Contains("wrapped GFS segments carry different fields")))
+            && (text.Contains("wrapped GFS segments overlap", StringComparison.Ordinal)
+                || text.Contains("wrapped GFS segments carry different fields", StringComparison.Ordinal)))
             return L10n.T("跨日界线区域的数据段拼接失败，请重新点击「开始预测」重试；若持续出现请刷新预检后重试。");
-        if (text.StartsWith("GEOS-FP HTTP timed out", StringComparison.OrdinalIgnoreCase))
+        if (text.Contains("GEOS-FP HTTP timed out", StringComparison.OrdinalIgnoreCase)
+            || (text.Contains("geos-fp", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("timed out", StringComparison.OrdinalIgnoreCase)))
             return L10n.T("NASA GEOS-FP 响应超时，请稍后重试、检查代理，或在「设置 → 数据」临时改用 CAMS。");
-        if (text.StartsWith("GEOS-FP HTTP connect error", StringComparison.OrdinalIgnoreCase)
-            || text.StartsWith("GEOS-FP HTTP request error", StringComparison.OrdinalIgnoreCase))
+        if (text.Contains("GEOS-FP HTTP connect error", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("GEOS-FP HTTP request error", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("GEOS-FP HTTP error", StringComparison.OrdinalIgnoreCase))
             return L10n.T("无法连接 NASA GEOS-FP 服务，请检查网络或代理设置，也可在「设置 → 数据」临时改用 CAMS。");
-        if (text.StartsWith("no published GEOS-FP", StringComparison.OrdinalIgnoreCase)
-            || text.StartsWith("no usable GEOS-FP", StringComparison.OrdinalIgnoreCase))
+        if (text.Contains("no published GEOS-FP", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("no usable GEOS-FP", StringComparison.OrdinalIgnoreCase))
             return L10n.T("暂未找到可用的 NASA GEOS-FP 预报周期，请稍后重试或临时改用 CAMS。");
         if (text.StartsWith("all model forecasts failed", StringComparison.Ordinal))
             return L10n.T("模型预测失败，请检查数据完整性后重试；若持续出现请刷新预检或缩小预测区域。");

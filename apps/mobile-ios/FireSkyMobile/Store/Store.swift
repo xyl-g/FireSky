@@ -404,9 +404,16 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     @Published var cancellingDownloadProbe = false
     @Published var downloadProbeDate: Date?
     @Published var downloadProbeError = ""
+    var syncingServerSourceDefaults = false
     @Published var ecmwfSource = "ecmwf" {
         didSet {
-            UserDefaults.standard.set(ecmwfSource, forKey: "ecmwfSource")
+            guard ["ecmwf", "aws", "google"].contains(ecmwfSource) else {
+                ecmwfSource = "ecmwf"
+                return
+            }
+            if !syncingServerSourceDefaults {
+                UserDefaults.standard.set(ecmwfSource, forKey: "ecmwfSource")
+            }
             downloadProbeDate = nil
             downloadProbeRows = DownloadProbeRow.initial(aerosolSource: aerosolSource)
             downloadProbeError = ""
@@ -418,7 +425,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 aerosolSource = "cams"
                 return
             }
-            UserDefaults.standard.set(aerosolSource, forKey: "aerosolSource")
+            if !syncingServerSourceDefaults {
+                UserDefaults.standard.set(aerosolSource, forKey: "aerosolSource")
+            }
             downloadProbeDate = nil
             downloadProbeRows = DownloadProbeRow.initial(aerosolSource: aerosolSource)
             downloadProbeError = ""
@@ -651,10 +660,6 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             engine.connected = true
             regionDefinitions = hello["regions"] as? [JSONObject] ?? []
             camsConfiguration = hello["cams_credentials"] as? JSONObject
-            if !didCheckStartupCredentials, let camsConfiguration {
-                didCheckStartupCredentials = true
-                showCAMSReminder = !usesGeosFP && camsConfiguration["configured"] as? Bool != true
-            }
             if isRemoteMode {
                 remoteWorkspace = hello["workspace"] as? String ?? remoteWorkspace
                 status = L10n.text("已连接到远程服务器", "Connected to remote server")
@@ -666,6 +671,10 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             guard connectAttemptID == attemptID else { return }
             await loadDataSyncSettings()
             guard connectAttemptID == attemptID else { return }
+            if !didCheckStartupCredentials, let camsConfiguration {
+                didCheckStartupCredentials = true
+                showCAMSReminder = !usesGeosFP && camsConfiguration["configured"] as? Bool != true
+            }
             let capabilities = Set(hello["capabilities"] as? [String] ?? [])
             if capabilities.isSuperset(of: ["task_history", "result_restore"]) {
                 await restoreLatestForecastResult()

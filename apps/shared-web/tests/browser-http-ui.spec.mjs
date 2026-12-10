@@ -81,16 +81,12 @@ test("shared browser UI uses HTTP only and keeps preparation and forecast explic
   await expect(dialog.getByRole("button", { name: "确认预测", exact: true })).toBeEnabled();
   await dialog.getByRole("button", { name: "确认预测", exact: true }).click();
   await expect(page.locator(".model-summary").first().locator(".score b")).toHaveText("0.00");
-  await expect(page.getByRole("button", { name: "打开完整诊断报告", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: /诊断报告/ })).toHaveCount(0);
   expect(state.requests.filter((row) => row.method === "forecast").map((row) => row.params)).toEqual([{ session: "fixture-session", confirmed: true }]);
   expect(errors).toEqual([]);
 });
 
 test("HTTP published results keep their checked identity and report across failure and reconnect until replacement succeeds", async ({ page }) => {
-  await page.addInitScript(() => {
-    window.__openedReports = [];
-    window.open = (path) => { window.__openedReports.push(path); return null; };
-  });
   const state = await fixture(page);
   state.prepareComplete = true;
   const runForecast = async () => {
@@ -122,8 +118,7 @@ test("HTTP published results keep their checked identity and report across failu
   await expect(context).toHaveText(firstContext);
   await expect(publication).toHaveAttribute("datetime", firstPublishedAt);
   await expect(page.locator(".score b").first()).toHaveText("0.00");
-  await page.getByRole("button", { name: "打开完整诊断报告", exact: true }).click();
-  expect(await page.evaluate(() => window.__openedReports.at(-1))).toBe(`/api/v1/firesky/reports/${"a".repeat(64)}`);
+  await expect(page.getByRole("button", { name: /诊断报告/ })).toHaveCount(0);
   await page.getByRole("button", { name: "设置", exact: true }).click();
   await page.getByRole("tab", { name: "高级", exact: true }).click();
   await page.getByRole("button", { name: "重新连接", exact: true }).click();
@@ -141,8 +136,7 @@ test("HTTP published results keep their checked identity and report across failu
   await expect(page.locator(".score b").first()).toHaveText("2.00");
   await expect(page.getByText("fixture unavailable", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
-  await page.getByRole("button", { name: "打开完整诊断报告", exact: true }).click();
-  expect(await page.evaluate(() => window.__openedReports.at(-1))).toBe(`/api/v1/firesky/reports/${"b".repeat(64)}`);
+  await expect(page.getByRole("button", { name: /诊断报告/ })).toHaveCount(0);
 });
 
 test("browser cancellation remains busy until the worker reaches its real terminal state", async ({ page }) => {

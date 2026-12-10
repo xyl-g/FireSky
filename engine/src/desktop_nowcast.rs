@@ -189,7 +189,7 @@ fn cams_area(bbox: [f64; 4]) -> [f64; 4] {
         (bbox[3] - 0.6).max(-90.0),
         bbox[1] + 0.6,
     ]
-    .map(|value| (value * 1000.0).round() / 1000.0)
+    .map(|value| (value * 1000.0).round_ties_even() / 1000.0)
 }
 
 fn covers_area(outer: [f64; 4], inner: [f64; 4]) -> Result<bool, String> {
@@ -250,6 +250,9 @@ fn parse_cycle(payload: &Value) -> Result<Option<DateTime<Utc>>, String> {
 }
 
 pub fn gfs_plan(params: GfsPlanParams) -> Result<Value, String> {
+    if params.valid_times.len() > 256 {
+        return Err("nowcast GFS plan exceeds 256 valid_times".into());
+    }
     let point = Point {
         lat: number(&json!(params.lat), -90.0, 90.0, "latitude")?,
         lon: number(&json!(params.lon), -180.0, 180.0, "longitude")?,
@@ -265,12 +268,18 @@ pub fn gfs_plan(params: GfsPlanParams) -> Result<Value, String> {
     for value in params.valid_times {
         let valid_time = time_contract::parse_utc(&value)?;
         let elapsed_hours = (valid_time - cycle).num_milliseconds() as f64 / 3_600_000.0;
+        if !elapsed_hours.is_finite() || elapsed_hours > 384.0 {
+            return Err("nowcast GFS requirements exceed the bounded hour limit".into());
+        }
         if elapsed_hours < -1e-6 {
             continue;
         }
         let left = elapsed_hours.floor().max(0.0) as i64;
         hours.insert(left);
         if (elapsed_hours - left as f64).abs() >= 1e-6 {
+            if left + 1 > 384 {
+                return Err("nowcast GFS requirements exceed the bounded hour limit".into());
+            }
             hours.insert(left + 1);
         }
         valid_times.push(iso(valid_time));
@@ -326,14 +335,14 @@ pub fn execute(params: Params) -> Result<Value, String> {
             .as_str()
             .ok_or("missing solar event anchor")?,
     )?;
-    let reference = payload
-        .get("reference_time_utc")
-        .filter(|v| !v.is_null() && v.as_str().is_some_and(|v| !v.is_empty()))
-        .map(|value| {
-            time_contract::parse_utc(value.as_str().ok_or("reference time must be UTC text")?)
-        })
-        .transpose()?
-        .unwrap_or_else(|| DateTime::<Utc>::from(std::time::SystemTime::now()));
+    let reference = match payload.get("reference_time_utc") {
+        None | Some(Value::Null) => DateTime::<Utc>::from(std::time::SystemTime::now()),
+        Some(Value::String(text)) if text.trim().is_empty() => {
+            DateTime::<Utc>::from(std::time::SystemTime::now())
+        }
+        Some(Value::String(text)) => time_contract::parse_utc(text)?,
+        Some(_) => return Err("reference time must be UTC text".into()),
+    };
     if reference <= anchor && anchor - reference > Duration::hours(MAX_NOWCAST_HOURS) {
         return Err("nowcast targets more than four hours in the future".into());
     }
@@ -387,9 +396,13 @@ pub fn execute(params: Params) -> Result<Value, String> {
         "reference_time_utc": iso(reference),
         "_gfs_cycle_override": iso(cycle),
     });
-    if let Some(source) = payload["aerosol_source"].as_str() {
-        request["aerosol_source"] =
-            json!(crate::cams_cache::AerosolSource::parse(Some(source))?.as_str());
+    match payload.get("aerosol_source") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(source)) => {
+            request["aerosol_source"] =
+                json!(crate::cams_cache::AerosolSource::parse(Some(source))?.as_str());
+        }
+        Some(_) => return Err("aerosol_source must be text".into()),
     }
     Ok(json!({
         "contract": "rust-desktop-nowcast-context-v1",
@@ -511,5 +524,44 @@ mod tests {
         );
         value["areas"][0][1] = json!(63.0);
         assert!(cams_areas(&value).unwrap_err().contains("frozen area"));
+    }
+
+    #[test]
+    fn rejects_non_string_optional_fields_and_unbounded_gfs_plan() {
+        assert!(execute(Params {
+            payload: json!({
+                "lat":30.0,"lon":120.0,"elevation_m":0,"timezone_name":"UTC",
+                "target_date":"2026-11-12","phenomenon":"dusk",
+                "reference_time_utc":12345
+            }),
+            fast: true,
+        })
+        .is_err());
+        assert!(execute(Params {
+            payload: json!({
+                "lat":30.0,"lon":120.0,"elevation_m":0,"timezone_name":"UTC",
+                "target_date":"2026-11-12","phenomenon":"dusk",
+                "reference_time_utc":"2026-11-12T08:00:00Z",
+                "aerosol_source":true
+            }),
+            fast: true,
+        })
+        .is_err());
+        assert!(gfs_plan(GfsPlanParams {
+            lat: 30.0,
+            lon: 120.0,
+            radius_km: 900.0,
+            cycle_utc: "2026-11-11T00:00:00Z".into(),
+            valid_times: vec!["2027-11-11T00:00:00Z".into()],
+        })
+        .is_err());
+        assert!(gfs_plan(GfsPlanParams {
+            lat: 30.0,
+            lon: 120.0,
+            radius_km: 900.0,
+            cycle_utc: "2026-11-11T00:00:00Z".into(),
+            valid_times: vec!["2026-11-11T01:00:00Z".into(); 257],
+        })
+        .is_err());
     }
 }

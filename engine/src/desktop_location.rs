@@ -62,6 +62,12 @@ struct Request {
 fn empty_params() -> Value {
     json!({})
 }
+fn valid_token(text: &str, max_len: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= max_len
+        && !text.trim().is_empty()
+        && !text.chars().any(char::is_control)
+}
 fn error(id: Value, code: &str, message: &str) -> Value {
     json!({"id":id,"type":"error","error":{"code":code,"message":message}})
 }
@@ -100,7 +106,7 @@ pub fn serve(
                 loop {
                     let job = receiver
                         .lock()
-                        .map_err(|_| io::Error::other("IPC queue poisoned"))?
+                        .unwrap_or_else(|e| e.into_inner())
                         .recv();
                     let Ok(Job {
                         request,
@@ -123,9 +129,7 @@ pub fn serve(
                         )
                     };
                     // Holding this lock linearizes completion versus cancel/ID reuse.
-                    let mut active = active
-                        .lock()
-                        .map_err(|_| io::Error::other("IPC state poisoned"))?;
+                    let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
                     let message = if cancellation.load(Ordering::Acquire) {
                         error(
                             json!(request.id),
@@ -163,17 +167,15 @@ pub fn serve(
                     .as_ref()
                     .ok()
                     .and_then(|v| v.get("id"))
-                    .filter(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128))
+                    .filter(|v| v.as_str().is_some_and(|s| valid_token(s, 128)))
                     .cloned()
                     .unwrap_or(Value::Null);
                 let request = parsed
                     .ok()
                     .and_then(|v| serde_json::from_value::<Request>(v).ok());
                 let Some(request) = request.filter(|r| {
-                    !r.id.is_empty()
-                        && r.id.len() <= 128
-                        && !r.method.is_empty()
-                        && r.method.len() <= 64
+                    valid_token(&r.id, 128)
+                        && valid_token(&r.method, 64)
                         && r.params.is_object()
                 }) else {
                     send(
@@ -186,81 +188,94 @@ pub fn serve(
                     )?;
                     continue;
                 };
-                let mut state = active
-                    .lock()
-                    .map_err(|_| io::Error::other("IPC state poisoned"))?;
-                if state.contains_key(&request.id) {
-                    send(
-                        &output,
-                        &error(
+                // Never hold `active` across `send(&output, ...)`: build any immediate
+                // response and drop `state` first so lock ordering with workers is acyclic.
+                let immediate_reply: Option<Value> = {
+                    let mut state = active.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.contains_key(&request.id) {
+                        Some(error(
                             json!(request.id),
                             "invalid_request",
                             "duplicate active request id",
-                        ),
-                    )?;
-                } else if request.method == "cancel" {
-                    let target = request.params.get("request_id").and_then(Value::as_str);
-                    let cancellation = target.and_then(|id| state.get(id));
-                    if let Some(cancel) = cancellation {
-                        cancel.store(true, Ordering::Release);
-                    }
-                    send(
-                        &output,
-                        &result(&request.id, json!({"requested":cancellation.is_some()})),
-                    )?;
-                } else if request.method == "hello" {
-                    send(
-                        &output,
-                        &result(
+                        ))
+                    } else if request.method == "cancel" {
+                        let target = request
+                            .params
+                            .get("request_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| valid_token(s, 128) && *s != request.id);
+                        let Some(target_id) = target else {
+                            drop(state);
+                            send(
+                                &output,
+                                &error(
+                                    json!(request.id),
+                                    "invalid_request",
+                                    "cancel requires a distinct valid request_id",
+                                ),
+                            )?;
+                            continue;
+                        };
+                        let cancellation = state.get(target_id);
+                        if let Some(cancel) = cancellation {
+                            cancel.store(true, Ordering::Release);
+                        }
+                        Some(result(
+                            &request.id,
+                            json!({"requested":cancellation.is_some()}),
+                        ))
+                    } else if request.method == "hello" {
+                        Some(result(
                             &request.id,
                             json!({
                                 "protocol":1,"engine":"firesky-rust-location",
                                 "capabilities":["search","metadata","inventory","cancel"],
                                 "runtime_python_used":false,"production_desktop_complete":false,
                             }),
-                        ),
-                    )?;
-                } else if !matches!(request.method.as_str(), "search" | "metadata" | "inventory") {
-                    send(
-                        &output,
-                        &error(
+                        ))
+                    } else if !matches!(request.method.as_str(), "search" | "metadata" | "inventory")
+                    {
+                        Some(error(
                             json!(request.id),
                             "unsupported_method",
                             "this process implements desktop location and inventory methods only",
-                        ),
-                    )?;
-                } else if state.len() >= settings.max_active_requests {
-                    send(
-                        &output,
-                        &error(
+                        ))
+                    } else if state.len() >= settings.max_active_requests {
+                        Some(error(
                             json!(request.id),
                             "busy",
                             "too many active desktop requests",
-                        ),
-                    )?;
-                } else {
-                    let cancellation = Arc::new(AtomicBool::new(false));
-                    state.insert(request.id.clone(), cancellation.clone());
-                    if let Err(failed) = sender.try_send(Job {
-                        request,
-                        cancellation,
-                    }) {
-                        let (mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) =
-                            failed;
-                        state.remove(&job.request.id);
-                        send(
-                            &output,
-                            &error(json!(job.request.id), "busy", "desktop queue unavailable"),
-                        )?;
+                        ))
+                    } else {
+                        let cancellation = Arc::new(AtomicBool::new(false));
+                        state.insert(request.id.clone(), cancellation.clone());
+                        if let Err(failed) = sender.try_send(Job {
+                            request,
+                            cancellation,
+                        }) {
+                            let (mpsc::TrySendError::Full(job)
+                            | mpsc::TrySendError::Disconnected(job)) = failed;
+                            state.remove(&job.request.id);
+                            Some(error(
+                                json!(job.request.id),
+                                "busy",
+                                "desktop queue unavailable",
+                            ))
+                        } else {
+                            None
+                        }
                     }
+                };
+                if let Some(reply) = immediate_reply {
+                    send(&output, &reply)?;
                 }
             }
             Ok(())
         })();
+        // Always signal active cancellations and drop `sender` unconditionally before
+        // `thread::scope` joins worker threads, preventing shutdown deadlocks.
         {
-            let state = active
-                .lock()
-                .map_err(|_| io::Error::other("IPC state poisoned"))?;
+            let state = active.lock().unwrap_or_else(|e| e.into_inner());
             for cancel in state.values() {
                 cancel.store(true, Ordering::Release);
             }
@@ -276,4 +291,64 @@ pub fn serve(
         }
         reading.and(completion)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+    }
+
+    #[test]
+    fn rejects_whitespace_control_ids_and_invalid_cancel_targets() {
+        let input = concat!(
+            "{\"id\":\"   \",\"method\":\"hello\"}\n",
+            "{\"id\":\"bad\\nid\",\"method\":\"hello\"}\n",
+            "{\"id\":\"c1\",\"method\":\"cancel\",\"params\":{}}\n",
+            "{\"id\":\"c2\",\"method\":\"cancel\",\"params\":{\"request_id\":\"c2\"}}\n",
+            "{\"id\":\"c3\",\"method\":\"cancel\",\"params\":{\"request_id\":\"missing\"}}\n",
+            "{\"id\":\"ok\",\"method\":\"hello\"}\n"
+        );
+        let mut out = Vec::new();
+        serve(Cursor::new(input.as_bytes()), &mut out, Settings::default()).unwrap();
+        let frames: Vec<Value> = out
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 6);
+        assert_eq!(frames[0]["type"], "error");
+        assert!(frames[0]["id"].is_null());
+        assert_eq!(frames[1]["type"], "error");
+        assert!(frames[1]["id"].is_null());
+        assert_eq!(frames[2]["id"], "c1");
+        assert_eq!(frames[2]["type"], "error");
+        assert_eq!(frames[3]["id"], "c2");
+        assert_eq!(frames[3]["type"], "error");
+        assert_eq!(frames[4]["id"], "c3");
+        assert_eq!(frames[4]["result"]["requested"], false);
+        assert_eq!(frames[5]["id"], "ok");
+        assert_eq!(frames[5]["type"], "result");
+    }
+
+    #[test]
+    fn broken_output_pipe_terminates_without_deadlocking_workers() {
+        let input = "{\"id\":\"1\",\"method\":\"hello\"}\n";
+        let err = serve(
+            Cursor::new(input.as_bytes()),
+            FailingWriter,
+            Settings::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
 }

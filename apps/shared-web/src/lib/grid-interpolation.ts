@@ -11,6 +11,13 @@ const REGIONAL_STOPS: readonly (readonly [number, number, number, number])[] = [
 ];
 
 export function writeRegionalFill(quality: number, target: Uint8ClampedArray, offset: number): void {
+  if (!Number.isFinite(quality)) {
+    target[offset] = 0;
+    target[offset + 1] = 0;
+    target[offset + 2] = 0;
+    target[offset + 3] = 0;
+    return;
+  }
   const t = Math.min(1, Math.max(0, quality / 2.5));
   let index = 1;
   if (t > 0.7) index = 4;
@@ -25,6 +32,7 @@ export function writeRegionalFill(quality: number, target: Uint8ClampedArray, of
 }
 
 export function regionalFill(quality: number): [number, number, number, number] {
+  if (!Number.isFinite(quality)) return [0, 0, 0, 0];
   const t = Math.min(1, Math.max(0, quality / 2.5));
   let index = 1;
   if (t > 0.7) index = 4;
@@ -43,11 +51,13 @@ export function regionalFill(quality: number): [number, number, number, number] 
 /** Match the native renderer: missing nearest cells remain holes. */
 export function gridSampler(cells: readonly GridCell[], spacing: number) {
   if (!cells.length || !Number.isFinite(spacing) || spacing <= 0) return () => null;
-  const south = cells[0][0], west = cells[0][1];
+  const validCells = cells.filter((cell) => Number.isFinite(cell[0]) && Number.isFinite(cell[1]));
+  if (!validCells.length) return () => null;
+  const south = validCells[0][0], west = validCells[0][1];
   let minRow = Infinity, maxRow = -Infinity, minCol = Infinity, maxCol = -Infinity;
-  for (let i = 0; i < cells.length; i++) {
-    const row = Math.round((cells[i][0] - south) / spacing);
-    const col = Math.round((cells[i][1] - west) / spacing);
+  for (let i = 0; i < validCells.length; i++) {
+    const row = Math.round((validCells[i][0] - south) / spacing);
+    const col = Math.round((validCells[i][1] - west) / spacing);
     if (row < minRow) minRow = row;
     if (row > maxRow) maxRow = row;
     if (col < minCol) minCol = col;
@@ -58,13 +68,14 @@ export function gridSampler(cells: readonly GridCell[], spacing: number) {
   if (rowSpan > 0 && colSpan > 0 && rowSpan * colSpan <= 1_000_000) {
     const grid = new Float64Array(rowSpan * colSpan);
     grid.fill(Number.NaN);
-    for (let i = 0; i < cells.length; i++) {
-      const [lat, lon, value] = cells[i];
+    for (let i = 0; i < validCells.length; i++) {
+      const [lat, lon, value] = validCells[i];
       const row = Math.round((lat - south) / spacing) - minRow;
       const col = Math.round((lon - west) / spacing) - minCol;
-      grid[row * colSpan + col] = value === null ? Number.NaN : value;
+      grid[row * colSpan + col] = value !== null && Number.isFinite(value) ? value : Number.NaN;
     }
     return (lat: number, lon: number): number | null => {
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
       const r = (lat - south) / spacing;
       const c = (lon - west) / spacing;
       const nr = Math.round(r) - minRow;
@@ -99,15 +110,21 @@ export function gridSampler(cells: readonly GridCell[], spacing: number) {
     };
   }
   const values = new Map<string, number | null>();
-  for (const [lat, lon, value] of cells) values.set(`${Math.round((lat - south) / spacing)},${Math.round((lon - west) / spacing)}`, value);
+  for (const [lat, lon, value] of validCells) {
+    values.set(
+      `${Math.round((lat - south) / spacing)},${Math.round((lon - west) / spacing)}`,
+      value !== null && Number.isFinite(value) ? value : null,
+    );
+  }
   return (lat: number, lon: number): number | null => {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
     const r = (lat - south) / spacing, c = (lon - west) / spacing;
     if (values.get(`${Math.round(r)},${Math.round(c)}`) == null) return null;
     const r0 = Math.floor(r), c0 = Math.floor(c), dr = r - r0, dc = c - c0;
     let total = 0, weight = 0;
     for (const [row, col, w] of [[r0, c0, (1 - dr) * (1 - dc)], [r0 + 1, c0, dr * (1 - dc)], [r0, c0 + 1, (1 - dr) * dc], [r0 + 1, c0 + 1, dr * dc]]) {
       const value = values.get(`${row},${col}`);
-      if (value != null) { total += value * w; weight += w; }
+      if (value != null && Number.isFinite(value)) { total += value * w; weight += w; }
     }
     return weight > 0 ? total / weight : null;
   };

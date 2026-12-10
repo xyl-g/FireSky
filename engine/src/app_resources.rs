@@ -23,7 +23,7 @@ pub struct Paths {
 }
 
 fn configured_path(workspace: &Path, key: &str) -> Option<PathBuf> {
-    std::env::var_os(key).map(|value| {
+    crate::paths::non_empty_env(key).map(|value| {
         let path = PathBuf::from(value);
         if path.is_absolute() {
             path

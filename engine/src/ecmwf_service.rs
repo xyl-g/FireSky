@@ -1,9 +1,8 @@
-//! EC provenance, HTML and profile-aware response over the native point workflow.
+//! EC provenance and profile-aware response over the native point workflow.
 use crate::{
     assessment::from_epoch,
     cams, cross_section, ecmwf_point,
     frames::Point,
-    html_report,
     tensor_bundle::{source_identity, BundleWriter, SourceIdentity},
     time_contract,
 };
@@ -108,7 +107,11 @@ fn z(time: DateTime<Utc>) -> String {
     )
 }
 fn round3(value: f64) -> f64 {
-    format!("{value:.3}").parse().unwrap()
+    if value.is_finite() {
+        (value.max(0.0) * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    }
 }
 
 fn attach_surface_weather_gate_provenance(provenance: &mut Value) {
@@ -130,7 +133,7 @@ fn attach_surface_weather_gate_provenance(provenance: &mut Value) {
 pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<Value, String> {
     let started = Instant::now();
     let Context {
-        output,
+        output: _output,
         plan,
         ec,
         evidence,
@@ -172,7 +175,13 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
         .as_array()
         .ok_or("missing EC source hours")?
     {
-        let time = cycle + Duration::hours(hour.as_i64().ok_or("invalid EC forecast hour")?);
+        let lead_hours = hour
+            .as_i64()
+            .filter(|h| (0..=2400).contains(h))
+            .ok_or("invalid EC forecast hour")?;
+        let time = cycle
+            .checked_add_signed(Duration::hours(lead_hours))
+            .ok_or("EC forecast time overflow")?;
         let (a, b, _) = cams::bracket(&z(time))?;
         optical_times.extend([z(a), z(b)]);
     }
@@ -289,13 +298,7 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
         "timing_scope":"native input/scoring/frame/point phases including durable tensor output; excludes service export",
     });
     attach_surface_weather_gate_provenance(&mut provenance);
-    let mut report = ec["report"].clone();
-    report["html_report_path"] = json!(output.join("report.html"));
-    let generated = html_report::host_generated_label()?;
-    let html = html_report::render(&report, &generated)?;
-    let html_identity = writer.html_artifact("report", &html)?;
-    let html_descriptor =
-        json!({"file":"report.html","identity":html_identity,"contract":"rust-html-report-v1"});
+    let report = ec["report"].clone();
     let mut response = ecmwf_point::web_payload(&report, quality, point.elevation_m);
     response["source_roles"] =
         json!({"primary":"ec_numerical_model","auxiliary":"aerosol_profile"});
@@ -338,8 +341,12 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
             .collect();
     let profile_key = format!("ec-native:{digest}");
     let offset = quality["best_index"].as_u64().map_or(Ok(0.0), |i| {
+        let step = report["steps"]
+            .as_array()
+            .and_then(|rows| rows.get(i as usize))
+            .ok_or("EC best_index out of bounds")?;
         let best = time_contract::parse_zoned(
-            report["steps"][i as usize]["valid_time_local"]
+            step["valid_time_local"]
                 .as_str()
                 .ok_or("missing EC best time")?,
         )?;
@@ -364,8 +371,6 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
     });
     response["map_token"] = Value::Null;
     response["map_times"] = json!([]);
-    response["html_report_url"] = Value::Null;
-    response["html_artifact"] = html_descriptor.clone();
     response["response_cache"] =
         json!({"status":"not-integrated","contract":"rust-ecmwf-service-v1"});
     provenance["target_date"] = report["target_date"].clone();
@@ -373,16 +378,15 @@ pub(crate) fn append(writer: &mut BundleWriter, context: Context<'_>) -> Result<
     response["ecmwf_provenance"] = provenance.clone();
     let result = json!({
         "contract":"rust-ecmwf-service-v1","report":report,"native_quality":quality,
-        "provenance":provenance,"response":response,"html_artifact":html_descriptor,
+        "provenance":provenance,"response":response,
         "observer":{"name":point.name,"lat":point.lat,"lon":point.lon,"elevation_m":point.elevation_m,"timezone_name":point.timezone_name},
-        "profile_key":profile_key,"service_assembly_and_html_export_ms":started.elapsed().as_secs_f64()*1000.0,
+        "profile_key":profile_key,"service_assembly_ms":started.elapsed().as_secs_f64()*1000.0,
         "production_http_complete":false,"response_cache_complete":false,"public_forecast_complete":false,
     });
     let identity = writer.json_artifact("ecmwf_service", &result)?;
     Ok(
         json!({"file":"ecmwf_service.json","identity":identity,"contract":"rust-ecmwf-service-v1",
         "provenance_complete":true,"profile_layout":"verified-per-hour-cell-pressure-24",
-        "html_artifact":html_descriptor,
         "service_assembly_serialization_and_output_ms":started.elapsed().as_secs_f64()*1000.0,
         "public_forecast_complete":false}),
     )
@@ -439,6 +443,7 @@ pub fn read_cross_section(params: ReadParams) -> Result<Value, String> {
             .is_some_and(|v| v.starts_with("firesky-engine/"))
         || !params.lat.is_finite()
         || !params.lon.is_finite()
+        || !params.offset_minutes.is_finite()
     {
         return Err("invalid EC service manifest identity or request".into());
     }

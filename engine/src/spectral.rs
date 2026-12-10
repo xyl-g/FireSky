@@ -104,14 +104,31 @@ pub fn decode(
             }
             _ => {}
         }
+        let has_prior_fields =
+            !aod.is_empty() || !extinction.is_empty() || ssa.is_some() || asymmetry.is_some();
         let date = message.optional_long(b"validityDate\0")?;
         let clock = message.optional_long(b"validityTime\0")?;
-        if let (Some(date), Some(clock)) = (date, clock) {
-            let valid = crate::cams::validity(date, clock)?;
-            if time.is_some_and(|t| t != valid) {
-                return Err("expanded CAMS messages use different valid times".into());
+        match (date, clock) {
+            (Some(date), Some(clock)) => {
+                if has_prior_fields && time.is_none() {
+                    return Err(
+                        "expanded CAMS messages mix tagged and untagged valid times".into(),
+                    );
+                }
+                let valid = crate::cams::validity(date, clock)?;
+                if time.is_some_and(|t| t != valid) {
+                    return Err("expanded CAMS messages use different valid times".into());
+                }
+                time = Some(valid);
             }
-            time = Some(valid);
+            (None, None) => {
+                if time.is_some() {
+                    return Err(
+                        "expanded CAMS messages mix tagged and untagged valid times".into(),
+                    );
+                }
+            }
+            _ => return Err("expanded CAMS message has incomplete validity metadata".into()),
         }
         let cells = usize::try_from(message.long(b"numberOfPoints\0")?)
             .map_err(|_| "invalid spectral cell count")?;
@@ -139,6 +156,7 @@ pub fn decode(
             .chain(&lon)
             .chain(&values)
             .any(|v| !v.is_finite())
+            || lat.iter().any(|&v| !(-90.0..=90.0).contains(&v))
         {
             return Err("expanded CAMS contains missing/nonfinite coordinates or values".into());
         }
@@ -151,7 +169,8 @@ pub fn decode(
         }
         let (lower, upper) = match kind {
             Field::Aod(_) => (0.0, 10.0),
-            Field::Extinction(_) => (0.0, f64::INFINITY),
+            // Reject finite GRIB missing sentinels (e.g. 9999 / 1e20 m^-1) while remaining far above atmospheric extinction.
+            Field::Extinction(_) => (0.0, 10.0),
             Field::Ssa => (0.0, 1.0),
             Field::Asymmetry => (-1.0, 1.0),
         };
@@ -250,6 +269,8 @@ impl Optics {
                 .iter()
                 .chain([&elevation, &angle])
                 .any(|v| !v.is_finite())
+            || !(-90.0..=90.0).contains(&observer[0])
+            || !(-90.0..=90.0).contains(&elevation)
         {
             return Err(
                 "spectral diagnostics require bounded wavelengths and finite geometry".into(),
@@ -339,5 +360,30 @@ mod tests {
         assert!(field("aodinvalid").is_none());
         assert!(!LEVELS.contains(&950));
         assert!(!LEVELS.contains(&800));
+    }
+
+    #[test]
+    fn diagnose_rejects_out_of_range_observer_latitude_or_solar_elevation() {
+        let mut aod = BTreeMap::new();
+        for w in AOD_WAVELENGTHS {
+            aod.insert(w, vec![0.15]);
+        }
+        let mut extinction = BTreeMap::new();
+        for w in EXTINCTION_WAVELENGTHS {
+            extinction.insert(w, vec![1e-5; 8]);
+        }
+        let optics = Optics {
+            latitudes: vec![30.0],
+            longitudes: vec![120.0],
+            aod,
+            aod_order: AOD_WAVELENGTHS.to_vec(),
+            extinction,
+            ssa: vec![0.92],
+            asymmetry: vec![0.68],
+            valid_time: None,
+        };
+        assert!(optics.diagnose([30.0, 120.0], &[550.0], 5.0, 30.0).is_ok());
+        assert!(optics.diagnose([95.0, 120.0], &[550.0], 5.0, 30.0).is_err());
+        assert!(optics.diagnose([30.0, 120.0], &[550.0], -95.0, 30.0).is_err());
     }
 }

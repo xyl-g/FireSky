@@ -51,6 +51,14 @@ pub fn read(path: &Path) -> Result<Prepared, String> {
             if point.timezone_name.len() > 128 {
                 return Err("timezone name exceeds limit".to_string());
             }
+            if !point.lat.is_finite()
+                || !(-90.0..=90.0).contains(&point.lat)
+                || !point.lon.is_finite()
+                || !(-180.0..=180.0).contains(&point.lon)
+                || !point.elevation_m.is_finite()
+            {
+                return Err("regional observer coordinates or elevation are invalid".to_string());
+            }
             Ok(Point {
                 lat: point.lat,
                 lon: point.lon,
@@ -109,7 +117,7 @@ pub fn prepare_file(path: &Path, output: &Path) -> Result<PathBuf, String> {
         "force_anchor_valid":true,
         "local_aod":"placeholder-0.12-requires-CAMS-before-scoring",
     });
-    let expected_size = prepared.source.bytes;
+    let expected_source = prepared.source.clone();
     let mut writer = BundleWriter::create(output, "regional-solar-v1", prepared.source, metadata)?;
     writer.f32(
         "observers",
@@ -144,8 +152,7 @@ pub fn prepare_file(path: &Path, output: &Path) -> Result<PathBuf, String> {
             samples.iter().flat_map(|row| *row),
         )?;
     }
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !metadata.file_type().is_file() || metadata.len() != expected_size {
+    if crate::tensor_bundle::source_identity(path)? != expected_source {
         return Err("regional source changed before publication".into());
     }
     writer.commit(path)

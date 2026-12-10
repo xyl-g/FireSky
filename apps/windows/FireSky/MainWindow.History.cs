@@ -105,9 +105,13 @@ public sealed partial class MainWindow
     private void RenderTaskHistory()
     {
         HistoryCaption.Text = taskHistoryLoaded
-            ? $"最近 {taskHistory.Count} 项 · 共 {taskHistoryTotal} 项"
+            ? (L10n.IsEnglish
+                ? $"Latest {taskHistory.Count} · Total {taskHistoryTotal}"
+                : $"最近 {taskHistory.Count} 项 · 共 {taskHistoryTotal} 项")
             : L10n.T("记录数据检查、准备、预测和下载探测任务");
-        HistoryIssues.Text = taskHistoryIssues > 0 ? $"{taskHistoryIssues} 项无法核验" : "";
+        HistoryIssues.Text = taskHistoryIssues > 0
+            ? (L10n.IsEnglish ? $"{taskHistoryIssues} unverified" : $"{taskHistoryIssues} 项无法核验")
+            : "";
         HistoryIssues.Visibility = taskHistoryIssues > 0 ? Visibility.Visible : Visibility.Collapsed;
         HistoryLoadingPanel.Visibility = taskHistoryLoading && taskHistory.Count == 0
             ? Visibility.Visible : Visibility.Collapsed;
@@ -173,7 +177,7 @@ public sealed partial class MainWindow
         if (item.Status == "running" && DoubleValue(item.Progress["percent"]) is { } percent)
             metaLine.Children.Add(new TextBlock
             {
-                Text = $"{percent:0}%", FontSize = 10, Opacity = .6,
+                Text = $"{Math.Clamp(percent, 0, 100):0}%", FontSize = 10, Opacity = .6,
                 VerticalAlignment = VerticalAlignment.Center,
             });
         if (item.Status == "interrupted")
@@ -474,7 +478,7 @@ public sealed partial class MainWindow
         Row(L10n.T("创建时间"), HistoryTime.Text(item.CreatedAtUtc), $"UTC：{item.CreatedAtUtc}");
         Row(L10n.T("更新时间"), HistoryTime.Text(item.UpdatedAtUtc), $"UTC：{item.UpdatedAtUtc}");
         if (item.Status == "running" && DoubleValue(item.Progress["percent"]) is { } percent)
-            Row(L10n.T("进度"), $"{percent:0}%");
+            Row(L10n.T("进度"), $"{Math.Clamp(percent, 0, 100):0}%");
         if (item.CancelRequested) Row(L10n.T("取消"), L10n.T("已请求取消，等待任务停止"));
         if (item.CanRestoreResult) Row(L10n.T("恢复"), L10n.T("可从已发布快照恢复本任务结果"));
         if (item.RetryPayload != null) Row(L10n.T("重试"), L10n.T("可恢复参数并重新检查数据"));
@@ -485,37 +489,21 @@ public sealed partial class MainWindow
     {
         if (HistoryDetailActionsPanel == null) return;
         HistoryDetailActionsPanel.Children.Clear();
-        var htmlPath = Text(item.ResultRef, "html_report_path");
-        var hasReportFile = htmlPath.Length > 0 && File.Exists(htmlPath);
-        if (!item.CanRestoreResult && !hasReportFile)
+        if (!item.CanRestoreResult)
         {
             HistoryDetailActionsPanel.Visibility = Visibility.Collapsed;
             return;
         }
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        if (item.CanRestoreResult)
+        var viewResult = new Button
         {
-            var viewResult = new Button
-            {
-                Content = L10n.T("查看该次结果"),
-                Style = (Style)Application.Current.Resources["AccentButtonStyle"],
-                Padding = new Thickness(12, 5, 12, 5),
-                IsEnabled = !busy && restoringTaskHistoryId.Length == 0,
-            };
-            viewResult.Click += (_, _) => _ = ConfirmRestoreTaskResult(item);
-            row.Children.Add(viewResult);
-        }
-        if (hasReportFile)
-        {
-            var openReport = new Button
-            {
-                Content = L10n.T("完整报告"),
-                Padding = new Thickness(10, 5, 10, 5),
-            };
-            openReport.Click += (_, _) => System.Diagnostics.Process.Start(
-                new System.Diagnostics.ProcessStartInfo(htmlPath) { UseShellExecute = true });
-            row.Children.Add(openReport);
-        }
+            Content = L10n.T("查看该次结果"),
+            Style = (Style)Application.Current.Resources["AccentButtonStyle"],
+            Padding = new Thickness(12, 5, 12, 5),
+            IsEnabled = !busy && restoringTaskHistoryId.Length == 0,
+        };
+        viewResult.Click += (_, _) => _ = ConfirmRestoreTaskResult(item);
+        row.Children.Add(viewResult);
         HistoryDetailActionsPanel.Children.Add(row);
         HistoryDetailActionsPanel.Visibility = Visibility.Visible;
     }
@@ -646,9 +634,10 @@ public sealed partial class MainWindow
     private void ApplyRetryPayload(JsonObject payload, string kind)
     {
         if (StringOrNull(payload["name"]) is { } name) LocationName.Text = name;
-        if (DoubleValue(payload["lat"]) is { } lat) Latitude.Value = lat;
-        if (DoubleValue(payload["lon"]) is { } lon) Longitude.Value = lon;
-        if (DoubleValue(payload["elevation_m"]) is { } elevation) Elevation.Value = elevation;
+        if (DoubleValue(payload["lat"]) is { } lat && lat is >= -90 and <= 90) Latitude.Value = lat;
+        if (DoubleValue(payload["lon"]) is { } lon && lon is >= -180 and <= 180) Longitude.Value = lon;
+        if (DoubleValue(payload["elevation_m"]) is { } elevation && elevation is >= -500 and <= 10_000)
+            Elevation.Value = elevation;
         if (StringOrNull(payload["timezone_name"]) is { } timezone) Timezone.Text = timezone;
         if (StringOrNull(payload["target_date"]) is { } date
             && DateTimeOffset.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture,
@@ -676,15 +665,18 @@ public sealed partial class MainWindow
         {
             selectedRegions.Clear();
             foreach (var region in payload["regions"] as JsonArray ?? [])
-                if (region?.GetValue<string>() is { Length: > 0 } code && code != "custom")
+                if (StringOrNull(region) is { Length: > 0 } code && code != "custom")
                     selectedRegions.Add(code);
             customRegion = (payload["regions"] as JsonArray)?.Any(node =>
-                node?.GetValue<string>() == "custom") == true;
+                StringOrNull(node) == "custom") == true;
             CustomRegionToggle.IsChecked = customRegion;
             RenderRegionPresetsChecks();
             if (payload["custom_bounds"] is JsonObject bounds
-                && DoubleValue(bounds["west"]) is { } west && DoubleValue(bounds["east"]) is { } east
-                && DoubleValue(bounds["south"]) is { } south && DoubleValue(bounds["north"]) is { } north)
+                && DoubleValue(bounds["west"]) is { } west && west is >= -180 and <= 180
+                && DoubleValue(bounds["east"]) is { } east && east is >= -180 and <= 180
+                && DoubleValue(bounds["south"]) is { } south && south is >= -90 and <= 90
+                && DoubleValue(bounds["north"]) is { } north && north is >= -90 and <= 90
+                && north > south)
             {
                 suppressDraftEvents = true;
                 try
@@ -745,6 +737,7 @@ public sealed partial class MainWindow
                 || !IsTaskTimestamp(createdAt)
                 || StringOrNull(value["updated_at_utc"]) is not { } updatedAt
                 || !IsTaskTimestamp(updatedAt)
+                || BoolValue(value, "cancel_requested") is not { } cancelRequested
                 || Integer(value, "event_seq") is not { } eventSeq || eventSeq < 1)
                 return null;
             string retryKind = "";
@@ -761,7 +754,7 @@ public sealed partial class MainWindow
             {
                 TaskId = taskId, Method = method, Status = status,
                 CreatedAtUtc = createdAt, UpdatedAtUtc = updatedAt,
-                CancelRequested = BoolValue(value, "cancel_requested") == true,
+                CancelRequested = cancelRequested,
                 EventSeq = eventSeq, RetryKind = retryKind, RetryPayload = retryPayload,
                 ResultRef = value["result_ref"] as JsonObject,
                 Progress = value["progress"] as JsonObject ?? new JsonObject(),
@@ -803,7 +796,7 @@ public sealed partial class MainWindow
                 if (name == null && RetryPayload["regions"] is JsonArray regions
                     && regions.All(node => node is JsonValue value
                         && value.GetValueKind() == JsonValueKind.String))
-                    name = string.Join("、", regions.Select(node => StringOf(node))
+                    name = string.Join(L10n.IsEnglish ? ", " : "、", regions.Select(node => StringOf(node))
                         .Where(text => text.Length > 0));
                 var date = StringOf(RetryPayload["target_date"]);
                 var phenomenon = StringOf(RetryPayload["phenomenon"]) switch
@@ -821,8 +814,8 @@ public sealed partial class MainWindow
             Status == "done"
             && ResultRef?["snapshot"] is JsonObject snapshot
             && StringOf(snapshot["contract"]) == "firesky-result-snapshot-v1"
-            && snapshot["sha256"] is JsonValue sha
-            && sha.GetValueKind() == JsonValueKind.String;
+            && StringOrNull(snapshot["sha256"]) is { } sha
+            && IsHex64(sha);
     }
 
     internal sealed class TaskEvent
@@ -848,7 +841,7 @@ public sealed partial class MainWindow
                     if (StringOrNull(node) is { } text && text.Length > 0)
                         values.Add(text.Length > 128 ? text.Substring(0, 128) : text);
                 if (DoubleValue(Data["percent"]) is { } percent)
-                    values.Add($"{percent:0}%");
+                    values.Add($"{Math.Clamp(percent, 0, 100):0}%");
                 return string.Join(" · ", values);
             }
         }

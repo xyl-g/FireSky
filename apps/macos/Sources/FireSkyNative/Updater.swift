@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundation
 import CryptoKit
 import Foundation
 
@@ -22,7 +23,7 @@ final class Updater: ObservableObject {
         let checksumURL: URL?
     }
 
-    static let repository = "xyl-g/FireSky"
+    nonisolated static let repository = "xyl-g/FireSky"
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var info: Info?
@@ -57,17 +58,96 @@ final class Updater: ObservableObject {
         "FireSky-\(version)-macos-\(architecture).dmg"
     }
 
-    /// 语义化版本比较（逐段数值，缺失段按 0）；与 AppDelegate 共用。
+    /// 校验 Release 资产地址必须为官方仓库 GitHub HTTPS 下载路径，防止重定向/代理篡改或非 HTTPS 协议注入。
+    nonisolated static func isTrustedReleaseAssetURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "github.com",
+              url.port == nil || url.port == 443,
+              url.user == nil,
+              url.password == nil,
+              url.fragment == nil,
+              !url.pathComponents.contains("..") else {
+            return false
+        }
+        let expectedPrefix = "/\(repository.lowercased())/releases/download/"
+        let normalizedPath = url.standardized.path.lowercased()
+        return normalizedPath.hasPrefix(expectedPrefix) && normalizedPath.count > expectedPrefix.count
+    }
+
+    /// 校验更新器允许跟随的 GitHub HTTPS 重定向主机（对齐 Windows Updater.cs 与 Android AppUpdater.kt）。
+    nonisolated static func isTrustedGitHubRedirectURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let rawHost = url.host?.lowercased(),
+              !rawHost.isEmpty,
+              url.port == nil || url.port == 443,
+              url.user == nil,
+              url.password == nil,
+              url.fragment == nil else {
+            return false
+        }
+        return rawHost == "github.com"
+            || rawHost.hasSuffix(".github.com")
+            || rawHost == "githubusercontent.com"
+            || rawHost.hasSuffix(".githubusercontent.com")
+    }
+
+    /// 从 `SHA256SUMS.txt` 提取指定资产的小写 64 位 SHA-256 摘要（兼容 CRLF、制表符、`*` 二进制前缀与相对路径前缀）。
+    nonisolated static func checksumRow(in checksumsText: String, assetName: String) -> String? {
+        for rawLine in checksumsText.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let parts = line.split(maxSplits: 1, omittingEmptySubsequences: true) {
+                $0 == " " || $0 == "\t"
+            }
+            guard parts.count >= 2 else { continue }
+            let hash = parts[0].lowercased()
+            guard hash.count == 64,
+                  hash.unicodeScalars.allSatisfy({ ($0.value >= 48 && $0.value <= 57) || ($0.value >= 97 && $0.value <= 102) }) else {
+                continue
+            }
+            var rawName = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawName.hasPrefix("*") {
+                rawName.removeFirst()
+            }
+            let normalizedName = rawName.replacingOccurrences(of: "\\", with: "/")
+            let fileName = normalizedName.split(separator: "/").last.map(String.init) ?? normalizedName
+            if fileName == assetName {
+                return hash
+            }
+        }
+        return nil
+    }
+
+    /// 语义化版本比较（剥离 v 前缀、+build 元数据与 -prerelease 后缀；同主版本下预发布 < 正式版）；与 AppDelegate 共用。
     nonisolated static func compareVersions(_ left: String, _ right: String) -> ComparisonResult {
-        var leftParts = left.split(separator: ".").map { Int($0) ?? 0 }
-        var rightParts = right.split(separator: ".").map { Int($0) ?? 0 }
+        func parse(_ raw: String) -> (core: [Int], prerelease: String?) {
+            let normalized = normalizeTag(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+            let withoutBuild = normalized.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? normalized
+            let dashParts = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            let coreText = dashParts.first.map(String.init) ?? ""
+            let prerelease = dashParts.count > 1 && !dashParts[1].isEmpty ? String(dashParts[1]) : nil
+            let numbers = coreText.split(separator: ".").map { segment -> Int in
+                let digits = segment.prefix(while: \.isNumber)
+                return Int(digits) ?? 0
+            }
+            return (numbers, prerelease)
+        }
+        let lhs = parse(left)
+        let rhs = parse(right)
+        var leftParts = lhs.core
+        var rightParts = rhs.core
         while leftParts.count < rightParts.count { leftParts.append(0) }
         while rightParts.count < leftParts.count { rightParts.append(0) }
         for (l, r) in zip(leftParts, rightParts) {
             if l < r { return .orderedAscending }
             if l > r { return .orderedDescending }
         }
-        return .orderedSame
+        switch (lhs.prerelease, rhs.prerelease) {
+        case (nil, nil): return .orderedSame
+        case (.some, nil): return .orderedAscending
+        case (nil, .some): return .orderedDescending
+        case let (.some(lp), .some(rp)): return lp.localizedStandardCompare(rp)
+        }
     }
 
     /// 当前机器架构（arm64 / x86_64）。
@@ -96,17 +176,25 @@ final class Updater: ObservableObject {
         guard let asset = assets.first(where: { $0["name"] as? String == wanted }),
               let urlString = asset["browser_download_url"] as? String,
               let assetURL = URL(string: urlString),
-              urlString.contains("/releases/download/") else {
+              isTrustedReleaseAssetURL(assetURL) else {
             return nil
         }
-        let checksumURL = assets
+        let rawChecksumURL = assets
             .first(where: { $0["name"] as? String == "SHA256SUMS.txt" })
             .flatMap { ($0["browser_download_url"] as? String).flatMap(URL.init(string:)) }
+        let checksumURL = rawChecksumURL.flatMap { isTrustedReleaseAssetURL($0) ? $0 : nil }
         let body = release["body"] as? String ?? ""
+        let assetBytes: Int64 = {
+            guard let sizeNum = asset["size"] as? NSNumber,
+                  CFGetTypeID(sizeNum) != CFBooleanGetTypeID() else { return 0 }
+            let raw = sizeNum.doubleValue
+            guard raw.isFinite, raw >= 0, raw < 9_223_372_036_854_775_808.0 else { return 0 }
+            return Int64(raw.rounded())
+        }()
         return Info(version: version,
                     notes: String(body.prefix(1200)),
                     assetURL: assetURL,
-                    assetBytes: (asset["size"] as? NSNumber)?.int64Value ?? 0,
+                    assetBytes: assetBytes,
                     checksumURL: checksumURL)
     }
 
@@ -159,12 +247,22 @@ final class Updater: ObservableObject {
     }
 
     private func makeSession() -> URLSession {
-        URLSession(configuration: makeSessionConfiguration())
+        URLSession(
+            configuration: makeSessionConfiguration(),
+            delegate: TrustedGitHubRedirectDelegate(),
+            delegateQueue: nil
+        )
     }
 
     func openDownloadInBrowser() {
         let fallback = URL(string: "https://github.com/\(Self.repository)/releases/latest")!
-        NSWorkspace.shared.open(info?.assetURL ?? fallback)
+        let target: URL
+        if let candidate = info?.assetURL, Self.isTrustedReleaseAssetURL(candidate) {
+            target = candidate
+        } else {
+            target = fallback
+        }
+        NSWorkspace.shared.open(target)
     }
 
     // MARK: - 检查
@@ -178,10 +276,12 @@ final class Updater: ObservableObject {
             message = ""
             do {
                 let info = try await fetchLatestRelease()
+                try Task.checkCancellation()
+                guard phase == .checking else { return }
                 guard let info else {
                     phase = .current
                     let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-                    message = "已是最新版本（\(current)）。"
+                    message = L10n.text("已是最新版本（\(current)）。", "You're up to date (\(current)).")
                     return
                 }
                 self.info = info
@@ -309,7 +409,7 @@ final class Updater: ObservableObject {
             } catch is CancellationError {
                 bytesPerSecond = 0
                 phase = .available
-                message = "已取消下载；未安装任何内容。"
+                message = L10n.text("已取消下载；未安装任何内容。", "Download cancelled; nothing was installed.")
             } catch {
                 bytesPerSecond = 0
                 phase = .failed
@@ -362,18 +462,37 @@ final class Updater: ObservableObject {
         """
         relay.arguments = ["-c", script, "_", String(pid), appURL.path]
         relay.standardInput = FileHandle.nullDevice
-        let logs = FileManager.default.homeDirectoryForCurrentUser
+        let fm = FileManager.default
+        let logs = fm.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/FireSky", isDirectory: true)
-        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        try fm.createDirectory(at: logs, withIntermediateDirectories: true)
         let logURL = logs.appendingPathComponent("updater-relaunch.log")
-        if !FileManager.default.fileExists(atPath: logURL.path) {
-            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        var useLogFile = (try? fm.attributesOfItem(atPath: logs.path)[.type] as? FileAttributeType) == .typeDirectory
+        if useLogFile, let attrs = try? fm.attributesOfItem(atPath: logURL.path) {
+            if attrs[.type] as? FileAttributeType != .typeRegular {
+                useLogFile = false
+            } else if let size = (attrs[.size] as? NSNumber)?.uint64Value,
+                      size >= 2 * 1024 * 1024 {
+                let rotated = logs.appendingPathComponent("updater-relaunch.log.1")
+                try? fm.removeItem(at: rotated)
+                try? fm.moveItem(at: logURL, to: rotated)
+            }
         }
-        let log = try FileHandle(forWritingTo: logURL)
-        defer { try? log.close() }
-        try log.seekToEnd()
-        relay.standardOutput = log
-        relay.standardError = log
+        if useLogFile {
+            if !fm.fileExists(atPath: logURL.path) {
+                fm.createFile(atPath: logURL.path, contents: nil)
+            }
+            if let log = try? FileHandle(forWritingTo: logURL) {
+                defer { try? log.close() }
+                _ = try? log.seekToEnd()
+                relay.standardOutput = log
+                relay.standardError = log
+                try relay.run()
+                return
+            }
+        }
+        relay.standardOutput = FileHandle.nullDevice
+        relay.standardError = FileHandle.nullDevice
         try relay.run()
     }
 
@@ -403,9 +522,14 @@ final class Updater: ObservableObject {
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 600
 
-        let archive = FileManager.default.temporaryDirectory
-            .appendingPathComponent("firesky-update-\(info.version).dmg")
-        try? FileManager.default.removeItem(at: archive)
+        let stagingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("firesky-update-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: stagingDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let archive = stagingDir.appendingPathComponent("FireSky-\(info.version).dmg")
 
         let delegate = DMGDownloadDelegate(
             destination: archive,
@@ -443,38 +567,37 @@ final class Updater: ObservableObject {
         var verified = false
         defer {
             if !verified {
-                try? FileManager.default.removeItem(at: archive)
+                try? FileManager.default.removeItem(at: archive.deletingLastPathComponent())
             }
         }
         guard let checksumURL = info.checksumURL else {
-            throw UpdateError.network("该版本缺少 SHA256SUMS.txt 校验文件，已放弃安装")
+            throw UpdateError.network(L10n.text(
+                "该版本缺少 SHA256SUMS.txt 校验文件，已放弃安装",
+                "Missing SHA256SUMS.txt checksum file; installation aborted"
+            ))
         }
         let request = URLRequest(url: checksumURL, timeoutInterval: 30)
         let session = makeSession()
         defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw UpdateError.network("无法获取 SHA256SUMS.txt 进行校验")
+            throw UpdateError.network(L10n.text(
+                "无法获取 SHA256SUMS.txt 进行校验",
+                "Failed to download SHA256SUMS.txt for verification"
+            ))
         }
         let text = String(decoding: data, as: UTF8.self)
-        let expected = text
-            .split(separator: "\n")
-            .compactMap { line -> String? in
-                let parts = line.split(separator: " ", omittingEmptySubsequences: true)
-                guard parts.count >= 2 else { return nil }
-                let name = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "*"))
-                return name == Self.assetName(version: info.version,
-                                              architecture: Self.machineArchitecture())
-                    ? String(parts[0]) : nil
-            }
-            .first
-        guard let expected, !expected.isEmpty else {
-            throw UpdateError.network("SHA256SUMS.txt 中没有本架构安装包的校验和")
+        let wantedAsset = Self.assetName(version: info.version, architecture: Self.machineArchitecture())
+        guard let expected = Self.checksumRow(in: text, assetName: wantedAsset) else {
+            throw UpdateError.network(L10n.text(
+                "SHA256SUMS.txt 中没有本架构安装包的校验和",
+                "SHA256SUMS.txt has no checksum entry for this architecture"
+            ))
         }
         let actual = try await Task.detached(priority: .userInitiated) {
             try Self.sha256(of: archive)
         }.value
-        guard actual == expected.lowercased() else {
+        guard actual == expected else {
             throw UpdateError.checksum
         }
         verified = true
@@ -499,10 +622,10 @@ final class Updater: ObservableObject {
     private func installArchive(_ archive: URL, version: String) async throws -> URL {
         try await Task.detached(priority: .userInitiated) {
             let fileManager = FileManager.default
-            let mount = fileManager.temporaryDirectory
-                .appendingPathComponent("firesky-update-mount-\(version)")
-            try? fileManager.removeItem(at: mount)
-            try fileManager.createDirectory(at: mount, withIntermediateDirectories: true)
+            let stagingDir = archive.deletingLastPathComponent()
+            let mount = stagingDir.appendingPathComponent("mount", isDirectory: true)
+            try fileManager.createDirectory(at: mount, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
             func hdiutil(_ arguments: [String]) throws {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
@@ -512,19 +635,20 @@ final class Updater: ObservableObject {
                 try process.run()
                 process.waitUntilExit()
                 guard process.terminationStatus == 0 else {
-                    throw UpdateError.network("hdiutil \(arguments.first ?? "") 失败")
+                    throw UpdateError.network(L10n.text("hdiutil \(arguments.first ?? "") 失败",
+                                                        "hdiutil \(arguments.first ?? "") failed"))
                 }
             }
             defer {
                 try? fileManager.removeItem(at: mount)
-                try? fileManager.removeItem(at: archive)
+                try? fileManager.removeItem(at: stagingDir)
             }
-            try hdiutil(["attach", archive.path, "-nobrowse", "-readonly",
+            try hdiutil(["attach", archive.path, "-nobrowse", "-noautoopen", "-readonly",
                          "-mountpoint", mount.path])
             defer { try? hdiutil(["detach", mount.path, "-force"]) }
             let mounted = mount.appendingPathComponent("FireSky.app")
             guard fileManager.fileExists(atPath: mounted.appendingPathComponent("Contents/MacOS/FireSky").path) else {
-                throw UpdateError.network("安装包内未找到 FireSky.app")
+                throw UpdateError.network(L10n.text("安装包内未找到 FireSky.app", "FireSky.app not found in disk image"))
             }
             let destination = fileManager.urls(for: .applicationDirectory, in: .localDomainMask)[0]
                 .appendingPathComponent("FireSky.app")
@@ -533,12 +657,14 @@ final class Updater: ObservableObject {
                 do {
                     try fileManager.trashItem(at: destination, resultingItemURL: &trashedURL)
                 } catch {
-                    throw UpdateError.install("无法移走旧版本：\(error.localizedDescription)")
+                    throw UpdateError.install(L10n.text("无法移走旧版本：\(error.localizedDescription)",
+                                                        "Cannot move previous version to Trash: \(error.localizedDescription)"))
                 }
             }
             do {
                 try fileManager.copyItem(at: mounted, to: destination)
             } catch {
+                try? fileManager.removeItem(at: destination)
                 if let backup = trashedURL as URL? {
                     try? fileManager.moveItem(at: backup, to: destination)
                 }
@@ -551,15 +677,19 @@ final class Updater: ObservableObject {
     private func friendlyUpdateError(_ error: Error) -> String {
         switch error {
         case UpdateError.checksum:
-            return "安装包校验和不匹配，已放弃安装；请到 GitHub Releases 手动下载。"
+            return L10n.text("安装包校验和不匹配，已放弃安装；请到 GitHub Releases 手动下载。",
+                             "Checksum mismatch; installation aborted. Please download manually from GitHub Releases.")
         case UpdateError.network(let detail):
-            let description = detail.lowercased().contains("timed out")
+            let isConn = detail.lowercased().contains("timed out")
                 || detail.lowercased().contains("connection")
-                ? "无法连接 GitHub（检查网络或系统代理设置）。\(detail)"
+            let description = isConn
+                ? L10n.text("无法连接 GitHub（检查网络或系统代理设置）。\(detail)",
+                            "Cannot reach GitHub (check network or proxy settings). \(detail)")
                 : detail
-            return "更新检查/下载失败：\(description)"
+            return L10n.text("更新检查/下载失败：\(description)", "Update check/download failed: \(description)")
         case UpdateError.install(let detail):
-            return "安装失败：\(detail)。可到 GitHub Releases 手动下载 DMG 拖拽安装。"
+            return L10n.text("安装失败：\(detail)。可到 GitHub Releases 手动下载 DMG 拖拽安装。",
+                             "Installation failed: \(detail). You can manually download the DMG from GitHub Releases.")
         default:
             return error.localizedDescription
         }
@@ -577,6 +707,23 @@ enum UpdateError: LocalizedError {
         case .checksum: "SHA256 校验不匹配"
         case .install(let detail): detail
         }
+    }
+}
+
+private final class TrustedGitHubRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url, Updater.isTrustedGitHubRedirectURL(nextURL) else {
+            task.cancel()
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }
 
@@ -614,6 +761,7 @@ private final class DMGDownloadDelegate: NSObject, URLSessionDownloadDelegate, @
             lock.unlock()
             task.cancel()
             session.invalidateAndCancel()
+            try? FileManager.default.removeItem(at: destination.deletingLastPathComponent())
             continuation.resume(throwing: CancellationError())
             return
         }
@@ -634,6 +782,27 @@ private final class DMGDownloadDelegate: NSObject, URLSessionDownloadDelegate, @
         lock.unlock()
         currentTask?.cancel()
         cont?.resume(throwing: CancellationError())
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url, Updater.isTrustedGitHubRedirectURL(nextURL) else {
+            lock.lock()
+            recordedError = UpdateError.network(L10n.text(
+                "拒绝重定向至不受信任的更新地址",
+                "Refused redirect to an untrusted update URL"
+            ))
+            lock.unlock()
+            task.cancel()
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 
     func urlSession(
@@ -693,6 +862,7 @@ private final class DMGDownloadDelegate: NSObject, URLSessionDownloadDelegate, @
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         session.finishTasksAndInvalidate()
+        let stagingDir = destination.deletingLastPathComponent()
 
         lock.lock()
         let wasCancelled = cancelled
@@ -702,24 +872,33 @@ private final class DMGDownloadDelegate: NSObject, URLSessionDownloadDelegate, @
         continuation = nil
         lock.unlock()
 
-        guard let cont else { return }
+        guard let cont else {
+            try? FileManager.default.removeItem(at: stagingDir)
+            return
+        }
 
-        if wasCancelled || (error as? URLError)?.code == .cancelled {
-            try? FileManager.default.removeItem(at: destination)
+        if wasCancelled {
+            try? FileManager.default.removeItem(at: stagingDir)
+            cont.resume(throwing: CancellationError())
+            return
+        }
+        if let recErr {
+            try? FileManager.default.removeItem(at: stagingDir)
+            cont.resume(throwing: recErr)
+            return
+        }
+        if (error as? URLError)?.code == .cancelled {
+            try? FileManager.default.removeItem(at: stagingDir)
             cont.resume(throwing: CancellationError())
             return
         }
         if let error {
-            try? FileManager.default.removeItem(at: destination)
+            try? FileManager.default.removeItem(at: stagingDir)
             cont.resume(throwing: error)
             return
         }
-        if let recErr {
-            try? FileManager.default.removeItem(at: destination)
-            cont.resume(throwing: recErr)
-            return
-        }
         guard let moved else {
+            try? FileManager.default.removeItem(at: stagingDir)
             cont.resume(throwing: UpdateError.network("下载未生成临时文件"))
             return
         }
@@ -728,7 +907,7 @@ private final class DMGDownloadDelegate: NSObject, URLSessionDownloadDelegate, @
         let responseExpected = (task.response as? HTTPURLResponse)?.expectedContentLength ?? -1
         let expectedTotal = responseExpected > 0 ? responseExpected : expectedSizeHint
         if expectedTotal > 0 && actualBytes != expectedTotal {
-            try? FileManager.default.removeItem(at: moved)
+            try? FileManager.default.removeItem(at: stagingDir)
             cont.resume(throwing: UpdateError.network("下载不完整（\(actualBytes)/\(expectedTotal) 字节）"))
             return
         }

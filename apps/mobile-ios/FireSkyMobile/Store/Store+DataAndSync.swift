@@ -78,8 +78,12 @@ extension Store {
             date = day
         }
         if let value = payload["phenomenon"] as? String { phenomenon = value }
-        if let value = payload["ecmwf_source"] as? String { ecmwfSource = value }
-        if let value = payload["aerosol_source"] as? String, ["cams", "geos-fp"].contains(value) { aerosolSource = value }
+        do {
+            syncingServerSourceDefaults = true
+            defer { syncingServerSourceDefaults = false }
+            if let value = payload["ecmwf_source"] as? String { ecmwfSource = value }
+            if let value = payload["aerosol_source"] as? String, ["cams", "geos-fp"].contains(value) { aerosolSource = value }
+        }
         if kind == .regional {
             if let model = payload["model_source"] as? String, ["gfs", "ec"].contains(model) {
                 regionalModel = model
@@ -706,6 +710,24 @@ extension Store {
         dataSyncRetentionConfigured = response["retention_configured"] as? Bool ?? false
         dataSyncState = (response["state"] as? JSONObject)?["sources"] as? JSONObject ?? [:]
         dataSyncLoaded = true
+
+        let defaults = UserDefaults.standard
+        syncingServerSourceDefaults = true
+        defer { syncingServerSourceDefaults = false }
+        if defaults.object(forKey: "ecmwfSource") == nil,
+           let serverEc = settings["ecmwf_source"] as? String,
+           ["ecmwf", "aws", "google"].contains(serverEc),
+           serverEc != ecmwfSource {
+            ecmwfSource = serverEc
+        }
+        if defaults.object(forKey: "aerosolSource") == nil {
+            if let serverAerosol = settings["aerosol_source"] as? String,
+               ["cams", "geos-fp"].contains(serverAerosol) {
+                if serverAerosol != aerosolSource { aerosolSource = serverAerosol }
+            } else if isRemoteMode, camsConfiguration?["configured"] as? Bool == false, aerosolSource != "geos-fp" {
+                aerosolSource = "geos-fp"
+            }
+        }
     }
 
     private func dataSyncNumberText(_ value: Any?) -> String {
@@ -826,7 +848,11 @@ extension Store {
             case "in_progress": text = "后台同步中"
             default: text = status.isEmpty ? "无结果" : status
             }
-            return "\(labels[name] ?? name) \(text)"
+            let rowAerosolSource = (row["aerosol_source"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let label = (name == "cams" && (rowAerosolSource == "geos-fp" || (rowAerosolSource == nil && usesGeosFP)))
+                ? "GEOS-FP"
+                : (labels[name] ?? name)
+            return "\(label) \(text)"
         }
         return parts.isEmpty ? "立即同步结束，没有可同步的数据源。" : "立即同步结束：" + parts.joined(separator: "、")
     }

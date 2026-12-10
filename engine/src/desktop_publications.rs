@@ -19,6 +19,7 @@ use std::{
 };
 
 const CACHE_TTL: StdDuration = StdDuration::from_secs(300);
+const MAX_CACHE_ENTRIES: usize = 128;
 const GFS_PROBE_HOUR: u32 = 6;
 const MAX_TIMEOUT_SECONDS: f64 = 60.0;
 const GFS_BASE: &str = "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod";
@@ -334,6 +335,12 @@ fn cached(source: &str, now: DateTime<Utc>) -> Option<Value> {
     None
 }
 
+fn evict(source: &str, now: DateTime<Utc>) {
+    let key = format!("{source}:{}", now.format("%Y%m%d%H"));
+    let mut values = cache().lock().unwrap_or_else(|e| e.into_inner());
+    values.remove(&key);
+}
+
 fn store(source: &str, now: DateTime<Utc>, value: Value) -> Value {
     if value["verified"] != true {
         return value;
@@ -341,6 +348,15 @@ fn store(source: &str, now: DateTime<Utc>, value: Value) -> Value {
     let key = format!("{source}:{}", now.format("%Y%m%d%H"));
     let mut values = cache().lock().unwrap_or_else(|e| e.into_inner());
     values.retain(|_, (created, _)| created.elapsed() < CACHE_TTL);
+    if !values.contains_key(&key) && values.len() >= MAX_CACHE_ENTRIES {
+        if let Some(oldest_key) = values
+            .iter()
+            .min_by_key(|(_, (created, _))| *created)
+            .map(|(k, _)| k.clone())
+        {
+            values.remove(&oldest_key);
+        }
+    }
     values.insert(key, (Instant::now(), value.clone()));
     value
 }
@@ -447,6 +463,9 @@ pub fn execute(params: Params) -> Result<Value, String> {
                         if value["verified"] == true {
                             store(&cache_key, now, value)
                         } else {
+                            if params.force_refresh {
+                                evict(&cache_key, now);
+                            }
                             value
                         }
                     };
@@ -534,8 +553,11 @@ mod tests {
         assert_eq!(result["runtime_python_used"], false);
     }
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn unverified_publications_are_never_cached_and_force_refresh_defaults_false() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let probe_time = Utc.with_ymd_and_hms(2026, 11, 18, 9, 0, 0).unwrap();
         let cycle = Utc.with_ymd_and_hms(2026, 11, 18, 0, 0, 0).unwrap();
         let unverified = store("gfs", probe_time, publication(cycle, false));
@@ -565,5 +587,23 @@ mod tests {
         assert_eq!(ecmwf_bases_for(Some("google")), vec![ECMWF_BASES[1].1]);
         assert_eq!(ecmwf_bases_for(Some("ecmwf")), vec![ECMWF_BASES[2].1]);
         assert_eq!(ecmwf_bases_for(None).len(), 3);
+    }
+
+    #[test]
+    fn force_refresh_eviction_and_cache_capacity_bound() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base_time = Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap();
+        let cycle = Utc.with_ymd_and_hms(2026, 11, 19, 18, 0, 0).unwrap();
+        store("gfs-evict-test", base_time, publication(cycle, true));
+        assert!(cached("gfs-evict-test", base_time).is_some());
+        evict("gfs-evict-test", base_time);
+        assert!(cached("gfs-evict-test", base_time).is_none());
+
+        for idx in 0..(MAX_CACHE_ENTRIES + 16) {
+            let t = base_time + Duration::hours(idx as i64);
+            store(&format!("cap-test-{idx}"), t, publication(cycle, true));
+        }
+        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.len() <= MAX_CACHE_ENTRIES);
     }
 }

@@ -26,7 +26,9 @@
  * attach 会 abort ART，必须每回调 attach/detach）。Java 异常不得穿透进
  * Rust：CallVoidMethod 后 ExceptionCheck → Describe + Clear。
  */
+#include <errno.h>
 #include <jni.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,22 +64,51 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     if (string_local == NULL) return JNI_ERR;
     g_string_class = (*env)->NewGlobalRef(env, string_local);
     (*env)->DeleteLocalRef(env, string_local);
+    if (g_string_class == NULL) return JNI_ERR;
     g_string_get_bytes =
         (*env)->GetMethodID(env, g_string_class, "getBytes", "(Ljava/nio/charset/Charset;)[B");
+    if (g_string_get_bytes == NULL || (*env)->ExceptionCheck(env)) {
+        (*env)->DeleteGlobalRef(env, g_string_class);
+        g_string_class = NULL;
+        return JNI_ERR;
+    }
     g_string_init_bytes =
         (*env)->GetMethodID(env, g_string_class, "<init>", "([BLjava/nio/charset/Charset;)V");
-    if (g_string_get_bytes == NULL || g_string_init_bytes == NULL) return JNI_ERR;
+    if (g_string_init_bytes == NULL || (*env)->ExceptionCheck(env)) {
+        (*env)->DeleteGlobalRef(env, g_string_class);
+        g_string_class = NULL;
+        g_string_get_bytes = NULL;
+        return JNI_ERR;
+    }
 
     jclass charsets_local = (*env)->FindClass(env, "java/nio/charset/StandardCharsets");
-    if (charsets_local == NULL) return JNI_ERR;
+    if (charsets_local == NULL) {
+        (*env)->DeleteGlobalRef(env, g_string_class);
+        g_string_class = NULL;
+        return JNI_ERR;
+    }
     jfieldID utf8_field = (*env)->GetStaticFieldID(
         env, charsets_local, "UTF_8", "Ljava/nio/charset/Charset;");
-    if (utf8_field == NULL) return JNI_ERR;
+    if (utf8_field == NULL) {
+        (*env)->DeleteLocalRef(env, charsets_local);
+        (*env)->DeleteGlobalRef(env, g_string_class);
+        g_string_class = NULL;
+        return JNI_ERR;
+    }
     jobject utf8_local = (*env)->GetStaticObjectField(env, charsets_local, utf8_field);
     (*env)->DeleteLocalRef(env, charsets_local);
-    if (utf8_local == NULL) return JNI_ERR;
+    if (utf8_local == NULL) {
+        (*env)->DeleteGlobalRef(env, g_string_class);
+        g_string_class = NULL;
+        return JNI_ERR;
+    }
     g_utf8_charset = (*env)->NewGlobalRef(env, utf8_local);
     (*env)->DeleteLocalRef(env, utf8_local);
+    if (g_utf8_charset == NULL) {
+        (*env)->DeleteGlobalRef(env, g_string_class);
+        g_string_class = NULL;
+        return JNI_ERR;
+    }
     return JNI_VERSION_1_6;
 }
 
@@ -91,23 +122,41 @@ static char *jstring_to_cstr(JNIEnv *env, jstring value) {
     if (value == NULL) return NULL;
     jbyteArray bytes =
         (*env)->CallObjectMethod(env, value, g_string_get_bytes, g_utf8_charset);
-    if (bytes == NULL) return NULL; /* 异常 pending */
+    if (bytes == NULL || (*env)->ExceptionCheck(env)) {
+        if (bytes != NULL) (*env)->DeleteLocalRef(env, bytes);
+        return NULL;
+    }
     jsize length = (*env)->GetArrayLength(env, bytes);
+    if (length < 0) {
+        (*env)->DeleteLocalRef(env, bytes);
+        return NULL;
+    }
     char *buffer = (char *)malloc((size_t)length + 1);
     if (buffer == NULL) {
         (*env)->DeleteLocalRef(env, bytes);
         return NULL;
     }
     (*env)->GetByteArrayRegion(env, bytes, 0, length, (jbyte *)buffer);
-    buffer[length] = '\0';
     (*env)->DeleteLocalRef(env, bytes);
+    if (length > 0 && memchr(buffer, '\0', (size_t)length) != NULL) {
+        free(buffer);
+        jclass iae = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+        if (iae != NULL) {
+            (*env)->ThrowNew(env, iae, "string must not contain NUL characters");
+            (*env)->DeleteLocalRef(env, iae);
+        }
+        return NULL;
+    }
+    buffer[length] = '\0';
     return buffer;
 }
 
-/* NUL 结尾标准 UTF-8 C 字符串 → jstring；NULL 入参返回 NULL。 */
+/* NUL 结尾标准 UTF-8 C 字符串 → jstring；NULL 入参或超 INT_MAX 返回 NULL。 */
 static jstring cstr_to_jstring(JNIEnv *env, const char *value) {
     if (value == NULL) return NULL;
-    jsize length = (jsize)strlen(value);
+    size_t raw_length = strlen(value);
+    if (raw_length > (size_t)INT_MAX) return NULL;
+    jsize length = (jsize)raw_length;
     jbyteArray bytes = (*env)->NewByteArray(env, length);
     if (bytes == NULL) return NULL;
     (*env)->SetByteArrayRegion(env, bytes, 0, length, (const jbyte *)value);
@@ -161,12 +210,21 @@ Java_com_firesky_mobile_engine_JniTransport_fsmStart(JNIEnv *env, jobject self,
                                                      jstring cache, jobject callback,
                                                      jobject userdata) {
     (void)self;
-    if (callback == NULL) return -1;
+    if (callback == NULL) {
+        /* 交由 fsm_start 记录本线程 LAST_ERROR，避免 fsmLastError 读到旧错误。 */
+        return fsm_start(NULL, NULL, NULL, NULL, NULL);
+    }
     pthread_mutex_lock(&g_lifecycle_lock);
     if (g_callback != NULL) {
-        /* 已处于运行态：不得覆写或释放正在使用的回调 GlobalRef。 */
+        /* 已处于运行态：不得覆写或释放正在使用的回调 GlobalRef，交由 fsm_start 写入 LAST_ERROR。 */
+        int dup_status = fsm_start("", NULL, NULL, frame_cb, NULL);
         pthread_mutex_unlock(&g_lifecycle_lock);
-        return -1;
+        return dup_status;
+    }
+    if (workspace == NULL) {
+        int status = fsm_start("", NULL, NULL, frame_cb, NULL);
+        pthread_mutex_unlock(&g_lifecycle_lock);
+        return status;
     }
     char *workspace_c = jstring_to_cstr(env, workspace);
     if (workspace_c == NULL || (*env)->ExceptionCheck(env)) {
@@ -213,17 +271,19 @@ Java_com_firesky_mobile_engine_JniTransport_fsmStart(JNIEnv *env, jobject self,
     /*
      * Android app 进程没有 /tmp（TMPDIR 未设置时 std::env::temp_dir() 回退
      * "/tmp"）：引擎 forecast 的 tempfile::tempdir() 会 ENOENT。把 TMPDIR
-     * 指到 <workspace>/.tmp（每次 start 幂等创建）。Rust std::env 经 getenv
-     * 读取，与 C setenv 共享同一 environ，fsm_start 前注入即可。
+     * 指到 <workspace>/.tmp（每次 start 幂等创建并经 lstat 拒绝符号链接）。
      */
     {
         size_t workspace_len = strlen(workspace_c);
-        if (workspace_len + 6 < 4096) {
+        if (workspace_len > 0 && workspace_len + 6 < 4096) {
             char tmp_path[4096];
             memcpy(tmp_path, workspace_c, workspace_len);
             memcpy(tmp_path + workspace_len, "/.tmp", 6); /* 含 NUL */
-            mkdir(tmp_path, 0700); /* EEXIST 无害；失败则引擎侧报错 */
-            setenv("TMPDIR", tmp_path, 1);
+            struct stat st;
+            if ((mkdir(tmp_path, 0700) == 0 || errno == EEXIST) &&
+                lstat(tmp_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                setenv("TMPDIR", tmp_path, 1);
+            }
         }
     }
     int status = fsm_start(workspace_c, definitions_c, cache_c, frame_cb, NULL);
@@ -245,6 +305,7 @@ Java_com_firesky_mobile_engine_JniTransport_fsmStart(JNIEnv *env, jobject self,
 JNIEXPORT jint JNICALL
 Java_com_firesky_mobile_engine_JniTransport_fsmSend(JNIEnv *env, jobject self, jstring line) {
     (void)self;
+    if (line == NULL) return fsm_send(NULL);
     char *line_c = jstring_to_cstr(env, line);
     if (line_c == NULL) return -1;
     int status = fsm_send(line_c);
@@ -256,6 +317,7 @@ JNIEXPORT jint JNICALL
 Java_com_firesky_mobile_engine_JniTransport_fsmCancel(JNIEnv *env, jobject self,
                                                       jstring request_id) {
     (void)self;
+    if (request_id == NULL) return fsm_cancel(NULL);
     char *request_id_c = jstring_to_cstr(env, request_id);
     if (request_id_c == NULL) return -1;
     int status = fsm_cancel(request_id_c);

@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import SwiftUI
 import UIKit
@@ -23,6 +24,9 @@ enum RegionalPalette {
     }
 
     static func fill(_ quality: Double) -> RegionalFill {
+        guard quality.isFinite else {
+            return RegionalFill(red: 128, green: 128, blue: 128, alpha: 90)
+        }
         let t = min(1, max(0, quality / 2.5))
         let stops: [(Double, [Double])] = [
             (0, [253, 230, 220]), (0.2, [251, 176, 122]), (0.45, [245, 124, 102]),
@@ -51,7 +55,7 @@ struct RegionalFill: Hashable {
     }
 
     var swiftUIColor: Color {
-        Color(red: Double(red) / 255, green: Double(green) / 255,
+        Color(.sRGB, red: Double(red) / 255, green: Double(green) / 255,
               blue: Double(blue) / 255, opacity: Double(alpha) / 255)
     }
 }
@@ -136,7 +140,9 @@ struct RegionalCell: Identifiable, Sendable {
     }
 
     private static func number(_ value: Any?) -> Double? {
-        guard let number = value as? NSNumber, number.doubleValue.isFinite else { return nil }
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite else { return nil }
         return number.doubleValue
     }
 }
@@ -174,13 +180,19 @@ struct RegionalModel: Sendable {
         available = report != nil && error == nil
         cycle = available ? report?["cycle_time_utc"] as? String : nil
         if available, let precisionObject = report?["precision"] as? [String: Any] {
-            let pointSpacing = (precisionObject["point_spacing_deg"] as? NSNumber)?.doubleValue
-            let modelSpacing = (precisionObject["model_grid_spacing_deg"] as? NSNumber)?.doubleValue
+            let pointSpacing = Self.number(precisionObject["point_spacing_deg"]).flatMap { $0 > 0 ? $0 : nil }
+            let modelSpacing = Self.number(precisionObject["model_grid_spacing_deg"]).flatMap { $0 > 0 ? $0 : nil }
             self.pointSpacingDeg = pointSpacing ?? 0.25
             if let pointSpacing, let modelSpacing {
-                precision = String(format: "点 %.2f° · 模型 %.2f°", pointSpacing, modelSpacing)
+                precision = String(
+                    format: L10n.text("点 %.2f° · 模型 %.2f°", "Point %.2f° · Model %.2f°"),
+                    pointSpacing, modelSpacing
+                )
             } else if let pointSpacing {
-                precision = String(format: "点 %.2f°", pointSpacing)
+                precision = String(
+                    format: L10n.text("点 %.2f°", "Point %.2f°"),
+                    pointSpacing
+                )
             } else {
                 precision = nil
             }
@@ -189,10 +201,13 @@ struct RegionalModel: Sendable {
             precision = nil
         }
         regionCount = available ? (report?["regions"] as? [Any])?.count ?? 0 : 0
-        pointCount = available ? (report?["point_count"] as? NSNumber)?.intValue ?? 0 : 0
-        successCount = available ? (report?["success_count"] as? NSNumber)?.intValue ?? 0 : 0
-        errorCount = available ? (report?["error_count"] as? NSNumber)?.intValue ?? 0 : 0
-        prefetchSeconds = available ? ((report?["timing"] as? [String: Any])?["prefetch_seconds"] as? NSNumber)?.doubleValue : nil
+        let parsedPointCount = available ? Self.nonNegativeInt(report?["point_count"]) : nil
+        let parsedSuccessCount = available ? Self.nonNegativeInt(report?["success_count"]) : nil
+        let parsedErrorCount = available ? Self.nonNegativeInt(report?["error_count"]) : nil
+        pointCount = parsedPointCount ?? 0
+        successCount = parsedSuccessCount ?? 0
+        errorCount = parsedErrorCount ?? 0
+        prefetchSeconds = available ? Self.number((report?["timing"] as? [String: Any])?["prefetch_seconds"]) : nil
         let timings = available ? (report?["timing"] as? [String: Any])?["native_timings_ms"] as? [String: Any] : nil
         nativeTimingsMS = (timings ?? [:]).compactMapValues(Self.number)
         let cache = available ? (report?["cache"] as? [String: Any]) : nil
@@ -202,6 +217,8 @@ struct RegionalModel: Sendable {
         cityRankingStatus = cityReport?["status"] as? String ?? "unavailable"
         cityRankingReason = cityReport?["reason"] as? String
 
+        let missingLabel = L10n.text("缺测", "Missing")
+        let unfinishedCellLabel = L10n.text("该网格未完成", "Cell incomplete")
         var index: [GridCoordinate: RegionalCell] = [:]
         var cities: [RegionalCell] = []
         if available {
@@ -215,14 +232,15 @@ struct RegionalModel: Sendable {
                 index[coordinate] = RegionalCell(
                     coordinate: coordinate, row: row, quality: quality,
                     level: row["peak_quality_level"] as? String ?? row["quality_level"] as? String ?? "—",
-                    bestTime: row["best_time_local"] as? String, error: quality == nil ? "缺测" : nil
+                    bestTime: row["best_time_local"] as? String, error: quality == nil ? missingLabel : nil
                 )
             }
             for row in report?["errors"] as? [[String: Any]] ?? [] {
                 guard let coordinate = Self.coordinate(row) else { continue }
                 index[coordinate] = RegionalCell(
                     coordinate: coordinate, name: row["name"] as? String ?? "",
-                    quality: nil, level: "缺测", bestTime: nil, error: row["error"] as? String ?? "该网格未完成"
+                    quality: nil, level: missingLabel, bestTime: nil,
+                    error: row["error"] as? String ?? unfinishedCellLabel
                 )
             }
             for row in cityReport?["items"] as? [[String: Any]] ?? [] {
@@ -233,7 +251,7 @@ struct RegionalModel: Sendable {
                     coordinate: coordinate, row: row, quality: quality,
                     level: row["peak_quality_level"] as? String ?? row["quality_level"] as? String ?? "—",
                     bestTime: row["best_time_local"] as? String,
-                    error: quality == nil ? (row["error"] as? String ?? "缺测") : nil
+                    error: quality == nil ? (row["error"] as? String ?? missingLabel) : nil
                 ))
             }
         }
@@ -276,9 +294,9 @@ struct RegionalModel: Sendable {
             return $0.quality! > $1.quality!
         }
         highCount = ranked.filter { $0.quality! >= 1.5 }.count
-        let reportedCount = available ? (report?["point_count"] as? Int ?? cells.count) : 0
-        let errors = available ? (report?["error_count"] as? Int ?? 0) : 0
-        missingCount = max(cells.count - ranked.count, reportedCount - ranked.count, errors)
+        let reportedCount = available ? (parsedPointCount ?? cells.count) : 0
+        let errors = available ? (parsedErrorCount ?? 0) : 0
+        missingCount = max(0, cells.count - ranked.count, reportedCount - ranked.count, errors)
     }
 
     func cell(at coordinate: GridCoordinate) -> RegionalCell? { byCoordinate[coordinate] }
@@ -286,6 +304,7 @@ struct RegionalModel: Sendable {
     func hit(lat: Double, lon: Double, maxDistanceDeg: Double? = nil) -> GridCoordinate? {
         guard lat.isFinite, lon.isFinite else { return nil }
         let tolerance = maxDistanceDeg ?? max(0.125, pointSpacingDeg * 0.75)
+        guard tolerance.isFinite, tolerance > 0 else { return nil }
         if tolerance <= 0.35 {
             let y = (lat * 4).rounded() / 4, x = (lon * 4).rounded() / 4
             var nearest: GridCoordinate?
@@ -326,8 +345,19 @@ struct RegionalModel: Sendable {
     }
 
     private static func number(_ value: Any?) -> Double? {
-        guard let number = value as? NSNumber, number.doubleValue.isFinite else { return nil }
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite else { return nil }
         return number.doubleValue
+    }
+
+    private static func nonNegativeInt(_ value: Any?) -> Int? {
+        guard let raw = number(value) else { return nil }
+        let rounded = raw.rounded()
+        guard abs(raw - rounded) < 1e-6,
+              rounded >= 0,
+              rounded <= Double(Int.max / 2) else { return nil }
+        return Int(rounded)
     }
 }
 
@@ -357,10 +387,12 @@ struct GridBounds: Sendable {
 
     init?(_ area: [Double]) {
         guard area.count == 4, area.allSatisfy(\.isFinite),
-              area[0] >= -180, area[2] <= 180, area[1] >= -90, area[3] <= 90,
+              area[0] >= -180, area[0] <= 180,
+              area[2] >= -180, area[2] <= 180,
+              area[1] >= -90, area[3] <= 90,
               area[2] != area[0], area[3] > area[1] else { return nil }
         let longitudeSpan = area[2] >= area[0] ? area[2] - area[0] : area[2] + 360 - area[0]
-        guard longitudeSpan > 0 else { return nil }
+        guard longitudeSpan > 0, longitudeSpan <= 360 else { return nil }
         west = area[0]; south = area[1]; east = area[2]; north = area[3]
     }
 }

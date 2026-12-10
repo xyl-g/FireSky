@@ -1,3 +1,4 @@
+import CoreFoundation
 import SwiftUI
 
 struct RegionalProfileView: View {
@@ -5,10 +6,17 @@ struct RegionalProfileView: View {
     let model: String
     let coordinate: GridCoordinate
 
+    private var isMatchingTarget: Bool {
+        store.regionalProfileModel == model && store.regionalProfileCoordinate == coordinate
+    }
+
     private var section: JSONObject? {
-        guard store.regionalProfileModel == model,
-              store.regionalProfileCoordinate == coordinate else { return nil }
+        guard isMatchingTarget else { return nil }
         return store.regionalProfile
+    }
+
+    private var state: String {
+        isMatchingTarget ? store.regionalProfileState : "idle"
     }
 
     private var fields: JSONObject {
@@ -22,9 +30,10 @@ struct RegionalProfileView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text("\(model.uppercased()) 剖面").font(.system(size: 11, weight: .semibold))
+                Text(L10n.text("\(model.uppercased()) 剖面", "\(model.uppercased()) Profile"))
+                    .font(.system(size: 11, weight: .semibold))
                 Spacer()
-                if store.regionalProfileState == "loading" {
+                if state == "loading" {
                     ProgressView().controlSize(.mini)
                 } else {
                     Button {
@@ -33,22 +42,32 @@ struct RegionalProfileView: View {
                         Image(systemName: "arrow.clockwise")
                     }
                     .buttonStyle(.borderless)
-                    .help("重新读取剖面")
-                    .accessibilityLabel("重新读取 \(model.uppercased()) 剖面")
+                    .help(L10n.text("重新读取剖面", "Reload profile"))
+                    .accessibilityLabel(L10n.text("重新读取 \(model.uppercased()) 剖面",
+                                                  "Reload \(model.uppercased()) profile"))
                     .disabled(store.busy)
                 }
             }
-            switch store.regionalProfileState {
+            switch state {
             case "loading":
-                Text("正在读取所选网格的冻结剖面…")
+                Text(L10n.text("正在读取所选网格的冻结剖面…", "Loading frozen profile for the selected cell…"))
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             case "ready":
-                ready
+                if section != nil {
+                    ready
+                } else {
+                    Text(L10n.text("点击“读取剖面”查看该网格的太阳方向大气诊断。",
+                                   "Click Load Profile to view solar-path diagnostics for this cell."))
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                }
             case "idle":
-                Text("点击“读取剖面”查看该网格的太阳方向大气诊断。")
+                Text(L10n.text("点击“读取剖面”查看该网格的太阳方向大气诊断。",
+                               "Click Load Profile to view solar-path diagnostics for this cell."))
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             default:
-                Text(store.regionalProfileError.isEmpty ? "该网格没有可用剖面。" : store.regionalProfileError)
+                Text(store.regionalProfileError.isEmpty
+                     ? L10n.text("该网格没有可用剖面。", "No profile available for this cell.")
+                     : store.regionalProfileError)
                     .font(.system(size: 10)).foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -71,10 +90,10 @@ struct RegionalProfileView: View {
             let cloud = fields["cloud_fraction_percent"] as? [[Any]]
             let temperatures = fields["temperature_c"] as? [[Any]]
             HStack(spacing: 8) {
-                metric("太阳高度", section?["solar_elevation_deg"], suffix: "°")
-                metric("太阳方位", section?["solar_azimuth_deg"], suffix: "°")
-                metric("云量", cloud?.reduce(0) { $0 + $1.count } ?? 0, suffix: "")
-                metric("温度", temperatures?.reduce(0) { $0 + $1.count } ?? 0, suffix: "")
+                metric(L10n.text("太阳高度", "Solar elev."), section?["solar_elevation_deg"], suffix: "°")
+                metric(L10n.text("太阳方位", "Solar az."), section?["solar_azimuth_deg"], suffix: "°")
+                metric(L10n.text("云量", "Cloud"), cloud?.reduce(0) { $0 + $1.count } ?? 0, suffix: "", digits: 0)
+                metric(L10n.text("温度", "Temp."), temperatures?.reduce(0) { $0 + $1.count } ?? 0, suffix: "", digits: 0)
             }
             figureButton
         }
@@ -87,23 +106,35 @@ struct RegionalProfileView: View {
         Button {
             store.showRegionalProfileFigure = true
         } label: {
-            Label("展开剖面图层", systemImage: "square.split.bottomrightquarter")
+            Label(L10n.text("展开剖面图层", "Open Profile Figure"), systemImage: "square.split.bottomrightquarter")
                 .font(.system(size: 10, weight: .medium))
         }
         .buttonStyle(.borderless)
-        .help("查看温度、湿度、云层、地形与照明剖面图层")
-        .accessibilityLabel("展开 \(model.uppercased()) 网格剖面图层")
-        .popover(isPresented: $store.showRegionalProfileFigure, arrowEdge: .trailing) {
+        .help(L10n.text("查看温度、湿度、云层、地形与照明剖面图层",
+                        "Inspect temperature, humidity, cloud, terrain, and illumination profile layers"))
+        .accessibilityLabel(L10n.text("展开 \(model.uppercased()) 网格剖面图层",
+                                      "Open \(model.uppercased()) cell profile figure"))
+        .popover(
+            isPresented: Binding(
+                get: { isMatchingTarget && section != nil && store.showRegionalProfileFigure },
+                set: { store.showRegionalProfileFigure = $0 }
+            ),
+            arrowEdge: .trailing
+        ) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("\(model.uppercased()) 网格剖面").font(.system(size: 12, weight: .semibold))
+                    Text(L10n.text("\(model.uppercased()) 网格剖面", "\(model.uppercased()) Cell Profile"))
+                        .font(.system(size: 12, weight: .semibold))
                     Spacer()
                     Text(coordinate.label).font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary)
                 }
                 if let section {
                     CrossSectionFigureView(section: section)
                 }
-                Text("图层由 \(model.uppercased()) 冻结 profile_query 的剖面字段绘制；温度/RH/云量/地形/照明为该模式自身的场，缺测层不绘制、不解释为晴空。")
+                Text(L10n.text(
+                    "图层由 \(model.uppercased()) 冻结 profile_query 的剖面字段绘制；温度/RH/云量/地形/照明为该模式自身的场，缺测层不绘制、不解释为晴空。",
+                    "Rendered from frozen \(model.uppercased()) profile_query fields (temperature, RH, cloud, terrain, illumination); missing layers are omitted and never treated as clear sky."
+                ))
                     .font(.system(size: 9)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -112,17 +143,22 @@ struct RegionalProfileView: View {
         }
     }
 
-    private func metric(_ title: String, _ value: Any?, suffix: String) -> some View {
+    private func metric(_ title: String, _ value: Any?, suffix: String, digits: Int = 1) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(title).font(.system(size: 8)).foregroundStyle(.secondary).lineLimit(1)
-            Text(format(value) + suffix).font(.system(size: 10, weight: .medium)).monospacedDigit()
+            Text(format(value, digits: digits) + suffix).font(.system(size: 10, weight: .medium)).monospacedDigit()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func format(_ value: Any?) -> String {
-        if let number = value as? NSNumber, number.doubleValue.isFinite {
-            return String(format: "%.1f", number.doubleValue)
+    private func format(_ value: Any?, digits: Int = 1) -> String {
+        if let number = value as? NSNumber,
+           CFGetTypeID(number) != CFBooleanGetTypeID(),
+           number.doubleValue.isFinite {
+            let safeDigits = min(max(digits, 0), 12)
+            let rounded = safeDigits == 0 ? number.doubleValue.rounded() : number.doubleValue
+            let clean = abs(rounded) < 0.5 * pow(10.0, -Double(safeDigits)) ? 0.0 : rounded
+            return String(format: "%.*f", safeDigits, clean)
         }
         if let integer = value as? Int { return "\(integer)" }
         return "—"

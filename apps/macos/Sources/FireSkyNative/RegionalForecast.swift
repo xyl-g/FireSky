@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 struct GridCoordinate: Hashable, Sendable {
     let lat: Double
@@ -96,7 +97,9 @@ struct RegionalCell: Identifiable, Sendable {
     }
 
     private static func number(_ value: Any?) -> Double? {
-        guard let number = value as? NSNumber, number.doubleValue.isFinite else { return nil }
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite else { return nil }
         return number.doubleValue
     }
 }
@@ -134,8 +137,8 @@ struct RegionalModel: Sendable {
         available = report != nil && error == nil
         cycle = available ? report?["cycle_time_utc"] as? String : nil
         if available, let precisionObject = report?["precision"] as? [String: Any] {
-            let pointSpacing = (precisionObject["point_spacing_deg"] as? NSNumber)?.doubleValue
-            let modelSpacing = (precisionObject["model_grid_spacing_deg"] as? NSNumber)?.doubleValue
+            let pointSpacing = Self.number(precisionObject["point_spacing_deg"])
+            let modelSpacing = Self.number(precisionObject["model_grid_spacing_deg"])
             if let pointSpacing, let modelSpacing {
                 precision = String(format: "点 %.2f° · 模型 %.2f°", pointSpacing, modelSpacing)
             } else if let pointSpacing {
@@ -147,10 +150,10 @@ struct RegionalModel: Sendable {
             precision = nil
         }
         regionCount = available ? (report?["regions"] as? [Any])?.count ?? 0 : 0
-        pointCount = available ? (report?["point_count"] as? NSNumber)?.intValue ?? 0 : 0
-        successCount = available ? (report?["success_count"] as? NSNumber)?.intValue ?? 0 : 0
-        errorCount = available ? (report?["error_count"] as? NSNumber)?.intValue ?? 0 : 0
-        prefetchSeconds = available ? ((report?["timing"] as? [String: Any])?["prefetch_seconds"] as? NSNumber)?.doubleValue : nil
+        pointCount = available ? Self.nonNegativeInt(report?["point_count"]) : 0
+        successCount = available ? Self.nonNegativeInt(report?["success_count"]) : 0
+        errorCount = available ? Self.nonNegativeInt(report?["error_count"]) : 0
+        prefetchSeconds = available ? Self.number((report?["timing"] as? [String: Any])?["prefetch_seconds"]) : nil
         let timings = available ? (report?["timing"] as? [String: Any])?["native_timings_ms"] as? [String: Any] : nil
         nativeTimingsMS = (timings ?? [:]).compactMapValues(Self.number)
         let cache = available ? (report?["cache"] as? [String: Any]) : nil
@@ -234,9 +237,8 @@ struct RegionalModel: Sendable {
             return $0.quality! > $1.quality!
         }
         highCount = ranked.filter { $0.quality! >= 1.5 }.count
-        let reportedCount = available ? (report?["point_count"] as? Int ?? cells.count) : 0
-        let errors = available ? (report?["error_count"] as? Int ?? 0) : 0
-        missingCount = max(cells.count - ranked.count, reportedCount - ranked.count, errors)
+        let reportedCount = available ? max(pointCount, cells.count) : 0
+        missingCount = max(cells.count - ranked.count, reportedCount - ranked.count, errorCount)
     }
 
     func cell(at coordinate: GridCoordinate) -> RegionalCell? { byCoordinate[coordinate] }
@@ -273,8 +275,14 @@ struct RegionalModel: Sendable {
         return GridCoordinate(lat: lat, lon: lon)
     }
     private static func number(_ value: Any?) -> Double? {
-        guard let number = value as? NSNumber, number.doubleValue.isFinite else { return nil }
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite else { return nil }
         return number.doubleValue
+    }
+    private static func nonNegativeInt(_ value: Any?) -> Int {
+        guard let raw = number(value), raw >= 0 else { return 0 }
+        return Int(min(raw.rounded(), Double(Int.max / 2)))
     }
 }
 

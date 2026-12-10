@@ -1,10 +1,11 @@
+import CoreFoundation
 import Foundation
 
 struct DownloadProbeRow: Identifiable {
     let source: String
     let title: String
     var state = "waiting"
-    var detail = "尚未探测"
+    var detail = L10n.text("尚未探测", "Not probed yet")
     var host = ""
     var bytes = 0
     var elapsedMS = 0
@@ -13,13 +14,13 @@ struct DownloadProbeRow: Identifiable {
     var active: Bool { state == "testing" }
     var label: String {
         switch state {
-        case "waiting": "未探测"
-        case "testing": "探测中"
-        case "passed": "下载验证通过"
-        case "not_configured": "未配置"
-        case "timeout": "超时，未验证"
-        case "cancelled": "已取消"
-        default: "未通过"
+        case "waiting": L10n.text("未探测", "Waiting")
+        case "testing": L10n.text("探测中", "Testing")
+        case "passed": L10n.text("下载验证通过", "Verified")
+        case "not_configured": L10n.text("未配置", "Not configured")
+        case "timeout": L10n.text("超时，未验证", "Timed out")
+        case "cancelled": L10n.text("已取消", "Cancelled")
+        default: L10n.text("未通过", "Failed")
         }
     }
     var symbol: String {
@@ -27,8 +28,13 @@ struct DownloadProbeRow: Identifiable {
             state == "cancelled" ? "stop.circle" : "exclamationmark.triangle"
     }
     var measurement: String {
-        let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-        return "\(size) · \(String(format: "%.1f", Double(elapsedMS) / 1000)) 秒"
+        let clampedBytes = Int64(max(0, bytes))
+        let seconds = Double(max(0, elapsedMS)) / 1000.0
+        let size = ByteCountFormatter.string(fromByteCount: clampedBytes, countStyle: .file)
+        return L10n.text(
+            "\(size) · \(String(format: "%.1f", seconds)) 秒",
+            "\(size) · \(String(format: "%.1f", seconds)) s"
+        )
     }
     static var initial: [Self] { initial(aerosolSource: "cams") }
     static func initial(aerosolSource: String) -> [Self] {
@@ -47,7 +53,18 @@ struct DownloadProbeRow: Identifiable {
         state = json["state"] as? String ?? "error"
         detail = json["detail"] as? String ?? ""
         host = json["host"] as? String ?? ""
-        bytes = (json["bytes_received"] as? NSNumber)?.intValue ?? 0
-        elapsedMS = (json["elapsed_ms"] as? NSNumber)?.intValue ?? 0
+        bytes = Self.nonNegativeInt(json["bytes_received"])
+        elapsedMS = Self.nonNegativeInt(json["elapsed_ms"])
+    }
+
+    private static func nonNegativeInt(_ value: Any?) -> Int {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite,
+              number.doubleValue >= 0 else {
+            return 0
+        }
+        let clamped = min(number.doubleValue.rounded(), Double(Int.max / 2))
+        return Int(clamped)
     }
 }

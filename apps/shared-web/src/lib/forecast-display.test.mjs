@@ -12,6 +12,8 @@ const plain = (value) => JSON.parse(JSON.stringify(value));
 
 test("presentation preserves zero, absence and partial model failure", () => {
   assert.equal(exports.format(0), "0.00");
+  assert.equal(exports.format(-0.001), "0.00");
+  assert.equal(exports.percent(-0.001), "0%");
   assert.equal(exports.format(null), "--");
   assert.equal(exports.format(false), "--");
   assert.equal(exports.metricValue("burnable", { quality_components: { burnable_cloud_coverage_effective: 0 } }), "0%");
@@ -25,6 +27,10 @@ test("desktop presentation metrics preserve range and shared AOD semantics", () 
     dominant_burnable_cloud_base_agl_mean_m: 4200,
     dominant_burnable_cloud_top_agl_mean_m: 6800,
   }), "4.2–6.8 km");
+  assert.equal(exports.metricValue("cloud_layer", {
+    dominant_burnable_cloud_base_agl_mean_m: -100,
+    dominant_burnable_cloud_top_agl_mean_m: 2000,
+  }), "--");
   assert.equal(exports.metricValue("convective", { convective_risk: 0.12 }), "0.12");
   assert.deepEqual(plain(exports.aodReading([
     { aerosol: { aod550: 0.21, source: "CAMS" } },
@@ -35,6 +41,8 @@ test("nowcast low-cloud labels use the engine's actual detected/clear/unknown en
   for (const [value, expected] of [["detected", "检测到低云"], ["clear", "无低云"], ["unknown", "未知"]]) {
     assert.equal(exports.metricValue("satellite_low_cloud_state", { nowcast: { satellite_low_cloud_state: value } }, true), expected);
   }
+  assert.equal(typeof exports.metricValue("satellite_low_cloud_state", { nowcast: { satellite_low_cloud_state: "toString" } }, true), "string");
+  assert.equal(typeof exports.metricValue("satellite_motion_quality", { nowcast: { satellite_motion_quality: "constructor" } }, true), "string");
 });
 test("nowcast ceilings use normalized percentages and satellite confidence stays distinct from forecast confidence", () => {
   assert.equal(exports.metricValue("convective_score_ceiling", { nowcast: { convective_score_ceiling: .25 } }, true), "25%");
@@ -54,8 +62,10 @@ test("curves keep missing samples as gaps and do not parse naive local timestamp
     { valid_time_utc: "2026-11-11T00:10:00Z", instant_quality_index: 1 },
     { valid_time_utc: "2026-11-11T00:10:00Z", instant_quality_index: 2 },
     { valid_time_local: "2026-11-11T08:15:00", instant_quality_index: 2 },
+    { valid_time_utc: "2026-11-11T00:20:00Z", selected_regime: "invalid", instant_quality_index: 0 },
+    { valid_time_utc: "2026-11-11T00:25:00Z", instant_quality_index: 1.5 },
   ] });
-  assert.deepEqual(plain(segments.map((segment) => segment.map((item) => item.value))), [[0], [1]]);
+  assert.deepEqual(plain(segments.map((segment) => segment.map((item) => item.value))), [[0], [1], [1.5]]);
 });
 test("actual report offset-aware local timestamps render without a fabricated UTC field", () => {
   const [segment] = exports.curveSegments({ steps: [
@@ -67,7 +77,12 @@ test("actual report offset-aware local timestamps render without a fabricated UT
 });
 test("regional grid includes errors without limiting cells or turning zero into missing", () => {
   assert.deepEqual(plain(exports.regionalCells({
-    points: [{ lat: 0, lon: 0, peak_quality_index: 0 }, { lat: 1, lon: 1, quality_index: 2 }],
+    points: [
+      { lat: 0, lon: 0, peak_quality_index: 0 },
+      { lat: 1, lon: 1, quality_index: 2 },
+      { lat: 3, lon: 3, valid: false, peak_quality_index: 0 },
+      { lat: 4, lon: 4, selected_regime: "invalid", quality_index: 0 },
+    ],
     errors: [{ lat: 1, lon: 1 }, { lat: 2, lon: 2 }, { lat: 91, lon: 0 }],
-  })), [[0, 0, 0], [1, 1, null], [2, 2, null]]);
+  })), [[0, 0, 0], [1, 1, null], [3, 3, null], [4, 4, null], [2, 2, null]]);
 });

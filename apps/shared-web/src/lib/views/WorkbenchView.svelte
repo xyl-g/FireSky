@@ -1,15 +1,15 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import { Search, LocateFixed, Star, Maximize2, SlidersHorizontal, RotateCcw, Download, Square, SquareDashed, Play, MapPin, Map, ChevronDown, CalendarDays, RefreshCw, ExternalLink, X, LoaderCircle, CircleCheck, CircleAlert, Database, Copy, Check } from "@lucide/svelte";
+  import { Search, LocateFixed, Star, Maximize2, SlidersHorizontal, RotateCcw, Download, Square, SquareDashed, Play, MapPin, Map, ChevronDown, CalendarDays, RefreshCw, X, LoaderCircle, CircleCheck, CircleAlert, Database, Copy, Check } from "@lucide/svelte";
   import MapView from "./MapView.svelte";
   import ForecastResults from "./ForecastResults.svelte";
   import ForecastWelcome from "./ForecastWelcome.svelte";
   import RegionalResults from "./RegionalResults.svelte";
   import { ForecastSessionController, isHistoricalLocalOnly, isUpdateAvailable, requiresCycleAgeConfirmation, type ForecastSessionState, type PublishedForecast } from "../forecast-session";
-  import { onEngineProgress, openReport, rpcRequest, rpcStart } from "../ipc";
+  import { onEngineProgress, rpcRequest, rpcStart } from "../ipc";
   import { localDate, sourceTitle } from "../data-display";
   import { numeric } from "../forecast-display";
-  import { displayTime, reportPaths } from "../web-report-display";
+  import { displayTime } from "../web-report-display";
   import type { ForecastKind, MapOptions, ObservationSpot } from "../workbench-types";
   import { parseRestoredRequest, restoredRequest } from "../workbench-restore";
   import { validCustomRegionBounds } from "../map-region";
@@ -48,7 +48,6 @@
   let preflight: HTMLDialogElement;
   let regionMenu = $state<HTMLDetailsElement>();
   let searchInput = $state<HTMLInputElement>();
-  let openingReport = $state(false);
   let alive = false;
   let locationRevision = 0;
   let previousSnapshot = "";
@@ -105,8 +104,6 @@
   const resultDate = $derived(String(resultPayload.target_date ?? ""));
   const resultPhenomenon = $derived(String(resultPayload.phenomenon ?? "dusk"));
   const spotSourceTitle = $derived(metadataSourceTitle(spot.metadataSource));
-  // 共享 Web 无桌面宿主打开器限制：报告固定以 HTTP 链接呈现（browser 报告路径）。
-  const reports = $derived(reportPaths(result, true));
   const status = $derived(session.phase === "checking" ? "正在检查本地数据" : session.phase === "preparing" ? "正在准备数据"
     : session.phase === "forecasting" ? kind === "nowcast" ? "正在分析实况" : "正在预测"
     : session.phase === "cancelling" ? "正在取消，等待当前阶段结束"
@@ -313,13 +310,6 @@
     if (!restoreRequest(publication.kind, publication.requestSnapshot.payload)) return false;
     return controller.restorePublication(publication);
   }
-  async function showReport(path: string) {
-    if (openingReport) return;
-    openingReport = true; localError = "";
-    try { await openReport(path); }
-    catch (error) { if (alive) localError = error instanceof Error ? error.message : String(error); }
-    finally { if (alive) openingReport = false; }
-  }
   $effect(() => { onBusy(busy, status, progress); });
   $effect(() => {
     const snapshot = JSON.stringify([kind, payload, spot.metadataReady, online]);
@@ -385,7 +375,6 @@
   {#if published}
     <div class="report-actions">
       <time datetime={published.publishedAtUtc}>结果发布于 {displayTime(published.publishedAtUtc, resultSpot.timezone_name, true)} · {resultSpot.timezone_name}</time>
-      {#each reports as report}<button class="plain" disabled={openingReport} onclick={() => showReport(report.path)}><ExternalLink size={13} />打开{report.label}</button>{/each}
     </div>
   {/if}
 {/snippet}

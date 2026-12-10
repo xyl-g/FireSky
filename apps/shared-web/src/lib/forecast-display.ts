@@ -5,6 +5,8 @@ export const record = (value: unknown): RecordValue =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : {};
 export const numeric = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) ? value : null;
+const cleanNegativeZero = (formatted: string): string =>
+  formatted.replace(/^-0(?:\.0+)?$/, (match) => match.slice(1));
 export function cloudFieldScopeLabel(value: unknown): string {
   const halfAngle = numeric(value);
   if (halfAngle === null) return "前方";
@@ -12,8 +14,14 @@ export function cloudFieldScopeLabel(value: unknown): string {
   if (halfAngle >= 89.5) return "太阳前向半天";
   return "太阳方向扇区";
 }
-export const format = (value: unknown, digits = 2): string => numeric(value)?.toFixed(digits) ?? "--";
-export const percent = (value: unknown): string => numeric(value) === null ? "--" : `${(Number(value) * 100).toFixed(0)}%`;
+export const format = (value: unknown, digits = 2): string => {
+  const num = numeric(value);
+  return num === null ? "--" : cleanNegativeZero(num.toFixed(digits));
+};
+export const percent = (value: unknown): string => {
+  const num = numeric(value);
+  return num === null ? "--" : `${cleanNegativeZero((num * 100).toFixed(0))}%`;
+};
 export const timeLabel = (value: unknown): string => typeof value === "string" && value.length >= 16 ? value.slice(11, 16) : "--";
 export function modelReport(result: RecordValue | null, model: string): RecordValue | null {
   if (record(result?.model_errors)[model] != null) return null;
@@ -58,6 +66,18 @@ export const nowcastMetrics = [
   ["convective_score_ceiling", "对流顶棚", "评分顶棚 · 约束封顶上限"],
   ["aod", "AOD 550", "事件时刻 · 气溶胶光学厚度"],
 ];
+const MOTION_LABELS: Record<string, string> = {
+  observation: "原始观测",
+  strong: "可靠",
+  decayed: "已衰减",
+  unknown: "未知",
+  "diagnostic-only": "仅供诊断",
+};
+const LOW_CLOUD_LABELS: Record<string, string> = {
+  detected: "检测到低云",
+  clear: "无低云",
+  unknown: "未知",
+};
 export function metricValue(key: string, report: RecordValue | null, nowcast = false): string {
   if (!report) return "--";
   if (key === "aod") return format(record(report.aerosol).aod550);
@@ -65,8 +85,16 @@ export function metricValue(key: string, report: RecordValue | null, nowcast = f
   const components = record(report.quality_components);
   if (nowcast) {
     const value = record(report.nowcast)[key];
-    if (key === "satellite_motion_quality") return ({ observation: "原始观测", strong: "可靠", decayed: "已衰减", unknown: "未知", "diagnostic-only": "仅供诊断" } as Record<string, string>)[String(value)] ?? (typeof value === "string" ? value : "--");
-    if (key === "satellite_low_cloud_state") return ({ detected: "检测到低云", clear: "无低云", unknown: "未知" } as Record<string, string>)[String(value)] ?? (typeof value === "string" ? value : "--");
+    if (key === "satellite_motion_quality") {
+      return typeof value === "string"
+        ? (Object.hasOwn(MOTION_LABELS, value) ? MOTION_LABELS[value] : (value || "--"))
+        : "--";
+    }
+    if (key === "satellite_low_cloud_state") {
+      return typeof value === "string"
+        ? (Object.hasOwn(LOW_CLOUD_LABELS, value) ? LOW_CLOUD_LABELS[value] : (value || "--"))
+        : "--";
+    }
     if (key === "cloud_type_label") return typeof value === "string" && value ? value : Object.keys(record(report.nowcast)).length ? "未计算" : "--";
     return percent(value);
   }
@@ -88,7 +116,7 @@ export function metricValue(key: string, report: RecordValue | null, nowcast = f
 function cloudLayerMetricValue(report: RecordValue): string {
   const base = numeric(report.dominant_burnable_cloud_base_agl_mean_m);
   const top = numeric(report.dominant_burnable_cloud_top_agl_mean_m);
-  return base === null || top === null || top < base ? "--" : `${(base / 1000).toFixed(1)}–${(top / 1000).toFixed(1)} km`;
+  return base === null || top === null || base < 0 || top < base ? "--" : `${(base / 1000).toFixed(1)}–${(top / 1000).toFixed(1)} km`;
 }
 
 export type AodReading = { source: string; value: string; available: boolean };
@@ -109,7 +137,11 @@ export function aodReading(reports: Array<RecordValue | null>): AodReading {
   const source = sources.every((value) => value === "CAMS") ? "CAMS"
     : sources.every((value) => value === "GEOS-FP") ? "GEOS-FP"
     : sources.every((value) => value !== "CAMS" && value !== "GEOS-FP") ? "其他来源" : "混合来源";
-  const low = Math.min(...values), high = Math.max(...values);
+  let low = values[0], high = values[0];
+  for (const v of values) {
+    if (v < low) low = v;
+    if (v > high) high = v;
+  }
   return { source, value: low === high ? low.toFixed(2) : `${low.toFixed(2)} – ${high.toFixed(2)}`, available: true };
 }
 export function steps(report: RecordValue | null): RecordValue[] {
@@ -124,15 +156,21 @@ export function curveSegments(report: RecordValue | null): Array<Array<{ time: n
     const stamp = step.valid_time_utc ?? step.valid_time_local;
     const time = typeof stamp === "string" && /(?:z|[+-]\d{2}:\d{2})$/i.test(stamp) ? Date.parse(stamp) : NaN;
     const value = numeric(step.instant_quality_index);
-    if (!Number.isFinite(time) || value === null || step.valid === false) {
+    if (!Number.isFinite(time) || value === null || value < 0 || value > 2.5
+      || step.valid === false || step.selected_regime === "invalid") {
       if (segments.at(-1)!.length) segments.push([]);
       continue;
     }
     if (seen.has(time)) continue;
     seen.add(time);
-    segments.at(-1)!.push({ time, value });
+    const current = segments.at(-1)!;
+    if (current.length && time <= current[current.length - 1].time) {
+      segments.push([{ time, value }]);
+      continue;
+    }
+    current.push({ time, value });
   }
-  return segments.filter((segment) => segment.length).map((segment) => segment.sort((a, b) => a.time - b.time));
+  return segments.filter((segment) => segment.length);
 }
 export function regionalCells(report: RecordValue | null): GridCell[] {
   const cells = new Map<string, GridCell>();
@@ -141,7 +179,8 @@ export function regionalCells(report: RecordValue | null): GridCell[] {
     for (const item of rows) {
       const row = record(item), lat = numeric(row.lat), lon = numeric(row.lon);
       if (lat === null || lon === null || Math.abs(lat) > 90 || Math.abs(lon) > 180) continue;
-      const value = failed ? null : numeric(row.peak_quality_index ?? row.quality_index);
+      const cellInvalid = failed || row.valid === false || row.selected_regime === "invalid";
+      const value = cellInvalid ? null : numeric(row.peak_quality_index ?? row.quality_index);
       cells.set(`${lat},${lon}`, [lat, lon, value !== null && value >= 0 && value <= 2.5 ? value : null]);
     }
   }

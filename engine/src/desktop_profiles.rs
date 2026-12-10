@@ -12,9 +12,9 @@ use std::{
 const CONTRACT: &str = "rust-desktop-profile-source-v1";
 pub(crate) const MAX_OBSERVERS: usize = 100_000;
 pub(crate) const TTL_SECONDS: i64 = 900;
-/// Only retain the active pair (e.g. GFS + EC) so superseded intermediate profile tensors
-/// are deleted immediately instead of accumulating across runs.
-const MAX_SNAPSHOTS: usize = 2;
+/// Retain active workbench profile sources across Point (GFS + EC), Regional, and
+/// Nowcast tabs so switching modes does not prematurely evict an active tab's source.
+const MAX_SNAPSHOTS: usize = 4;
 const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
@@ -241,15 +241,17 @@ fn maintain(root: &Path, incoming: u64, now: DateTime<Utc>) -> Result<(), String
 }
 
 fn remove_incomplete(root: &Path) -> Result<(), String> {
-    // The store lock excludes every live writer, so pending directories here
+    // The store lock excludes every live writer, so pending entries here
     // belong to a process that exited before publishing its receipt.
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         if entry.file_name().to_string_lossy().starts_with(".pending-") {
-            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                return Err("incomplete profile source is not a regular directory".into());
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() {
+                fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
+            } else {
+                fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
             }
-            fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -529,7 +531,11 @@ fn retain(
     }
     maintain(&root, actual_bytes, now)?;
     check(cancel)?;
-    fs::rename(pending.path(), root.join(&item.result_id)).map_err(|e| e.to_string())?;
+    let pending_path = pending.keep();
+    if let Err(error) = fs::rename(&pending_path, root.join(&item.result_id)) {
+        let _ = fs::remove_dir_all(&pending_path);
+        return Err(error.to_string());
+    }
     Ok(descriptor(&item))
 }
 
@@ -604,10 +610,19 @@ fn query_inner(workspace: &Path, params: &Query, cancel: &AtomicBool) -> Result<
             json!({"status":"expired","reason":"Frozen profile source expired; explicitly run a new forecast"}),
         );
     }
+    const COORD_TOLERANCE_DEG: f64 = 1.5e-5;
     let point = item
         .observers
         .iter()
-        .find(|point| point.lat == params.lat && point.lon == params.lon)
+        .filter_map(|point| {
+            let dlat = (point.lat - params.lat).abs();
+            let raw_dlon = (point.lon - params.lon).abs();
+            let dlon = raw_dlon.min((360.0 - raw_dlon).abs());
+            (dlat <= COORD_TOLERANCE_DEG && dlon <= COORD_TOLERANCE_DEG)
+                .then_some((dlat * dlat + dlon * dlon, point))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, point)| point)
         .ok_or("coordinates do not belong to this result")?;
     let source_path = directory.join("source.json");
     if tensor_bundle::regular_identity(&source_path)? != item.source_identity {
@@ -1001,8 +1016,11 @@ pub(crate) mod tests {
             &json!({"fixture":true}),
         )
         .unwrap();
+        let stray_file = root.join(".pending-stray-file");
+        write(&stray_file, &json!({"stray":true})).unwrap();
         let source = satellite(workspace.path());
         assert!(!incomplete.exists());
+        assert!(!stray_file.exists());
         assert_eq!(
             run(workspace.path(), request(&source, "2026-11-09T09:00:00Z"))["status"],
             "ready"
@@ -1038,5 +1056,31 @@ pub(crate) mod tests {
             run(workspace.path(), request(&source, &off_grid))["status"],
             "invalid"
         );
+    }
+
+    #[test]
+    fn profile_query_accepts_six_decimal_ui_rounded_observer_coordinates() {
+        let workspace = tempfile::tempdir().unwrap();
+        let source = retain_satellite(
+            workspace.path(),
+            &json!({"lat": 30.274156789, "lon": 120.155123456, "timezone_name": "Asia/Shanghai"}),
+            &json!({
+                "observer_elevation_asl_m": 50.0,
+                "anchor_local": "2026-11-09T17:00:00+08:00",
+                "cycle_time_utc": "2026-11-09T09:00:00Z",
+                "steps": [{
+                    "valid_time_local": "2026-11-09T17:00:00+08:00",
+                    "solar_azimuth_deg": 260.0,
+                    "cloud_source_times_utc": ["2026-11-09T09:00:00Z"],
+                    "cross_section": {"samples_count": 1, "profile": []}
+                }]
+            }),
+            &cancelled(),
+        )
+        .unwrap();
+        let mut rounded = request(&source, "2026-11-09T09:00:00Z");
+        rounded["lat"] = json!(30.274157);
+        rounded["lon"] = json!(120.155123);
+        assert_eq!(run(workspace.path(), rounded)["status"], "ready");
     }
 }

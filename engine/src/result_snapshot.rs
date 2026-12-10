@@ -32,12 +32,17 @@ fn identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn directory(path: &Path) -> Result<(), String> {
-    fs::create_dir_all(path).map_err(|error| error.to_string())?;
+fn verify_existing_directory(path: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err("result snapshot directory must not be a symlink".into());
     }
+    Ok(())
+}
+
+fn directory(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|error| error.to_string())?;
+    verify_existing_directory(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -51,13 +56,40 @@ fn lease_path(dir: &Path, sha: &str) -> std::path::PathBuf {
     dir.join(format!("{sha}.lease"))
 }
 
+#[cfg(unix)]
+fn same_live_inode(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(locked_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(path_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    locked_meta.is_file()
+        && path_meta.file_type().is_file()
+        && locked_meta.dev() == path_meta.dev()
+        && locked_meta.ino() == path_meta.ino()
+}
+
+#[cfg(not(unix))]
+fn same_live_inode(file: &File, path: &Path) -> bool {
+    file.metadata().is_ok_and(|m| m.is_file())
+        && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
 fn open_lease(dir: &Path, sha: &str) -> Result<File, String> {
+    if !identifier(sha) {
+        return Err("invalid result snapshot sha256".into());
+    }
+    verify_existing_directory(dir)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options
         .open(lease_path(dir, sha))
@@ -71,11 +103,22 @@ fn open_lease(dir: &Path, sha: &str) -> Result<File, String> {
 /// Shared read lease held for the duration of a restore. The OS releases the
 /// flock if the reading process crashes, so cleanup can reclaim it later.
 pub fn shared_lease(dir: &Path, sha: &str) -> Result<File, String> {
-    let file = open_lease(dir, sha)?;
+    let target = lease_path(dir, sha);
+    let mut file = open_lease(dir, sha)?;
     let deadline = Instant::now() + LEASE_TIMEOUT;
     loop {
         match fs2::FileExt::try_lock_shared(&file) {
-            Ok(()) => return Ok(file),
+            Ok(()) => {
+                if !same_live_inode(&file, &target) {
+                    let _ = fs2::FileExt::unlock(&file);
+                    if Instant::now() >= deadline {
+                        return Err("result snapshot read lease timed out".into());
+                    }
+                    file = open_lease(dir, sha)?;
+                    continue;
+                }
+                return Ok(file);
+            }
             Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
                 if Instant::now() >= deadline {
                     return Err("result snapshot read lease timed out".into());
@@ -91,14 +134,24 @@ pub fn shared_lease(dir: &Path, sha: &str) -> Result<File, String> {
 /// (defer deletion); the caller keeps the returned file until the snapshot is
 /// removed. A crashed cleaner's lock is released by the OS automatically.
 pub fn exclusive_lease(dir: &Path, sha: &str) -> Result<Option<File>, String> {
-    let file = open_lease(dir, sha)?;
-    match fs2::FileExt::try_lock_exclusive(&file) {
-        Ok(()) => Ok(Some(file)),
-        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-            Ok(None)
+    let target = lease_path(dir, sha);
+    for _ in 0..4 {
+        let file = open_lease(dir, sha)?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                if !same_live_inode(&file, &target) {
+                    let _ = fs2::FileExt::unlock(&file);
+                    continue;
+                }
+                return Ok(Some(file));
+            }
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.to_string()),
         }
-        Err(error) => Err(error.to_string()),
     }
+    Ok(None)
 }
 
 /// Publish `result` as an immutable snapshot and return its identity. The caller
@@ -118,10 +171,27 @@ pub fn publish(dir: &Path, result: &Value) -> Result<Value, String> {
     // after the sha: cleanup defers `<sha>.tmp*` while the lease is held, so a
     // concurrent retention pass cannot delete the in-flight temp file.
     let _lease = shared_lease(dir, &sha)?;
+    match fs::symlink_metadata(&path) {
+        Ok(existing) if !existing.file_type().is_file() => {
+            return Err("result snapshot target must be a regular file".into());
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error.to_string());
+        }
+        _ => {}
+    }
     let mut temporary = tempfile::Builder::new()
         .prefix(&format!("{sha}.tmp"))
         .tempfile_in(dir)
         .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+    }
     temporary
         .write_all(&bytes)
         .map_err(|error| error.to_string())?;
@@ -132,6 +202,10 @@ pub fn publish(dir: &Path, result: &Value) -> Result<Value, String> {
     temporary
         .persist(&path)
         .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        let _ = File::open(dir).and_then(|d| d.sync_all());
+    }
     Ok(json!({"contract":CONTRACT,"sha256":sha,"bytes":bytes.len()}))
 }
 
@@ -149,13 +223,29 @@ pub fn read(dir: &Path, identity: &Value) -> Result<Value, String> {
         .as_u64()
         .filter(|bytes| (1..=MAX_SNAPSHOT).contains(bytes))
         .ok_or("invalid result snapshot size")?;
-    let path = dir.join(format!("{sha}.json"));
-    // Avoid creating a brand-new `.lease` file when the snapshot is already absent.
-    if let Err(error) = fs::symlink_metadata(&path) {
-        if error.kind() == std::io::ErrorKind::NotFound {
+    match fs::symlink_metadata(dir) {
+        Ok(dir_meta) if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() => {
+            return Err("result snapshot directory must not be a symlink".into());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err("result snapshot is no longer available (expired or removed)".into());
         }
-        return Err(error.to_string());
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => {}
+    }
+    let path = dir.join(format!("{sha}.json"));
+    // Avoid creating a brand-new `.lease` file when the snapshot is absent,
+    // symlinked, a FIFO, or oversized.
+    match fs::symlink_metadata(&path) {
+        Ok(pre_meta) => {
+            if !pre_meta.file_type().is_file() || pre_meta.len() > MAX_SNAPSHOT {
+                return Err("invalid result snapshot file".into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err("result snapshot is no longer available (expired or removed)".into());
+        }
+        Err(error) => return Err(error.to_string()),
     }
     let _lease = shared_lease(dir, sha)?;
     let metadata = match fs::symlink_metadata(&path) {
@@ -244,6 +334,9 @@ mod tests {
             &json!({"contract":CONTRACT,"sha256":"../escape","bytes":1})
         )
         .is_err());
+        assert!(shared_lease(dir.path(), "../escape").is_err());
+        assert!(exclusive_lease(dir.path(), "../escape").is_err());
+        assert!(shared_lease(dir.path(), &"A".repeat(64)).is_err());
         assert!(read(
             dir.path(),
             &json!({"contract":"other","sha256":"a".repeat(64),"bytes":1})
@@ -278,15 +371,26 @@ mod tests {
         let identity = publish(dir.path(), &result).unwrap();
         let sha = identity["sha256"].as_str().unwrap();
         let path = dir.path().join(format!("{sha}.json"));
+        let lease = dir.path().join(format!("{sha}.lease"));
         fs::remove_file(&path).unwrap();
+        let _ = fs::remove_file(&lease);
         let target = outside.path().join("target.json");
         fs::write(&target, serde_json::to_vec(&result).unwrap()).unwrap();
         symlink(&target, &path).unwrap();
         assert!(read(dir.path(), &identity).is_err());
+        assert!(
+            !lease.exists(),
+            "reading a symlinked snapshot must fail closed before creating a .lease file"
+        );
 
+        let valid_dir = tempfile::tempdir().unwrap();
+        let valid_identity = publish(valid_dir.path(), &result).unwrap();
         let linked_dir = tempfile::tempdir().unwrap();
-        symlink(outside.path(), linked_dir.path().join("snapshots")).unwrap();
-        assert!(publish(&linked_dir.path().join("snapshots"), &result).is_err());
+        let snapshots_link = linked_dir.path().join("snapshots");
+        symlink(valid_dir.path(), &snapshots_link).unwrap();
+        assert!(publish(&snapshots_link, &result).is_err());
+        assert!(read(&snapshots_link, &valid_identity).is_err());
+        assert!(shared_lease(&snapshots_link, valid_identity["sha256"].as_str().unwrap()).is_err());
     }
 
     #[test]

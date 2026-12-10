@@ -5,14 +5,20 @@ export interface ModelSummary { id: string; name: string; available: boolean; le
 export function resultSummary(result: RecordValue | null, nowcast: boolean, timezone: string) {
   const models: ModelSummary[] = (nowcast ? ["satellite"] : ["gfs", "ec"]).map((id) => {
     const report = nowcast ? result : modelReport(result, id);
-    const score = numeric(report?.peak_quality_index ?? report?.quality_index);
+    const reportValid = !!report && report.valid !== false && report.selected_regime !== "invalid";
+    const rawScore = reportValid ? numeric(report.peak_quality_index ?? report.quality_index) : null;
+    const score = rawScore !== null && rawScore >= 0 && rawScore <= 2.5 ? (Object.is(rawScore, -0) ? 0 : rawScore) : null;
     const q = record(report?.quality_components);
+    const level = !reportValid ? ""
+      : typeof report.quality_level === "string" && report.quality_level ? report.quality_level
+      : typeof report.peak_quality_level === "string" ? report.peak_quality_level : "";
     return {
-      id, name: nowcast ? "卫星实况" : id.toUpperCase(), available: !!report && score !== null,
-      level: typeof report?.quality_level === "string" ? report.quality_level : "", score,
-      best: displayTime(report?.best_time_local, timezone), window: windowLabel(report),
+      id, name: nowcast ? "卫星实况" : id.toUpperCase(), available: reportValid && score !== null,
+      level, score,
+      best: reportValid ? displayTime(report.best_time_local, timezone) : "--",
+      window: reportValid ? windowLabel(report) : "-- - --",
       error: nowcast ? "" : modelError(result, id),
-      limitation: typeof q.quality_limiting_factor === "string" ? q.quality_limiting_factor : "",
+      limitation: reportValid && typeof q.quality_limiting_factor === "string" ? q.quality_limiting_factor : "",
     };
   });
   const available = models.filter((model) => model.available);
@@ -28,12 +34,15 @@ export function resultSummary(result: RecordValue | null, nowcast: boolean, time
 
 export function resultSummaryText(result: RecordValue, nowcast: boolean, name: string, date: string, phenomenon: string, timezone: string) {
   const summary = resultSummary(result, nowcast, timezone);
+  const footer = nowcast
+    ? "卫星实况分析；实况支持度不代表命中概率。"
+    : "GFS / EC 独立计算；输入支持度不代表命中概率。";
   return [
     `FireSky · ${name} · ${date} ${phenomenon === "dawn" ? "朝霞" : "晚霞"}`,
     summary.title, `时区：${timezone}`,
     ...summary.models.map((model) => model.available
-      ? `${model.name}：${model.level || "质量指数"} ${model.score!.toFixed(3)} / 2.5；最佳 ${model.best}；推荐 ${model.window}${model.limitation ? `；限制因素 ${model.limitation}` : ""}`
+      ? `${model.name}：${model.level || "质量指数"} ${model.score!.toFixed(3).replace(/^-0\.000$/, "0.000")} / 2.5；最佳 ${model.best}；推荐 ${model.window}${model.limitation ? `；限制因素 ${model.limitation}` : ""}`
       : `${model.name}：${model.error || "无有效结果"}`),
-    "GFS / EC 独立计算；输入支持度不代表命中概率。",
+    footer,
   ].join("\n");
 }

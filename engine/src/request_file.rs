@@ -18,7 +18,7 @@ pub fn read<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<(T, SourceId
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
@@ -45,4 +45,38 @@ pub fn read<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<(T, SourceId
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
         source,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn enforces_byte_limit_and_returns_sha256_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("request.json");
+        std::fs::write(&path, br#"{"ok":true}"#).unwrap();
+        let (val, id): (Value, _) = read(&path, 64).unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(id.bytes, 11);
+        assert!(read::<Value>(&path, 4).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_and_fifos_without_blocking() {
+        use std::ffi::CString;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        std::fs::write(&real, br#"{"ok":true}"#).unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read::<Value>(&link, 64).is_err());
+
+        let fifo = dir.path().join("pipe.json");
+        let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(read::<Value>(&fifo, 64).is_err());
+    }
 }

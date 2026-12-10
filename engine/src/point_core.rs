@@ -1092,7 +1092,6 @@ pub fn materialize(request: &Request, core: &Value) -> Result<Value, String> {
     ]);
     for k in [
         "nowcast",
-        "html_report_path",
         "geometry_window",
         "boundary_uncertainty",
     ] {
@@ -1100,7 +1099,6 @@ pub fn materialize(request: &Request, core: &Value) -> Result<Value, String> {
     }
     result["map_token"] = json!("");
     result["map_times"] = json!([]);
-    result["html_report_url"] = json!("");
     result["confidence_score_semantics"] = core["confidence_kind"].clone();
     let aerosol_source = core["aerosol"]["quality"].as_str().unwrap_or("unknown");
     let mut provenance = json!({"model_source":request.model_source,"cycle_utc":core["cycle_time_utc"],

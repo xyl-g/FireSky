@@ -90,8 +90,8 @@ struct WorkRegionPage: View {
             }.frame(maxHeight: .infinity)
             if store.busy {
                 HStack {
-                    ProgressView(value: store.percent, total: 100).frame(width: 130)
-                    if store.percent > 0 {
+                    ProgressView(value: store.percent.isFinite ? store.percent : 0, total: 100).frame(width: 130)
+                    if store.percent.isFinite, store.percent > 0 {
                         Text("\(Int(store.percent))%")
                             .font(.system(size: 10).monospacedDigit())
                             .foregroundStyle(.secondary)

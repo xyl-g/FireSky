@@ -12,6 +12,7 @@ const { utcTime, stepUtc, forecastTimes, defaultForecastTime, skyTimeline } = ex
 
 test("UTC identity retains microseconds and normalizes offset-equivalent instants", () => {
   assert.equal(utcTime("2026-11-11T18:00:00.123456+08:00"), "2026-11-11T10:00:00.123456Z");
+  assert.equal(utcTime("2026-11-11t18:00:00.123456z"), "2026-11-11T18:00:00.123456Z");
   assert.equal(utcTime("2026-11-11T18:00:00.123456000+08:00"), "2026-11-11T10:00:00.123456Z");
   assert.equal(utcTime("2026-11-11T00:30:00.000001+01:00"), "2026-11-10T23:30:00.000001Z");
   assert.equal(stepUtc({ valid_time_utc: "invalid", valid_time_local: "2026-11-11T18:00:00+08:00" }), "2026-11-11T10:00:00Z");

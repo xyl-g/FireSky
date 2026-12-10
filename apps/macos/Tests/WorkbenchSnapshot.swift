@@ -161,7 +161,8 @@ final class WorkbenchSnapshotDelegate: NSObject, NSApplicationDelegate {
             precondition(store.resultParametersStale)
             precondition(store.result != nil, "参数变更不得清空旧结果")
             precondition(store.resultTitle.contains(params["target_date"] as! String))
-            precondition(store.resultParamsSummary.contains("结果原始参数"))
+            precondition(store.resultParamsSummary.contains("结果原始参数")
+                || store.resultParamsSummary.contains("Result parameters"))
             print("Stale result banner fixture: ready")
         }
         if ProcessInfo.processInfo.environment["FIRESKY_TEST_SESSION"] == "1" {

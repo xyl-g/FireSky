@@ -59,9 +59,34 @@ private final class FFIRequestBox: @unchecked Sendable {
 
 private func loadFFISymbol<T>(_ handle: UnsafeMutableRawPointer, _ name: String, as type: T.Type) throws -> T {
     guard let symbol = dlsym(handle, name) else {
-        throw EngineError(message: "Rust FFI 缺少符号 \(name)。")
+        throw EngineError(message: L10n.text("Rust FFI 缺少符号 \(name)。", "Rust FFI is missing symbol \(name)."))
     }
     return unsafeBitCast(symbol, to: type)
+}
+
+/// Process-lifetime dylib handle cache (mirrors Windows `EngineClient.LoadedLibraries`).
+/// `libfiresky_engine.dylib` initializes process-global Rayon worker pools and reqwest/Tokio
+/// background reactor threads; calling `dlclose` after Rust code has executed unmaps code
+/// pages while worker threads remain parked, causing `EXC_BAD_ACCESS` on reconnect/migration.
+private enum LoadedFFILibraries {
+    private static let lock = NSLock()
+    private static nonisolated(unsafe) var handles: [String: UnsafeMutableRawPointer] = [:]
+
+    static func acquire(path: String) throws -> UnsafeMutableRawPointer {
+        let key = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardized.path
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = handles[key] {
+            return cached
+        }
+        guard let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL) else {
+            let detail = dlerror().map { String(cString: $0) }
+                ?? L10n.text("无法加载 Rust FFI 动态库。", "Cannot load Rust FFI dynamic library.")
+            throw EngineError(message: L10n.text("无法加载 Rust FFI：\(detail)", "Failed to load Rust FFI: \(detail)"))
+        }
+        handles[key] = handle
+        return handle
+    }
 }
 
 private let fireskyFFIProgressCallback: FFIProgressCallback = { event, userData in
@@ -93,50 +118,43 @@ final class FFIEngine: @unchecked Sendable {
     private var stopping = false
 
     init(libraryPath: String, workspace: String) throws {
-        guard let library = dlopen(libraryPath, RTLD_NOW | RTLD_LOCAL) else {
-            let message = dlerror().map { String(cString: $0) } ?? "无法加载 Rust FFI 动态库。"
-            throw EngineError(message: "无法加载 Rust FFI：\(message)")
-        }
+        let library = try LoadedFFILibraries.acquire(path: libraryPath)
         self.library = library
-        do {
-            version = try loadFFISymbol(library, "firesky_ffi_abi_version", as: FFIVersion.self)
-            open = try loadFFISymbol(library, "firesky_engine_open", as: FFIEngineOpen.self)
-            free = try loadFFISymbol(library, "firesky_engine_free", as: FFIEngineFree.self)
-            callFunction = try loadFFISymbol(library, "firesky_engine_call", as: FFIEngineCall.self)
-            start = try loadFFISymbol(library, "firesky_engine_start", as: FFIEngineStart.self)
-            cancel = try loadFFISymbol(library, "firesky_task_cancel", as: FFITaskCancel.self)
-            join = try loadFFISymbol(library, "firesky_task_join", as: FFITaskJoin.self)
-            taskFree = try loadFFISymbol(library, "firesky_task_free", as: FFITaskFree.self)
-            stringFree = try loadFFISymbol(library, "firesky_ffi_string_free", as: FFIStringFree.self)
-            guard version() == 1 else {
-                throw EngineError(message: "Rust FFI ABI 版本不匹配。")
-            }
-            var handle: FFIEngineHandle?
-            var error: UnsafeMutablePointer<CChar>?
-            let code = workspace.withCString { path in
-                open(path, &handle, &error)
-            }
-            if code != 0 || handle == nil {
-                let message = copyAndFree(error, using: stringFree) ?? "无法创建 Rust 运行时。"
-                throw EngineError(message: message)
-            }
-            runtime = handle
-        } catch {
-            dlclose(library)
-            throw error
+        version = try loadFFISymbol(library, "firesky_ffi_abi_version", as: FFIVersion.self)
+        open = try loadFFISymbol(library, "firesky_engine_open", as: FFIEngineOpen.self)
+        free = try loadFFISymbol(library, "firesky_engine_free", as: FFIEngineFree.self)
+        callFunction = try loadFFISymbol(library, "firesky_engine_call", as: FFIEngineCall.self)
+        start = try loadFFISymbol(library, "firesky_engine_start", as: FFIEngineStart.self)
+        cancel = try loadFFISymbol(library, "firesky_task_cancel", as: FFITaskCancel.self)
+        join = try loadFFISymbol(library, "firesky_task_join", as: FFITaskJoin.self)
+        taskFree = try loadFFISymbol(library, "firesky_task_free", as: FFITaskFree.self)
+        stringFree = try loadFFISymbol(library, "firesky_ffi_string_free", as: FFIStringFree.self)
+        guard version() == 1 else {
+            throw EngineError(message: L10n.text("Rust FFI ABI 版本不匹配。", "Rust FFI ABI version mismatch."))
         }
+        var handle: FFIEngineHandle?
+        var error: UnsafeMutablePointer<CChar>?
+        let code = workspace.withCString { path in
+            open(path, &handle, &error)
+        }
+        if code != 0 || handle == nil {
+            let message = copyAndFree(error, using: stringFree)
+                ?? L10n.text("无法创建 Rust 运行时。", "Failed to initialize Rust runtime.")
+            throw EngineError(message: message)
+        }
+        runtime = handle
     }
 
     deinit {
+        // Release the engine runtime instance only; keep the dylib mapped for process lifetime.
         stop()
-        dlclose(library)
     }
 
     func call(_ method: String, _ params: JSONObject = [:],
               progress onProgress: ((JSONObject) -> Void)? = nil) async throws -> JSONObject {
         let paramsData = try JSONSerialization.data(withJSONObject: params)
         guard let paramsText = String(data: paramsData, encoding: .utf8) else {
-            throw EngineError(message: "请求参数无法编码为 UTF-8。")
+            throw EngineError(message: L10n.text("请求参数无法编码为 UTF-8。", "Cannot encode request parameters as UTF-8."))
         }
         // Keep even short calls off the UI actor. Inventory and location
         // queries can touch the filesystem or geospatial resources, and the
@@ -144,9 +162,16 @@ final class FFIEngine: @unchecked Sendable {
         let box = FFIRequestBox(owner: self, progress: onProgress)
         return try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
+                box.lock.lock()
                 box.continuation = continuation
+                box.lock.unlock()
                 guard register(box) else {
-                    continuation.resume(throwing: EngineError(message: "Rust FFI 运行时正在关闭。"))
+                    box.lock.lock()
+                    box.completed = true
+                    let cont = box.continuation
+                    box.continuation = nil
+                    box.lock.unlock()
+                    cont?.resume(throwing: EngineError(message: L10n.text("Rust FFI 运行时正在关闭。", "Rust FFI runtime is shutting down.")))
                     return
                 }
                 do {
@@ -170,16 +195,27 @@ final class FFIEngine: @unchecked Sendable {
                     let taskAddress = UInt(bitPattern: task)
                     DispatchQueue.global(qos: .userInitiated).async {
                         guard let task = OpaquePointer(bitPattern: taskAddress) else {
+                            box.lock.lock()
+                            box.completed = true
+                            let cont = box.continuation
+                            box.continuation = nil
+                            box.lock.unlock()
                             self.unregister(box)
                             self.releaseRetainedBox(box)
+                            cont?.resume(throwing: EngineError(message: L10n.text("无法获取 Rust FFI 任务句柄。", "Failed to obtain Rust FFI task handle.")))
                             return
                         }
                         let result = self.joinTask(task)
                         self.finish(box, task: task, result: result)
                     }
                 } catch {
+                    box.lock.lock()
+                    box.completed = true
+                    let cont = box.continuation
+                    box.continuation = nil
+                    box.lock.unlock()
                     unregister(box)
-                    continuation.resume(throwing: error)
+                    cont?.resume(throwing: error)
                 }
             }
         }, onCancel: { [weak self, weak box] in
@@ -192,7 +228,9 @@ final class FFIEngine: @unchecked Sendable {
     }
 
     private func callSync(_ method: String, _ params: String) throws -> JSONObject {
-        guard let runtime else { throw EngineError(message: "Rust FFI 运行时未连接。") }
+        guard let runtime else {
+            throw EngineError(message: L10n.text("Rust FFI 运行时未连接。", "Rust FFI runtime is not connected."))
+        }
         var response: UnsafeMutablePointer<CChar>?
         var error: UnsafeMutablePointer<CChar>?
         let code = method.withCString { methodPtr in
@@ -202,18 +240,20 @@ final class FFIEngine: @unchecked Sendable {
         }
         let errorText = copyAndFree(error, using: stringFree)
         if code != 0 {
-            throw EngineError(message: takeEnvelopeError(errorText) ?? "Rust FFI 调用失败。")
+            throw EngineError(message: takeEnvelopeError(errorText) ?? L10n.text("Rust FFI 调用失败。", "Rust FFI call failed."))
         }
         guard let response = copyAndFree(response, using: stringFree),
               let object = try JSONSerialization.jsonObject(with: Data(response.utf8)) as? JSONObject,
               object["ok"] as? Bool == true else {
-            throw EngineError(message: "Rust FFI 返回了无效结果。")
+            throw EngineError(message: L10n.text("Rust FFI 返回了无效结果。", "Rust FFI returned an invalid response."))
         }
         return object["result"] as? JSONObject ?? [:]
     }
 
     private func startTask(method: String, params: String, box: FFIRequestBox) throws -> FFITaskHandle {
-        guard let runtime else { throw EngineError(message: "Rust FFI 运行时未连接。") }
+        guard let runtime else {
+            throw EngineError(message: L10n.text("Rust FFI 运行时未连接。", "Rust FFI runtime is not connected."))
+        }
         var task: FFITaskHandle?
         var error: UnsafeMutablePointer<CChar>?
         let userData = Unmanaged.passRetained(box).toOpaque()
@@ -223,9 +263,12 @@ final class FFIEngine: @unchecked Sendable {
             }
         }
         guard code == 0, let task else {
+            box.lock.lock()
+            box.retainedReleased = true
+            box.lock.unlock()
             Unmanaged<FFIRequestBox>.fromOpaque(userData).release()
             let message = copyAndFree(error, using: stringFree)
-            throw EngineError(message: takeEnvelopeError(message) ?? "无法启动 Rust FFI 任务。")
+            throw EngineError(message: takeEnvelopeError(message) ?? L10n.text("无法启动 Rust FFI 任务。", "Failed to start Rust FFI task."))
         }
         return task
     }
@@ -263,14 +306,14 @@ final class FFIEngine: @unchecked Sendable {
 
         let (code, responseText, errorText) = result
         if code != 0 {
-            continuation?.resume(throwing: EngineError(message: takeEnvelopeError(errorText) ?? "Rust FFI 任务失败。"))
+            continuation?.resume(throwing: EngineError(message: takeEnvelopeError(errorText) ?? L10n.text("Rust FFI 任务失败。", "Rust FFI task failed.")))
             return
         }
         guard let responseText,
               let object = try? JSONSerialization.jsonObject(with: Data(responseText.utf8)) as? JSONObject,
               object["ok"] as? Bool == true,
               let result = object["result"] as? JSONObject else {
-            continuation?.resume(throwing: EngineError(message: "Rust FFI 返回了无效结果。"))
+            continuation?.resume(throwing: EngineError(message: L10n.text("Rust FFI 返回了无效结果。", "Rust FFI returned an invalid response.")))
             return
         }
         continuation?.resume(returning: result)

@@ -29,6 +29,7 @@ final class ReminderCenter: ObservableObject {
     private let center: UNUserNotificationCenter?
     private let defaults = UserDefaults.standard
     private let storageKey = "firesky.reminder.current"
+    private var scheduleRevision: UInt64 = 0
 
     init() {
         // UNUserNotificationCenter 要求真实 .app bundle；裸测试可执行文件只保留状态显示，
@@ -91,16 +92,28 @@ final class ReminderCenter: ObservableObject {
                   minutesBefore: Int, timeZone: TimeZone,
                   completion: @escaping (Bool, String?) -> Void) {
         guard let center, permission == .authorized else {
-            completion(false, center == nil ? "当前运行环境不支持系统通知。" : "尚未获得通知权限。")
+            completion(
+                false,
+                center == nil
+                    ? L10n.text("当前运行环境不支持系统通知。", "System notifications are not available in this runtime.")
+                    : L10n.text("尚未获得通知权限。", "Notification permission has not been granted.")
+            )
             return
         }
-        let triggerDate = fireDate.addingTimeInterval(-Double(minutesBefore * 60))
+        let safeMinutes = min(max(minutesBefore, 0), 24 * 60)
+        let triggerDate = fireDate.addingTimeInterval(-Double(safeMinutes) * 60.0)
         let interval = triggerDate.timeIntervalSinceNow
-        guard interval >= 60 else {
-            completion(false, "该结果的最佳时刻已过或不足一分钟，无法设置提醒。")
+        guard interval.isFinite, interval >= 60, interval <= 366 * 86_400 else {
+            completion(
+                false,
+                L10n.text("该结果的最佳时刻已过或超出有效提醒窗口，无法设置提醒。",
+                          "The best observation time has passed or is outside the valid reminder window.")
+            )
             return
         }
 
+        scheduleRevision &+= 1
+        let revision = scheduleRevision
         let identifier = "firesky.reminder.\(UUID().uuidString)"
         let content = UNMutableNotificationContent()
         content.title = title
@@ -111,21 +124,26 @@ final class ReminderCenter: ObservableObject {
             content: content,
             trigger: UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false))
 
-        let previousIdentifier = scheduled?.identifier
         center.add(request) { [weak self] error in
             DispatchQueue.main.async {
                 guard let self, error == nil else {
-                    completion(false, error?.localizedDescription ?? "通知注册失败。")
+                    completion(false, error?.localizedDescription ?? L10n.text("通知注册失败。", "Failed to schedule notification."))
                     return
                 }
-                // 新通知注册成功后再移除旧通知，避免注册失败时误删原有生效提醒。
-                if let existing = previousIdentifier, existing != identifier {
-                    let notificationCenter = UNUserNotificationCenter.current()
-                    notificationCenter.removePendingNotificationRequests(withIdentifiers: [existing])
-                    notificationCenter.removeDeliveredNotifications(withIdentifiers: [existing])
+                // 若等待系统注册期间用户已取消或发起了更新的提醒，立即回收该过期通知，防止幽灵提醒复活。
+                guard self.scheduleRevision == revision else {
+                    center.removePendingNotificationRequests(withIdentifiers: [identifier])
+                    center.removeDeliveredNotifications(withIdentifiers: [identifier])
+                    completion(false, nil)
+                    return
+                }
+                // 新通知注册成功后再移除当前生效的旧通知，避免连续快速调度泄漏中间提醒或失败时误删原提醒。
+                if let existing = self.scheduled?.identifier, existing != identifier {
+                    center.removePendingNotificationRequests(withIdentifiers: [existing])
+                    center.removeDeliveredNotifications(withIdentifiers: [existing])
                 }
                 let item = Scheduled(identifier: identifier, key: key, title: title, body: body,
-                                     fireDate: triggerDate, minutesBefore: minutesBefore,
+                                     fireDate: triggerDate, minutesBefore: safeMinutes,
                                      timeZoneIdentifier: timeZone.identifier)
                 self.scheduled = item
                 self.persist(item)
@@ -137,6 +155,7 @@ final class ReminderCenter: ObservableObject {
     /// 仅供快照夹具构建「已设置提醒」状态；生产路径无对应环境变量时为空操作。
     func adoptTestScheduled(key: String) {
         guard ProcessInfo.processInfo.environment["FIRESKY_TEST_REMINDER_SCHEDULED"] == "1" else { return }
+        scheduleRevision &+= 1
         scheduled = Scheduled(identifier: "firesky.test.scheduled",
                               key: key,
                               title: "FireSky 观测提醒（界面测试）",
@@ -147,6 +166,7 @@ final class ReminderCenter: ObservableObject {
     }
 
     func cancel() {
+        scheduleRevision &+= 1
         guard let scheduled else { return }
         center?.removePendingNotificationRequests(withIdentifiers: [scheduled.identifier])
         center?.removeDeliveredNotifications(withIdentifiers: [scheduled.identifier])
@@ -162,7 +182,7 @@ final class ReminderCenter: ObservableObject {
     /// 即时投递高分火烧云预警横幅通知（由后台同步完成后的 engine alert_rules 触发）。
     func deliverImmediate(id: String, title: String, body: String) {
         guard let center else { return }
-        let safeID = id.replacingOccurrences(of: "|", with: "_")
+        let safeID = String(id.prefix(96).map { ($0.isWhitespace || $0.isNewline || ":|".contains($0) || $0.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })) ? "_" : $0 })
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -200,7 +220,7 @@ final class ReminderCenter: ObservableObject {
     /// 后台同步助手完成/失败通知：由主应用以自身 bundle 身份投递系统横幅，点击可打开 FireSky。
     func deliverSyncNotification(id: String, title: String, body: String) {
         guard let center else { return }
-        let safeID = String(id.map { (":| \t\n".contains($0)) ? "_" : $0 })
+        let safeID = String(id.prefix(96).map { ($0.isWhitespace || $0.isNewline || ":|".contains($0) || $0.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })) ? "_" : $0 })
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body

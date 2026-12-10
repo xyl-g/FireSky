@@ -35,6 +35,23 @@ test("a fan without solar bearing is not overlaid into a false single section", 
   ], {}, null), true);
   assert.equal(data.cells.length, 0);
   assert.equal(data.empty, "暂无可用卫星剖面采样");
+
+  const fromValidSteps = exports.profileData({
+    best_time_local: "2026-11-11T17:10:00+08:00",
+    steps: [
+      { valid: false, valid_time_local: "2026-11-11T17:05:00+08:00", solar_azimuth_deg: 250 },
+      { valid: true, valid_time_local: "2026-11-11T17:10:00+08:00", solar_azimuth_deg: 270 },
+    ],
+    nowcast: {
+      satellite_vertical_profile: {
+        status: "available",
+        samples: [sample(10, 250, [level(3000, 90)]), sample(10, 270, [level(3000, 40, { pressure_hpa: -999, temperature_c: -0.02 })])],
+      },
+    },
+  }, true);
+  assert.equal(fromValidSteps.bearing, 270);
+  assert.deepEqual(plain(fromValidSteps.cells.map((cell) => [cell.probability, cell.pressure, cell.family])), [[40, null, "low"]]);
+  assert.match(exports.profileCellLabel(fromValidSteps.cells[0], true), /-- hPa .* 温度 0\.0°C/);
 });
 
 test("satellite unknown columns and levels remain missing, while valid zero remains numeric", () => {

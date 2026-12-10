@@ -400,7 +400,7 @@ test("published identity is the deep immutable check snapshot, not input or tran
   const before = Date.now();
   const forecasting = f.controller.forecast();
   const updatesBefore = f.updates.length;
-  f.starts[1].resolve({ quality_index: 0, html_report_path: "/fixture/original.html" });
+  f.starts[1].resolve({ quality_index: 0, cycle_time_utc: "2026-11-11T00:00:00Z" });
   await forecasting;
   const result = published(f);
   assert.equal(result.kind, "point");
@@ -444,7 +444,7 @@ for (const action of ["cancel", "invalidate", "dispose"]) {
     const late = f.starts.at(-1);
     const cancelling = f.controller[action]();
     late.cancellation.resolve({ requested: true });
-    late.resolve({ quality_index: 2.5, html_report_path: "/fixture/stale.html" });
+    late.resolve({ quality_index: 2.5, cycle_time_utc: "2026-11-12T00:00:00Z" });
     await Promise.all([running, cancelling]);
     assert.equal(published(f), first);
   });
@@ -455,11 +455,11 @@ test("success replaces result, identity and report atomically for only its own k
   const point = await publish(f);
   const nowcast = await publish(f, "nowcast", { name: "satellite point" }, { quality_index: .4 });
   const regional = await publish(f, "regional", { regions: ["china"], custom_bounds: { west: 0 } }, { points: [] });
-  const replacement = await publish(f, "point", { name: "new point", timezone_name: "America/New_York" }, { quality_index: 1.5, html_report_path: "/fixture/new.html" });
+  const replacement = await publish(f, "point", { name: "new point", timezone_name: "America/New_York" }, { quality_index: 1.5, cycle_time_utc: "2026-11-12T06:00:00Z" });
   assert.notEqual(replacement, point);
   assert.equal(replacement.requestSnapshot.payload.name, "new point");
   assert.equal(replacement.requestSnapshot.payload.timezone_name, "America/New_York");
-  assert.equal(replacement.result.html_report_path, "/fixture/new.html");
+  assert.equal(replacement.result.cycle_time_utc, "2026-11-12T06:00:00Z");
   assert.equal(replacement.requestId, "request-8");
   assert.equal(published(f, "nowcast"), nowcast);
   assert.equal(published(f, "regional"), regional);

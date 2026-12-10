@@ -25,6 +25,9 @@ enum ObservationDate {
         if let existing = dateFormatters[key] {
             return existing
         }
+        if dateFormatters.count >= 64 {
+            dateFormatters.removeAll(keepingCapacity: true)
+        }
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: localeID)
@@ -76,6 +79,14 @@ enum ObservationDate {
         defer { lock.unlock() }
         return cachedFormatter(pattern: "MM-dd HH:mm", timeZone: timeZone, localeID: "zh_CN").string(from: date)
     }
+
+    fileprivate static func formatMonthTitle(_ date: Date, timeZone: TimeZone, english: Bool) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let pattern = english ? "LLLL yyyy" : "yyyy年M月"
+        let localeID = english ? "en_US" : "zh_CN"
+        return cachedFormatter(pattern: pattern, timeZone: timeZone, localeID: localeID).string(from: date)
+    }
 }
 
 /// UX #4：历史/同步时间戳统一本地化展示（本机时区，"MM-dd HH:mm"）。
@@ -99,20 +110,12 @@ struct ObservationMonth {
     }
 
     var title: String {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = calendar.locale
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = L10n.effective == .english ? "LLLL yyyy" : "yyyy年M月"
-        return formatter.string(from: start)
+        ObservationDate.formatMonthTitle(start, timeZone: calendar.timeZone, english: L10n.effective == .english)
     }
 
     var weekdaySymbols: [String] {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = calendar.locale
-        let symbols = formatter.shortStandaloneWeekdaySymbols ?? formatter.shortWeekdaySymbols ?? []
-        let offset = max(0, calendar.firstWeekday - 1)
+        let symbols = calendar.shortStandaloneWeekdaySymbols
+        let offset = max(0, min(symbols.count, calendar.firstWeekday - 1))
         return Array(symbols.dropFirst(offset)) + Array(symbols.prefix(offset))
     }
 

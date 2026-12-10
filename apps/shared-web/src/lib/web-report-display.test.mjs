@@ -71,26 +71,7 @@ test("nowcast diagnostic units and context-specific clear labels are not conflat
   assert.equal(rows.get("雷达覆盖"), "0%");
   assert.equal(rows.get("雷达来源"), "--");
   assert.equal(rows.get("卫星反演质量"), "高");
-});
-
-test("report links include both model reports and deduplicate shared paths", () => {
-  assert.deepEqual(plain(api.reportPaths({ html_report_path: "/a.html", model_results: {
-    gfs: { html_report_path: "/a.html" }, ec: { html_report_path: "/b.html" }, bad: { html_report_path: null },
-  } })), [
-    { label: "完整诊断报告", path: "/a.html" }, { label: "EC 诊断报告", path: "/b.html" },
-  ]);
-  assert.deepEqual(plain(api.reportPaths(null)), []);
-});
-
-test("browser report actions only use content-addressed same-service report URLs", () => {
-  const url = `/api/v1/firesky/reports/${"a".repeat(64)}`;
-  const result = { html_report_path: "/server/private/report.html", html_report_url: url, model_results: {
-    external: { html_report_url: "https://example.com/report.html" },
-    traversal: { html_report_url: "/api/v1/firesky/reports/../../credentials" },
-    duplicate: { html_report_url: url },
-  } };
-  assert.deepEqual(plain(api.reportPaths(result, true)), [{ label: "完整诊断报告", path: url }]);
-  assert.deepEqual(plain(api.reportPaths({ html_report_path: "/server/private/report.html" }, true)), []);
+  assert.equal("reportPaths" in api, false);
 });
 
 test("spectralColor extracts peak swatch, 4-stop sky gradient, and solar angles while rejecting invalid hex", () => {

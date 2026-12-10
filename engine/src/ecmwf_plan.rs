@@ -308,9 +308,14 @@ fn context(path: &Path) -> Result<Context, String> {
     };
     let lat_pad = domain[2] / 111.0;
     let lon_pad = domain[2] / (111.0 * p.lat.to_radians().cos()).max(25.0);
+    let (west, east) = if lon_pad >= 179.9 {
+        (-180.0, 180.0)
+    } else {
+        (normalize(p.lon - lon_pad), normalize(p.lon + lon_pad))
+    };
     let bbox = [
-        normalize(p.lon - lon_pad),
-        normalize(p.lon + lon_pad),
+        west,
+        east,
         (p.lat + lat_pad).min(90.0),
         (p.lat - lat_pad).max(-90.0),
     ];
@@ -401,10 +406,13 @@ fn prepare_context(
     }
     let mut frames = Vec::new();
     let mut missing = Vec::new();
-    for row in plan["files"].as_array().ok_or("missing EC plan files")? {
-        let hour = row["forecast_hour"]
-            .as_u64()
-            .ok_or("invalid EC plan hour")? as u32;
+    let planned_files = plan["files"].as_array().ok_or("missing EC plan files")?;
+    if planned_files.is_empty() {
+        return Err("EC plan returned no forecast frames".into());
+    }
+    for row in planned_files {
+        let raw_hour = row["forecast_hour"].as_u64().ok_or("invalid EC plan hour")?;
+        let hour = u32::try_from(raw_hour).map_err(|_| "EC plan hour exceeds u32")?;
         if row["present_nonempty"] == true || input.allow_ec_download {
             frames.push(Frame {
                 hour,
@@ -417,7 +425,7 @@ fn prepare_context(
     }
     // Admission, header probes and ecCodes initialization are shared across
     // all hours in one request, not one subprocess/resource context per hour.
-    let codes = if missing.is_empty() {
+    let codes = if missing.is_empty() && !frames.is_empty() {
         Some(crate::grib::EcCodes::load()?)
     } else {
         None

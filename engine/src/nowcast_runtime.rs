@@ -25,23 +25,36 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
 fn config_path(payload: &Value, key: &str, env: &str, default: &str) -> Result<PathBuf, String> {
     let workspace = payload["_runtime_config"]["workspace"]
         .as_str()
+        .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
-    let path = payload["_runtime_config"][key]
+    if let Some(explicit) = payload["_runtime_config"][key]
         .as_str()
+        .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os(env).map(PathBuf::from))
-        .or_else(|| {
-            (key == "satellite_cache_dir")
-                .then(|| std::env::var_os("FIRESKY_SATELLITE_CACHE_DIR").map(PathBuf::from))
-                .flatten()
-        })
-        .unwrap_or_else(|| PathBuf::from(default));
-    Ok(if path.is_absolute() {
-        path
+    {
+        return Ok(if explicit.is_absolute() {
+            explicit
+        } else {
+            workspace.join(explicit)
+        });
+    }
+    let visible = match default {
+        ".cache/gfs" => "gfs",
+        ".cache/cams" => "cams",
+        ".cache/himawari-hsd" => "himawari-hsd",
+        ".cache/map-frames" => "map-frames",
+        ".cache/radar" => "radar",
+        _ => default,
+    };
+    let effective_env = if key == "satellite_cache_dir"
+        && crate::paths::non_empty_env(env).is_none()
+    {
+        "FIRESKY_SATELLITE_CACHE_DIR"
     } else {
-        workspace.join(path)
-    })
+        env
+    };
+    Ok(crate::paths::resolve(&workspace, effective_env, default, visible))
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -224,7 +237,11 @@ fn decoded_prior_grid_parts(
             return Err("GFS source changed during native nowcast decoding".into());
         }
     }
-    fs::rename(pending.path(), &target).map_err(|e| e.to_string())?;
+    let pending_path = pending.keep();
+    if let Err(error) = fs::rename(&pending_path, &target) {
+        let _ = fs::remove_dir_all(&pending_path);
+        return Err(error.to_string());
+    }
     Ok(target)
 }
 
@@ -1313,7 +1330,7 @@ fn report_payload(
         "cloud_evolution":evolution,"timing_window":timing,"aerosol":aerosol,
         "summary":summary,"nowcast":adjustment,"steps":steps,
         "compute_backend_requested":"auto","compute_backend":"cpu",
-        "html_report_path":null,"html_report_url":"","map_token":null,"map_times":[],
+        "map_token":null,"map_times":[],
         "map_capability":{"available":false,"reason":"native-nowcast-map-publication-not-requested"},
         "source_roles":{"primary":"satellite_observation","auxiliary":"aerosol_environment+weather_radar"},
     });
@@ -1591,10 +1608,8 @@ mod tests {
             "aerosol",
             "summary",
             "steps",
-            "html_report_path",
             "map_token",
             "map_times",
-            "html_report_url",
             "observer_elevation_asl_m",
         ] {
             assert!(report.get(key).is_some(), "missing forecast field {key}");

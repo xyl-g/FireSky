@@ -1,5 +1,6 @@
-import Foundation
+import CoreFoundation
 import Darwin
+import Foundation
 
 // SyncHelperInstaller — installs/removes the background data-sync LaunchAgent.
 //
@@ -103,10 +104,16 @@ enum SyncHelperInstaller {
     }
 
     static func installedIntervalMinutes(from plist: [String: Any]) -> Int {
-        guard let seconds = (plist["StartInterval"] as? NSNumber)?.intValue, seconds > 0 else {
+        guard let number = plist["StartInterval"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else {
             return 30
         }
-        return max(1, seconds / 60)
+        let raw = number.doubleValue
+        guard raw.isFinite, raw >= 1 else {
+            return 30
+        }
+        let clampedSeconds = min(raw.rounded(), Double(24 * 60 * 60))
+        return max(1, Int(clampedSeconds) / 60)
     }
 
     static func needsUpgradeReload(
@@ -141,16 +148,20 @@ enum SyncHelperInstaller {
 
     static func install(workspace: String, intervalMinutes: Int) throws {
         guard let helper = helperURL else {
-            throw EngineError(message: "未找到后台同步助手，请重新安装 FireSky。")
+            throw EngineError(message: L10n.text("未找到后台同步助手，请重新安装 FireSky。",
+                                                 "Background sync helper not found; please reinstall FireSky."))
         }
-        guard !workspace.isEmpty else {
-            throw EngineError(message: "请先选择有效的数据目录。")
+        let trimmedWorkspace = workspace.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedWorkspace.isEmpty else {
+            throw EngineError(message: L10n.text("请先选择有效的数据目录。",
+                                                 "Please configure a valid data directory first."))
         }
-        let interval = max(60, (intervalMinutes > 0 ? intervalMinutes : 30) * 60)
-        let stateDir = stateDirectory(for: workspace)
+        let clampedMinutes = min(max(intervalMinutes > 0 ? intervalMinutes : 30, 1), 24 * 60)
+        let interval = max(60, clampedMinutes * 60)
+        let stateDir = stateDirectory(for: trimmedWorkspace)
         try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
         let launchdLog = stateDir.appendingPathComponent("helper-launchd.log").path
-        var envVars: [String: String] = ["FIRESKY_WORKSPACE": workspace]
+        var envVars: [String: String] = ["FIRESKY_WORKSPACE": trimmedWorkspace]
         let version = currentAppVersion
         if !version.isEmpty {
             envVars["FIRESKY_HELPER_VERSION"] = version
@@ -174,10 +185,12 @@ enum SyncHelperInstaller {
         // then terminate any orphaned engine rounds so the old agent cannot respawn
         // a round holding sync.lock before bootstrap loads the freshly written plist.
         _ = launchctl(["bootout", "gui/\(getuid())/\(label)"])
-        terminateHelperRounds(workspace: workspace)
+        terminateHelperRounds(workspace: trimmedWorkspace)
         let result = launchctl(["bootstrap", "gui/\(getuid())", plistURL.path])
         if result.status != 0 {
-            throw EngineError(message: "后台助手注册失败：\(result.output.isEmpty ? "launchctl 退出码 \(result.status)" : result.output)")
+            let detail = result.output.isEmpty ? "launchctl \(result.status)" : result.output
+            throw EngineError(message: L10n.text("后台助手注册失败：\(detail)",
+                                                 "Failed to register background sync helper: \(detail)"))
         }
     }
 

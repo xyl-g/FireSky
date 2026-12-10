@@ -61,6 +61,12 @@ test("regional point series rejects invalid frame identity, truncated arrays and
   const truncated = { ...frameData, frames: [...frameData.frames] };
   truncated.frames[3] = { ...truncated.frames[3], local_aod550: "AA==" };
   assert.equal(regionalPointSeries({ frame_index: 0, anchor_local: "2026-11-11T17:00:00+08:00" }, truncated).length, 0);
+  const corruptValid = { ...frameData, frames: [...frameData.frames] };
+  corruptValid.frames[1] = { ...corruptValid.frames[1], valid: btoa(String.fromCharCode(2, 1)) };
+  assert.equal(regionalPointSeries({ frame_index: 0, anchor_local: "2026-11-11T17:00:00+08:00" }, corruptValid).length, 0);
+  const oversized = { ...frameData, frames: [...frameData.frames] };
+  oversized.frames[2] = { ...oversized.frames[2], local_aod550: "AAAA".repeat(128) };
+  assert.equal(regionalPointSeries({ frame_index: 0, anchor_local: "2026-11-11T17:00:00+08:00" }, oversized).length, 0);
 });
 
 test("UTC minute shifts preserve sub-millisecond precision and reject invalid offsets", () => {

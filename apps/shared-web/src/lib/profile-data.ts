@@ -9,6 +9,10 @@ const percentage = (value: unknown): number | null => {
   const result = number(value);
   return result !== null && result >= 0 && result <= 100 ? result : null;
 };
+const pressureHpa = (value: unknown): number | null => {
+  const result = number(value);
+  return result !== null && result > 0 && result <= 2000 ? result : null;
+};
 
 export interface ProfilePoint { distance: number; height: number }
 export interface ProfileCell {
@@ -134,7 +138,7 @@ function satelliteSamples(profile: RecordValue, bearing: number | null): Profile
       if (height === null || height < 0) return [];
       return [{
         height,
-        pressure: number(level.pressure_hpa),
+        pressure: pressureHpa(level.pressure_hpa),
         probability: sample.status === "retrieved" && level.status !== "unknown"
           ? percentage(level.hsd_posterior_percent ?? level.cloud_probability_percent) : null,
         effectiveCoverage: null,
@@ -164,7 +168,7 @@ function modelSamples(section: RecordValue): ProfileSample[] {
         const amount = number(field("cloud_amount", column, row));
         return [{
           height,
-          pressure: number(rawPressure),
+          pressure: pressureHpa(rawPressure),
           probability: fraction ?? (amount !== null && amount >= 0 && amount <= 1 ? amount * 100 : null),
           effectiveCoverage: number(field("cloud_effective_coverage", column, row)),
           temperature: number(field("temperature_c", column, row)),
@@ -179,12 +183,37 @@ function modelSamples(section: RecordValue): ProfileSample[] {
   });
 }
 
+function validStepSolarAzimuth(report: RecordValue): number | null {
+  const steps = list(report.steps).map(record)
+    .filter((step) => step.valid !== false && step.selected_regime !== "invalid");
+  const bestLocal = text(report.best_time_local);
+  if (bestLocal) {
+    const matched = steps.find((step) => text(step.valid_time_local) === bestLocal);
+    const azimuth = number(matched?.solar_azimuth_deg);
+    if (azimuth !== null) return azimuth;
+  }
+  for (const step of steps) {
+    const azimuth = number(step.solar_azimuth_deg);
+    if (azimuth !== null) return azimuth;
+  }
+  return null;
+}
+
 export function profileData(report: RecordValue | null, satellite = false): ProfileData {
   const section = record(report?.cross_section);
   const profile = record(record(report?.nowcast).satellite_vertical_profile);
-  const bearing = number(section.solar_azimuth_deg);
+  const solarBearing = satellite
+    ? number(profile.solar_azimuth_deg)
+      ?? number(profile.bearing_deg)
+      ?? number(section.solar_azimuth_deg)
+      ?? (report ? validStepSolarAzimuth(report) : null)
+    : number(section.solar_azimuth_deg);
+  const uniqueSampleBearings = satellite
+    ? new Set(list(profile.samples).map((entry) => number(record(entry).bearing_deg)).filter((value): value is number => value !== null))
+    : new Set<number>();
+  const bearing = solarBearing ?? (satellite && uniqueSampleBearings.size === 1 ? [...uniqueSampleBearings][0] : null);
   const available = !satellite || profile.status !== "unavailable";
-  const samples = (!report || !available ? [] : satellite ? satelliteSamples(profile, bearing) : modelSamples(section))
+  const samples = (!report || !available ? [] : satellite ? satelliteSamples(profile, solarBearing) : modelSamples(section))
     .sort((a, b) => a.distance - b.distance);
   const cells = cellsFor(samples);
   const terrain = profileLineSegments(section.distances_km, section.terrain_elevation_asl_m);
@@ -246,11 +275,12 @@ export function profileData(report: RecordValue | null, satellite = false): Prof
 }
 
 export function profileCellLabel(cell: ProfileCell, satellite: boolean): string {
-  const format = (value: number | null, digits = 0) => value === null ? "--" : value.toFixed(digits);
+  const cleanZero = (formatted: string) => formatted.replace(/^-0(?:\.0+)?$/, (match) => match.slice(1));
+  const format = (value: number | null, digits = 0) => value === null ? "--" : cleanZero(value.toFixed(digits));
   const path = !satellite && cell.sunlitFraction !== null && cell.sunlitFraction > 0 && cell.pathTransmission !== null
     ? ` · T_c ${format(cell.pathTransmission * 100)}%` : "";
   const returning = satellite ? "" : cell.observerTransmission === null ? " · 返程云遮挡未评估" : ` · 返程云透过 ${format(cell.observerTransmission * 100)}%`;
-  return `${cell.distance.toFixed(1)} km · 高度 ${(cell.height / 1000).toFixed(2)} km · ${format(cell.pressure)} hPa · ${satellite ? "云层后验概率" : "模式云量"} ${cell.probability === null ? "缺测" : `${format(cell.probability)}%`} · 温度 ${format(cell.temperature, 1)}°C · 相对湿度 ${format(cell.humidity)}%${path}${returning}`;
+  return `${cleanZero(cell.distance.toFixed(1))} km · 高度 ${cleanZero((cell.height / 1000).toFixed(2))} km · ${format(cell.pressure)} hPa · ${satellite ? "云层后验概率" : "模式云量"} ${cell.probability === null ? "缺测" : `${format(cell.probability)}%`} · 温度 ${format(cell.temperature, 1)}°C · 相对湿度 ${format(cell.humidity)}%${path}${returning}`;
 }
 
 export function profileCandidateStrength(cell: ProfileCell): number {

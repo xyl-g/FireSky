@@ -177,12 +177,31 @@ private struct QRCapturePreviewView: UIViewRepresentable {
         private let onScan: (String) -> Void
         private let session = AVCaptureSession()
         private let sessionQueue = DispatchQueue(label: "cn.firesky.mobile.qrscanner")
+        private let stateLock = NSLock()
         private var configured = false
         private var stopped = false
         private var didEmit = false
 
         init(onScan: @escaping (String) -> Void) {
             self.onScan = onScan
+        }
+
+        deinit {
+            stateLock.lock()
+            stopped = true
+            stateLock.unlock()
+            let captureSession = session
+            sessionQueue.async {
+                if captureSession.isRunning {
+                    captureSession.stopRunning()
+                }
+            }
+        }
+
+        private var isStopped: Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return stopped
         }
 
         func configure(in view: CameraContainerView) {
@@ -193,8 +212,15 @@ private struct QRCapturePreviewView: UIViewRepresentable {
             view.previewLayer = previewLayer
 
             sessionQueue.async { [weak self] in
-                guard let self, !self.stopped, !self.configured else { return }
+                guard let self else { return }
+                self.stateLock.lock()
+                if self.stopped || self.configured {
+                    self.stateLock.unlock()
+                    return
+                }
                 self.configured = true
+                self.stateLock.unlock()
+
                 guard let device = AVCaptureDevice.default(for: .video),
                       let input = try? AVCaptureDeviceInput(device: device),
                       self.session.canAddInput(input) else {
@@ -212,20 +238,39 @@ private struct QRCapturePreviewView: UIViewRepresentable {
                     }
                 }
                 self.session.commitConfiguration()
-                if !self.stopped, !self.session.isRunning {
+                if !self.isStopped, !self.session.isRunning {
                     self.session.startRunning()
                 }
             }
         }
 
         func stop() {
+            stateLock.lock()
+            stopped = true
+            stateLock.unlock()
             let captureSession = session
-            sessionQueue.async { [weak self] in
-                self?.stopped = true
+            sessionQueue.async {
                 if captureSession.isRunning {
                     captureSession.stopRunning()
                 }
             }
+        }
+
+        private static func sanitizedQRCodePayload(_ raw: String?) -> String? {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  trimmed.utf8.count <= 4096,
+                  !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+                return nil
+            }
+            return trimmed
+        }
+
+        private static func looksLikePairingPayload(_ text: String) -> Bool {
+            let lower = text.lowercased()
+            return lower.hasPrefix("firesky://")
+                || lower.hasPrefix("https://")
+                || lower.hasPrefix("http://")
         }
 
         func metadataOutput(
@@ -233,17 +278,32 @@ private struct QRCapturePreviewView: UIViewRepresentable {
             didOutput metadataObjects: [AVMetadataObject],
             from connection: AVCaptureConnection
         ) {
-            guard !didEmit,
-                  let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-                  readable.type == .qr,
-                  let value = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !value.isEmpty else {
+            stateLock.lock()
+            if didEmit || stopped {
+                stateLock.unlock()
+                return
+            }
+            let candidates: [String] = metadataObjects.compactMap { obj in
+                guard let readable = obj as? AVMetadataMachineReadableCodeObject,
+                      readable.type == .qr else { return nil }
+                return Self.sanitizedQRCodePayload(readable.stringValue)
+            }
+            guard let chosen = candidates.first(where: Self.looksLikePairingPayload) else {
+                stateLock.unlock()
                 return
             }
             didEmit = true
-            stop()
+            stopped = true
+            stateLock.unlock()
+
+            let captureSession = session
+            sessionQueue.async {
+                if captureSession.isRunning {
+                    captureSession.stopRunning()
+                }
+            }
             DispatchQueue.main.async { [onScan] in
-                onScan(value)
+                onScan(chosen)
             }
         }
     }

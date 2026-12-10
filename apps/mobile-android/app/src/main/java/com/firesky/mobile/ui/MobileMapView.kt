@@ -19,10 +19,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -51,7 +49,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
@@ -70,6 +67,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.max
 
+private fun isValidMapCoordinate(lat: Double, lon: Double): Boolean =
+    lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0
+
+private fun configureHardenedMapSettings(settings: WebSettings) {
+    settings.javaScriptEnabled = true
+    settings.domStorageEnabled = true
+    settings.allowFileAccess = false
+    settings.allowContentAccess = false
+    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+    settings.cacheMode = WebSettings.LOAD_DEFAULT
+}
+
 /**
  * 移动端交互式 Leaflet 地图（单点点按选点 + 区域热力叠加）。
  */
@@ -83,11 +92,14 @@ fun PointLocationMap(
     modifier: Modifier = Modifier,
     onSelectPoint: (Double, Double) -> Unit,
 ) {
+    val safeLat = if (lat.isFinite()) lat.coerceIn(-85.0, 85.0) else 30.25
+    val safeLon = if (lon.isFinite()) lon.coerceIn(-180.0, 180.0) else 120.25
+    val safeZoom = zoom.coerceIn(1, 19)
     val currentOnSelect by rememberUpdatedState(onSelectPoint)
     val currentDark by rememberUpdatedState(dark)
-    val currentLat by rememberUpdatedState(lat)
-    val currentLon by rememberUpdatedState(lon)
-    val currentZoom by rememberUpdatedState(zoom)
+    val currentLat by rememberUpdatedState(safeLat)
+    val currentLon by rememberUpdatedState(safeLon)
+    val currentZoom by rememberUpdatedState(safeZoom)
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var pageLoaded by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -104,11 +116,7 @@ fun PointLocationMap(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.allowFileAccess = true
-                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                    settings.cacheMode = WebSettings.LOAD_DEFAULT
+                    configureHardenedMapSettings(settings)
                     isVerticalScrollBarEnabled = false
                     isHorizontalScrollBarEnabled = false
                     setBackgroundColor(if (currentDark) 0xFF0E1728.toInt() else 0xFFE9EFF6.toInt())
@@ -127,6 +135,7 @@ fun PointLocationMap(
                         object {
                             @JavascriptInterface
                             fun onSelectPoint(tapLat: Double, tapLon: Double) {
+                                if (!isValidMapCoordinate(tapLat, tapLon)) return
                                 mainHandler.post { currentOnSelect(tapLat, tapLon) }
                             }
                         },
@@ -168,12 +177,12 @@ fun PointLocationMap(
                         null,
                     )
                 }
-                val coord = lat to lon
+                val coord = safeLat to safeLon
                 if (lastCoord != coord) {
                     val recenter = lastCoord != null
                     lastCoord = coord
                     view.evaluateJavascript(
-                        "window.fireSkyMap && window.fireSkyMap.setPoint($lat, $lon, $zoom, $recenter)",
+                        "window.fireSkyMap && window.fireSkyMap.setPoint($safeLat, $safeLon, $safeZoom, $recenter)",
                         null,
                     )
                 }
@@ -216,31 +225,41 @@ fun RegionalLeafletMap(
     var lastPayload by remember { mutableStateOf<String?>(null) }
 
     val payloadJson = remember(cells, cities, bounds, selectedCell) {
-        val lats = cells.map { it.lat }.distinct().sorted()
-        val lons = cells.map { it.lon }.distinct().sorted()
-        val latStep = lats.zipWithNext { a, b -> b - a }.filter { it > 0.05 }.minOrNull() ?: 0.25
-        val lonStep = lons.zipWithNext { a, b -> b - a }.filter { it > 0.05 }.minOrNull() ?: 0.25
+        val validCells = cells.filter { isValidMapCoordinate(it.lat, it.lon) }
+        val lats = validCells.map { it.lat }.distinct().sorted()
+        val lons = validCells.map { it.lon }.distinct().sorted()
+        val latStep = lats.zipWithNext { a, b -> b - a }.filter { it.isFinite() && it > 0.05 }.minOrNull() ?: 0.25
+        val lonStep = lons.zipWithNext { a, b -> b - a }.filter { it.isFinite() && it > 0.05 }.minOrNull() ?: 0.25
         val boundsArr = JSONArray().apply {
-            val resolved = if (bounds.size >= 4) bounds else listOf(73.0, 18.0, 136.0, 54.0)
-            resolved.take(4).forEach { put(it) }
+            val resolved = if (bounds.size >= 4 && bounds.take(4).all { it.isFinite() }) {
+                bounds.take(4)
+            } else {
+                listOf(73.0, 18.0, 136.0, 54.0)
+            }
+            resolved.forEach { put(it) }
         }
         val cellsArr = JSONArray().apply {
-            cells.forEach { c ->
+            validCells.forEach { c ->
                 put(JSONObject().apply {
                     put("lat", c.lat)
                     put("lon", c.lon)
-                    if (c.quality != null) put("q", c.quality)
+                    val q = c.quality
+                    if (q != null && q.isFinite()) put("q", q)
                 })
             }
         }
         val citiesArr = JSONArray().apply {
-            cities.take(15).forEach { c ->
-                put(JSONObject().apply {
-                    put("lat", c.lat)
-                    put("lon", c.lon)
-                    if (c.quality != null) put("q", c.quality)
-                })
-            }
+            cities
+                .filter { isValidMapCoordinate(it.lat, it.lon) }
+                .take(15)
+                .forEach { c ->
+                    put(JSONObject().apply {
+                        put("lat", c.lat)
+                        put("lon", c.lon)
+                        val q = c.quality
+                        if (q != null && q.isFinite()) put("q", q)
+                    })
+                }
         }
         JSONObject().apply {
             put("bounds", boundsArr)
@@ -248,7 +267,7 @@ fun RegionalLeafletMap(
             put("lonStep", max(0.25, lonStep))
             put("cells", cellsArr)
             put("cities", citiesArr)
-            selectedCell?.let { sel ->
+            selectedCell?.takeIf { isValidMapCoordinate(it.lat, it.lon) }?.let { sel ->
                 put("selected", JSONObject().put("lat", sel.lat).put("lon", sel.lon))
             }
         }.toString()
@@ -265,11 +284,7 @@ fun RegionalLeafletMap(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.allowFileAccess = true
-                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                    settings.cacheMode = WebSettings.LOAD_DEFAULT
+                    configureHardenedMapSettings(settings)
                     isVerticalScrollBarEnabled = false
                     isHorizontalScrollBarEnabled = false
                     setBackgroundColor(if (currentDark) 0xFF0E1728.toInt() else 0xFFE9EFF6.toInt())
@@ -288,6 +303,7 @@ fun RegionalLeafletMap(
                         object {
                             @JavascriptInterface
                             fun onSelectRegional(tapLat: Double, tapLon: Double) {
+                                if (!isValidMapCoordinate(tapLat, tapLon)) return
                                 mainHandler.post { currentOnTap(tapLat, tapLon) }
                             }
                         },
@@ -378,6 +394,17 @@ private fun installMapDiagnostics(webView: WebView) {
 }
 
 private open class MapWebViewClient(private val context: Context) : WebViewClient() {
+    override fun shouldOverrideUrlLoading(
+        view: WebView,
+        request: WebResourceRequest,
+    ): Boolean {
+        val url = request.url
+        val allowed = url.scheme == "https" &&
+            url.host == MAP_ASSET_HOST &&
+            (url.path ?: "").startsWith("/assets/")
+        return !allowed
+    }
+
     override fun shouldInterceptRequest(
         view: WebView,
         request: WebResourceRequest,
@@ -387,7 +414,7 @@ private open class MapWebViewClient(private val context: Context) : WebViewClien
         val path = url.path ?: return null
         if (!path.startsWith("/assets/")) return null
         val relPath = path.removePrefix("/assets/")
-        if (relPath.isEmpty() || relPath.contains("..")) return null
+        if (relPath.isEmpty() || relPath.contains("..") || relPath.startsWith("/")) return null
         val mime = when {
             relPath.endsWith(".html") -> "text/html"
             relPath.endsWith(".js") -> "application/javascript"

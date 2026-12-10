@@ -228,7 +228,6 @@ resolved_elevation_asl_m（可提供时）
 | 曲线 | `steps` | 每个有效时刻的评分、太阳高度、云场与光路诊断 |
 | 剖面 | `cross_section`、`cross_section_request` | 当前剖面与后续换时刻查询所需参数 |
 | 地图 | `map_token`、`map_times`、`map_capability`（按路径） | 可读取的地图帧；可能为空 |
-| 报告 | `html_report_path`、`html_report_url` | 本机路径与 HTTP 报告地址；GFS 当前路径可能无报告 |
 | 说明 | `summary` | 字符串数组，适合展示，不建议从自然语言反向解析数值 |
 | 溯源 | `data_provenance`、`ecmwf_provenance`（EC）、`response_cache` | 输入源、文件 / 周期及缓存身份 |
 | 对齐 | `point_grid_resolution`（符合条件时） | 中国 GFS 请求位置与实际网格位置 |
