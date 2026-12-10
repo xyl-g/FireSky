@@ -536,16 +536,22 @@ public sealed partial class MainWindow
             card.Score.Foreground = quality is { }
                 ? ModelBrush(model)
                 : muted;
-            card.Level.Text = Text(report, "peak_quality_level") is { Length: > 0 } level ? level
-                : Text(report, "quality_level") is { Length: > 0 } fallback ? fallback : L10n.T("峰值质量指数");
+            card.Level.Text = Text(report, "peak_quality_level") is { Length: > 0 } level ? L10n.T(level)
+                : Text(report, "quality_level") is { Length: > 0 } fallback ? L10n.T(fallback) : L10n.T("峰值质量指数");
             card.Best.Text = TimeLabel(Text(report, "best_time_local"));
-            card.Window.Text =
-                $"推荐窗口 {TimeLabel(Text(report?["timing_window"], "start_time_local"))} – {TimeLabel(Text(report?["timing_window"], "end_time_local"))}";
+            var winStart = TimeLabel(Text(report?["timing_window"], "start_time_local"));
+            var winEnd = TimeLabel(Text(report?["timing_window"], "end_time_local"));
+            card.Window.Text = L10n.IsEnglish
+                ? $"Window {winStart} – {winEnd}"
+                : $"推荐窗口 {winStart} – {winEnd}";
             var cycle = CycleLabel(model, report);
             var family = FamilyLabel(report?["dominant_burnable_pressure_family"]);
             card.Chips.Text = string.Join("   ",
-                new[] { cycle.Length > 0 ? $"起报 {cycle}" : "", report == null ? L10n.T("未预测") : family.Length > 0 ? family : L10n.T("压力族未提供") }
-                .Where(part => part.Length > 0));
+                new[]
+                {
+                    cycle.Length > 0 ? (L10n.IsEnglish ? $"Cycle {cycle}" : $"起报 {cycle}") : "",
+                    report == null ? L10n.T("未预测") : family.Length > 0 ? family : L10n.T("压力族未提供"),
+                }.Where(part => part.Length > 0));
             ToolTipService.SetToolTip(card.Chips, report == null
                 ? L10n.T("尚未运行预测；完成一次预测后显示主导可烧压力族。")
                 : L10n.T("主导可烧压力族（来自本次预测结果）"));
@@ -1281,8 +1287,13 @@ public sealed partial class MainWindow
 
     private readonly Dictionary<string, MetricCard> metricCards = new();
 
-    private static string RatioText(JsonNode? node) =>
-        DoubleValue(node) is { } value ? $"{value * 100:0}%" : "—";
+    private static string RatioText(JsonNode? node)
+    {
+        if (DoubleValue(node) is not { } value) return "—";
+        var pct = value * 100.0;
+        if (Math.Abs(pct) < 0.5) pct = 0.0;
+        return $"{pct:0}%";
+    }
 
     private static string MetricValue(string key, JsonObject? report, AodSummary aod)
     {
@@ -1291,19 +1302,19 @@ public sealed partial class MainWindow
         var components = report["quality_components"] as JsonObject;
         return key switch
         {
-            "burnable" => DoubleValue(components?["burnable_cloud_coverage_effective"]
-                ?? report["burnable_cloud_coverage_effective"]) is { } v ? $"{v * 100:0}%" : "—",
+            "burnable" => RatioText(components?["burnable_cloud_coverage_effective"]
+                ?? report["burnable_cloud_coverage_effective"]),
             "material" => RatioText(components?["cloud_material"]),
             "brightness" => RatioText(components?["brightness_color"]),
             "cloud_layer" => CloudLayerLabel(report),
             "incoming" => DoubleValue(components?["incoming_aod_illumination_factor"]) is { } v
-                ? $"×{v:0.000}" : "—",
+                ? $"×{(Math.Abs(v) < 0.0005 ? 0.0 : v):0.000}" : "—",
             "contrast" => DoubleValue(components?["observer_aod_contrast_factor"]) is { } v
-                ? $"×{v:0.000}" : "—",
+                ? $"×{(Math.Abs(v) < 0.0005 ? 0.0 : v):0.000}" : "—",
             "duration" => DoubleValue(report["duration_minutes"] ?? components?["duration_minutes"])
-                is { } v ? $"{v:0} 分钟" : "—",
-            "confidence" => DoubleValue(report["confidence_score"]) is { } v ? $"{v * 100:0}%" : "—",
-            "convective" => DoubleValue(report["convective_risk"] ?? report["convective_risk_score"]) is { } v ? $"{v * 100:0}%" : "—",
+                is { } v ? (L10n.IsEnglish ? $"{Math.Max(0, v):0} min" : $"{Math.Max(0, v):0} 分钟") : "—",
+            "confidence" => RatioText(report["confidence_score"]),
+            "convective" => RatioText(report["convective_risk"] ?? report["convective_risk_score"]),
             _ => "—",
         };
     }
@@ -1651,7 +1662,10 @@ public sealed partial class MainWindow
                 {
                     var delta = SignedDelta(c["coverage_base_score"] ?? c["coverage_score"]);
                     var load = QualityText(c["forward_burnable_cloud_load_effective"] ?? c["forward_burnable_cloud_load_peak"], 2);
-                    return (delta, $"有效 {RatioText(c["burnable_cloud_coverage_effective"])} · 载荷 {load}", DeltaBrush(delta));
+                    var detail = L10n.IsEnglish
+                        ? $"Eff {RatioText(c["burnable_cloud_coverage_effective"])} · Load {load}"
+                        : $"有效 {RatioText(c["burnable_cloud_coverage_effective"])} · 载荷 {load}";
+                    return (delta, detail, DeltaBrush(delta));
                 }
                 case 1:
                 {
@@ -1675,7 +1689,10 @@ public sealed partial class MainWindow
                 {
                     var delta = SignedDelta(c["duration_adjustment"]);
                     var mins = QualityText(report["duration_minutes"] ?? c["duration_minutes"], 0);
-                    return (delta, $"{mins} 分 · ×{QualityText(c["duration_factor"], 3)}", DeltaBrush(delta));
+                    var detail = L10n.IsEnglish
+                        ? $"{mins} min · ×{QualityText(c["duration_factor"], 3)}"
+                        : $"{mins} 分 · ×{QualityText(c["duration_factor"], 3)}";
+                    return (delta, detail, DeltaBrush(delta));
                 }
                 case 4:
                 {
@@ -1685,7 +1702,10 @@ public sealed partial class MainWindow
                 case 5:
                 {
                     var delta = SignedDelta(c["observer_aod_adjustment"]);
-                    return (delta, $"对比 ×{QualityText(c["observer_aod_contrast_factor"], 3)}", DeltaBrush(delta));
+                    var detail = L10n.IsEnglish
+                        ? $"Contrast ×{QualityText(c["observer_aod_contrast_factor"], 3)}"
+                        : $"对比 ×{QualityText(c["observer_aod_contrast_factor"], 3)}";
+                    return (delta, detail, DeltaBrush(delta));
                 }
                 default:
                 {
@@ -1813,7 +1833,9 @@ public sealed partial class MainWindow
             });
             line.Children.Add(new TextBlock
             {
-                Text = $"原始分 {QualityText(c["raw_quality_index"], 3)} · {src} · 气溶胶回程 τ {QualityText(c["observer_return_optical_depth_mean"], 3)} · T {QualityText(c["observer_return_transmission_mean"], 3)}",
+                Text = L10n.IsEnglish
+                    ? $"Raw {QualityText(c["raw_quality_index"], 3)} · {src} · Return aerosol τ {QualityText(c["observer_return_optical_depth_mean"], 3)} · T {QualityText(c["observer_return_transmission_mean"], 3)}"
+                    : $"原始分 {QualityText(c["raw_quality_index"], 3)} · {src} · 气溶胶回程 τ {QualityText(c["observer_return_optical_depth_mean"], 3)} · T {QualityText(c["observer_return_transmission_mean"], 3)}",
                 FontSize = 10.5,
                 Opacity = .72,
                 TextWrapping = TextWrapping.Wrap,
@@ -1853,11 +1875,20 @@ public sealed partial class MainWindow
     private static string NumText(JsonNode? node, int digits, string suffix = "", string sign = "")
     {
         if (DoubleValue(node) is not { } value) return "—";
-        return sign + value.ToString($"0.{new string('0', digits)}", CultureInfo.InvariantCulture) + suffix;
+        var eps = 0.5 * Math.Pow(10, -Math.Max(0, digits));
+        if (Math.Abs(value) < eps) value = 0.0;
+        var fmt = digits <= 0 ? "0" : $"0.{new string('0', digits)}";
+        return sign + value.ToString(fmt, CultureInfo.InvariantCulture) + suffix;
     }
 
-    private static string QualityText(JsonNode? node, int digits) =>
-        DoubleValue(node) is { } value ? value.ToString($"0.{new string('0', digits)}", CultureInfo.InvariantCulture) : "—";
+    private static string QualityText(JsonNode? node, int digits)
+    {
+        if (DoubleValue(node) is not { } value) return "—";
+        var eps = 0.5 * Math.Pow(10, -Math.Max(0, digits));
+        if (Math.Abs(value) < eps) value = 0.0;
+        var fmt = digits <= 0 ? "0" : $"0.{new string('0', digits)}";
+        return value.ToString(fmt, CultureInfo.InvariantCulture);
+    }
 
     // ---------- 对比曲线（缺测断线 + 悬停读数） ----------
 
@@ -2556,13 +2587,6 @@ public sealed partial class MainWindow
                 .Select(pair => (pair.Key, DiagnosticText(pair.Value))).ToArray());
         }
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-        if (Text(report, "html_report_path") is { Length: > 0 } htmlPath)
-        {
-            var open = new Button { Content = L10n.T("完整报告"), Padding = new Thickness(10, 4, 10, 4) };
-            open.Click += (_, _) => System.Diagnostics.Process.Start(
-                new System.Diagnostics.ProcessStartInfo(htmlPath) { UseShellExecute = true });
-            actions.Children.Add(open);
-        }
         if (report["map_capability"] is JsonObject mapCapability
             && BoolValue(mapCapability, "available") == false
             && Text(mapCapability, "reason") != "native-nowcast-map-publication-not-requested")
@@ -3285,6 +3309,8 @@ public sealed partial class MainWindow
             lat = frozenLat;
             lon = frozenLon;
         }
+        if (!double.IsFinite(lat) || !double.IsFinite(lon) || Math.Abs(lat) > 90 || Math.Abs(lon) > 180)
+            return null;
         return BuildProfileQuery(report, model, lat, lon, localTime);
     }
 
@@ -3293,7 +3319,9 @@ public sealed partial class MainWindow
     {
         var request = point
             ? BuildPointProfileQuery(report, model, lat, lon, validTimeLocal)
-            : BuildProfileQuery(report, model, lat, lon, localTime: validTimeLocal);
+            : (double.IsFinite(lat) && double.IsFinite(lon) && Math.Abs(lat) <= 90 && Math.Abs(lon) <= 180
+                ? BuildProfileQuery(report, model, lat, lon, localTime: validTimeLocal)
+                : null);
         frozenProfile = null;
         frozenProfileModel = model;
         frozenProfileTime = validTimeLocal;
@@ -3370,13 +3398,14 @@ public sealed partial class MainWindow
             RenderPointCrossSectionChrome(frozenProfile, SelectedReport());
             var fields = frozenProfile["fields"] as JsonObject;
             var distanceCount = (frozenProfile["distances_km"] as JsonArray)?.Count ?? 0;
-            PointProfileNote.Text =
-                $"{Text(frozenProfile, "valid_time_local")}".Replace("T", " ")
-                + $" · 太阳高度 {Number(frozenProfile, "solar_elevation_deg"):0.0}°"
-                + $" · 太阳方位 {Number(frozenProfile, "solar_azimuth_deg"):0.0}°"
-                + $" · {distanceCount} 个距离样本"
-                + $" · 云量样本 {NestedArrayCount(fields?["cloud_fraction_percent"])}"
-                + $" · 温度样本 {NestedArrayCount(fields?["temperature_c"])}";
+            var timeStr = Text(frozenProfile, "valid_time_local").Replace("T", " ");
+            var elStr = NumText(frozenProfile["solar_elevation_deg"], 1, "°");
+            var azStr = NumText(frozenProfile["solar_azimuth_deg"], 1, "°");
+            var cloudCount = NestedArrayCount(fields?["cloud_fraction_percent"]);
+            var tempCount = NestedArrayCount(fields?["temperature_c"]);
+            PointProfileNote.Text = L10n.IsEnglish
+                ? $"{timeStr} · Sun El {elStr} · Sun Az {azStr} · {distanceCount} distance samples · Cloud samples {cloudCount} · Temp samples {tempCount}"
+                : $"{timeStr} · 太阳高度 {elStr} · 太阳方位 {azStr} · {distanceCount} 个距离样本 · 云量样本 {cloudCount} · 温度样本 {tempCount}";
             PointProfileNote.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
             return;
         }

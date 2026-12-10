@@ -465,8 +465,7 @@ struct WorkNowcastResultsView: View {
     private static let optionalCloudIndices = [2, 3, 4, 6]
 
     private func isUncomputed(_ key: String) -> Bool {
-        let v = presentation.value(key)
-        return v == "—" || v == "未计算"
+        NowcastPresentation.isUncomputedDisplayValue(presentation.value(key))
     }
 
     private var allOptionalCloudsUncomputed: Bool {
@@ -748,8 +747,13 @@ struct WorkNowcastResultsView: View {
     /// badge; missing counts stay explicit instead of implying 0 samples.
     private func captionText(_ spec: (String, String, String)) -> String {
         guard spec.0 == "geometric_path_blocking_risk" else { return spec.2 }
-        guard let samples = number(nowcast["geometric_path_samples"]) else { return "光路样本数未提供" }
-        return "太阳入射路径 · 基于 \(Int(samples)) 个光路样本"
+        guard let samples = number(nowcast["geometric_path_samples"]),
+              samples >= 0, samples <= Double(Int.max / 2) else {
+            return L10n.text("光路样本数未提供", "Light-path sample count unavailable")
+        }
+        let count = Int(samples.rounded())
+        return L10n.text("太阳入射路径 · 基于 \(count) 个光路样本",
+                         "Solar incident path · based on \(count) path samples")
     }
 
     private var diagnostics: some View {
@@ -1233,6 +1237,8 @@ private struct WorkSatelliteProfileView: View {
     private func buildColumns(from cells: [NowcastProfileCell]) -> [ColumnSlice] {
         var grouped: [String: (start: Double, end: Double, cells: [NowcastProfileCell])] = [:]
         for cell in cells {
+            guard cell.startKM.isFinite, cell.endKM.isFinite,
+                  abs(cell.startKM) <= 1_000_000, abs(cell.endKM) <= 1_000_000 else { continue }
             let key = "\(Int((cell.startKM * 100).rounded()))-\(Int((cell.endKM * 100).rounded()))"
             if var existing = grouped[key] {
                 existing.cells.append(cell)
@@ -1626,6 +1632,14 @@ private struct WorkSatelliteProfileView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    private func syncFrozenProfileStep(steps: [String]) {
+        guard !steps.isEmpty else { return }
+        if store.nowcastProfileStep.isEmpty || !steps.contains(store.nowcastProfileStep) {
+            let best = presentation.report?["best_time_local"] as? String
+            store.nowcastProfileStep = (best.flatMap { steps.contains($0) ? $0 : nil }) ?? steps.first ?? ""
+        }
+    }
+
     private var frozenQueryDisclosure: some View {
         let steps = (presentation.report?["steps"] as? [JSONObject] ?? [])
             .compactMap { $0["valid_time_local"] as? String }
@@ -1648,33 +1662,38 @@ private struct WorkSatelliteProfileView: View {
             .buttonStyle(.borderless)
             if state.showFrozenQuery {
                 if !available || steps.isEmpty {
-                    Text("此结果没有可查询的冻结卫星剖面。")
+                    Text(L10n.text("此结果没有可查询的冻结卫星剖面。",
+                                   "This result has no queryable frozen satellite profile."))
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 } else {
                     HStack(spacing: 8) {
-                        Picker("时次", selection: $store.nowcastProfileStep) {
+                        Picker(L10n.text("时次", "Time step"), selection: $store.nowcastProfileStep) {
                             ForEach(steps, id: \.self) { step in
                                 Text(step.replacingOccurrences(of: "T", with: " ")).tag(step)
                             }
                         }
                         .labelsHidden()
                         .frame(maxWidth: 260)
-                        Button("读取", systemImage: "waveform.path.ecg") {
+                        Button(L10n.text("读取", "Load"), systemImage: "waveform.path.ecg") {
                             store.queryNowcastProfile(validTimeLocal: store.nowcastProfileStep)
                         }
-                        .disabled(store.busy || store.nowcastProfileStep.isEmpty)
-                        .help("读取所选时次的冻结卫星剖面")
+                        .disabled(store.busy || store.nowcastProfileStep.isEmpty || !steps.contains(store.nowcastProfileStep))
+                        .help(L10n.text("读取所选时次的冻结卫星剖面",
+                                        "Load the frozen satellite profile for the selected time step"))
                     }
                     FrozenProfileView(model: "satellite") {
-                        if !store.nowcastProfileStep.isEmpty { store.queryNowcastProfile(validTimeLocal: store.nowcastProfileStep) }
+                        if !store.nowcastProfileStep.isEmpty && steps.contains(store.nowcastProfileStep) {
+                            store.queryNowcastProfile(validTimeLocal: store.nowcastProfileStep)
+                        }
                     }
                 }
             }
         }
         .onAppear {
-            if store.nowcastProfileStep.isEmpty {
-                store.nowcastProfileStep = (presentation.report?["best_time_local"] as? String) ?? steps.first ?? ""
-            }
+            syncFrozenProfileStep(steps: steps)
+        }
+        .onChange(of: steps) { _, updated in
+            syncFrozenProfileStep(steps: updated)
         }
     }
 }
@@ -1704,18 +1723,19 @@ private struct WorkNowcastLedgerView: View {
                 Divider()
                 ForEach(Array((report?["steps"] as? [JSONObject] ?? []).enumerated()), id: \.offset) { _, step in
                     let valid = ForecastComparison.isStepValid(step)
-                    let burnable = step["physically_burnable"] as? Bool
+                    let burnable = strictBool(step["physically_burnable"])
                     HStack(spacing: 0) {
                         Text(timestamp(step)).frame(width: 78, alignment: .leading)
                         Text(valid ? format(step["instant_quality_index"], digits: 3) : "—")
                             .frame(width: 68, alignment: .leading)
-                        Text(valid ? step["instant_quality_level"] as? String ?? "—" : "缺测")
+                        Text(valid ? L10n.qualityLevel(step["instant_quality_level"] as? String ?? "—") : L10n.t("缺测"))
                             .frame(width: 92, alignment: .leading)
+                            .lineLimit(1)
                         Image(systemName: !valid || burnable == nil ? "minus"
                               : burnable == true ? "checkmark" : "xmark")
                             .foregroundStyle(!valid || burnable == nil ? Color.secondary : burnable == true ? coolAccent : Color.orange)
                             .frame(width: 52, alignment: .leading)
-                            .accessibilityLabel(!valid ? "缺测" : burnable == true ? "可烧" : burnable == false ? "不可烧" : "未提供")
+                            .accessibilityLabel(!valid ? L10n.t("缺测") : burnable == true ? L10n.t("可烧") : burnable == false ? L10n.text("不可烧", "Not burnable") : L10n.text("未提供", "Not provided"))
                         Text(valid ? percent(step["burnable_cloud_coverage"]) : "—")
                             .frame(width: 84, alignment: .leading)
                         Text(valid ? ratioText(step["brightness_color"]) : "—")

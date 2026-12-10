@@ -23,22 +23,29 @@ struct CrossSectionData {
     let requiredASL: [Double]
     let targets: [JSONObject]
 
+    private static func exactInt(_ raw: Any?) -> Int? {
+        guard let val = number(raw),
+              val >= Double(Int.min / 2),
+              val <= Double(Int.max / 2) else { return nil }
+        return Int(val.rounded())
+    }
+
     init?(section: JSONObject) {
         let distances = (section["distances_km"] as? [Any])?.compactMap(number) ?? []
         guard !distances.isEmpty else { return nil }
         let fields = section["fields"] as? JSONObject ?? [:]
         let grid: (String) -> [[Double?]] = { key in
             ((fields[key] as? [[Any]]) ?? []).map { (row: [Any]) in
-                row.map { ($0 as? NSNumber)?.doubleValue }
+                row.map { number($0) }
             }
         }
         let ints: (String) -> [[Int]] = { key in
             ((fields[key] as? [[Any]]) ?? []).map { (row: [Any]) in
-                row.map { ($0 as? NSNumber)?.intValue ?? 0 }
+                row.map { Self.exactInt($0) ?? 0 }
             }
         }
         self.distances = distances
-        self.levels = (section["pressure_levels_hpa"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue } ?? []
+        self.levels = (section["pressure_levels_hpa"] as? [Any])?.compactMap(Self.exactInt) ?? []
         self.heights = grid("geopotential_height_asl_m")
         self.temps = grid("temperature_c")
         self.rh = grid("rh_percent")
@@ -143,13 +150,14 @@ struct WorkCrossSectionView: View {
             if let section {
                 CrossSectionFigureView(section: section, genusProxy: genusProxy)
             } else {
-                Text("此结果没有可查询的冻结模式剖面。")
+                Text(L10n.text("此结果没有可查询的冻结模式剖面。",
+                               "This result has no queryable frozen model cross-section."))
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("太阳方向大气剖面")
+        .accessibilityLabel(L10n.text("太阳方向大气剖面", "Solar-direction atmospheric cross-section"))
     }
 }
 
@@ -298,12 +306,12 @@ private struct CrossSectionHoverCardOverlay: View {
                                 ? Color(red: 0.88, green: 0.58, blue: 0.20)
                                 : .secondary
                         let transmissionText = stratum.pathTransmission.map {
-                            " · \(L10n.text("入射", "Incident")) \(Int(($0 * 100).rounded()))%"
+                            " · \(L10n.text("入射", "Incident")) \(Int((Swift.min(Swift.max($0, 0), 1) * 100).rounded()))%"
                         } ?? ""
                         let returnText = stratum.observerTransmission.map {
-                            " · \(L10n.text("返程云透过", "Return cloud")) \(Int(($0 * 100).rounded()))%"
+                            " · \(L10n.text("返程云透过", "Return cloud")) \(Int((Swift.min(Swift.max($0, 0), 1) * 100).rounded()))%"
                         } ?? L10n.text(" · 返程云遮挡未评估", " · Return cloud occlusion unavailable")
-                        let familyText = fam == 1 ? "高" : fam == 2 ? "中" : "低"
+                        let familyText = fam == 1 ? L10n.text("高", "High") : fam == 2 ? L10n.text("中", "Mid") : L10n.text("低", "Low")
                         HStack(spacing: 5) {
                             Circle().fill(statusColor).frame(width: 5.5, height: 5.5)
                             Text("\(familyText) \(String(format: "%.1f–%.1f km", stratum.baseASL / 1000, stratum.topASL / 1000))")
@@ -351,23 +359,7 @@ struct CrossSectionFigureView: View {
 
     private var plotRightMargin: Double { zoom.showIsobars ? 50 : 16 }
 
-    private struct ColumnStratum {
-        let baseASL: Double
-        let topASL: Double
-        let amount: Double
-        let coverage: Double
-        let status: Int
-        let pathTransmission: Double?
-        let observerTransmission: Double?
-
-        var visualStrength: Double { glowStrength * coverage }
-
-        var glowStrength: Double {
-            guard status == 3, let incident = pathTransmission,
-                  let returning = observerTransmission else { return 0 }
-            return Swift.min(1, Swift.max(0, incident * returning))
-        }
-    }
+    private typealias ColumnStratum = CrossSectionData.ColumnStratum
 
     private struct CloudRunPoint {
         let sampleIndex: Int
@@ -389,8 +381,12 @@ struct CrossSectionFigureView: View {
 
     private var canvasAccessibilityLabel: String {
         guard let data else { return L10n.text("大气剖面图不可用", "Atmospheric cross-section unavailable") }
-        let low = Int(data.terrain.min() ?? 0)
-        let high = Int(data.terrain.max() ?? 0)
+        let clampMeter = { (val: Double?) -> Int in
+            guard let val, val.isFinite else { return 0 }
+            return Int(Swift.min(Swift.max(val, -100_000), 100_000).rounded())
+        }
+        let low = clampMeter(data.terrain.min())
+        let high = clampMeter(data.terrain.max())
         return L10n.text(
             "大气剖面图，\(data.distances.count) 个距离采样点，\(data.levels.count) 个气压层，地形高度 \(low) 至 \(high) 米，\(data.targets.count) 个目标云层标记",
             "Atmospheric cross-section, \(data.distances.count) distance samples, \(data.levels.count) pressure levels, terrain \(low)–\(high) m, \(data.targets.count) target markers"
@@ -443,6 +439,9 @@ struct CrossSectionFigureView: View {
                     }
                 }
                 .frame(height: plotHeightFixed)
+                .onChange(of: data.distances) { _, _ in
+                    hoverBox.state.distanceKM = nil
+                }
                 .accessibilityLabel(canvasAccessibilityLabel)
                 .accessibilityHint(L10n.text("使用放大和缩小按钮查看细节，或选择适配窗口恢复完整剖面。",
                                              "Use zoom buttons for detail or reset to fit the full cross-section."))
@@ -656,24 +655,26 @@ struct CrossSectionFigureView: View {
         if let genusProxy {
             let label = genusProxy["label"] as? String ?? "unknown"
             let compatible = (genusProxy["compatible_genera"] as? [String] ?? [])
-                .map(genusLabel).joined(separator: "、")
+                .map { L10n.t(genusLabel($0)) }
+                .joined(separator: L10n.text("、", ", "))
             let candidates = genusCandidates(genusProxy["candidate_scores"])
             let confText: String = {
-                guard let confidence = genusProxy["confidence"] as? NSNumber,
-                      confidence.doubleValue.isFinite else { return "" }
-                return " \(Int((confidence.doubleValue * 100).rounded()))%"
+                guard let confidence = number(genusProxy["confidence"]) else { return "" }
+                return " \(Int((Swift.min(Swift.max(confidence, 0), 1) * 100).rounded()))%"
             }()
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "cloud").foregroundStyle(coolAccent).font(.system(size: 10.5))
-                Text("云属代理").font(.system(size: 10, weight: .semibold))
+                Text(L10n.text("云属代理", "Cloud genus proxy")).font(.system(size: 10, weight: .semibold))
                 if label != "unknown" {
-                    Text("\(genusLabel(label))\(confText)").font(.system(size: 10, weight: .semibold))
+                    Text("\(L10n.t(genusLabel(label)))\(confText)").font(.system(size: 10, weight: .semibold))
                 } else {
-                    Text(compatible.isEmpty ? "云属未定" : "云属未定 · 兼容：\(compatible)")
+                    Text(compatible.isEmpty
+                         ? L10n.text("云属未定", "Undetermined")
+                         : L10n.text("云属未定 · 兼容：\(compatible)", "Undetermined · compatible: \(compatible)"))
                         .font(.system(size: 10, weight: .medium))
                 }
                 if let candidates {
-                    Text("· 候选：\(candidates)")
+                    Text(L10n.text("· 候选：\(candidates)", "· Candidates: \(candidates)"))
                         .font(.system(size: 9.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -685,19 +686,20 @@ struct CrossSectionFigureView: View {
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
-            .help("依据压力层、相态与云层几何的模型代理，不代表卫星或人工云属观测。")
+            .help(L10n.text("依据压力层、相态与云层几何的模型代理，不代表卫星或人工云属观测。",
+                            "Model proxy derived from pressure family, phase, and cloud geometry; not satellite or manual observation."))
             .accessibilityElement(children: .combine)
         }
     }
 
     private func genusCandidates(_ scores: Any?) -> String? {
         guard let scores = scores as? JSONObject else { return nil }
-        let ranked = scores.sorted {
-            (($0.value as? NSNumber)?.doubleValue ?? -1) > (($1.value as? NSNumber)?.doubleValue ?? -1)
-        }
-        let labels = ranked.prefix(3).compactMap { key, value -> String? in
-            guard let score = value as? NSNumber, score.doubleValue.isFinite else { return nil }
-            return "\(genusLabel(key)) \(Int((score.doubleValue * 100).rounded()))%"
+        let ranked = scores.compactMap { key, raw -> (String, Double)? in
+            guard let val = number(raw) else { return nil }
+            return (key, val)
+        }.sorted { $0.1 > $1.1 }
+        let labels = ranked.prefix(3).map { key, score in
+            "\(L10n.t(genusLabel(key))) \(Int((Swift.min(Swift.max(score, 0), 1) * 100).rounded()))%"
         }
         return labels.isEmpty ? nil : labels.joined(separator: " · ")
     }
@@ -705,60 +707,11 @@ struct CrossSectionFigureView: View {
     // MARK: stratum & geometry helpers
 
     private func scalar(_ grid: [[Double?]], _ sample: Int, _ level: Int) -> Double? {
-        guard grid.indices.contains(sample), grid[sample].indices.contains(level) else { return nil }
-        return grid[sample][level]
-    }
-
-    private func integer(_ grid: [[Int]], _ sample: Int, _ level: Int) -> Int? {
-        guard grid.indices.contains(sample), grid[sample].indices.contains(level) else { return nil }
-        return grid[sample][level]
+        data?.scalar(grid, sample, level)
     }
 
     private func columnStratum(data: CrossSectionData, sample: Int, family: Int) -> ColumnStratum? {
-        let cloudyLevels = data.levels.indices.filter { level in
-            guard integer(data.familyCodes, sample, level) == family else { return false }
-            let amount = scalar(data.amounts, sample, level)
-                ?? Swift.max(scalar(data.presence, sample, level) ?? 0,
-                             (scalar(data.fractions, sample, level) ?? 0) / 100)
-            return amount >= 0.06
-        }
-        guard !cloudyLevels.isEmpty else { return nil }
-
-        let bases = cloudyLevels.compactMap { scalar(data.layerBases, sample, $0) }
-        let tops = cloudyLevels.compactMap { scalar(data.layerTops, sample, $0) }
-        let heights = cloudyLevels.compactMap { scalar(data.heights, sample, $0) }
-        guard let layerBase = bases.min() ?? heights.min().map({ $0 - 700 }),
-              let layerTop = tops.max() ?? heights.max().map({ $0 + 700 }),
-              layerTop > layerBase else { return nil }
-
-        let amountMax = cloudyLevels.compactMap {
-            scalar(data.amounts, sample, $0)
-                ?? Swift.max(scalar(data.presence, sample, $0) ?? 0,
-                             (scalar(data.fractions, sample, $0) ?? 0) / 100)
-        }.max() ?? 0.2
-        let coverage = Swift.min(1, Swift.max(0, cloudyLevels.compactMap {
-            scalar(data.effectiveCoverage, sample, $0)
-        }.max() ?? amountMax))
-        let status = cloudyLevels.compactMap { integer(data.statuses, sample, $0) }.max() ?? 0
-        var transmissionTotal = 0.0
-        var transmissionWeight = 0.0
-        for level in cloudyLevels {
-            guard let lit = scalar(data.sunlitFractions, sample, level), lit > 0,
-                  let transmission = scalar(data.pathTransmission, sample, level) else { continue }
-            let amount = scalar(data.amounts, sample, level)
-                ?? Swift.max(scalar(data.presence, sample, level) ?? 0,
-                             (scalar(data.fractions, sample, level) ?? 0) / 100)
-            let weight = Swift.max(0.06, amount) * lit
-            transmissionTotal += transmission * weight
-            transmissionWeight += weight
-        }
-        let pathTransmission = transmissionWeight > 0 ? transmissionTotal / transmissionWeight : nil
-        let observerTransmission = cloudyLevels.compactMap {
-            scalar(data.observerTransmission, sample, $0)
-        }.min()
-        return ColumnStratum(baseASL: layerBase, topASL: layerTop, amount: amountMax,
-                             coverage: coverage, status: status, pathTransmission: pathTransmission,
-                             observerTransmission: observerTransmission)
+        data.columnStratum(sample: sample, family: family)
     }
 
     private func familyShortZh(_ family: Int) -> String {
@@ -1353,9 +1306,11 @@ struct CrossSectionFigureView: View {
     }
 
     private func offsetLabel(_ value: Any?) -> String {
-        guard let value = value as? NSNumber, value.doubleValue.isFinite else { return "—" }
-        let minutes = Int(value.doubleValue)
-        return "\(minutes > 0 ? "+" : "")\(minutes) 分"
+        guard let raw = number(value),
+              raw >= -100_000, raw <= 100_000 else { return "—" }
+        let minutes = Int(raw.rounded())
+        let sign = minutes > 0 ? "+" : ""
+        return L10n.text("\(sign)\(minutes) 分", "\(sign)\(minutes) min")
     }
 
     // MARK: legend & target diagnosis
@@ -1494,7 +1449,9 @@ struct CrossSectionFigureView: View {
                             }
                         }
                     } else if let diagnostic = targets.first(where: { $0["status"] as? String != "burnable" }) {
-                        Text("当前太阳方向没有受光云体候选：\(targetFamily(diagnostic))，\(diagnostic["status_reason"] as? String ?? "状态原因未提供")")
+                        let reason = diagnostic["status_reason"] as? String ?? L10n.text("状态原因未提供", "status reason unavailable")
+                        Text(L10n.text("当前太阳方向没有受光云体候选：\(targetFamily(diagnostic))，\(reason)",
+                                       "No sunlit cloud candidates along solar azimuth: \(targetFamily(diagnostic)), \(reason)"))
                             .font(.system(size: 9)).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -1506,11 +1463,20 @@ struct CrossSectionFigureView: View {
     private func targetChip(_ target: JSONObject) -> some View {
         let family = targetFamily(target)
         let phase = (target["cloud_phase"] as? JSONObject)?["label"] as? String ?? "unknown"
-        let phaseText = phase == "ice" ? "冰相" : phase == "water" ? "水相" : phase == "mixed" ? "混合相" : "未知"
+        let phaseText = phase == "ice"
+            ? L10n.text("冰相", "Ice")
+            : phase == "water"
+                ? L10n.text("水相", "Liquid")
+                : phase == "mixed"
+                    ? L10n.text("混合相", "Mixed")
+                    : L10n.text("未知", "Unknown")
         let distance = number(target["distance_km"]).map { String(format: "%.0f", $0) } ?? "—"
         let base = number(target["cloud_base_asl_m"]).map { String(format: "%.1f", $0 / 1000) } ?? "—"
         let top = number(target["cloud_top_asl_m"]).map { String(format: "%.1f", $0 / 1000) } ?? "—"
-        let returning = number(target["observer_cloud_transmission"]).map { String(format: "返程云透过 %.1f%%", $0 * 100) } ?? "返程云遮挡未评估"
+        let returning = number(target["observer_cloud_transmission"]).map {
+            L10n.text(String(format: "返程云透过 %.1f%%", $0 * 100),
+                      String(format: "Return %.1f%%", $0 * 100))
+        } ?? L10n.text("返程云遮挡未评估", "Return occlusion unavailable")
         let text = "\(family) · \(phaseText) · \(distance) km · ASL \(base)–\(top) km · \(returning)"
         let accent: Color = (number(target["observer_cloud_transmission"]) ?? 0) >= 0.5
             ? Color(red: 0.94, green: 0.42, blue: 0.21) : .secondary
@@ -1526,14 +1492,10 @@ struct CrossSectionFigureView: View {
 
     private func targetFamily(_ target: JSONObject) -> String {
         switch target["pressure_family"] as? String {
-        case "high": return "高云压力族"
-        case "middle": return "中云压力族"
-        case "low": return "低云压力族"
-        default: return target["pressure_family_label"] as? String ?? "云层"
+        case "high": return L10n.text("高云压力族", "High cloud")
+        case "middle": return L10n.text("中云压力族", "Mid cloud")
+        case "low": return L10n.text("低云压力族", "Low cloud")
+        default: return target["pressure_family_label"] as? String ?? L10n.text("云层", "Cloud layer")
         }
     }
 }
-
-/// Structured cloud-genus / cloud-phase diagnosis (plan item point-9). Reads the backend
-/// proxy objects as-is; GFS point reports carry the fixed "not resolved" phase placeholder,
-/// which is shown as 未解析 instead of a guessed phase (plan item point-15).

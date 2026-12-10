@@ -654,7 +654,10 @@ fn age_cleanup(
     Ok(summary)
 }
 
-fn referenced_maps(report_roots: &[PathBuf], map_root: &Path) -> Result<BTreeSet<PathBuf>, String> {
+pub(crate) fn referenced_maps(
+    report_roots: &[PathBuf],
+    map_root: &Path,
+) -> Result<BTreeSet<PathBuf>, String> {
     let mut refs = BTreeSet::new();
     static FRAME_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static TOKEN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -866,7 +869,7 @@ pub fn apply(workspace: &Path, payload: &Value) -> Result<Value, String> {
             keep,
         )?);
     }
-    let satellite_root = if std::env::var_os("FIRESKY_HSD_CACHE_DIR").is_some() {
+    let satellite_root = if crate::paths::non_empty_env("FIRESKY_HSD_CACHE_DIR").is_some() {
         roots(workspace, "FIRESKY_HSD_CACHE_DIR", ".cache/himawari-hsd")
     } else {
         roots(

@@ -15,6 +15,10 @@ fn step_local_time(step: &Value) -> Option<&str> {
         .or_else(|| step["valid"].as_str())
 }
 
+fn step_is_valid(step: &Value) -> bool {
+    step["valid"].as_bool() != Some(false) && step["selected_regime"].as_str() != Some("invalid")
+}
+
 pub(crate) const R_EARTH_KM: f64 = 6371.0088;
 pub(crate) const RAYLEIGH_TAU_550: f64 = 0.098;
 pub(crate) const RAYLEIGH_EXPONENT: f64 = 4.08;
@@ -528,15 +532,36 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
     let best_time = result["best_time_local"].as_str().map(str::to_owned);
     let mut best_idx = 0usize;
     let mut best_q = f64::NEG_INFINITY;
+    let mut found_valid = false;
 
     let mut step_colors = Vec::with_capacity(steps.len());
     for (idx, step) in steps.iter().enumerate() {
-        let elev = step["solar_elevation_deg"].as_f64().unwrap_or(0.0);
+        if !step_is_valid(step) {
+            step_colors.push((
+                SpectralSample {
+                    r: 28,
+                    g: 32,
+                    b: 44,
+                    luminance: 0.0,
+                    label_zh: "未评估",
+                    label_en: "Unevaluated",
+                },
+                step,
+            ));
+            continue;
+        }
+        let elev = step["solar_elevation_deg"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
         let aod = step["quality_aod550"]
             .as_f64()
             .filter(|v| v.is_finite())
             .unwrap_or(default_aod);
-        let q = step["instant_quality_index"].as_f64().unwrap_or(0.0);
+        let q = step["instant_quality_index"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
         let step_base_km = cloud_base_asl(step, target_terrain, observer_elevation)
             .map_or(cloud_base_km, |height| height / 1000.0);
         // No target distance/bearing is available here. Never substitute an
@@ -558,15 +583,23 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
             sample.label_zh = "入射光谱极弱";
             sample.label_en = "Very Weak Incident Spectrum";
         }
-        if q > best_q {
+        if !found_valid || q > best_q {
+            found_valid = true;
             best_q = q;
             best_idx = idx;
         }
         step_colors.push((sample, step));
     }
 
+    if !found_valid {
+        return;
+    }
+
     if let Some(bt) = best_time.as_deref() {
-        if let Some(found) = steps.iter().position(|s| step_local_time(s) == Some(bt)) {
+        if let Some(found) = steps
+            .iter()
+            .position(|s| step_is_valid(s) && step_local_time(s) == Some(bt))
+        {
             best_idx = found;
         }
     }
@@ -574,8 +607,14 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
     let (peak_sample, peak_step) = step_colors[best_idx];
     let peak_time_local = step_local_time(peak_step);
     let peak_dt = peak_time_local.and_then(|s| DateTime::parse_from_rfc3339(s).ok());
-    let peak_elev = peak_step["solar_elevation_deg"].as_f64().unwrap_or(0.0);
-    let peak_az = peak_step["solar_azimuth_deg"].as_f64().unwrap_or(270.0);
+    let peak_elev = peak_step["solar_elevation_deg"]
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let peak_az = peak_step["solar_azimuth_deg"]
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .unwrap_or(270.0);
     let peak_aod = peak_step["quality_aod550"]
         .as_f64()
         .filter(|v| v.is_finite())
@@ -588,9 +627,12 @@ pub(crate) fn enrich_point_report(result: &mut Value) {
         .enumerate()
         .map(|(idx, (sample, step))| {
             let valid_local = step_local_time(step);
-            let explicit_offset = step["offset_minutes"]
-                .as_i64()
-                .or_else(|| step["offset_minutes"].as_f64().map(|v| v.round() as i64));
+            let explicit_offset = step["offset_minutes"].as_i64().or_else(|| {
+                step["offset_minutes"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (-100_000.0..=100_000.0).contains(v))
+                    .map(|v| v.round() as i64)
+            });
             let offset_minutes = explicit_offset.or_else(|| {
                 let dt = valid_local.and_then(|s| DateTime::parse_from_rfc3339(s).ok())?;
                 let peak = peak_dt?;
@@ -931,5 +973,60 @@ mod tests {
         assert_eq!(steps[0]["is_peak"], false);
         assert_eq!(steps[1]["is_peak"], false);
         assert_eq!(steps[2]["is_peak"], true);
+    }
+
+    #[test]
+    fn enrich_point_report_never_promotes_invalid_steps_as_glowing_peak() {
+        let mut payload = json!({
+            "best_time_local": "2026-11-26T17:00:00+08:00",
+            "dominant_burnable_cloud_base_agl_mean_m": 5400.0,
+            "aerosol": { "aod550": 0.28 },
+            "steps": [
+                {
+                    "valid": false,
+                    "valid_time_local": "2026-11-26T17:00:00+08:00",
+                    "solar_elevation_deg": 0.5,
+                    "instant_quality_index": 2.2
+                },
+                {
+                    "valid": true,
+                    "valid_time_local": "2026-11-26T17:10:00+08:00",
+                    "solar_elevation_deg": -1.2,
+                    "solar_azimuth_deg": 246.0,
+                    "instant_quality_index": 1.4
+                }
+            ]
+        });
+        enrich_point_report(&mut payload);
+        let spectral = &payload["spectral_color"];
+        assert_eq!(spectral["peak_time_local"], "2026-11-26T17:10:00+08:00");
+        let steps = spectral["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["label_en"], "Unevaluated");
+        assert_eq!(steps[0]["luminance"], 0.0);
+        assert_eq!(steps[0]["is_peak"], false);
+        assert_eq!(steps[1]["is_peak"], true);
+    }
+
+    #[test]
+    fn enrich_point_report_omits_spectral_color_when_all_steps_are_invalid() {
+        let mut payload = json!({
+            "steps": [
+                {
+                    "valid": false,
+                    "valid_time_local": "2026-11-26T17:00:00+08:00",
+                    "solar_elevation_deg": 0.5,
+                    "instant_quality_index": 2.2
+                },
+                {
+                    "valid": true,
+                    "selected_regime": "invalid",
+                    "valid_time_local": "2026-11-26T17:10:00+08:00",
+                    "solar_elevation_deg": -1.2,
+                    "instant_quality_index": 1.4
+                }
+            ]
+        });
+        enrich_point_report(&mut payload);
+        assert!(payload.get("spectral_color").is_none());
     }
 }

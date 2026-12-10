@@ -346,7 +346,7 @@ class WorkbenchStore private constructor(
                 if (item.method != "forecast" || item.status != "done" || !item.canRestoreResult) continue
                 val retry = item.retryPayload ?: continue
                 val kind = retry.optString("kind").ifEmpty { "point" }
-                if (kind !in listOf("point", "nowcast")) continue
+                if (kind !in listOf("point", "regional", "nowcast")) continue
                 val response = activeEngine.call("result_restore", JSONObject().put("task_id", item.taskId))
                 val current = _state.value
                 if (current.busy || current.result != null || generation != revision ||
@@ -2243,8 +2243,28 @@ class WorkbenchStore private constructor(
         val horizon = (settings.opt("lead_horizon_hours") as? Number)?.toInt()?.toString() ?: "72"
         val stateSources = response.optJSONObject("state")?.optJSONObject("sources") ?: JSONObject()
         dataSyncAnchorRegion = settings.optCleanString("anchor_region").takeIf { it.isNotBlank() }
+        val serverEc = settings.optString("ecmwf_source").takeIf { it in listOf("ecmwf", "aws", "google") }
+        val serverAerosol = settings.optString("aerosol_source").takeIf { it in listOf("cams", "geos-fp") }
+        val hasLocalEc = prefs.contains(PREF_ECMWF_SOURCE)
+        val hasLocalAerosol = prefs.contains(PREF_AEROSOL_SOURCE)
         _state.update {
+            val nextEc = if (!hasLocalEc && serverEc != null) serverEc else it.ecmwfSource
+            val fallbackGeos = it.isRemoteTransport &&
+                it.camsConfiguration != null &&
+                !it.camsConfiguration.optBoolean("configured", false)
+            val nextAerosol = when {
+                hasLocalAerosol -> it.aerosolSource
+                serverAerosol != null -> serverAerosol
+                fallbackGeos -> "geos-fp"
+                else -> it.aerosolSource
+            }
+            val sourceChanged = nextEc != it.ecmwfSource || nextAerosol != it.aerosolSource
             it.copy(
+                ecmwfSource = nextEc,
+                aerosolSource = nextAerosol,
+                downloadProbeRows = if (sourceChanged) DownloadProbeRow.initial(nextAerosol) else it.downloadProbeRows,
+                downloadProbeDate = if (sourceChanged) null else it.downloadProbeDate,
+                downloadProbeError = if (sourceChanged) "" else it.downloadProbeError,
                 dataSyncEnabled = settings.optBoolean("enabled", false),
                 dataSyncCAMS = sources.optBoolean("cams", false),
                 dataSyncGFS = sources.optBoolean("gfs", true),
@@ -2841,8 +2861,15 @@ class WorkbenchStore private constructor(
     }
 
     fun openUpdateInBrowser(context: Context) {
-        val url = _state.value.updateInfo?.assetUrl
-            ?: "https://github.com/${AppUpdater.REPOSITORY}/releases/latest"
+        val fallback = "https://github.com/${AppUpdater.REPOSITORY}/releases/latest"
+        val url = _state.value.updateInfo?.assetUrl?.takeIf { candidate ->
+            val parsed = runCatching { URI(candidate) }.getOrNull()
+            parsed != null &&
+                parsed.scheme.equals("https", ignoreCase = true) &&
+                !parsed.host.isNullOrBlank() &&
+                parsed.rawUserInfo == null &&
+                parsed.rawFragment == null
+        } ?: fallback
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (runCatching { context.startActivity(intent) }.isFailure) {
@@ -2865,8 +2892,6 @@ class WorkbenchStore private constructor(
         updateDownloadJob?.cancel()
         downloadProbeJob?.cancel()
         terrainDownloadJob?.cancel()
-        locateJob?.cancel()
-        frozenProfileJob?.cancel()
         engine?.stop()
         super.onCleared()
     }

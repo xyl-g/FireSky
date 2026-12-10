@@ -25,8 +25,7 @@ pub struct SourceIdentity {
 }
 
 pub fn source_identity(path: &Path) -> Result<SourceIdentity, String> {
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
-    file_identity(&mut file)
+    regular_identity(path)
 }
 
 fn file_identity(file: &mut File) -> Result<SourceIdentity, String> {
@@ -119,7 +118,7 @@ fn regular_file(path: &Path) -> Result<File, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path).map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
@@ -981,18 +980,6 @@ impl BundleWriter {
         })
     }
 
-    pub(crate) fn html_artifact(
-        &mut self,
-        name: &str,
-        value: &str,
-    ) -> Result<SourceIdentity, String> {
-        self.artifact(name, "html", |writer| {
-            writer
-                .write_all(value.as_bytes())
-                .map_err(|e| e.to_string())
-        })
-    }
-
     fn artifact(
         &mut self,
         name: &str,
@@ -1259,6 +1246,10 @@ impl BundleWriter {
         drop(file);
         let path = self.root.join("manifest.json");
         fs::rename(pending, &path).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(&self.root) {
+            let _ = dir.sync_all();
+        }
         self.timings.source_manifest_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.committed = true;
         Ok((path, std::mem::take(&mut self.timings)))
@@ -1784,51 +1775,4 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn html_is_hashed_and_rollback_preserves_unowned_report() {
-        let root = directory();
-        let mut writer = BundleWriter::create(
-            &root,
-            "export",
-            SourceIdentity {
-                bytes: 0,
-                sha256: String::new(),
-            },
-            Value::Null,
-        )
-        .unwrap();
-        let html = "<!doctype html><p>report &amp; result</p>";
-        let identity = writer.html_artifact("owned", html).unwrap();
-        assert_eq!(identity, source_identity(&root.join("owned.html")).unwrap());
-        assert_eq!(writer.total_bytes, html.len() as u64);
-        assert_eq!(fs::read_to_string(root.join("owned.html")).unwrap(), html);
-        fs::write(root.join("report.html"), b"user-owned").unwrap();
-        assert!(writer.html_artifact("report", html).is_err());
-        drop(writer);
-        assert!(!root.join("owned.html").exists());
-        assert!(!root.join("manifest.json").exists());
-        assert_eq!(fs::read(root.join("report.html")).unwrap(), b"user-owned");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn partial_html_poisoned_commit_removes_owned_files() {
-        let root = directory();
-        let source = root.with_extension("source");
-        fs::write(&source, b"input").unwrap();
-        let mut writer = BundleWriter::create(
-            &root,
-            "export",
-            source_identity(&source).unwrap(),
-            Value::Null,
-        )
-        .unwrap();
-        writer.f32("x", &[1], [1.0]).unwrap();
-        writer.total_bytes = MAX_BUNDLE_BYTES - 5;
-        assert!(writer.html_artifact("report", "<!doctype html>").is_err());
-        assert!(fs::metadata(root.join("report.html")).unwrap().len() <= 5);
-        assert!(writer.commit(&source).is_err());
-        assert!(!root.exists());
-        fs::remove_file(source).unwrap();
-    }
 }

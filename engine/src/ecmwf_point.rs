@@ -91,7 +91,10 @@ pub(crate) fn materialize(
         .map(|offset| {
             quality_steps
                 .iter()
-                .position(|v| v["offset_minutes"].as_f64() == Some(offset))
+                .position(|v| {
+                    v["offset_minutes"].as_f64() == Some(offset)
+                        && v["valid"].as_bool() == Some(true)
+                })
                 .ok_or("invalid EC best event offset")
         })
         .transpose()?;
@@ -112,11 +115,13 @@ pub(crate) fn materialize(
         if q["selected_column_diagnostic_source"] != SOURCE {
             return Err("EC selected-column diagnostic is not the EC adapter".into());
         }
+        let offset_minutes = q["offset_minutes"]
+            .as_f64()
+            .filter(|v| v.is_finite() && (-1440.0..=1440.0).contains(v))
+            .ok_or("invalid EC offset")? as i64;
         let time = anchor
             .with_timezone(&Utc)
-            .checked_add_signed(Duration::minutes(
-                q["offset_minutes"].as_f64().ok_or("invalid EC offset")? as i64,
-            ))
+            .checked_add_signed(Duration::minutes(offset_minutes))
             .ok_or("EC evaluation time overflow")?;
         time_contract::checked(time)?;
         let local = crate::astronomy::local_iso(time, zone)?;
@@ -181,6 +186,7 @@ pub(crate) fn materialize(
             "selected_aerosol_path_variability_score":0.0,
         });
         for key in [
+            "valid",
             "solar_elevation_deg",
             "solar_azimuth_deg",
             "burn_score",
@@ -200,8 +206,13 @@ pub(crate) fn materialize(
         ] {
             step[key] = q[key].clone();
         }
+        let instant = q["instant_quality_index"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
         curve.push(json!({"valid_time_local":local,
-            "burn_score":q["instant_quality_index"].as_f64().unwrap()/2.5,
+            "valid":q["valid"],"selected_regime":q["selected_regime"],
+            "burn_score":instant/2.5,
             "instant_quality_index":q["instant_quality_index"],
             "physically_burnable":q["physically_burnable"],
             "burnable_cloud_coverage":q["burnable_cloud_coverage"],"scene_scores":q["scene_scores"],
@@ -254,7 +265,7 @@ pub(crate) fn materialize(
         "best_time_local":selected.map(|s|&s["valid_time_local"]),"summary":summary,
         "forecast_mode":"model","model_disagreement_score":0.0,"nowcast":null,"model_weights":{"ec":1.0},
         "model_weight_samples":{"ec":steps.len()},"model_component_scores":{"ec":core["overall_score"]},
-        "html_report_path":null,"compute_backend_requested":backend,"compute_backend":"cpu",
+        "compute_backend_requested":backend,"compute_backend":"cpu",
         "geometry_window":null,"boundary_uncertainty":null,
         "selected_regime":selected.map_or(json!("unknown"),|s|s["selected_regime"].clone()),
         "scene_scores":selected.map_or(json!({}),|s|s["scene_scores"].clone()),
@@ -326,7 +337,6 @@ pub(crate) fn web_payload(report: &Value, quality: &Value, elevation: f64) -> Va
         "timing_window",
         "summary",
         "nowcast",
-        "html_report_path",
     ] {
         result[key] = report[key].clone();
     }
@@ -338,11 +348,12 @@ pub(crate) fn web_payload(report: &Value, quality: &Value, elevation: f64) -> Va
     ] {
         result[key] = quality[key].clone();
     }
-    let peak = quality["best_index"].as_u64().map_or(0.0, |i| {
-        quality["steps"][i as usize]["instant_quality_index"]
-            .as_f64()
-            .unwrap()
-    });
+    let peak = quality["best_index"]
+        .as_u64()
+        .and_then(|i| quality["steps"].as_array()?.get(i as usize))
+        .and_then(|s| s["instant_quality_index"].as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
     result["peak_quality_index"] = json!(peak);
     result["peak_quality_level"] = json!(crate::native::empirical::quality_level(peak));
     result["analysis_radius_km"] = quality["quality_components"]["forward_field_radius_km"].clone();
@@ -361,13 +372,11 @@ pub(crate) fn web_payload(report: &Value, quality: &Value, elevation: f64) -> Va
         aerosol[key] = report["aerosol"][key].clone();
     }
     result["aerosol"] = aerosol;
-    let mut rows = Vec::with_capacity(20);
-    for (step, q) in report["steps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(quality["steps"].as_array().unwrap())
-    {
+    let empty_steps = Vec::new();
+    let report_steps = report["steps"].as_array().unwrap_or(&empty_steps);
+    let quality_steps = quality["steps"].as_array().unwrap_or(&empty_steps);
+    let mut rows = Vec::with_capacity(report_steps.len().min(quality_steps.len()));
+    for (step, q) in report_steps.iter().zip(quality_steps) {
         let mut row = json!({});
         for key in [
             "valid_time_local",
@@ -388,22 +397,47 @@ pub(crate) fn web_payload(report: &Value, quality: &Value, elevation: f64) -> Va
         ] {
             row[key] = step[key].clone();
         }
-        row.as_object_mut()
-            .unwrap()
-            .extend(q.as_object().unwrap().clone());
+        if let (Some(dst), Some(src)) = (row.as_object_mut(), q.as_object()) {
+            dst.extend(src.clone());
+        }
         let has_family = !row["dominant_burnable_pressure_family"].is_null();
-        let base_asl = row["dominant_burnable_cloud_base_asl_mean_m"].as_f64();
-        let top_asl = row["dominant_burnable_cloud_top_asl_mean_m"].as_f64();
+        let base_asl = row["dominant_burnable_cloud_base_asl_mean_m"]
+            .as_f64()
+            .filter(|v| v.is_finite());
+        let top_asl = row["dominant_burnable_cloud_top_asl_mean_m"]
+            .as_f64()
+            .filter(|v| v.is_finite());
         let terrain_asl = row["dominant_burnable_target_terrain_asl_mean_m"]
             .as_f64()
-            .unwrap_or(0.0);
+            .filter(|v| v.is_finite());
         if has_family {
             if let (Some(base), Some(top)) = (base_asl, top_asl) {
-                row["dominant_burnable_cloud_base_agl_mean_m"] =
-                    json!((base - terrain_asl).max(0.0));
-                row["dominant_burnable_cloud_top_agl_mean_m"] = json!((top - terrain_asl).max(0.0));
-                row["dominant_burnable_cloud_base_above_observer_mean_m"] = json!(base - elevation);
-                row["dominant_burnable_cloud_top_above_observer_mean_m"] = json!(top - elevation);
+                if let Some(terrain) = terrain_asl {
+                    row["dominant_burnable_cloud_base_agl_mean_m"] =
+                        json!((base - terrain).max(0.0));
+                    row["dominant_burnable_cloud_top_agl_mean_m"] = json!((top - terrain).max(0.0));
+                } else {
+                    row["dominant_burnable_cloud_base_agl_mean_m"] = Value::Null;
+                    row["dominant_burnable_cloud_top_agl_mean_m"] = Value::Null;
+                }
+                if elevation.is_finite() {
+                    row["dominant_burnable_cloud_base_above_observer_mean_m"] =
+                        json!(base - elevation);
+                    row["dominant_burnable_cloud_top_above_observer_mean_m"] =
+                        json!(top - elevation);
+                } else {
+                    row["dominant_burnable_cloud_base_above_observer_mean_m"] = Value::Null;
+                    row["dominant_burnable_cloud_top_above_observer_mean_m"] = Value::Null;
+                }
+            } else {
+                for key in [
+                    "dominant_burnable_cloud_base_agl_mean_m",
+                    "dominant_burnable_cloud_top_agl_mean_m",
+                    "dominant_burnable_cloud_base_above_observer_mean_m",
+                    "dominant_burnable_cloud_top_above_observer_mean_m",
+                ] {
+                    row[key] = Value::Null;
+                }
             }
         } else {
             for key in [
@@ -415,8 +449,11 @@ pub(crate) fn web_payload(report: &Value, quality: &Value, elevation: f64) -> Va
                 row[key] = Value::Null;
             }
         }
-        row["burn_score"] =
-            json!((q["instant_quality_index"].as_f64().unwrap() / 2.5).clamp(0.0, 1.0));
+        let instant = q["instant_quality_index"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        row["burn_score"] = json!((instant / 2.5).clamp(0.0, 1.0));
         rows.push(row);
     }
     result["steps"] = json!(rows);
@@ -424,18 +461,33 @@ pub(crate) fn web_payload(report: &Value, quality: &Value, elevation: f64) -> Va
 }
 
 fn dominant(core: &Value, best: Option<usize>) -> Result<Value, String> {
-    let steps = core["steps"].as_array().unwrap();
-    let step = &steps[best.unwrap_or(0)];
+    let steps = core["steps"].as_array().ok_or("missing EC quality steps")?;
+    let step = best
+        .and_then(|i| steps.get(i))
+        .or_else(|| steps.iter().find(|s| s["valid"] == true))
+        .or_else(|| steps.first())
+        .ok_or("empty EC quality steps")?;
     let phase = step.get("cloud_phase_proxy").unwrap_or(&Value::Null);
     let label = phase.get("label").unwrap_or(phase);
-    let base = core["dominant_burnable_cloud_base_asl_mean_m"].as_f64();
-    let top = core["dominant_burnable_cloud_top_asl_mean_m"].as_f64();
-    let terrain = core["dominant_burnable_target_terrain_asl_mean_m"].as_f64();
-    let elevation = core["observer_elevation_asl_m"].as_f64();
+    let base = core["dominant_burnable_cloud_base_asl_mean_m"]
+        .as_f64()
+        .filter(|v| v.is_finite());
+    let top = core["dominant_burnable_cloud_top_asl_mean_m"]
+        .as_f64()
+        .filter(|v| v.is_finite());
+    let terrain = core["dominant_burnable_target_terrain_asl_mean_m"]
+        .as_f64()
+        .filter(|v| v.is_finite());
+    let elevation = core["observer_elevation_asl_m"]
+        .as_f64()
+        .filter(|v| v.is_finite());
     let family = &core["dominant_burnable_pressure_family"];
-    let risk = core["convective_risk"].as_f64().unwrap();
-    let base_agl = base.zip(terrain).map(|(a, b)| a - b);
-    let top_agl = top.zip(terrain).map(|(a, b)| a - b);
+    let risk = core["convective_risk"]
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .ok_or("missing EC convective_risk")?;
+    let base_agl = base.zip(terrain).map(|(a, b)| (a - b).max(0.0));
+    let top_agl = top.zip(terrain).map(|(a, b)| (a - b).max(0.0));
     let diagnosis = if family.is_null() {
         Value::Null
     } else {
@@ -499,7 +551,6 @@ mod tests {
             "timing_window": {},
             "summary": [],
             "nowcast": null,
-            "html_report_path": null,
             "aerosol": {"aod550": 0.2, "source": "cams", "quality": "cams", "pm2_5_ug_m3": null, "pm10_ug_m3": null, "particulate_source": null},
             "steps": [
                 {
@@ -598,5 +649,41 @@ mod tests {
         assert!(!aerosol_profile_note("geos-fp").contains("CAMS"));
         assert!(aerosol_profile_note("cams").contains("CAMS aerext532"));
         assert!(aerosol_profile_note("unknown").contains("所选气溶胶"));
+    }
+
+    #[test]
+    fn web_payload_does_not_fabricate_sea_level_agl_when_terrain_is_null_and_guards_best_index() {
+        let report = json!({
+            "aerosol": {"aod550": null, "source": "geos-fp", "quality": "geos-fp"},
+            "steps": [{
+                "valid_time_local": "2026-11-27T17:05:00+08:00",
+                "valid_time_utc": "2026-11-27T09:05:00Z",
+                "cloud_source_times_utc": ["2026-11-27T09:00:00Z"],
+                "solar_elevation_deg": -1.0,
+                "selected_regime": "forward_cloud_field",
+            }]
+        });
+        let quality = json!({
+            "quality_index": 1.0,
+            "quality_level": "中等烧",
+            "quality_components": {"forward_field_radius_km": 1000.0},
+            "duration_status": "estimated",
+            "best_index": 99,
+            "steps": [{
+                "valid": true,
+                "instant_quality_index": 1.0,
+                "dominant_burnable_pressure_family": "high",
+                "dominant_burnable_cloud_base_asl_mean_m": 9000.0,
+                "dominant_burnable_cloud_top_asl_mean_m": 11000.0,
+                "dominant_burnable_target_terrain_asl_mean_m": null
+            }]
+        });
+        let payload = web_payload(&report, &quality, 4500.0);
+        assert_eq!(payload["peak_quality_index"], json!(0.0));
+        let row = &payload["steps"][0];
+        assert!(row["dominant_burnable_cloud_base_agl_mean_m"].is_null());
+        assert!(row["dominant_burnable_cloud_top_agl_mean_m"].is_null());
+        assert_eq!(row["dominant_burnable_cloud_base_above_observer_mean_m"], json!(4500.0));
+        assert_eq!(row["dominant_burnable_cloud_top_above_observer_mean_m"], json!(6500.0));
     }
 }

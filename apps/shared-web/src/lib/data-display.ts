@@ -28,6 +28,9 @@ export interface ProbeRow {
   elapsed_ms?: number;
 }
 
+const isFiniteBox = (box: unknown): box is [number, number, number, number] =>
+  Array.isArray(box) && box.length === 4 && box.every((v) => typeof v === "number" && Number.isFinite(v));
+
 export const sourceTitle = (source: string) =>
   source === "ecmwf" || source === "ec"
     ? "EC"
@@ -36,12 +39,14 @@ export const sourceTitle = (source: string) =>
       : source.toUpperCase();
 
 export function formatMB(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return "未知";
-  return value >= 1024 ? `${(value / 1024).toFixed(2)} GB` : `${value.toFixed(1)} MB`;
+  if (value == null || typeof value !== "number" || !Number.isFinite(value) || value < 0) return "未知";
+  const normalized = Object.is(value, -0) ? 0 : value;
+  return normalized >= 1024 ? `${(normalized / 1024).toFixed(2)} GB` : `${normalized.toFixed(1)} MB`;
 }
 
 export function localDate(now = new Date()): string {
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const safe = now instanceof Date && Number.isFinite(now.getTime()) ? now : new Date();
+  return `${safe.getFullYear()}-${String(safe.getMonth() + 1).padStart(2, "0")}-${String(safe.getDate()).padStart(2, "0")}`;
 }
 
 export function cycleCoverage(dataset: InventoryDataset, cycle: InventoryCycle): string {
@@ -49,13 +54,20 @@ export function cycleCoverage(dataset: InventoryDataset, cycle: InventoryCycle):
   const areas = new Set<string>();
   if (dataset.source === "gfs") {
     for (const boxes of Object.values(cycle.coverage ?? {})) {
-      for (const box of boxes) areas.add(box === null ? "全球" : `W${box[0]} E${box[1]} N${box[2]} S${box[3]}`);
+      if (!Array.isArray(boxes)) continue;
+      for (const box of boxes) {
+        if (box === null) areas.add("全球");
+        else if (isFiniteBox(box)) areas.add(`W${box[0]} E${box[1]} N${box[2]} S${box[3]}`);
+      }
     }
   } else {
+    const boundsMap = dataset.area_bounds && typeof dataset.area_bounds === "object" ? dataset.area_bounds : null;
     for (const keys of Object.values(cycle.area_keys ?? {})) {
+      if (!Array.isArray(keys)) continue;
       for (const key of keys) {
-        const box = dataset.area_bounds?.[key];
-        areas.add(box ? `N${box[0]} W${box[1]} S${box[2]} E${box[3]}` : `范围未识别 (${key})`);
+        if (typeof key !== "string" || !key) continue;
+        const box = boundsMap && Object.hasOwn(boundsMap, key) ? boundsMap[key] : null;
+        areas.add(isFiniteBox(box) ? `N${box[0]} W${box[1]} S${box[2]} E${box[3]}` : `范围未识别 (${key})`);
       }
     }
   }

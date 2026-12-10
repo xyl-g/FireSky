@@ -131,11 +131,10 @@ pub struct Settings {
 }
 
 fn settings_path(workspace: &Path) -> PathBuf {
-    let configured = std::env::var_os("FIRESKY_DATA_SYNC_SETTINGS_PATH")
-        .map(PathBuf::from)
+    let configured = crate::paths::non_empty_env("FIRESKY_DATA_SYNC_SETTINGS_PATH")
         .or_else(|| {
-            std::env::var_os("FIRESKY_SETTINGS_DIR")
-                .map(|dir| PathBuf::from(dir).join("data_sync.json"))
+            crate::paths::non_empty_env("FIRESKY_SETTINGS_DIR")
+                .map(|dir| dir.join("data_sync.json"))
         })
         .unwrap_or_else(|| {
             crate::paths::resolve(
@@ -216,25 +215,24 @@ fn validate(settings: &Settings) -> Result<(), String> {
     Ok(())
 }
 
-fn regular_file(path: &Path) -> Result<bool, String> {
+fn regular_file_len(path: &Path) -> Result<Option<u64>, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
                 return Err("data sync settings path cannot be a symlink".into());
             }
-            Ok(metadata.is_file())
+            Ok(metadata.is_file().then_some(metadata.len()))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.to_string()),
     }
 }
 
 fn read_settings(path: &Path) -> Result<Settings, String> {
-    if !regular_file(path)? {
+    let Some(len) = regular_file_len(path)? else {
         return Ok(Settings::default());
-    }
-    let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
-    if metadata.len() > MAX_BYTES {
+    };
+    if len > MAX_BYTES {
         return Err("data sync settings file exceeds limit".into());
     }
     let value: Value = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
@@ -400,8 +398,8 @@ impl State {
 }
 
 fn state_path(workspace: &Path) -> PathBuf {
-    if let Some(dir) = std::env::var_os("FIRESKY_STATE_DIR") {
-        let path = PathBuf::from(dir).join("data-sync.json");
+    if let Some(dir) = crate::paths::non_empty_env("FIRESKY_STATE_DIR") {
+        let path = dir.join("data-sync.json");
         return if path.is_absolute() {
             path
         } else {
@@ -648,12 +646,19 @@ pub(crate) fn yield_flag_path(workspace: &Path) -> PathBuf {
     state_path(workspace).with_file_name("sync-yield")
 }
 
-pub(crate) fn request_manual_yield(workspace: &Path) {
-    let path = yield_flag_path(workspace);
+fn write_yield_sentinel(path: &Path) {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = fs::remove_file(path);
+    }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&path, std::process::id().to_string());
+    let _ = std::fs::write(path, std::process::id().to_string());
+}
+
+pub(crate) fn request_manual_yield(workspace: &Path) {
+    let path = yield_flag_path(workspace);
+    write_yield_sentinel(&path);
 }
 
 /// 检查并消费让路哨兵：存在则删除并返回 true（由同步轮执行）。
@@ -712,7 +717,7 @@ pub(crate) fn manual_yield_guard(workspace: &Path) -> ManualYieldGuard {
             if *stopped {
                 break;
             }
-            let _ = std::fs::write(&watcher_path, std::process::id().to_string());
+            write_yield_sentinel(&watcher_path);
         }
     });
     ManualYieldGuard {
@@ -2060,7 +2065,8 @@ pub fn run(
                     "elapsed_ms": 0.0,
                     "current_cycle": time_contract::iso(last),
                 }))
-            } else if name == "gfs"
+            } else if !force
+                && name == "gfs"
                 && last.is_some_and(|last| cycle <= last)
                 && gfs_cache_complete(context, &anchor, cycle, horizon)?
             {

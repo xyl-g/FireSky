@@ -57,6 +57,32 @@ extension Store {
         }
     }
 
+    /// 处理相机扫描结果：`firesky://connect` 自动保存并连接；纯 `http(s)://` 服务器二维码（如 cloudflared 终端二维码）自动归一化填入地址。
+    func applyScannedPairingPayload(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") {
+            do {
+                let normalized = try RemoteHttpTransport.normalizeBaseURL(trimmed)
+                let nextURL = normalized.absoluteString
+                if nextURL != remoteServerURL {
+                    remoteTokenDraft = ""
+                }
+                remoteServerURL = nextURL
+                remoteTestOK = true
+                remoteTestMessage = L10n.text(
+                    "已填入服务器地址；如需访问令牌请补充后点击「保存并连接」。",
+                    "Server URL filled; enter your access token if required, then tap Save & Connect."
+                )
+            } catch {
+                remoteTestOK = false
+                remoteTestMessage = friendlyEngineMessage(error.localizedDescription)
+            }
+            return false
+        }
+        return parsePairingURI(trimmed)
+    }
+
     func testRemoteServer() async {
         guard !remoteTesting else { return }
         remoteTesting = true

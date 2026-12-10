@@ -389,7 +389,7 @@ struct SettingsView: View {
                 Divider().opacity(0.4)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(L10n.t("同步状态")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    syncSourceRow("cams", "CAMS")
+                    syncSourceRow("cams", store.usesGeosFP ? "GEOS-FP" : "CAMS")
                     syncSourceRow("gfs", "GFS")
                     syncSourceRow("ec", "EC")
                 }

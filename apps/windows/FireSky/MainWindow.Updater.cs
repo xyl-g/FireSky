@@ -15,6 +15,8 @@ public sealed partial class MainWindow
     private Microsoft.UI.Xaml.Controls.InfoBadge? settingsBadge;
     private Microsoft.UI.Xaml.Controls.NavigationViewItem? settingsNavItem;
 
+    private static string UpdaterBi(string zh, string en) => L10n.IsEnglish ? en : zh;
+
     private void AttachUpdater()
     {
         updater.Changed += () => DispatcherQueue.TryEnqueue(ApplyUpdaterUi);
@@ -31,7 +33,9 @@ public sealed partial class MainWindow
             item.InfoBadge = settingsBadge;
         }
         UpdaterAutoCheckToggle.IsOn = updater.AutoCheck;
-        UpdaterCurrentVersion.Text = $"当前版本 {Updater.CurrentVersion()}";
+        UpdaterCurrentVersion.Text = UpdaterBi(
+            $"当前版本 {Updater.CurrentVersion()}",
+            $"Current version {Updater.CurrentVersion()}");
         ApplyUpdaterUi();
     }
 
@@ -54,7 +58,9 @@ public sealed partial class MainWindow
     private void ApplyUpdaterUi()
     {
         if (UpdaterCheckButton == null) return;
-        UpdaterCurrentVersion.Text = $"当前版本 {Updater.CurrentVersion()}";
+        UpdaterCurrentVersion.Text = UpdaterBi(
+            $"当前版本 {Updater.CurrentVersion()}",
+            $"Current version {Updater.CurrentVersion()}");
         var phase = updater.CurrentPhase;
         UpdaterCheckingRing.IsActive = phase == Updater.Phase.Checking;
         UpdaterCheckButton.IsEnabled = phase is not (Updater.Phase.Checking
@@ -73,7 +79,9 @@ public sealed partial class MainWindow
             ? Visibility.Visible : Visibility.Collapsed;
         if (phase == Updater.Phase.Available && updater.UpdateInfo is { } info)
         {
-            UpdaterAvailableText.Text = $"发现新版本 {info.Version}，可在下载后自动安装。";
+            UpdaterAvailableText.Text = UpdaterBi(
+                $"发现新版本 {info.Version}，可在下载后自动安装。",
+                $"New version {info.Version} is available for download and automatic installation.");
             if (info.Notes.Length > 0)
             {
                 UpdaterNotes.Visibility = Visibility.Visible;
@@ -90,41 +98,49 @@ public sealed partial class MainWindow
         if (phase == Updater.Phase.Downloading)
         {
             var total = updater.TotalBytes;
-            var speedSuffix = updater.BytesPerSecond > 0
-                ? $" · {FormatBytes((long)updater.BytesPerSecond)}/s"
-                : "";
+            var speed = double.IsFinite(updater.BytesPerSecond) && updater.BytesPerSecond > 0
+                ? (long)Math.Min(updater.BytesPerSecond, long.MaxValue / 2)
+                : 0L;
+            var speedSuffix = speed > 0 ? $" · {FormatBytes(speed)}/s" : "";
             UpdaterDownloadBar.IsIndeterminate = total <= 0;
             if (total > 0)
             {
                 UpdaterDownloadBar.Maximum = total;
-                UpdaterDownloadBar.Value = updater.ReceivedBytes;
-                UpdaterDownloadText.Text =
-                    $"已下载 {FormatBytes(updater.ReceivedBytes)} / {FormatBytes(total)}{speedSuffix}";
+                UpdaterDownloadBar.Value = Math.Min(updater.ReceivedBytes, total);
+                UpdaterDownloadText.Text = UpdaterBi(
+                    $"已下载 {FormatBytes(updater.ReceivedBytes)} / {FormatBytes(total)}{speedSuffix}",
+                    $"Downloaded {FormatBytes(updater.ReceivedBytes)} / {FormatBytes(total)}{speedSuffix}");
             }
             else
             {
-                UpdaterDownloadText.Text = $"已下载 {FormatBytes(updater.ReceivedBytes)}{speedSuffix}";
+                UpdaterDownloadText.Text = UpdaterBi(
+                    $"已下载 {FormatBytes(updater.ReceivedBytes)}{speedSuffix}",
+                    $"Downloaded {FormatBytes(updater.ReceivedBytes)}{speedSuffix}");
             }
         }
         // 侧栏设置入口绿色徽标（更新入口在设置 → 通用）。
+        var availableTip = updater.IsUpdateAvailable
+            ? UpdaterBi(
+                $"发现新版本 {updater.UpdateInfo?.Version ?? ""}",
+                $"Update available: {updater.UpdateInfo?.Version ?? ""}")
+            : "";
         if (settingsBadge != null)
         {
             settingsBadge.Visibility = updater.IsUpdateAvailable
                 ? Visibility.Visible : Visibility.Collapsed;
-            ToolTipService.SetToolTip(settingsBadge, updater.IsUpdateAvailable
-                ? $"发现新版本 {updater.UpdateInfo?.Version ?? ""}" : "");
+            ToolTipService.SetToolTip(settingsBadge, availableTip);
         }
         if (settingsNavItem != null)
             ToolTipService.SetToolTip(settingsNavItem, updater.IsUpdateAvailable
-                ? $"发现新版本 {updater.UpdateInfo?.Version ?? ""}" : L10n.T("设置"));
+                ? availableTip : L10n.T("设置"));
     }
 
-    private static string FormatBytes(long bytes) => bytes switch
+    private static string FormatBytes(long bytes) => Math.Max(0, bytes) switch
     {
         >= 1_073_741_824 => $"{bytes / 1073741824.0:0.00} GB",
         >= 1_048_576 => $"{bytes / 1048576.0:0.0} MB",
         >= 1024 => $"{bytes / 1024.0:0} KB",
-        _ => $"{bytes} B",
+        var safe => $"{safe} B",
     };
 
     private void OnCheckForUpdates(object sender, RoutedEventArgs args)

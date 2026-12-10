@@ -38,7 +38,8 @@ struct PreflightView: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(L10n.t(isNowcast ? "实况准备" : "预测准备")).font(.system(size: 16, weight: .semibold))
-                    Text("\(store.name) · \(store.targetDateLabel) · \(L10n.t(store.phenomenon == "dawn" ? "朝霞" : "晚霞"))")
+                    let subject = store.requestKind == .regional ? store.regionalTitle : store.name
+                    Text("\(subject) · \(store.targetDateLabel) · \(L10n.t(store.phenomenon == "dawn" ? "朝霞" : "晚霞"))")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -52,7 +53,7 @@ struct PreflightView: View {
                     ForEach(store.rows) { row in
                         let rowKey = row.source == "ecmwf" ? "ec" : row.source
                         let rowLive = store.checking ? (store.prepareProgress[rowKey] as? JSONObject) : nil
-                        let rowPercent = (rowLive?["percent"] as? NSNumber)?.doubleValue
+                        let rowPercent = number(rowLive?["percent"]).map { min(100, max(0, $0)) }
                         let rowMessage = rowLive?["message"] as? String ?? ""
                         HStack(spacing: 10) {
                             Image(systemName: row.source == "hsd" ? "antenna.radiowaves.left.and.right" : "externaldrive")
@@ -115,17 +116,18 @@ struct PreflightView: View {
             }
             VStack(alignment: .leading, spacing: 12) {
                 if store.checking {
+                    let safePercent = store.percent.isFinite ? min(100, max(0, store.percent)) : 0
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)
                         Text(store.status).font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
-                        if store.percent > 0 {
-                            Text("\(Int(store.percent))%").font(.caption).monospacedDigit()
+                        if safePercent > 0 {
+                            Text("\(Int(safePercent))%").font(.caption).monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    if store.percent > 0 { ProgressView(value: store.percent, total: 100) }
+                    if safePercent > 0 { ProgressView(value: safePercent, total: 100) }
                 } else if !store.error.isEmpty {
                     HStack(alignment: .top, spacing: 8) {
                         Text(store.error)
@@ -314,7 +316,7 @@ struct InventoryView: View {
                 HStack {
                     // 顶部只保留实际数据目录与刷新/打开；探测与同步在设置 → 数据。
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(store.workspace.isEmpty ? "数据目录未设置" : store.workspace)
+                        Text(store.workspace.isEmpty ? L10n.t("数据目录未设置") : store.workspace)
                             .font(.caption).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.middle)
                             .help(store.workspace)
@@ -332,7 +334,7 @@ struct InventoryView: View {
                     }.help(L10n.t("刷新本地清单")).accessibilityLabel(L10n.t("刷新本地清单"))
                     Button {
                         if !store.workspace.isEmpty {
-                            NSWorkspace.shared.open(URL(fileURLWithPath: store.workspace))
+                            openVerifiedDirectory(path: store.workspace)
                         }
                     } label: { Image(systemName: "folder") }
                     .help(L10n.t("在访达中打开数据目录"))
@@ -351,15 +353,17 @@ struct InventoryView: View {
                     let cycles = dataset["cycles"] as? JSONObject ?? [:]
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
+                            let fileCount = safeInt(dataset["total_file_count"], min: 0) ?? 0
+                            let storageMB = max(0, number(dataset["total_storage_mb"]) ?? 0)
                             Image(systemName: "externaldrive").font(.title2).foregroundStyle(.secondary)
                             Text(title).font(.headline)
                             Spacer()
-                            Text("\(dataset["total_file_count"] as? Int ?? 0) 个文件")
-                            Text(String(format: "%.2f GB", (dataset["total_storage_mb"] as? Double ?? 0) / 1024))
+                            Text(L10n.text("\(fileCount) 个文件", "\(fileCount) files"))
+                            Text(String(format: "%.2f GB", storageMB / 1024))
                                 .foregroundStyle(.secondary).monospacedDigit()
                             Button {
                                 if let path = dataset["path"] as? String {
-                                    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                                    openVerifiedDirectory(path: path)
                                 }
                             } label: { Image(systemName: "folder") }
                             .help(L10n.t("在访达中打开"))
@@ -371,16 +375,17 @@ struct InventoryView: View {
                                 .accessibilityLabel("\(L10n.t("清空该数据源"))：\(title)")
                                 .disabled(store.busy || !store.online || store.dataDeleteRunning)
                         }
-                        DisclosureGroup("\(cycles.count) 个周期", isExpanded: Binding(
+                        DisclosureGroup(L10n.text("\(cycles.count) 个周期", "\(cycles.count) cycles"), isExpanded: Binding(
                             get: { store.expandedInventory.contains(source) },
                             set: { if $0 { store.expandedInventory.insert(source) } else { store.expandedInventory.remove(source) } }
                         )) {
                             ForEach(cycles.keys.sorted().reversed(), id: \.self) { key in
                                 let item = cycles[key] as? JSONObject ?? [:]
+                                let cycleFiles = safeInt(item["files"], min: 0) ?? 0
                                 HStack {
                                     Text(key).monospaced()
                                     Spacer()
-                                    Text("\(item["files"] as? Int ?? 0) 个文件").foregroundStyle(.secondary)
+                                    Text(L10n.text("\(cycleFiles) 个文件", "\(cycleFiles) files")).foregroundStyle(.secondary)
                                     Button {
                                         store.beginDataDelete(source: source, cycle: key)
                                     } label: { Image(systemName: "trash") }
@@ -451,8 +456,8 @@ struct InventoryView: View {
                 Divider().opacity(0.5)
                 ForEach(Array(store.inventoryCategories.enumerated()), id: \.offset) { index, item in
                     let key = item["category"] as? String ?? ""
-                    let files = (item["file_count"] as? NSNumber)?.intValue ?? 0
-                    let bytes = (item["bytes"] as? NSNumber)?.int64Value ?? 0
+                    let files = safeInt(item["file_count"], min: 0) ?? 0
+                    let bytes = safeInt64(item["bytes"], min: 0) ?? 0
                     let path = item["path"] as? String ?? ""
                     HStack(spacing: 10) {
                         Image(systemName: categoryIcon(key))
@@ -469,7 +474,7 @@ struct InventoryView: View {
                             .frame(minWidth: 68, alignment: .trailing)
                         if !path.isEmpty {
                             Button {
-                                NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                                openVerifiedDirectory(path: path)
                             } label: { Image(systemName: "folder") }
                             .buttonStyle(.borderless)
                             .help(L10n.t("在访达中打开"))
@@ -525,12 +530,12 @@ struct InventoryView: View {
     private var deleteConfirmationText: String {
         guard let preview = store.dataDeletePreview,
               let scope = store.pendingDataDelete else {
-            return "正在生成删除预览…"
+            return L10n.t("正在生成删除预览…")
         }
         let source = scope["source"] as? String ?? ""
         let title = source == "ecmwf" ? "EC" : source.uppercased()
-        let files = (preview["file_count"] as? NSNumber)?.intValue ?? 0
-        let mb = (preview["total_mb"] as? NSNumber)?.doubleValue ?? 0
+        let files = safeInt(preview["file_count"], min: 0) ?? 0
+        let mb = max(0, number(preview["total_mb"]) ?? 0)
         let protected = (preview["protected"] as? [Any])?.count ?? 0
         if let cycle = scope["cycle"] as? String {
             return L10n.tf("删除 %@ 的周期 %@：共 %d 个文件，预计释放 %.1f MB。占用中的文件会跳过；报告与任务记录不受影响。", title, cycle, files, mb)
@@ -568,11 +573,11 @@ struct TerrainPanelView: View {
                     // 区域预设（用户口径：按区域下载；全球为其中一个预设）。
                     Picker("", selection: $store.terrainRegion) {
                         ForEach(TerrainRegion.allCases) { region in
-                            Text(region.rawValue).tag(region)
+                            Text(region.localizedTitle).tag(region)
                         }
-                    }.pickerStyle(.menu).frame(width: 104)
+                    }.pickerStyle(.menu).frame(width: 118)
                         .disabled(!store.online || store.busy)
-                        .accessibilityLabel("下载区域")
+                        .accessibilityLabel(L10n.t("下载区域"))
                     Button(L10n.t("下载区域地形"), systemImage: "globe") {
                         store.loadTerrainEstimate()
                     }
@@ -634,23 +639,23 @@ struct TerrainPanelView: View {
     }
 
     private var downloadConfirmTitle: String {
-        store.terrainRegion == .global ? L10n.t("下载全球地形数据？") : L10n.tf("下载%@地形数据？", store.terrainRegion.rawValue)
+        store.terrainRegion == .global ? L10n.t("下载全球地形数据？") : L10n.tf("下载%@地形数据？", store.terrainRegion.localizedTitle)
     }
 
     private var coverageMissing: Bool {
-        store.terrain?["coverage_ok"] as? Bool == false
+        strictBool(store.terrain?["coverage_ok"]) == false
     }
 
     /// 全球批量进度行：总体百分比 + 每类计数 + 当前瓦片。
     private var globalProgress: some View {
         let progress = store.terrainProgress
-        let percent = (progress["percent"] as? NSNumber)?.doubleValue ?? 0
-        let downloaded = (progress["downloaded"] as? NSNumber)?.intValue ?? 0
-        let candidates = (progress["candidates"] as? NSNumber)?.intValue ?? 0
-        let absent = (progress["absent"] as? NSNumber)?.intValue ?? 0
-        let failed = (progress["failed"] as? NSNumber)?.intValue ?? 0
-        let existing = (progress["existing"] as? NSNumber)?.intValue ?? 0
-        let bytes = (progress["received_bytes"] as? NSNumber)?.int64Value ?? 0
+        let percent = min(100, max(0, number(progress["percent"]) ?? 0))
+        let downloaded = safeInt(progress["downloaded"], min: 0) ?? 0
+        let candidates = safeInt(progress["candidates"], min: 0) ?? 0
+        let absent = safeInt(progress["absent"], min: 0) ?? 0
+        let failed = safeInt(progress["failed"], min: 0) ?? 0
+        let existing = safeInt(progress["existing"], min: 0) ?? 0
+        let bytes = safeInt64(progress["received_bytes"], min: 0) ?? 0
         let current = progress["current_tile"] as? String ?? ""
         return VStack(alignment: .leading, spacing: 6) {
             ProgressView(value: percent, total: 100)
@@ -667,17 +672,18 @@ struct TerrainPanelView: View {
     /// 点级进度行：单瓦片下载百分比或校验阶段。
     private var pointProgress: some View {
         HStack(spacing: 8) {
-            if let percent = (store.terrainProgress["percent"] as? NSNumber)?.doubleValue {
+            if let rawPercent = number(store.terrainProgress["percent"]) {
+                let percent = min(100, max(0, rawPercent))
                 ProgressView(value: percent, total: 100).frame(width: 180)
                 Text("\(Int(percent))%").monospacedDigit().font(.caption)
             } else {
                 ProgressView().controlSize(.small)
                 Text(store.terrainProgress["stage"] as? String == "verifying"
-                     ? "校验瓦片数据…" : "下载中…").font(.caption)
+                     ? L10n.t("校验瓦片数据…") : L10n.t("下载中…")).font(.caption)
             }
-            if let received = (store.terrainProgress["received_bytes"] as? NSNumber)?.int64Value {
+            if let received = safeInt64(store.terrainProgress["received_bytes"], min: 0) {
                 let size = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
-                if let total = (store.terrainProgress["total_bytes"] as? NSNumber)?.int64Value {
+                if let total = safeInt64(store.terrainProgress["total_bytes"], min: 0) {
                     Text("\(size) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
                         .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 } else {
@@ -690,27 +696,27 @@ struct TerrainPanelView: View {
     /// 本地瓦片行：少量列出名称，大量只报数量。
     @ViewBuilder
     private var localTilesLine: some View {
-        let count = (store.terrain?["tile_count"] as? NSNumber)?.intValue ?? 0
+        let count = safeInt(store.terrain?["tile_count"], min: 0) ?? 0
         if count > 8 {
             Text(L10n.tf("本地已有 %d 块瓦片。", count)).font(.caption).foregroundStyle(.secondary)
         } else if let tiles = store.terrain?["tiles"] as? [JSONObject], !tiles.isEmpty {
-            Text(L10n.tf("本地瓦片：%@", tiles.map { $0["name"] as? String ?? "" }.joined(separator: "、")))
+            Text(L10n.tf("本地瓦片：%@", tiles.map { $0["name"] as? String ?? "" }.joined(separator: L10n.text("、", ", "))))
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
 
     private var terrainSubtitle: String {
         guard let terrain = store.terrain else {
-            return store.online ? "全球瓦片下载后会覆盖任意地点，无需再按点下载。" : "引擎未连接。"
+            return store.online ? L10n.t("全球瓦片下载后会覆盖任意地点，无需再按点下载。") : L10n.t("引擎未连接。")
         }
-        if terrain["coverage_ok"] as? Bool == false {
-            return "当前纬度不在 SRTM 覆盖范围（-56 ≤ 纬度 < 60）。"
+        if strictBool(terrain["coverage_ok"]) == false {
+            return L10n.t("当前纬度不在 SRTM 覆盖范围（-56 ≤ 纬度 < 60）。")
         }
         guard let tile = terrain["tile"] as? JSONObject else {
-            return "显示本地已有地形瓦片。"
+            return L10n.t("显示本地已有地形瓦片。")
         }
         let name = tile["name"] as? String ?? ""
-        let exists = tile["exists"] as? Bool == true
+        let exists = strictBool(tile["exists"]) == true
         let location = formatLatLon(store.lat, store.lon)
         return L10n.tf("目标 %@（%@）· 瓦片 %@ · %@", store.name, location, name, exists ? L10n.t("已有本地瓦片") : L10n.t("未下载"))
     }
@@ -718,13 +724,13 @@ struct TerrainPanelView: View {
     /// 确认文案：所选区域候选数 + 抽样估算体积 + 已有数量 + 续传说明。
     private var globalConfirmText: String {
         let global = store.terrainEstimate?["global"] as? JSONObject ?? [:]
-        let candidates = (global["candidates"] as? NSNumber)?.intValue ?? 0
-        let existing = (global["existing"] as? NSNumber)?.intValue ?? 0
-        var text = L10n.tf("将下载%@的 SRTM 瓦片：候选 %d 块，本地已有 %d 块会自动跳过（海洋上的瓦片是很小的空值瓦片，同样会下载）。下载耗时较长且占用磁盘，可随时取消，重新开始会跳过已下载瓦片。", store.terrainRegion.rawValue, candidates, existing)
-        if let gb = (global["estimated_gb"] as? NSNumber)?.doubleValue {
-            text += String(format: "按抽样估算体积约 %.0f GB（抽样混合了海洋小瓦片与陆地大瓦片，实际体积以运行时用量为准）。", gb)
+        let candidates = safeInt(global["candidates"], min: 0) ?? 0
+        let existing = safeInt(global["existing"], min: 0) ?? 0
+        var text = L10n.tf("将下载%@的 SRTM 瓦片：候选 %d 块，本地已有 %d 块会自动跳过（海洋上的瓦片是很小的空值瓦片，同样会下载）。下载耗时较长且占用磁盘，可随时取消，重新开始会跳过已下载瓦片。", store.terrainRegion.localizedTitle, candidates, existing)
+        if let gb = number(global["estimated_gb"]), gb >= 0 {
+            text += " " + L10n.tf("按抽样估算体积约 %.0f GB（抽样混合了海洋小瓦片与陆地大瓦片，实际体积以运行时用量为准）。", gb)
         } else {
-            text += "暂时无法估算体积（网络或服务不可用），开始后会显示实际用量。"
+            text += " " + L10n.t("暂时无法估算体积（网络或服务不可用），开始后会显示实际用量。")
         }
         return text
     }
@@ -873,19 +879,28 @@ struct UpdateSheetView: View {
 
             if updater.phase == .downloading {
                 VStack(spacing: 4) {
-                    ProgressView(value: max(Double(updater.receivedBytes), 1),
-                                 total: max(Double(updater.totalBytes), 1))
-                        .tint(warm)
+                    if updater.totalBytes > 0 {
+                        ProgressView(value: min(max(Double(updater.receivedBytes), 0), Double(updater.totalBytes)),
+                                     total: Double(updater.totalBytes))
+                            .tint(warm)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .tint(warm)
+                    }
                     HStack {
-                        let receivedText = ByteCountFormatter.string(fromByteCount: updater.receivedBytes, countStyle: .file)
-                        if updater.bytesPerSecond > 0 {
-                            let speedText = ByteCountFormatter.string(fromByteCount: Int64(updater.bytesPerSecond), countStyle: .file)
+                        let receivedText = ByteCountFormatter.string(fromByteCount: max(0, updater.receivedBytes), countStyle: .file)
+                        if updater.bytesPerSecond.isFinite, updater.bytesPerSecond > 0 {
+                            let clampedSpeed = Int64(min(updater.bytesPerSecond, Double(Int64.max / 2)))
+                            let speedText = ByteCountFormatter.string(fromByteCount: clampedSpeed, countStyle: .file)
                             Text("\(receivedText) · \(speedText)/s")
                         } else {
                             Text(receivedText)
                         }
                         Spacer()
-                        Text(ByteCountFormatter.string(fromByteCount: updater.totalBytes, countStyle: .file))
+                        if updater.totalBytes > 0 {
+                            Text(ByteCountFormatter.string(fromByteCount: updater.totalBytes, countStyle: .file))
+                        }
                     }
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)

@@ -40,6 +40,20 @@ struct TaskHistoryChecks {
         row["created_at_utc"] = "2026-11-12T12:27:33Z"
         row["updated_at_utc"] = "2026-11-12T20:27:42.600123+08:00"
         precondition(NativeTaskHistoryItem(row) != nil)
+        // Regression: CFBoolean must not coerce to event_seq integer, and numeric 1 must not coerce to cancel_requested Bool.
+        var boolSeqRow = row
+        boolSeqRow["event_seq"] = true
+        precondition(NativeTaskHistoryItem(boolSeqRow) == nil)
+        var numericCancelRow = row
+        numericCancelRow["cancel_requested"] = NSNumber(value: 1)
+        precondition(NativeTaskHistoryItem(numericCancelRow)?.cancelRequested == false)
+        // Regression: formatLatLon / extractClockHHMM / DataRow.shortCycle malformed & non-finite safety.
+        precondition(formatLatLon(.nan, 120.0) == "—")
+        precondition(formatLatLon(30.0, .infinity) == "—")
+        precondition(extractClockHHMM("not available timestamp") == nil)
+        precondition(extractClockHHMM("2026-11-12T20:27:42+08:00") == "20:27")
+        precondition(DataRow.shortCycle("not available") == "not available")
+        precondition(DataRow.cycleHint(local: "2025-11-12T00:00:00Z", latest: "2026-11-12T00:00:00Z").contains("2025-11-12 00Z"))
         row["created_at_utc"] = "invalid"
         precondition(NativeTaskHistoryItem(row) == nil)
     }

@@ -343,3 +343,65 @@ test("sequential RPCs reuse active connection without redundant /status round-tr
   await transport.start("seq-3", "check", {}).result;
   assert.equal(calls.filter((call) => call.path === "/status").length, 1);
 });
+
+test("transport normalizes trailing server slashes, rejects duplicate active IDs and isolates subscriber throws", async () => {
+  const urls = [];
+  const hold = deferred();
+  const transport = new BrowserTransport(async (url) => {
+    urls.push(url);
+    if (url.endsWith("/status")) return response(status());
+    if (url.endsWith("/release")) return response({ released: true });
+    if (url.endsWith("/jobs")) return hold.promise;
+    return response(snapshot("dup-1", "done", { progress_seq: 1, progress: { percent: 50, stage: "run" }, result: { ok: true } }));
+  }, async () => {}, () => ({ url: "https://remote.example///" }));
+  transport.onStatus(() => { throw new Error("status listener fault"); });
+  transport.onProgress(() => { throw new Error("progress listener fault"); });
+  const observed = [];
+  transport.onProgress((id, ev) => observed.push([id, ev.percent]));
+  const first = transport.start("dup-1", "hello", {});
+  assert.throws(() => transport.start("dup-1", "hello", {}), (error) => error.code === "invalid_request");
+  assert.throws(() => transport.start("   ", "hello", {}), (error) => error.code === "invalid_request");
+  hold.resolve(response(snapshot("dup-1", "running")));
+  assert.deepEqual(plain(await first.result), { ok: true });
+  assert.equal(urls[0], `https://remote.example${PREFIX}/status`);
+  assert.deepEqual(observed, [["dup-1", 50]]);
+});
+
+test("stale pre-active request cleanup after reconnect cannot clear newer inFlightIds ownership, and token endpoint rejects non-ASCII and strips same-origin", async () => {
+  let oldJobs = deferred();
+  let newJobs = deferred();
+  let jobCalls = 0;
+  let seenAuth = [];
+  const transport = new BrowserTransport(async (url, init) => {
+    seenAuth.push(init?.headers?.Authorization ?? null);
+    if (url.endsWith("/status")) return response(status());
+    if (url.endsWith("/release")) return response({ released: true });
+    if (url.endsWith("/jobs")) {
+      jobCalls += 1;
+      return jobCalls === 1 ? oldJobs.promise : newJobs.promise;
+    }
+    return response(snapshot("reused-id", "done", { result: { ok: true } }));
+  }, async () => {});
+
+  const first = transport.start("reused-id", "check", {});
+  void first.result.catch(() => {});
+  await flush();
+  await transport.restart();
+  const second = transport.start("reused-id", "check", {});
+  await flush();
+  oldJobs.reject(new Error("old cancelled"));
+  await flush();
+  assert.throws(() => transport.start("reused-id", "check", {}), (error) => error.code === "invalid_request");
+  newJobs.resolve(response(snapshot("reused-id", "running")));
+  assert.deepEqual(plain(await second.result), { ok: true });
+
+  const sameOriginWithToken = new BrowserTransport(async (url, init) => {
+    seenAuth.push(init?.headers?.Authorization ?? null);
+    return response(status());
+  }, async () => {}, () => ({ url: "", token: "secret-should-not-leak-same-origin" }));
+  await sameOriginWithToken.status();
+  assert.equal(seenAuth.at(-1), null);
+
+  const nonAsciiToken = new BrowserTransport(async () => response(status()), async () => {}, () => ({ url: "https://remote.example", token: "bad—token" }));
+  await assert.rejects(() => nonAsciiToken.status(), (error) => error.code === "invalid_request");
+});

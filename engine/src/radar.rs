@@ -9,6 +9,7 @@ use std::{
     fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{Duration, SystemTime},
 };
 
@@ -39,6 +40,51 @@ fn bounded_file(path: &Path) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
+static RADAR_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn shared_radar_client() -> Result<&'static Client, String> {
+    if let Some(client) = RADAR_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = crate::http_client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
+        .user_agent("firesky-rust/0.1")
+        .build()
+        .map_err(|_| "cannot initialize radar client".to_string())?;
+    Ok(RADAR_HTTP_CLIENT.get_or_init(|| client))
+}
+
+fn prune_old_radar_tiles(cache_dir: &Path) {
+    const TILE_RETENTION_SECS: u64 = 7 * 86_400;
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("radar-") || !name.ends_with(".png") {
+            continue;
+        }
+        let expired = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > Duration::from_secs(TILE_RETENTION_SECS));
+        if expired {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn cached_bytes(
     client: &Client,
     url: &str,
@@ -46,6 +92,9 @@ fn cached_bytes(
     ttl: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return Err("radar cache entry is not a regular file".into());
+        }
         let fresh = ttl.is_none_or(|seconds| {
             meta.modified()
                 .ok()
@@ -53,10 +102,9 @@ fn cached_bytes(
                 .is_some_and(|age| age <= Duration::from_secs(seconds))
         });
         if fresh {
-            return bounded_file(path);
-        }
-        if !meta.file_type().is_file() {
-            return Err("radar cache entry is not a regular file".into());
+            if let Ok(bytes) = bounded_file(path) {
+                return Ok(bytes);
+            }
         }
     }
     let mut response = client
@@ -336,15 +384,10 @@ pub fn observation(
         return Err("invalid radar observation coordinates".into());
     }
     fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
-    let client = crate::http_client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
-        .user_agent("firesky-rust/0.1")
-        .build()
-        .map_err(|_| "cannot initialize radar client")?;
+    prune_old_radar_tiles(cache_dir);
+    let client = shared_radar_client()?;
     let metadata: Value = serde_json::from_slice(&cached_bytes(
-        &client,
+        client,
         METADATA_URL,
         &cache_dir.join("metadata.json"),
         Some(120),
@@ -386,13 +429,13 @@ pub fn observation(
     let coverage_url = format!("{host}/v2/coverage/0/256/{ZOOM}/{lat:.5}/{lon:.5}/0/0_0.png");
     let stamp = valid.format("%Y%m%d%H%M");
     let radar = png(&cached_bytes(
-        &client,
+        client,
         &tile,
         &cache_dir.join(format!("radar-{stamp}-{key}.png")),
         None,
     )?)?;
     let coverage = png(&cached_bytes(
-        &client,
+        client,
         &coverage_url,
         &cache_dir.join(format!("coverage-{key}.png")),
         Some(7 * 86400),
@@ -401,7 +444,7 @@ pub fn observation(
         return Err("RainViewer returned an unexpected image size".into());
     }
     let palette = parse_palette(&cached_bytes(
-        &client,
+        client,
         PALETTE_URL,
         &cache_dir.join("palette.csv"),
         Some(30 * 86400),

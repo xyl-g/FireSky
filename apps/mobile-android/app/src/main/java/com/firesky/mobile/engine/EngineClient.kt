@@ -31,6 +31,7 @@ class EngineError(message: String) : Exception(message)
  */
 class EngineClient(private val transport: EngineTransport) {
 
+    private val stateLock = Any()
     private val pending = ConcurrentHashMap<String, CancellableContinuation<JSONObject>>()
     private val progress = ConcurrentHashMap<String, (JSONObject) -> Unit>()
 
@@ -39,9 +40,20 @@ class EngineClient(private val transport: EngineTransport) {
 
     /** 装配传输层并开始接收下行帧。 */
     fun start(config: JSONObject) {
-        closed = false
+        stop()
         transport.onFrame = FrameListener(::receive)
-        transport.start(config)
+        try {
+            transport.start(config)
+            synchronized(stateLock) {
+                closed = false
+            }
+        } catch (error: Exception) {
+            transport.onFrame = null
+            synchronized(stateLock) {
+                closed = true
+            }
+            throw error
+        }
     }
 
     /**
@@ -63,16 +75,29 @@ class EngineClient(private val transport: EngineTransport) {
         }
         try {
             return suspendCancellableCoroutine { continuation ->
-                pending[id] = continuation
-                if (onProgress != null) progress[id] = onProgress
+                val registered = synchronized(stateLock) {
+                    if (closed) {
+                        false
+                    } else {
+                        pending[id] = continuation
+                        if (onProgress != null) progress[id] = onProgress
+                        true
+                    }
+                }
+                if (!registered) {
+                    continuation.resumeWithException(EngineError("引擎未连接，请检查设置。"))
+                    return@suspendCancellableCoroutine
+                }
                 try {
                     transport.send(frame)
                 } catch (error: Exception) {
-                    pending.remove(id)
+                    val removed = pending.remove(id)
                     progress.remove(id)
-                    continuation.resumeWithException(
-                        error as? EngineError ?: EngineError(error.message ?: "请求写入失败。"),
-                    )
+                    if (removed != null) {
+                        removed.resumeWithException(
+                            error as? EngineError ?: EngineError(error.message ?: "请求写入失败。"),
+                        )
+                    }
                 }
                 continuation.invokeOnCancellation {
                     pending.remove(id)
@@ -102,29 +127,28 @@ class EngineClient(private val transport: EngineTransport) {
                 val text = message.optJSONObject("error")?.optString("message").orEmpty()
                 runCatching { continuation.resumeWithException(EngineError(text.ifEmpty { "操作失败" })) }
             }
-            else -> {
+            "result" -> {
                 val continuation = pending.remove(id) ?: return
                 progress.remove(id)
                 runCatching { continuation.resume(message.optJSONObject("result") ?: JSONObject()) }
             }
-        }
-    }
-
-    /** 通道失效时失败全部在途请求（同构 Swift failAll）。 */
-    private fun failAll(message: String) {
-        val entries = pending.entries.toList()
-        pending.clear()
-        progress.clear()
-        for (entry in entries) {
-            runCatching { entry.value.resumeWithException(EngineError(message)) }
+            else -> return
         }
     }
 
     fun stop() {
-        closed = true
+        val entries = synchronized(stateLock) {
+            closed = true
+            val snapshot = pending.entries.toList()
+            pending.clear()
+            progress.clear()
+            snapshot
+        }
         transport.onFrame = null
         transport.stop()
-        failAll("引擎连接已关闭。")
+        for (entry in entries) {
+            runCatching { entry.value.resumeWithException(EngineError("引擎连接已关闭。")) }
+        }
     }
 
     companion object {

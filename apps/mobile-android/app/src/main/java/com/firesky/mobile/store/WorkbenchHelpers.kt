@@ -201,7 +201,12 @@ internal fun dataSyncRoundSummary(response: JSONObject): String {
             "skipped_busy" -> "让路跳过"
             else -> row.optString("status").ifEmpty { "完成" }
         }
-        "${labels[key]} $statusText"
+        val label = if (key == "cams" && row.optString("aerosol_source") == "geos-fp") {
+            "GEOS-FP"
+        } else {
+            labels[key]
+        }
+        "$label $statusText"
     }
     return if (parts.isEmpty()) "立即同步完成。" else parts.joinToString(" · ")
 }

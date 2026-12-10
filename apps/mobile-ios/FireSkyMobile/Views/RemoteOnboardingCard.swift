@@ -153,7 +153,7 @@ struct RemoteServerConnectionForm: View {
         }
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheet { scanned in
-                if store.parsePairingURI(scanned) {
+                if store.applyScannedPairingPayload(scanned) {
                     Task { await store.saveAndConnectRemoteServer() }
                 }
             }

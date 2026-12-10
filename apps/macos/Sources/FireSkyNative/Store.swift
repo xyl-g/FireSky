@@ -1,6 +1,7 @@
 import AppKit
 import CoreLocation
 import Combine
+import Darwin
 import SwiftUI
 
 enum Page: String, CaseIterable, Identifiable {
@@ -60,6 +61,21 @@ enum TerrainRegion: String, CaseIterable, Identifiable {
     case global = "全球"
 
     var id: String { rawValue }
+
+    var localizedTitle: String {
+        switch self {
+        case .china: return L10n.text("中国", "China")
+        case .eastAsia: return L10n.text("东亚", "East Asia")
+        case .southeastAsia: return L10n.text("东南亚", "Southeast Asia")
+        case .asia: return L10n.text("亚洲", "Asia")
+        case .europe: return L10n.text("欧洲", "Europe")
+        case .northAmerica: return L10n.text("北美", "North America")
+        case .southAmerica: return L10n.text("南美", "South America")
+        case .africa: return L10n.text("非洲", "Africa")
+        case .oceania: return L10n.text("大洋洲", "Oceania")
+        case .global: return L10n.text("全球", "Global")
+        }
+    }
 
     var bounds: JSONObject? {
         switch self {
@@ -435,6 +451,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     @Published var taskResultState: TaskResultLoadState = .idle
     private var taskResultTask: Task<Void, Never>?
     private var taskResultCache: [String: JSONObject] = [:]
+    private var taskResultCacheOrder: [String] = []
+    private static let maxTaskResultCacheEntries = 8
     private var engineConnection: AnyCancellable?
     /// 设置页同步状态轮询（v1.9.6；跨进程同步进行中时提速到 3s）。
     private var syncRefreshTimer: AnyCancellable?
@@ -477,6 +495,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             .appendingPathComponent("FireSky/Data", isDirectory: true)
         let defaultWorkspace = isBundled ? dataDirectory.path : FileManager.default.currentDirectoryPath
         let explicitWorkspace = env["FIRESKY_WORKSPACE"]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
         // v1.8.1 用户裁定：数据目录固定在系统默认位置，UI 不再提供设置。
         // UserDefaults 里旧版本遗留的 workspace 值一律忽略（旧行为会把
         // 走查/临时目录写进 defaults 并长期覆盖系统默认）。
@@ -502,8 +522,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 SyncHelperInstaller.upgradeInstalledHelperIfNeeded(expectedWorkspace: expectedWorkspace)
             }
         }
-        engineBinary = env["FIRESKY_RUST_ENGINE_BIN"] ?? defaults.string(forKey: "engineBinary") ?? ""
-        appearance = env["FIRESKY_NATIVE_APPEARANCE"] ?? defaults.string(forKey: "appearance") ?? "system"
+        let envEngineBin = env["FIRESKY_RUST_ENGINE_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        engineBinary = !envEngineBin.isEmpty ? envEngineBin : (defaults.string(forKey: "engineBinary") ?? "")
+        let envAppearance = env["FIRESKY_NATIVE_APPEARANCE"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let savedAppearance = !envAppearance.isEmpty ? envAppearance : (defaults.string(forKey: "appearance") ?? "system")
+        appearance = ["system", "light", "dark"].contains(savedAppearance) ? savedAppearance : "system"
         ecmwfSource = defaults.string(forKey: "ecmwfSource") ?? "ecmwf"
         let savedAerosol = defaults.string(forKey: "aerosolSource") ?? "cams"
         let resolvedAerosol = ["cams", "geos-fp"].contains(savedAerosol) ? savedAerosol : "cams"
@@ -526,7 +549,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                       !self.busy, !self.dataSyncRunning else { return }
                 self.syncRefreshTick &+= 1
                 let anyBackgroundRunning = ["cams", "gfs", "ec"].contains { key in
-                    (self.dataSyncState[key] as? JSONObject)?["in_progress"] as? Bool == true
+                    strictBool((self.dataSyncState[key] as? JSONObject)?["in_progress"]) == true
                 }
                 guard anyBackgroundRunning || self.syncRefreshTick % 5 == 0 else { return }
                 Task { await self.refreshDataSyncState() }
@@ -543,7 +566,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
            let config = try? JSONSerialization.jsonObject(with: bytes) as? JSONObject,
            let point = config["current_spot"] as? JSONObject {
             applyLocation(point)
-            metadataReady = (point["elevation_m"] as? Double ?? -1) != -1
+            metadataReady = (number(point["elevation_m"]) ?? -1) != -1
         }
         restoreSession()
         location.delegate = self
@@ -577,7 +600,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         do {
             try engine.start(workspace: workspace, engineBinary: engineBinary)
             let hello = try await engine.call("hello")
-            guard hello["protocol"] as? Int == 1 else {
+            guard safeInt(hello["protocol"]) == 1 else {
                 throw EngineError(message: "引擎协议版本不匹配。")
             }
             let capabilities = Set(hello["capabilities"] as? [String] ?? [])
@@ -621,7 +644,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 let snapshotSmoke =
                     ProcessInfo.processInfo.environment["FIRESKY_NATIVE_SNAPSHOT"] != nil
                 showCAMSReminder =
-                    !snapshotSmoke && !usesGeosFP && camsConfiguration["configured"] as? Bool != true
+                    !snapshotSmoke && !usesGeosFP && strictBool(camsConfiguration["configured"]) != true
             }
             await loadRetentionSettings()
             await loadDataSyncSettings()
@@ -691,7 +714,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 try Task.checkCancellation()
                 guard metadataGeneration == revision, a == lat, b == lon,
                       source == elevationSource else { return false }
-                elevation = (point["elevation_m"] as? NSNumber)?.doubleValue ?? 0
+                elevation = number(point["elevation_m"]) ?? 0
                 timezone = point["timezone_name"] as? String ?? timezone
                 elevationSourceActual = point["source"] as? String ?? ""
                 metadataReady = true
@@ -711,11 +734,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     }
 
     func applyLocation(_ point: JSONObject) {
-        lat = (point["lat"] as? NSNumber)?.doubleValue ?? lat
-        lon = (point["lon"] as? NSNumber)?.doubleValue ?? lon
+        if let newLat = number(point["lat"]), (-90.0...90.0).contains(newLat) { lat = newLat }
+        if let newLon = number(point["lon"]), (-180.0...180.0).contains(newLon) { lon = newLon }
         name = point["name"] as? String ?? "当前位置"
         timezone = point["timezone_name"] as? String ?? timezone
-        elevation = (point["elevation_m"] as? NSNumber)?.doubleValue ?? elevation
+        if let newElev = number(point["elevation_m"]) { elevation = newElev }
         elevationSourceActual = point["source"] as? String ?? elevationSourceActual
         spotNote = point["note"] as? String ?? ""
         metadataReady = true
@@ -895,9 +918,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     private func applyReport(_ response: JSONObject) {
         let report = response["report"] as? JSONObject ?? [:]
-        ready = report["ready"] as? Bool ?? false
+        ready = strictBool(report["ready"]) ?? false
         rows = (report["datasets"] as? [JSONObject] ?? []).map(DataRow.fromReport)
-        status = ready ? "本次数据已下载" : "缺少 " + rows.filter { !$0.ready }.map(\.title).joined(separator: "、")
+        let missingTitles = rows.filter { !$0.ready }.map(\.title).joined(separator: L10n.text("、", ", "))
+        status = ready
+            ? L10n.text("本次数据已下载", "Required data downloaded")
+            : L10n.text("缺少 \(missingTitles)", "Missing \(missingTitles)")
     }
 
     private func verifyPublications(revision: UUID) {
@@ -1014,8 +1040,10 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     }
 
     func updateProgress(_ event: JSONObject) {
-        percent = min(100, max(0, (event["percent"] as? NSNumber)?.doubleValue ?? 0))
-        let sourcePercent = min(100, max(0, (event["source_percent"] as? NSNumber)?.doubleValue ?? percent))
+        let rawPercent = number(event["percent"]) ?? 0
+        percent = min(100, max(0, rawPercent))
+        let rawSourcePercent = number(event["source_percent"]) ?? percent
+        let sourcePercent = min(100, max(0, rawSourcePercent))
         let source = event["source"] as? String ?? ""
         let message = event["message"] as? String ?? ""
         if dataSyncRunning, !source.isEmpty {
@@ -1182,14 +1210,19 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     /// 已删除 / 跳过 / 失败 / 实际释放空间的一行摘要。
     private func dataDeleteResultSummary(_ result: JSONObject) -> String {
-        let deleted = (result["deleted"] as? NSNumber)?.intValue ?? 0
+        let deleted = safeInt(result["deleted"], min: 0) ?? 0
         let skipped = (result["skipped"] as? [Any])?.count ?? 0
         let failed = (result["failed"] as? [Any])?.count ?? 0
-        let mb = (result["freed_mb"] as? NSNumber)?.doubleValue ?? 0
-        var parts = ["已删除 \(deleted) 个文件，释放 \(String(format: "%.1f", mb)) MB"]
-        if skipped > 0 { parts.append("占用中跳过 \(skipped) 个") }
-        if failed > 0 { parts.append("失败 \(failed) 个") }
-        return parts.joined(separator: "；")
+        let mb = max(0, number(result["freed_mb"]) ?? 0)
+        var parts = [
+            L10n.text(
+                "已删除 \(deleted) 个文件，释放 \(String(format: "%.1f", mb)) MB",
+                "Deleted \(deleted) files, freed \(String(format: "%.1f", mb)) MB"
+            )
+        ]
+        if skipped > 0 { parts.append(L10n.text("占用中跳过 \(skipped) 个", "skipped \(skipped) in use")) }
+        if failed > 0 { parts.append(L10n.text("失败 \(failed) 个", "\(failed) failed")) }
+        return parts.joined(separator: L10n.text("；", "; "))
     }
 
     // MARK: - SRTM 地形下载（方案 7）
@@ -1269,7 +1302,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                     self.terrainProgress = terrain
                 })
                 try Task.checkCancellation()
-                let failed = (result["failed"] as? NSNumber)?.intValue ?? 0
+                let failed = safeInt(result["failed"], min: 0) ?? 0
                 let failedTiles = result["failed_tiles"] as? [String] ?? []
                 terrainLastFailedCount = failed
                 terrainLastFailedRegion = failed > 0 ? region : nil
@@ -1333,36 +1366,52 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     private func terrainResultMessage(_ result: JSONObject, region: TerrainRegion?) -> String {
         let status = result["status"] as? String ?? ""
         if let region {
-            let downloaded = (result["downloaded"] as? NSNumber)?.intValue ?? 0
-            let absent = (result["absent"] as? NSNumber)?.intValue ?? 0
-            let failed = (result["failed"] as? NSNumber)?.intValue ?? 0
-            let gb = (result["received_gb"] as? NSNumber)?.doubleValue ?? 0
-            let summary = "新增 \(downloaded) 块、缺失 \(absent) 块、失败 \(failed) 块，占用 \(String(format: "%.1f", gb)) GB。"
+            let downloaded = safeInt(result["downloaded"], min: 0) ?? 0
+            let absent = safeInt(result["absent"], min: 0) ?? 0
+            let failed = safeInt(result["failed"], min: 0) ?? 0
+            let gb = max(0, number(result["received_gb"]) ?? 0)
+            let regionTitle = region.localizedTitle
+            let summary = L10n.text(
+                "新增 \(downloaded) 块、缺失 \(absent) 块、失败 \(failed) 块，占用 \(String(format: "%.1f", gb)) GB。",
+                "\(downloaded) downloaded, \(absent) absent, \(failed) failed, \(String(format: "%.1f", gb)) GB."
+            )
             switch status {
             case "cancelled":
                 if result["stopped_reason"] as? String == "disk_space" {
-                    return "\(region.rawValue)下载因磁盘空间不足停止：\(summary)重新开始会跳过已有瓦片。"
+                    return L10n.text(
+                        "\(regionTitle)下载因磁盘空间不足停止：\(summary)重新开始会跳过已有瓦片。",
+                        "\(regionTitle) download stopped due to low disk space: \(summary) Restarting skips existing tiles."
+                    )
                 }
-                return "\(region.rawValue)下载已停止：\(summary)重新开始会跳过已有瓦片。"
+                return L10n.text(
+                    "\(regionTitle)下载已停止：\(summary)重新开始会跳过已有瓦片。",
+                    "\(regionTitle) download stopped: \(summary) Restarting skips existing tiles."
+                )
             default:
                 if failed > 0 {
-                    return "\(region.rawValue)下载完成（部分失败）：\(summary)再次运行可重试失败瓦片。"
+                    return L10n.text(
+                        "\(regionTitle)下载完成（部分失败）：\(summary)再次运行可重试失败瓦片。",
+                        "\(regionTitle) download finished with errors: \(summary) Re-run to retry failed tiles."
+                    )
                 }
-                return "\(region.rawValue)下载完成：\(summary)"
+                return L10n.text("\(regionTitle)下载完成：\(summary)", "\(regionTitle) download complete: \(summary)")
             }
         }
         switch status {
-        case "exists": return "地形瓦片已存在，直接复用本地数据。"
-        case "downloaded": return "已下载地形瓦片 \(result["tile"] as? String ?? "")。"
-        case "out_of_coverage": return result["message"] as? String ?? "该位置不在 SRTM 覆盖范围内。"
-        default: return "下载未完成。"
+        case "exists": return L10n.text("地形瓦片已存在，直接复用本地数据。", "Terrain tile already exists locally.")
+        case "downloaded":
+            let tile = result["tile"] as? String ?? ""
+            return L10n.text("已下载地形瓦片 \(tile)。", "Downloaded terrain tile \(tile).")
+        case "out_of_coverage":
+            return result["message"] as? String ?? L10n.text("该位置不在 SRTM 覆盖范围内。", "Location is outside SRTM coverage.")
+        default: return L10n.text("下载未完成。", "Download incomplete.")
         }
     }
 
     private func terrainMessageFailedFlag(_ result: JSONObject) -> Bool {
         let status = result["status"] as? String ?? ""
         if status == "cancelled" || status == "done" {
-            return ((result["failed"] as? NSNumber)?.intValue ?? 0) > 0
+            return (safeInt(result["failed"], min: 0) ?? 0) > 0
                 || result["stopped_reason"] as? String == "disk_space"
         }
         return status == "out_of_coverage" || status == "failed"
@@ -1449,9 +1498,9 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 let response = try await engine.call("task_history", params)
                 try Task.checkCancellation()
                 guard response["schema"] as? String == "firesky-task-history-v1",
-                      response["automatic_restart"] as? Bool == false,
+                      strictBool(response["automatic_restart"]) == false,
                       let values = response["tasks"] as? [JSONObject],
-                      let total = (response["total"] as? NSNumber)?.intValue,
+                      let total = safeInt(response["total"], min: 0),
                       total >= values.count,
                       values.count <= 100 else {
                     throw EngineError(message: "任务历史协议不匹配，请重新连接引擎。")
@@ -1469,7 +1518,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 // 加载更早 = 追加；首页 = 替换。
                 taskHistory = older ? taskHistory + parsed : parsed
                 taskHistoryTotal = total
-                taskHistoryHasMore = response["has_more"] as? Bool ?? false
+                taskHistoryHasMore = strictBool(response["has_more"]) ?? false
                 taskHistoryCursor = response["next_cursor"] as? String
                 taskHistoryIssues = (response["issues"] as? [Any])?.count ?? 0
                 taskHistoryLoaded = true
@@ -1518,19 +1567,18 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 guard self.selectedTaskHistoryID == taskID else { return }
                 guard response["task_id"] as? String == taskID,
                       let values = response["events"] as? [JSONObject],
-                      let next = (response["next_seq"] as? NSNumber)?.intValue,
-                      next >= 0,
-                      response["truncated"] as? Bool != nil else {
+                      let next = safeInt(response["next_seq"], min: 0),
+                      let truncated = strictBool(response["truncated"]) else {
                     throw EngineError(message: "任务事件协议不匹配。")
                 }
                 var parsed: [NativeTaskEvent] = []
                 var previous = 0
                 for value in values {
-                    guard let sequence = (value["seq"] as? NSNumber)?.intValue,
+                    guard let sequence = safeInt(value["seq"], min: 1),
                           sequence > previous,
                           sequence <= next,
                           let atUTC = value["at_utc"] as? String,
-                      taskTimestamp(atUTC) != nil,
+                          taskTimestamp(atUTC) != nil,
                           let event = value["event"] as? String else {
                         throw EngineError(message: "任务事件顺序或时间无效。")
                     }
@@ -1542,7 +1590,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 }
                 guard self.selectedTaskHistoryID == taskID else { return }
                 taskHistoryEvents = parsed
-                taskHistoryEventsTruncated = response["truncated"] as? Bool ?? false
+                taskHistoryEventsTruncated = truncated
             } catch {
                 guard !Task.isCancelled, self.selectedTaskHistoryID == taskID else { return }
                 taskHistoryEventsError = friendlyEngineMessage(error.localizedDescription)
@@ -1598,7 +1646,16 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                         throw EngineError(message: "预测详情快照不完整。")
                     }
                 }
+                if taskResultCache[requestedTaskID] == nil {
+                    taskResultCacheOrder.append(requestedTaskID)
+                }
                 taskResultCache[requestedTaskID] = response
+                while taskResultCacheOrder.count > Self.maxTaskResultCacheEntries {
+                    let evicted = taskResultCacheOrder.removeFirst()
+                    if evicted != requestedTaskID {
+                        taskResultCache.removeValue(forKey: evicted)
+                    }
+                }
                 taskResult = response
                 taskResultState = .loaded
             } catch is CancellationError {
@@ -1627,9 +1684,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             defer { forgettingTaskHistoryID = nil }
             do {
                 let response = try await engine.call("task_forget", ["task_id": taskID])
-                guard response["forgotten"] as? Bool == true else {
+                guard strictBool(response["forgotten"]) == true else {
                     throw EngineError(message: "任务记录没有被删除。")
                 }
+                taskResultCache.removeValue(forKey: taskID)
+                taskResultCacheOrder.removeAll { $0 == taskID }
                 if selectedTaskHistoryID == taskID { clearTaskHistorySelection() }
                 loadTaskHistory()
             } catch {
@@ -1694,17 +1753,20 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     private func applyRetryPayload(_ payload: JSONObject, kind: Page) {
         if let value = payload["name"] as? String { name = value }
-        if let value = (payload["lat"] as? NSNumber)?.doubleValue { lat = value }
-        if let value = (payload["lon"] as? NSNumber)?.doubleValue { lon = value }
-        if let value = (payload["elevation_m"] as? NSNumber)?.doubleValue { elevation = value }
-        if let value = payload["timezone_name"] as? String { timezone = value }
+        if let value = number(payload["lat"]), (-90.0...90.0).contains(value) { lat = value }
+        if let value = number(payload["lon"]), (-180.0...180.0).contains(value) { lon = value }
+        if let value = number(payload["elevation_m"]) { elevation = value }
+        if let value = payload["timezone_name"] as? String, !value.isEmpty { timezone = value }
         if let value = payload["target_date"] as? String,
            let date = ObservationDate.date(value, timezone: timezone) {
             self.date = date
         }
-        if let value = payload["phenomenon"] as? String { phenomenon = value }
+        if let value = payload["phenomenon"] as? String, ["dawn", "dusk"].contains(value) { phenomenon = value }
         if let value = payload["ecmwf_source"] as? String { ecmwfSource = value }
         if let value = payload["aerosol_source"] as? String, ["cams", "geos-fp"].contains(value) { aerosolSource = value }
+        if let value = payload["elevation_source"] as? String, ["auto", "http", "srtm"].contains(value) {
+            elevationSource = value
+        }
         if kind == .regional {
             if let model = payload["model_source"] as? String, ["gfs", "ec"].contains(model) {
                 regionalModel = model
@@ -1712,10 +1774,10 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             let regionCodes = (payload["regions"] as? [String]) ?? []
             selectedRegions = Set(regionCodes.filter { $0 != "custom" })
             if let bounds = payload["custom_bounds"] as? JSONObject,
-               let west = (bounds["west"] as? NSNumber)?.doubleValue,
-               let east = (bounds["east"] as? NSNumber)?.doubleValue,
-               let south = (bounds["south"] as? NSNumber)?.doubleValue,
-               let north = (bounds["north"] as? NSNumber)?.doubleValue {
+               let west = number(bounds["west"]),
+               let east = number(bounds["east"]),
+               let south = number(bounds["south"]),
+               let north = number(bounds["north"]) {
                 self.west = west; self.east = east; self.south = south; self.north = north
                 customRegion = regionCodes.contains("custom") || selectedRegions.isEmpty
             } else {
@@ -1879,8 +1941,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             frozenProfileError = "该结果没有可读取的冻结剖面时次。"
             return
         }
-        let queryLat = (resultParams?["lat"] as? NSNumber)?.doubleValue ?? lat
-        let queryLon = (resultParams?["lon"] as? NSNumber)?.doubleValue ?? lon
+        let queryLat = number(resultParams?["lat"]) ?? lat
+        let queryLon = number(resultParams?["lon"]) ?? lon
         runFrozenProfileQuery(model: model, lat: queryLat, lon: queryLon,
                               validTimeLocal: validTime, report: report, point: true)
     }
@@ -1892,8 +1954,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             frozenProfileError = "该结果没有可查询的冻结卫星剖面。"
             return
         }
-        let queryLat = (resultParams?["lat"] as? NSNumber)?.doubleValue ?? lat
-        let queryLon = (resultParams?["lon"] as? NSNumber)?.doubleValue ?? lon
+        let queryLat = number(resultParams?["lat"]) ?? lat
+        let queryLon = number(resultParams?["lon"]) ?? lon
         runFrozenProfileQuery(model: "satellite", lat: queryLat, lon: queryLon,
                               validTimeLocal: validTimeLocal, report: report)
     }
@@ -2005,8 +2067,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         saveAppearance()
     }
 
-    var camsConfigured: Bool { camsConfiguration?["configured"] as? Bool == true }
-    var canSaveCAMS: Bool { camsConfiguration?["can_save"] as? Bool == true }
+    var camsConfigured: Bool { strictBool(camsConfiguration?["configured"]) == true }
+    var canSaveCAMS: Bool { strictBool(camsConfiguration?["can_save"]) == true }
     var camsConfigurationDescription: String {
         guard let camsConfiguration else { return "正在检查本地配置" }
         switch camsConfiguration["state"] as? String {
@@ -2073,7 +2135,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             retentionSatelliteDays = retentionText(settings["satellite_days"])
             retentionReportDays = retentionText(settings["report_days"])
             retentionMapDays = retentionText(settings["map_days"])
-            retentionConfigured = response["configured"] as? Bool ?? false
+            retentionConfigured = strictBool(response["configured"]) ?? false
             savedRetentionSnapshot = currentRetentionSnapshot
             retentionLoaded = true
             retentionMessage = ""
@@ -2109,7 +2171,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 retentionSatelliteDays = retentionText(settings["satellite_days"])
                 retentionReportDays = retentionText(settings["report_days"])
                 retentionMapDays = retentionText(settings["map_days"])
-                retentionConfigured = response["configured"] as? Bool ?? false
+                retentionConfigured = strictBool(response["configured"]) ?? false
                 savedRetentionSnapshot = currentRetentionSnapshot
                 retentionLoaded = true
                 retentionMessage = retentionConfigured
@@ -2136,17 +2198,17 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             defer { applyingRetention = false }
             do {
                 let response = try await engine.call("apply_retention_settings")
-                let configured = response["configured"] as? Bool ?? false
+                let configured = strictBool(response["configured"]) ?? false
                 guard configured, let result = response["result"] as? JSONObject else {
                     retentionMessage = L10n.text("尚未保存任何保留规则，未执行清理。",
                                                  "No retention rules saved; nothing to clean.")
                     retentionSaveFailed = false
                     return
                 }
-                let removed = (result["removed_count"] as? NSNumber)?.intValue ?? 0
-                let freedMB = (result["freed_mb"] as? NSNumber)?.doubleValue ?? 0
-                let deferred = (result["deferred_count"] as? NSNumber)?.intValue ?? 0
-                let failed = (result["failed_count"] as? NSNumber)?.intValue ?? 0
+                let removed = safeInt(result["removed_count"], min: 0) ?? 0
+                let freedMB = max(0, number(result["freed_mb"]) ?? 0)
+                let deferred = safeInt(result["deferred_count"], min: 0) ?? 0
+                let failed = safeInt(result["failed_count"], min: 0) ?? 0
                 var parts: [String] = []
                 if removed > 0 {
                     parts.append(L10n.text(
@@ -2173,11 +2235,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     }
 
     private func retentionText(_ value: Any?) -> String {
-        guard let number = value as? NSNumber else { return "" }
-        if number.doubleValue.rounded() == number.doubleValue {
-            return String(number.intValue)
+        guard let raw = number(value) else { return "" }
+        if let exact = safeInt(value) {
+            return String(exact)
         }
-        return String(format: "%.2f", number.doubleValue)
+        return String(format: "%.2f", raw)
     }
 
     private func retentionInteger(_ value: String) -> Any {
@@ -2239,23 +2301,23 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     private func applyDataSyncStatus(_ response: JSONObject) {
         let settings = response["settings"] as? JSONObject ?? [:]
         let sources = settings["sources"] as? JSONObject ?? [:]
-        dataSyncEnabled = settings["enabled"] as? Bool ?? false
-        dataSyncCAMS = sources["cams"] as? Bool ?? false
-        dataSyncGFS = sources["gfs"] as? Bool ?? false
-        dataSyncEC = sources["ec"] as? Bool ?? false
+        dataSyncEnabled = strictBool(settings["enabled"]) ?? false
+        dataSyncCAMS = strictBool(sources["cams"]) ?? false
+        dataSyncGFS = strictBool(sources["gfs"]) ?? false
+        dataSyncEC = strictBool(sources["ec"]) ?? false
         dataSyncInterval = dataSyncNumberText(settings["interval_minutes"])
         dataSyncLeadHorizon = dataSyncNumberText(settings["lead_horizon_hours"])
         dataSyncAnchor = settings["anchor_region"] as? String ?? ""
-        dataSyncConfigured = response["configured"] as? Bool ?? false
-        dataSyncRetentionConfigured = response["retention_configured"] as? Bool ?? false
+        dataSyncConfigured = strictBool(response["configured"]) ?? false
+        dataSyncRetentionConfigured = strictBool(response["retention_configured"]) ?? false
         dataSyncState = (response["state"] as? JSONObject)?["sources"] as? JSONObject ?? [:]
         savedDataSyncSnapshot = currentDataSyncSnapshot
         dataSyncLoaded = true
     }
 
     private func dataSyncNumberText(_ value: Any?) -> String {
-        guard let number = value as? NSNumber else { return "" }
-        return String(number.intValue)
+        guard let exact = safeInt(value) else { return "" }
+        return String(exact)
     }
 
     private func dataSyncInteger(_ value: String) -> Any {
@@ -2324,8 +2386,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             let current = try await engine.call("data_sync_settings")
             try Task.checkCancellation()
             guard var settings = current["settings"] as? JSONObject else { return }
-            let configured = current["configured"] as? Bool ?? false
-            let enabled = settings["enabled"] as? Bool ?? false
+            let configured = strictBool(current["configured"]) ?? false
+            let enabled = strictBool(settings["enabled"]) ?? false
             guard configured || enabled else { return }
             let persistedAerosol = settings["aerosol_source"] as? String ?? "cams"
             let persistedEC = settings["ecmwf_source"] as? String ?? "ecmwf"
@@ -2334,7 +2396,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             settings["ecmwf_source"] = desiredEC
             let updated = try await engine.call("save_data_sync_settings", ["settings": settings])
             try Task.checkCancellation()
-            dataSyncRetentionConfigured = updated["retention_configured"] as? Bool ?? dataSyncRetentionConfigured
+            dataSyncRetentionConfigured = strictBool(updated["retention_configured"]) ?? dataSyncRetentionConfigured
             dataSyncState = (updated["state"] as? JSONObject)?["sources"] as? JSONObject ?? dataSyncState
         } catch {
             // 静默忽略取消或瞬态失败；下一次连接或手动保存会重新对齐。
@@ -2372,7 +2434,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         }
         do {
             let due = try await engine.call("data_sync_due")
-            guard !Task.isCancelled, due["due_for_any"] as? Bool == true,
+            guard !Task.isCancelled, strictBool(due["due_for_any"]) == true,
                   let sources = due["due_sources"] as? [String], !sources.isEmpty else { return }
             // tick 静默（设计 11.3）：轮级错误不写界面文案，逐源结果留在
             // 状态文件与任务历史，下个心跳重新判定。
@@ -2385,7 +2447,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     /// 仅刷新每源状态与保留配置提示；不回填设置字段，避免覆盖正在编辑的内容。
     func refreshDataSyncState() async {
         guard online, let response = try? await engine.call("data_sync_settings") else { return }
-        dataSyncRetentionConfigured = response["retention_configured"] as? Bool ?? dataSyncRetentionConfigured
+        dataSyncRetentionConfigured = strictBool(response["retention_configured"]) ?? dataSyncRetentionConfigured
         dataSyncState = (response["state"] as? JSONObject)?["sources"] as? JSONObject ?? dataSyncState
         if let alerts = try? await engine.call("alert_settings") {
             applyAlertStatus(alerts, overwriteDraft: !alertLoaded)
@@ -2418,8 +2480,8 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     private static func alertSpotKeys(_ spots: [JSONObject]) -> [String] {
         spots.map { spot in
-            let lat = (spot["lat"] as? NSNumber)?.doubleValue ?? 0
-            let lon = (spot["lon"] as? NSNumber)?.doubleValue ?? 0
+            let lat = number(spot["lat"]) ?? 0
+            let lon = number(spot["lon"]) ?? 0
             let name = spot["name"] as? String ?? ""
             return String(format: "%.4f,%.4f|%@", lat, lon, name)
         }.sorted()
@@ -2443,12 +2505,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     private func applyAlertStatus(_ response: JSONObject, overwriteDraft: Bool) {
         if overwriteDraft {
-            alertEnabled = response["enabled"] as? Bool ?? false
-            alertThreshold = (response["threshold"] as? NSNumber)?.doubleValue ?? 1.5
+            alertEnabled = strictBool(response["enabled"]) ?? false
+            alertThreshold = number(response["threshold"]) ?? 1.5
             alertSpots = response["spots"] as? [JSONObject] ?? []
             alertWebhookURL = response["webhook_url"] as? String ?? ""
             alertWebhookType = response["webhook_type"] as? String ?? "auto"
-            alertNotifyDesktop = response["notify_desktop"] as? Bool ?? true
+            alertNotifyDesktop = strictBool(response["notify_desktop"]) ?? true
             savedAlertSnapshot = currentAlertSnapshot
             alertLoaded = true
         }
@@ -2460,11 +2522,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     }
 
     func toggleAlertSpot(_ spot: JSONObject) {
-        let spotLat = (spot["lat"] as? NSNumber)?.doubleValue ?? lat
-        let spotLon = (spot["lon"] as? NSNumber)?.doubleValue ?? lon
+        let spotLat = number(spot["lat"]) ?? lat
+        let spotLon = number(spot["lon"]) ?? lon
         if let idx = alertSpots.firstIndex(where: {
-            abs((($0["lat"] as? NSNumber)?.doubleValue ?? 999) - spotLat) < 0.001
-                && abs((($0["lon"] as? NSNumber)?.doubleValue ?? 999) - spotLon) < 0.001
+            guard let entryLat = number($0["lat"]), let entryLon = number($0["lon"]) else { return false }
+            return abs(entryLat - spotLat) < 0.001 && abs(entryLon - spotLon) < 0.001
         }) {
             alertSpots.remove(at: idx)
         } else {
@@ -2472,7 +2534,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
                 "name": spot["name"] as? String ?? name,
                 "lat": spotLat,
                 "lon": spotLon,
-                "elevation_m": (spot["elevation_m"] as? NSNumber)?.doubleValue ?? elevation,
+                "elevation_m": number(spot["elevation_m"]) ?? elevation,
                 "timezone_name": spot["timezone_name"] as? String ?? timezone,
             ]
             if let note = spot["note"] as? String, !note.isEmpty {
@@ -2483,11 +2545,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     }
 
     func isSpotWatched(_ spot: JSONObject) -> Bool {
-        let spotLat = (spot["lat"] as? NSNumber)?.doubleValue ?? lat
-        let spotLon = (spot["lon"] as? NSNumber)?.doubleValue ?? lon
+        let spotLat = number(spot["lat"]) ?? lat
+        let spotLon = number(spot["lon"]) ?? lon
         return alertSpots.contains {
-            abs((($0["lat"] as? NSNumber)?.doubleValue ?? 999) - spotLat) < 0.001
-                && abs((($0["lon"] as? NSNumber)?.doubleValue ?? 999) - spotLon) < 0.001
+            guard let entryLat = number($0["lat"]), let entryLon = number($0["lon"]) else { return false }
+            return abs(entryLat - spotLat) < 0.001 && abs(entryLon - spotLon) < 0.001
         }
     }
 
@@ -2632,6 +2694,36 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     /// 读取助手安装/加载状态与上次后台运行结果（helper-status.json）。
     /// 应用关闭期间助手仍在同步，打开应用即可看到最近一轮结果。
+    private static func readBoundedRegularFile(_ url: URL, maxBytes: Int = 256 * 1024) -> Data? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= off_t(maxBytes) else {
+            return nil
+        }
+        var buffer = Data()
+        buffer.reserveCapacity(Int(st.st_size))
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let n = chunk.withUnsafeMutableBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return -1 }
+                return Darwin.read(fd, base, ptr.count)
+            }
+            if n == 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if buffer.count + n > maxBytes { return nil }
+            buffer.append(contentsOf: chunk.prefix(n))
+        }
+        return buffer
+    }
+
     func refreshHelperStatus() {
         helperAvailable = SyncHelperInstaller.isAvailable
         helperInstalled = SyncHelperInstaller.isInstalled()
@@ -2641,7 +2733,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             .appendingPathComponent("helper-status.json")
         let fallback = URL(fileURLWithPath: workspace)
             .appendingPathComponent(".firesky/state/helper-status.json")
-        let data = (try? Data(contentsOf: primary)) ?? (try? Data(contentsOf: fallback))
+        let data = Self.readBoundedRegularFile(primary) ?? Self.readBoundedRegularFile(fallback)
         if let data,
            let json = try? JSONSerialization.jsonObject(with: data) as? JSONObject {
             helperStatus = json
@@ -2802,7 +2894,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     func starLocation() {
         guard metadataReady else { setError("请先确认海拔与时区。"); return }
-        favorites.removeAll { ($0["lat"] as? Double) == lat && ($0["lon"] as? Double) == lon }
+        favorites.removeAll { entry in
+            guard let entryLat = number(entry["lat"]),
+                  let entryLon = number(entry["lon"]) else { return false }
+            return abs(entryLat - lat) < 1e-6 && abs(entryLon - lon) < 1e-6
+        }
         var item: [String: Any] = ["name": name, "lat": lat, "lon": lon,
                                    "elevation_m": elevation, "timezone_name": timezone]
         let trimmedNote = spotNote.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2813,11 +2909,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     /// UX #7：删除收藏（按坐标匹配），持久化到用户默认值。
     func removeFavorite(_ favorite: JSONObject) {
-        let lat = (favorite["lat"] as? NSNumber)?.doubleValue
-        let lon = (favorite["lon"] as? NSNumber)?.doubleValue
-        favorites.removeAll {
-            ($0["lat"] as? NSNumber)?.doubleValue == lat
-                && ($0["lon"] as? NSNumber)?.doubleValue == lon
+        guard let targetLat = number(favorite["lat"]),
+              let targetLon = number(favorite["lon"]) else { return }
+        favorites.removeAll { entry in
+            guard let entryLat = number(entry["lat"]),
+                  let entryLon = number(entry["lon"]) else { return false }
+            return abs(entryLat - targetLat) < 1e-6 && abs(entryLon - targetLon) < 1e-6
         }
         UserDefaults.standard.set(favorites, forKey: "favorites")
     }
@@ -2856,11 +2953,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         restoringSession = true
         defer { restoringSession = false }
         if let value = saved["name"] as? String, !value.isEmpty { name = value }
-        if let value = (saved["lat"] as? NSNumber)?.doubleValue, value.isFinite { lat = value }
-        if let value = (saved["lon"] as? NSNumber)?.doubleValue, value.isFinite { lon = value }
-        if let value = (saved["elevation_m"] as? NSNumber)?.doubleValue, value.isFinite { elevation = value }
+        if let value = number(saved["lat"]), (-90.0...90.0).contains(value) { lat = value }
+        if let value = number(saved["lon"]), (-180.0...180.0).contains(value) { lon = value }
+        if let value = number(saved["elevation_m"]) { elevation = value }
         if let value = saved["timezone_name"] as? String, !value.isEmpty { timezone = value }
-        if let value = (saved["date"] as? NSNumber)?.doubleValue, value.isFinite {
+        if let value = number(saved["date"]) {
             date = Date(timeIntervalSince1970: value)
         }
         if let value = saved["date_tab"] as? String, ["今天", "明天", "自定义"].contains(value) {
@@ -2869,13 +2966,13 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         if let value = saved["phenomenon"] as? String, ["dawn", "dusk"].contains(value) {
             phenomenon = value
         }
-        if let value = saved["metadata_ready"] as? Bool { metadataReady = value }
+        if let value = strictBool(saved["metadata_ready"]) { metadataReady = value }
         if let value = saved["selected_regions"] as? [String] { selectedRegions = Set(value) }
-        if let value = saved["custom_region"] as? Bool { customRegion = value }
-        if let value = (saved["west"] as? NSNumber)?.doubleValue, value.isFinite { west = value }
-        if let value = (saved["east"] as? NSNumber)?.doubleValue, value.isFinite { east = value }
-        if let value = (saved["south"] as? NSNumber)?.doubleValue, value.isFinite { south = value }
-        if let value = (saved["north"] as? NSNumber)?.doubleValue, value.isFinite { north = value }
+        if let value = strictBool(saved["custom_region"]) { customRegion = value }
+        if let value = number(saved["west"]), (-180.0...180.0).contains(value) { west = value }
+        if let value = number(saved["east"]), (-180.0...180.0).contains(value) { east = value }
+        if let value = number(saved["south"]), (-90.0...90.0).contains(value) { south = value }
+        if let value = number(saved["north"]), (-90.0...90.0).contains(value) { north = value }
         // 「今天/明天」是相对启动时刻的语义：跨天重启后按保存日期重算标签。
         syncDateTab()
         if dateTab == "今天" || dateTab == "明天" { chooseDate(dateTab) }
@@ -2935,7 +3032,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
             return saved == current
         }
         func sameNumber(_ key: String, _ current: Double) -> Bool {
-            guard let saved = (params[key] as? NSNumber)?.doubleValue else { return true }
+            guard let saved = number(params[key]) else { return true }
             return abs(saved - current) < 1e-9
         }
         if !sameString("target_date", targetDateLabel) { return true }
@@ -2964,7 +3061,7 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     }
 
     private func sameNumberNested(_ object: JSONObject, _ key: String, _ current: Double) -> Bool {
-        guard let saved = (object[key] as? NSNumber)?.doubleValue else { return true }
+        guard let saved = number(object[key]) else { return true }
         return abs(saved - current) < 1e-9
     }
 
@@ -2981,37 +3078,51 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     /// 结果区现象标签：与 resultTitle 同口径，跟随当前页结果原始参数。
     var resultPhenomenonLabel: String {
         let value = (result != nil && resultKind == page ? resultParams?["phenomenon"] as? String : nil) ?? phenomenon
-        return value == "dawn" ? "朝霞" : "晚霞"
+        return value == "dawn" ? L10n.text("朝霞", "Dawn") : L10n.text("晚霞", "Dusk")
     }
 
     /// 「参数已变更」徽标的完整说明（help 提示全文，不截断）。
     var resultParamsSummary: String {
         guard let params = resultParams else { return "" }
         var parts: [String] = []
-        if let value = params["name"] as? String { parts.append("地点：\(value)") }
-        if let lat = (params["lat"] as? NSNumber)?.doubleValue,
-           let lon = (params["lon"] as? NSNumber)?.doubleValue {
-            parts.append(String(format: "坐标：%.4f, %.4f", lat, lon))
+        if let value = params["name"] as? String {
+            parts.append(L10n.text("地点：\(value)", "Location: \(value)"))
         }
-        if let value = params["target_date"] as? String { parts.append("日期：\(value)") }
+        if let lat = number(params["lat"]),
+           let lon = number(params["lon"]) {
+            parts.append(String(format: L10n.text("坐标：%.4f, %.4f", "Coordinates: %.4f, %.4f"), lat, lon))
+        }
+        if let value = params["target_date"] as? String {
+            parts.append(L10n.text("日期：\(value)", "Date: \(value)"))
+        }
         if let value = params["phenomenon"] as? String {
-            parts.append("现象：\(value == "dawn" ? "朝霞" : "晚霞")")
+            let label = value == "dawn" ? L10n.text("朝霞", "Dawn") : L10n.text("晚霞", "Dusk")
+            parts.append(L10n.text("现象：\(label)", "Event: \(label)"))
         }
         if resultKind == .regional {
             if let value = params["model_source"] as? String {
-                parts.append("模式：\(value == "ec" ? "ECMWF" : "GFS")")
+                let model = value == "ec" ? "ECMWF" : "GFS"
+                parts.append(L10n.text("模式：\(model)", "Model: \(model)"))
             }
             if let regions = params["regions"] as? [String], !regions.isEmpty {
-                parts.append("区域：\(regions.joined(separator: "、"))")
+                parts.append(L10n.text(
+                    "区域：\(regions.joined(separator: "、"))",
+                    "Regions: \(regions.joined(separator: ", "))"
+                ))
             }
         }
-        return "结果原始参数 — " + parts.joined(separator: "；")
+        return L10n.text("结果原始参数 — ", "Result parameters — ")
+            + parts.joined(separator: L10n.text("；", "; "))
     }
 
     /// UX #12：退出确认依据——是否有仍在运行的前台任务/探测/同步。
     var hasActiveWork: Bool { busy || probingDownloads || dataSyncRunning || terrainDownloading }
 
     func shutdown() {
+        syncRefreshTimer?.cancel()
+        syncRefreshTimer = nil
+        engineConnection?.cancel()
+        engineConnection = nil
         locationTimeout?.cancel()
         metadataTask?.cancel()
         operation?.cancel()
@@ -3041,91 +3152,159 @@ func friendlyEngineMessage(_ message: String) -> String {
     // an orphan left by a previous uninstall — never attribute it to the helper
     // alone. The engine may append "(pid N)"; match the stable prefix.
     if text.hasPrefix("another data sync round is active in another process") {
-        return "另一轮数据同步正在进行（应用内同步或后台助手），本轮已让路；稍后会自动重试。"
+        return L10n.text(
+            "另一轮数据同步正在进行（应用内同步或后台助手），本轮已让路；稍后会自动重试。",
+            "Another data sync round is running (in-app or background helper); deferred and will retry automatically."
+        )
     }
     switch text {
     case "another prepare/forecast is active":
-        return "已有预测准备或计算正在进行，请等待完成或先取消，再发起本次操作。"
+        return L10n.text(
+            "已有预测准备或计算正在进行，请等待完成或先取消，再发起本次操作。",
+            "Another preparation or forecast is running; wait for it to finish or cancel it first."
+        )
     case "data sync skipped because another prepare/forecast is active":
-        return "预测准备或计算正在进行，本轮同步已让路；待当前操作完成后再同步。"
+        return L10n.text(
+            "预测准备或计算正在进行，本轮同步已让路；待当前操作完成后再同步。",
+            "Preparation or forecast is running; sync deferred until the active task finishes."
+        )
     case "another data sync is active":
-        return "已有一轮数据同步正在进行，请稍候再试。"
+        return L10n.text("已有一轮数据同步正在进行，请稍候再试。", "Another data sync is already running; try again shortly.")
     case "network probe is already active":
-        return "网络探测正在进行，请稍候再试。"
-    case "desktop operation cancelled", "nowcast preparation cancelled":
-        return "操作已取消。"
-    case "nowcast operation cancelled":
-        return "操作已取消。"
+        return L10n.text("网络探测正在进行，请稍候再试。", "A network probe is already running; try again shortly.")
+    case "desktop operation cancelled", "nowcast preparation cancelled", "nowcast operation cancelled":
+        return L10n.text("操作已取消。", "Operation cancelled.")
     case "nowcast targets more than four hours in the future":
-        return "实况观测仅支持距朝霞/晚霞时刻 4 小时以内的目标；当前时间距离太远，请在事件前 4 小时内再来，或改用单点/区域预测。"
+        return L10n.text(
+            "实况观测仅支持距朝霞/晚霞时刻 4 小时以内的目标；当前时间距离太远，请在事件前 4 小时内再来，或改用单点/区域预测。",
+            "Nowcast only covers events within 4 hours of dawn/dusk; come back within 4 hours of the event or use Point/Regional Forecast."
+        )
     case "native nowcast preparation requires two recent HSD frames":
-        return "实况分析需要最近两帧卫星数据，当前缓存不足；请检查网络后点击「下载缺失数据」重试。"
+        return L10n.text(
+            "实况分析需要最近两帧卫星数据，当前缓存不足；请检查网络后点击「下载缺失数据」重试。",
+            "Nowcast requires two recent satellite frames; check your network and click Download Missing Data."
+        )
     case "native nowcast preparation requires a non-fast context":
-        return "实况准备需要先完成完整预检，请刷新预检后再下载数据。"
+        return L10n.text(
+            "实况准备需要先完成完整预检，请刷新预检后再下载数据。",
+            "Nowcast preparation requires a full preflight check; refresh preflight before downloading."
+        )
     case "nowcast GFS requirements exceed the bounded hour limit":
-        return "实况所需 GFS 时次超出上限，请刷新预检后重试；若持续出现请更换目标日期。"
+        return L10n.text(
+            "实况所需 GFS 时次超出上限，请刷新预检后重试；若持续出现请更换目标日期。",
+            "Required GFS steps for nowcast exceed the limit; refresh preflight or choose another target date."
+        )
     case "HSD preflight frames missing", "HSD preflight frame time missing":
-        return "卫星数据预检结果不完整，请刷新预检后重试。"
+        return L10n.text("卫星数据预检结果不完整，请刷新预检后重试。", "Satellite preflight metadata is incomplete; refresh preflight and retry.")
     case "nowcast cycle is missing":
-        return "实况数据周期缺失，请刷新预检后重试。"
+        return L10n.text("实况数据周期缺失，请刷新预检后重试。", "Nowcast cycle is missing; refresh preflight and retry.")
     case "native nowcast requires fresh paired motion for a future event":
-        return "未来时刻的实况分析需要最新成对卫星运动数据，请先点击「下载缺失数据」补齐卫星数据。"
+        return L10n.text(
+            "未来时刻的实况分析需要最新成对卫星运动数据，请先点击「下载缺失数据」补齐卫星数据。",
+            "Future-time nowcast requires fresh paired satellite frames; click Download Missing Data first."
+        )
     case "HSD observation precedes GFS prior cycle":
-        return "卫星观测早于 GFS 先验周期，暂无可用组合；请稍后刷新预检重试。"
+        return L10n.text(
+            "卫星观测早于 GFS 先验周期，暂无可用组合；请稍后刷新预检重试。",
+            "Satellite scan precedes the GFS prior cycle; wait briefly and refresh preflight."
+        )
     case "data cycle is unverified or older than the latest release; explicit cycle-age confirmation is required":
-        return "数据周期未核验或不是最新发布，请在确认提示中选择「继续预测」，或先更新数据。"
+        return L10n.text(
+            "数据周期未核验或不是最新发布，请在确认提示中选择「继续预测」，或先更新数据。",
+            "Data cycle is unverified or older than the latest release; confirm to continue or update data first."
+        )
     case "explicit confirmation is required before forecast":
-        return "请先在预检窗口确认后再开始预测。"
+        return L10n.text("请先在预检窗口确认后再开始预测。", "Confirm in the preflight dialog before starting the forecast.")
     case "inputs are missing; prepare data before forecasting":
-        return "本次预测数据不完整，请先点击「下载缺失数据」补齐。"
+        return L10n.text("本次预测数据不完整，请先点击「下载缺失数据」补齐。", "Required forecast inputs are missing; click Download Missing Data first.")
     case "strict input integrity check failed":
-        return "数据完整性校验未通过，请重新下载本次数据后再试。"
+        return L10n.text("数据完整性校验未通过，请重新下载本次数据后再试。", "Data integrity verification failed; re-download the required files and retry.")
     case "assessment main bundle exceeds bounded output size":
-        return "区域范围或格点密度超出单次输出上限，请缩小区域、降低密度或改用自定义格点后重试。"
+        return L10n.text(
+            "区域范围或格点密度超出单次输出上限，请缩小区域、降低密度或改用自定义格点后重试。",
+            "Regional domain or grid density exceeds the output limit; narrow the region or use a custom domain."
+        )
     case "Himawari calibrated scan is outside the supported five-minute nowcast window":
-        return "卫星扫描与目标时刻相差超过 30 分钟，实况窗口尚未开启；请在朝霞/晚霞时刻前半小时再来，或改用单点/区域预测。"
+        return L10n.text(
+            "卫星扫描与目标时刻相差超过 30 分钟，实况窗口尚未开启；请在朝霞/晚霞时刻前半小时再来，或改用单点/区域预测。",
+            "Satellite scan is more than 30 minutes from the target event; try within 30 minutes of dawn/dusk or use Point/Regional Forecast."
+        )
     case "cross-section offset must exactly match the event's five-minute grid":
-        return "剖面时刻与事件网格不匹配，请重新发起预测；若持续出现请刷新预检后重试。"
+        return L10n.text(
+            "剖面时刻与事件网格不匹配，请重新发起预测；若持续出现请刷新预检后重试。",
+            "Cross-section timestamp does not align with the 5-minute event grid; re-run the forecast."
+        )
     case "native terrain prepass did not produce a final event plan":
-        return "地形数据预下载未完成，请重试「下载缺失数据」；若持续失败请检查网络后刷新预检。"
+        return L10n.text(
+            "地形数据预下载未完成，请重试「下载缺失数据」；若持续失败请检查网络后刷新预检。",
+            "Terrain pre-download did not complete; retry Download Missing Data or refresh preflight."
+        )
     case "unknown regional domain":
-        return "所选预测区域无效，请重新选择区域或自定义范围。"
+        return L10n.text("所选预测区域无效，请重新选择区域或自定义范围。", "Selected regional domain is invalid; reselect a preset or custom bounds.")
     case "invalid EC data operation/planning limits":
-        return "EC 数据计划超出规模限制，请缩小预测区域或减少目标日期后重试。"
+        return L10n.text(
+            "EC 数据计划超出规模限制，请缩小预测区域或减少目标日期后重试。",
+            "ECMWF data plan exceeds size limits; narrow the regional domain and retry."
+        )
     case "data sync is not enabled":
-        return "后台数据同步未启用，请先在设置中开启。"
+        return L10n.text("后台数据同步未启用，请先在设置中开启。", "Background data sync is disabled; enable it in Settings first.")
     case "native-report-has-no-map-cells":
-        return "本次结果未生成地图格网（单点报告不含区域地图）。"
+        return L10n.text("本次结果未生成地图格网（单点报告不含区域地图）。", "No map grid cells in this report (point forecasts do not include regional maps).")
     default:
         break
     }
     if text.hasPrefix("data sync source "), text.hasSuffix(" is not enabled in settings") {
         let name = text.dropFirst("data sync source ".count).dropLast(" is not enabled in settings".count)
-        return "数据源 \(name.uppercased()) 未在设置中启用，请先勾选后再同步。"
+        return L10n.text(
+            "数据源 \(name.uppercased()) 未在设置中启用，请先勾选后再同步。",
+            "Data source \(name.uppercased()) is not enabled in Settings; enable it before syncing."
+        )
     }
     if text.hasPrefix("all model forecasts failed") {
         if text.contains("wrapped GFS segments overlap")
             || text.contains("wrapped GFS segments carry different fields")
         {
-            return "跨日界线区域的数据段拼接失败，请重新点击「开始预测」重试；若持续出现请刷新预检后重试。"
+            return L10n.text(
+                "跨日界线区域的数据段拼接失败，请重新点击「开始预测」重试；若持续出现请刷新预检后重试。",
+                "Failed to stitch GFS segments across the antimeridian; retry Start Forecast or refresh preflight."
+            )
         }
-        return "模型预测失败，请检查数据完整性后重试；若持续出现请刷新预检或缩小预测区域。"
+        return L10n.text(
+            "模型预测失败，请检查数据完整性后重试；若持续出现请刷新预检或缩小预测区域。",
+            "Model forecast failed; verify data integrity, refresh preflight, or narrow the regional domain."
+        )
     }
     let lower = text.lowercased()
     if lower.contains("geos-fp http timed out") || (lower.contains("geos-fp") && lower.contains("timed out")) {
-        return "NASA GEOS-FP 服务当前响应超时（常见于服务端维护或海外链路抖动），可稍后重试或改用 CAMS 气溶胶源。"
+        return L10n.text(
+            "NASA GEOS-FP 服务当前响应超时（常见于服务端维护或海外链路抖动），可稍后重试或改用 CAMS 气溶胶源。",
+            "NASA GEOS-FP timed out (server maintenance or network jitter); retry later or switch aerosol source to CAMS."
+        )
     }
     if lower.contains("geos-fp http connect error") || lower.contains("geos-fp http request error") || lower.contains("geos-fp http error") {
-        return "无法连接到 NASA GEOS-FP 服务，请检查网络或代理，或改用 CAMS 气溶胶源。"
+        return L10n.text(
+            "无法连接到 NASA GEOS-FP 服务，请检查网络或代理，或改用 CAMS 气溶胶源。",
+            "Cannot connect to NASA GEOS-FP; check your network/proxy or switch aerosol source to CAMS."
+        )
     }
     if lower.contains("no published geos-fp") || lower.contains("no usable geos-fp") {
-        return "NASA GEOS-FP 最近周期暂不可用，请稍后重试或改用 CAMS 气溶胶源。"
+        return L10n.text(
+            "NASA GEOS-FP 最近周期暂不可用，请稍后重试或改用 CAMS 气溶胶源。",
+            "Recent NASA GEOS-FP cycle is temporarily unavailable; retry later or switch aerosol source to CAMS."
+        )
     }
     return message
 }
 
 func formatLatLon(_ lat: Double, _ lon: Double, digits: Int = 4) -> String {
-    let latDir = lat >= 0 ? "N" : "S"
-    let lonDir = lon >= 0 ? "E" : "W"
-    return String(format: "%." + String(digits) + "f° %@, %." + String(digits) + "f° %@", abs(lat), latDir, abs(lon), lonDir)
+    guard lat.isFinite, lon.isFinite else { return "—" }
+    let clampedDigits = min(8, max(0, digits))
+    let normalizedLat = abs(lat) == 0 ? 0.0 : lat
+    let normalizedLon = abs(lon) == 0 ? 0.0 : lon
+    let latDir = normalizedLat >= 0 ? "N" : "S"
+    let lonDir = normalizedLon >= 0 ? "E" : "W"
+    return String(
+        format: "%.\(clampedDigits)f° %@, %.\(clampedDigits)f° %@",
+        abs(normalizedLat), latDir, abs(normalizedLon), lonDir
+    )
 }

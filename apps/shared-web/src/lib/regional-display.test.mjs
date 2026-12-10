@@ -12,11 +12,16 @@ test("regional diagnostics preserve genuine zero and signed AOD adjustments", ()
   }, true);
   assert.deepEqual(rows.map((row) => row.value), ["0.000", "无可烧目标云", "0.0%", "0 分钟", "0.000", "+0.125", "-0.025", "0%"]);
   assert.equal(detail(regionalPointDetails({ incoming_aod_adjustment: 0 }, true), "入射修正"), "+0.000");
+  assert.equal(detail(regionalPointDetails({ incoming_aod_adjustment: -0.0001, quality_index: -0.0001 }, true), "入射修正"), "+0.000");
+  assert.equal(detail(regionalPointDetails({ quality_index: -0.0001 }, true), "事件窗口质量"), "0.000");
 });
 
 test("failed/missing regional cells never display stale diagnostics or invented no-cloud state", () => {
   assert.ok(regionalPointDetails({ quality_index: 2, dominant_burnable_pressure_family: null }, false).every((row) => row.value === "--"));
+  assert.ok(regionalPointDetails({ valid: false, quality_index: 2, dominant_burnable_pressure_family: null }, true).every((row) => row.value === "--"));
+  assert.ok(regionalPointDetails({ selected_regime: "invalid", dominant_burnable_pressure_family: null }, true).every((row) => row.value === "--"));
   assert.ok(regionalPointDetails({ quality_index: "0", confidence_score: NaN }, true).every((row) => row.value === "--"));
+  assert.equal(detail(regionalPointDetails({ dominant_burnable_pressure_family: "toString" }, true), "主导可烧压力族"), "--");
   assert.equal(detail(regionalPointDetails({ dominant_burnable_pressure_family: "middle" }, true), "主导可烧压力族"), "中云压力族");
 });
 

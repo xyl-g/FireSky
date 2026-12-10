@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// Builds and validates immutable profile queries against one published result.
@@ -51,13 +52,13 @@ enum ProfileQueryBuilder {
               source["profile_kind"] as? String == (model == "satellite"
                   ? "satellite-step-solar-path-diagnostic" : "model-pressure-cross-section"),
               let cycle = source["cycle_utc"] as? String,
-              let cycleDate = utcDate(cycle),
+              let cycleInstant = parseExactUTC(cycle),
               let resultID = source["result_id"] as? String,
               isHex64(resultID),
               let identity = source["source_identity"] as? [String: Any],
               let bytes = integer(identity["bytes"]), bytes >= 0,
               let sha = identity["sha256"] as? String, isHex64(sha),
-              let validDate = utcDate(localTime) else {
+              let validInstant = parseExactUTC(localTime) else {
             return nil
         }
         return ProfileQueryRequest(
@@ -67,8 +68,8 @@ enum ProfileQueryBuilder {
             model: model,
             lat: lat,
             lon: lon,
-            validTimeUTC: formatUTC(validDate, source: localTime),
-            cycleUTC: formatUTC(cycleDate, source: cycle)
+            validTimeUTC: formatUTC(validInstant),
+            cycleUTC: formatUTC(cycleInstant)
         )
     }
 
@@ -85,21 +86,32 @@ enum ProfileQueryBuilder {
               integer(identity["bytes"]) == request.sourceBytes,
               identity["sha256"] as? String == request.sourceSHA256,
               let responseTime = response["valid_time_utc"] as? String,
-              let expectedTime = utcDate(request.validTimeUTC),
-              let actualTime = utcDate(responseTime),
-              abs(actualTime.timeIntervalSince(expectedTime)) <= 0.000001 else {
+              sameUTC(request.validTimeUTC, responseTime) else {
             return false
         }
         return true
     }
 
     static func sameUTC(_ lhs: String, _ rhs: String) -> Bool {
-        guard let left = utcDate(lhs), let right = utcDate(rhs) else { return false }
-        return abs(left.timeIntervalSince(right)) <= 0.000001
+        guard let left = parseExactUTC(lhs), let right = parseExactUTC(rhs) else { return false }
+        let secDiff = left.epochSeconds - right.epochSeconds
+        guard abs(secDiff) <= 1 else { return false }
+        let nanoDiff = secDiff * 1_000_000_000 + (left.nanos - right.nanos)
+        return abs(nanoDiff) <= 1_000
+    }
+
+    private struct ExactUTC {
+        let epochSeconds: Int64
+        let nanos: Int64
+        let rawFraction: String?
     }
 
     private static func number(_ value: Any?) -> Double? {
-        if let value = value as? NSNumber, value.doubleValue.isFinite { return value.doubleValue }
+        if let value = value as? NSNumber {
+            guard CFGetTypeID(value) != CFBooleanGetTypeID(),
+                  value.doubleValue.isFinite else { return nil }
+            return value.doubleValue
+        }
         if let value = value as? Double, value.isFinite { return value }
         if let value = value as? Int { return Double(value) }
         return nil
@@ -107,12 +119,25 @@ enum ProfileQueryBuilder {
 
     private static func integer(_ value: Any?) -> Int64? {
         if let value = value as? NSNumber {
-            let integer = value.int64Value
-            return value.doubleValue == Double(integer) ? integer : nil
+            guard CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
+            let raw = value.doubleValue
+            guard raw.isFinite,
+                  raw >= Double(Int64.min),
+                  raw < 9_223_372_036_854_775_808.0,
+                  raw.rounded(.towardZero) == raw else { return nil }
+            return value.int64Value
         }
         if let value = value as? Int { return Int64(value) }
         if let value = value as? Int64 { return value }
         return nil
+    }
+
+    private static func safeEpochSeconds(_ date: Date) -> Int64? {
+        let ts = date.timeIntervalSince1970
+        guard ts.isFinite,
+              ts >= Double(Int64.min / 2),
+              ts <= Double(Int64.max / 2) else { return nil }
+        return Int64(ts.rounded())
     }
 
     private static func isHex64(_ value: String) -> Bool {
@@ -121,16 +146,34 @@ enum ProfileQueryBuilder {
         }
     }
 
-    private static func utcDate(_ value: String) -> Date? {
-        ObservationDate.parseISO(value)
+    private static func parseExactUTC(_ value: String) -> ExactUTC? {
+        guard let tIndex = value.firstIndex(where: { $0 == "T" || $0 == "t" }) else {
+            return nil
+        }
+        let timeSlice = value[value.index(after: tIndex)...]
+        if let dotIndex = timeSlice.firstIndex(of: ".") {
+            let beforeDot = value[..<dotIndex]
+            let afterDot = value[value.index(after: dotIndex)...]
+            let digits = afterDot.prefix(while: { $0.isASCII && $0.isNumber })
+            guard !digits.isEmpty else { return nil }
+            let tzSuffix = afterDot.dropFirst(digits.count)
+            guard !tzSuffix.isEmpty else { return nil }
+            let wholeISO = String(beforeDot) + String(tzSuffix)
+            guard let wholeDate = ObservationDate.parseISO(wholeISO),
+                  let epochSeconds = safeEpochSeconds(wholeDate) else { return nil }
+            let clampedDigits = String(digits.prefix(9))
+            let padded = clampedDigits + String(repeating: "0", count: max(0, 9 - clampedDigits.count))
+            guard let nanos = Int64(padded) else { return nil }
+            return ExactUTC(epochSeconds: epochSeconds, nanos: nanos, rawFraction: clampedDigits)
+        }
+        guard let wholeDate = ObservationDate.parseISO(value),
+              let epochSeconds = safeEpochSeconds(wholeDate) else { return nil }
+        return ExactUTC(epochSeconds: epochSeconds, nanos: 0, rawFraction: nil)
     }
 
-    private static func formatUTC(_ value: Date, source: String) -> String {
-        let seconds = ObservationDate.formatISOUTC(Date(timeIntervalSince1970: floor(value.timeIntervalSince1970)))
-        // Foundation's fractional formatter emits milliseconds; keep the exact
-        // source fraction so Rust can validate its microsecond event grid.
-        let parts = source.split(separator: ".", maxSplits: 1)
-        let fraction = parts.count == 2 ? String(parts[1].prefix(while: { $0.isNumber })) : "000"
+    private static func formatUTC(_ exact: ExactUTC) -> String {
+        let seconds = ObservationDate.formatISOUTC(Date(timeIntervalSince1970: TimeInterval(exact.epochSeconds)))
+        let fraction = exact.rawFraction ?? "000"
         return String(seconds.dropLast()) + "." + fraction + "Z"
     }
 

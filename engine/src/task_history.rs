@@ -35,7 +35,10 @@ fn utc(millis: u64) -> String {
 }
 
 fn identifier(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn regular(path: &Path, create: bool) -> Result<File, String> {
@@ -52,7 +55,9 @@ fn regular(path: &Path, create: bool) -> Result<File, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
     }
     #[cfg(windows)]
     {
@@ -294,8 +299,27 @@ impl TaskHistory {
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             return Err("task history record exceeds size limit".into());
         }
-        let mut temporary = tempfile::NamedTempFile::new_in(self.root.join("jobs"))
+        let jobs_dir = self.root.join("jobs");
+        let dir_meta = fs::symlink_metadata(&jobs_dir).map_err(|error| error.to_string())?;
+        if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+            return Err("task history directory must not be a symlink".into());
+        }
+        let target = self.path(&record.task_id)?;
+        if let Ok(existing) = fs::symlink_metadata(&target) {
+            if existing.file_type().is_symlink() || !existing.is_file() {
+                return Err("task history requires a regular non-symlink file".into());
+            }
+        }
+        let mut temporary = tempfile::NamedTempFile::new_in(&jobs_dir)
             .map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temporary
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|error| error.to_string())?;
+        }
         use std::io::Write;
         temporary
             .write_all(&bytes)
@@ -305,7 +329,7 @@ impl TaskHistory {
             .sync_all()
             .map_err(|error| error.to_string())?;
         temporary
-            .persist(self.path(&record.task_id)?)
+            .persist(target)
             .map_err(|error| error.to_string())?;
         #[cfg(unix)]
         File::open(self.root.join("jobs"))
@@ -411,7 +435,10 @@ impl TaskHistory {
         };
         record.event("running", json!({"method":method}))?;
         let _guard = self.lock()?;
-        let mut active = self.active.lock().map_err(|_| "task active map poisoned")?;
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if active.contains_key(request_id) {
             return Err("workflow request id already active".into());
         }
@@ -441,7 +468,7 @@ impl TaskHistory {
         let id = self
             .active
             .lock()
-            .map_err(|_| "task active map poisoned")?
+            .unwrap_or_else(|error| error.into_inner())
             .get(request_id)
             .cloned();
         if let Some(id) = id {
@@ -657,12 +684,20 @@ impl TaskHistory {
     pub fn forget(&self, id: &str) -> Result<Value, String> {
         let _guard = self.lock()?;
         let path = self.path(id)?;
-        if !path.exists() {
-            self.terminal_cache
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(id);
-            return Ok(json!({"forgotten":false}));
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err("task history requires a regular non-symlink file".into());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.terminal_cache
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(id);
+                return Ok(json!({"forgotten":false}));
+            }
+            Err(error) => return Err(error.to_string()),
         }
         let record = self.recover(self.read(id)?)?;
         if record.status == "running" {
@@ -972,28 +1007,6 @@ fn result_reference(value: &Value) -> Value {
         }
     }
     references.insert("profile_sources".into(), Value::Object(profile_sources));
-    let mut reports = Vec::new();
-    fn report_url(value: &Value, urls: &mut Vec<Value>) {
-        for key in ["report_url", "html_report_url"] {
-            if let Some(url) = value[key].as_str() {
-                let id = url
-                    .strip_prefix("/api/v1/firesky/reports/")
-                    .and_then(|tail| tail.strip_suffix(".html"));
-                if id.is_some_and(identifier)
-                    && !urls.iter().any(|entry| entry.as_str() == Some(url))
-                {
-                    urls.push(json!(url));
-                }
-            }
-        }
-        if let Some(models) = value["model_results"].as_object() {
-            for model in models.values() {
-                report_url(model, urls);
-            }
-        }
-    }
-    report_url(value, &mut reports);
-    references.insert("report_urls".into(), json!(reports));
     Value::Object(references)
 }
 
@@ -1013,7 +1026,7 @@ mod tests {
         let history = TaskHistory::open(root.path()).unwrap();
         let task = history.begin("request-1", "forecast", request()).unwrap();
         task.progress(&json!({"stage":"forecast","percent":20,"message":"token=secret","probe":{"key":"secret"}})).unwrap();
-        task.finish(&Ok(json!({"session":"secret","report_url":format!("/api/v1/firesky/reports/{}.html","a".repeat(64))})), false).unwrap();
+        task.finish(&Ok(json!({"session":"secret","cache_key":"a".repeat(64)})), false).unwrap();
         drop(history);
         let recovered = TaskHistory::open(root.path())
             .unwrap()
@@ -1025,12 +1038,10 @@ mod tests {
             30.0
         );
         assert_eq!(
-            recovered["tasks"][0]["result_ref"]["report_urls"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
+            recovered["tasks"][0]["result_ref"]["cache_key"],
+            "a".repeat(64)
         );
+        assert!(recovered["tasks"][0]["result_ref"].get("report_urls").is_none());
         assert!(!recovered.to_string().contains("secret"));
         assert!(!recovered.to_string().contains("session"));
         assert_eq!(recovered["automatic_restart"], false);
@@ -1314,6 +1325,8 @@ mod tests {
         let page = history.list(10, None).unwrap();
         assert_eq!(page["issues"][0]["code"], "invalid_record");
         assert!(page["tasks"].as_array().unwrap().is_empty());
+        assert!(history.forget(&id).is_err());
+        assert!(history.forget(&"A".repeat(64)).is_err());
         assert!(!outside.path().join("absent.json").exists());
         assert!(history.events("../outside", 0).is_err());
     }
@@ -1467,7 +1480,6 @@ mod pagination_tests {
             .unwrap();
         }
         let first = history.list(2, None).unwrap();
-        eprintln!("issues={:?}", first["issues"]);
         assert_eq!(first["total"], 3);
         assert_eq!(first["tasks"].as_array().unwrap().len(), 2);
         assert_eq!(first["has_more"], true);

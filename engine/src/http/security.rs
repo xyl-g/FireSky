@@ -75,32 +75,62 @@ impl Policy {
         })
     }
 
-    pub(super) fn from_env() -> Result<Self, String> {
-        let allow_remote = match std::env::var("FIRESKY_HTTP_ALLOW_REMOTE").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("0") => false,
-            Ok("1") => true,
-            _ => return Err("FIRESKY_HTTP_ALLOW_REMOTE must be 0 or 1".into()),
+    fn from_env_values(
+        allow_remote_raw: Option<&str>,
+        token_raw: Option<&str>,
+        token_file: Option<&Path>,
+        allow_origins_raw: Option<&str>,
+    ) -> Result<Self, String> {
+        let allow_remote = match allow_remote_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("0") => false,
+            Some("1") => true,
+            Some(_) => return Err("FIRESKY_HTTP_ALLOW_REMOTE must be 0 or 1".into()),
         };
-        let token = std::env::var("FIRESKY_HTTP_TOKEN")
-            .map(Some)
-            .or_else(|error| match error {
-                std::env::VarError::NotPresent => Ok(None),
-                _ => Err("HTTP token is not valid UTF-8"),
-            })?;
-        let token_file = std::env::var_os("FIRESKY_HTTP_TOKEN_FILE");
-        if token.is_some() && token_file.is_some() {
+        let inline_token = token_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let token_file = token_file.filter(|p| {
+            !p.as_os_str().is_empty() && !p.to_string_lossy().trim().is_empty()
+        });
+        if inline_token.is_some() && token_file.is_some() {
             return Err("choose FIRESKY_HTTP_TOKEN or FIRESKY_HTTP_TOKEN_FILE, not both".into());
         }
         let token = match token_file {
-            Some(path) => Some(read_token(Path::new(&path))?),
-            None => token,
+            Some(path) => Some(read_token(path)?),
+            None => inline_token,
         };
-        let allowed_origins = match std::env::var("FIRESKY_HTTP_ALLOW_ORIGINS") {
-            Ok(raw) => parse_allowed_origins(&raw)?,
-            Err(std::env::VarError::NotPresent) => Vec::new(),
-            Err(_) => return Err("FIRESKY_HTTP_ALLOW_ORIGINS is not valid UTF-8".into()),
+        let allowed_origins = match allow_origins_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => parse_allowed_origins(raw)?,
+            None => Vec::new(),
         };
         Self::configured_with_origins(allow_remote, token, allowed_origins)
+    }
+
+    pub(super) fn from_env() -> Result<Self, String> {
+        let allow_remote = match std::env::var("FIRESKY_HTTP_ALLOW_REMOTE") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err("FIRESKY_HTTP_ALLOW_REMOTE must be 0 or 1".into()),
+        };
+        let token = match std::env::var("FIRESKY_HTTP_TOKEN") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err("HTTP token is not valid UTF-8".into()),
+        };
+        let token_file =
+            crate::paths::non_empty_env("FIRESKY_HTTP_TOKEN_FILE").map(std::path::PathBuf::from);
+        let allow_origins = match std::env::var("FIRESKY_HTTP_ALLOW_ORIGINS") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err("FIRESKY_HTTP_ALLOW_ORIGINS is not valid UTF-8".into()),
+        };
+        Self::from_env_values(
+            allow_remote.as_deref(),
+            token.as_deref(),
+            token_file.as_deref(),
+            allow_origins.as_deref(),
+        )
     }
 
     pub(super) fn validate_bind(&self, address: SocketAddr) -> Result<(), String> {
@@ -184,7 +214,7 @@ fn read_token(path: &Path) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options
         .open(path)
@@ -371,8 +401,6 @@ pub(super) async fn enforce(
             apply_cors_headers(preflight.headers_mut(), origin, true);
         }
         preflight
-    } else if health {
-        next.run(request).await
     } else if !policy.allow_remote
         && authority(&request).is_some_and(|host| !loopback_authority(host))
     {
@@ -387,6 +415,8 @@ pub(super) async fn enforce(
             "untrusted_origin",
             "cross-origin HTTP requests are not allowed",
         )
+    } else if health {
+        next.run(request).await
     } else if !policy.authenticated(&request) {
         let mut response = denied(
             StatusCode::UNAUTHORIZED,
@@ -464,6 +494,14 @@ mod tests {
             .unwrap()
             .validate_bind("0.0.0.0:0".parse().unwrap())
             .is_ok());
+        let local_from_empty =
+            Policy::from_env_values(Some("  "), Some(""), Some(Path::new("   ")), Some(" "))
+                .unwrap();
+        assert!(!local_from_empty.allow_remote);
+        assert!(local_from_empty.token_digest.is_none());
+        let remote_with_empty_file =
+            Policy::from_env_values(Some(" 1 "), Some(TOKEN), Some(Path::new("")), None).unwrap();
+        assert!(remote_with_empty_file.allow_remote);
     }
     #[tokio::test]
     async fn local_requests_reject_rebinding_cross_origin_and_null_origin() {
@@ -601,9 +639,46 @@ mod tests {
             let link = dir.path().join("token");
             symlink(file.path(), &link).unwrap();
             assert!(read_token(&link).is_err());
+            let fifo = dir.path().join("token.fifo");
+            let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+            assert!(read_token(&fifo).is_err());
             fs::set_permissions(file.path(), fs::Permissions::from_mode(0o644)).unwrap();
             assert!(read_token(file.path()).is_err());
         }
+    }
+    #[tokio::test]
+    async fn local_health_blocks_dns_rebinding_and_cross_origin_probing() {
+        assert_eq!(
+            status(
+                Policy::local(),
+                "/api/v1/firesky/health",
+                &[("host", "localhost:8765")]
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(
+                Policy::local(),
+                "/api/v1/firesky/health",
+                &[("host", "attacker.example:8765")]
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(
+                Policy::local(),
+                "/api/v1/firesky/health",
+                &[
+                    ("host", "localhost:8765"),
+                    ("origin", "https://attacker.example")
+                ]
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
     }
     #[tokio::test]
     async fn allowlisted_cors_origins_support_preflight_and_authenticated_requests() {

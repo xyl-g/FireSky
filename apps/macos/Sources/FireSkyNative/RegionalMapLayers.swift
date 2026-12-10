@@ -17,6 +17,7 @@ enum RegionalPalette {
 
     // Matches cloud-render.ts burnColor and BurnOutlookMap.svelte fillForScore.
     static func fill(_ quality: Double) -> RegionalFill {
+        guard quality.isFinite else { return RegionalFill(red: 128, green: 128, blue: 128, alpha: 90) }
         let t = min(1, max(0, quality / 2.5))
         let index: Int
         if t <= 0.2 {
@@ -86,7 +87,7 @@ struct RegionalMapLayers: @unchecked Sendable {
         let wrapsAntimeridian = areas.contains { GridBounds($0).map { $0.east < $0.west } ?? false }
         if smooth, !wrapsAntimeridian, let smoothOverlay = try buildSmoothOverlay(cells: cells) {
             append(smoothOverlay, .smooth)
-            for (index, cell) in cells.enumerated() where cell.quality == nil {
+            for (index, cell) in cells.enumerated() where !(cell.quality?.isFinite == true) {
                 if index % 256 == 0 { try Task.checkCancellation() }
                 let c = cell.coordinate
                 missing.append(polygon(west: c.lon - 0.125, south: c.lat - 0.125, east: c.lon + 0.125, north: c.lat + 0.125))
@@ -97,7 +98,7 @@ struct RegionalMapLayers: @unchecked Sendable {
                 if index % 256 == 0 { try Task.checkCancellation() }
                 let c = cell.coordinate
                 let shape = polygon(west: c.lon - 0.125, south: c.lat - 0.125, east: c.lon + 0.125, north: c.lat + 0.125)
-                if let quality = cell.quality { bins[RegionalPalette.fill(quality), default: []].append(shape) }
+                if let quality = cell.quality, quality.isFinite { bins[RegionalPalette.fill(quality), default: []].append(shape) }
                 else { missing.append(shape) }
             }
             for (fill, polygons) in bins { append(MKMultiPolygon(polygons), .value(fill)) }
@@ -445,24 +446,32 @@ final class RegionalSampleAnnotation: NSObject, MKAnnotation {
         self.coordinateValue = CLLocationCoordinate2D(latitude: cell.coordinate.lat, longitude: cell.coordinate.lon)
         let family: String
         switch cell.pressureFamily {
-        case "high": family = "高云压力族"
-        case "middle": family = "中云压力族"
-        case "low": family = "低云压力族"
-        default: family = "无"
+        case "high": family = L10n.t("高云压力族")
+        case "middle": family = L10n.t("中云压力族")
+        case "low": family = L10n.t("低云压力族")
+        default: family = L10n.text("无", "None")
         }
         let percent: (Double?) -> String = { value in
-            guard let value else { return "—" }
-            return "\(Int((value * 100).rounded()))"
+            guard let value, value.isFinite else { return "—" }
+            let clamped = min(1.0, max(0.0, value))
+            return "\(Int((clamped * 100).rounded()))"
         }
-        let quality = cell.peakQuality.map { String(format: "%.3f", $0) } ?? "未计算"
-        self.tooltip = "\(cell.peakLevel ?? "—") · \(quality)/2.5\n主导可烧压力族 \(family)"
-            + "\n高/中/低云 \(percent(cell.highCloud))/\(percent(cell.midCloud))/\(percent(cell.lowCloud))%"
+        let quality = cell.peakQuality.flatMap { $0.isFinite ? String(format: "%.3f", $0) : nil }
+            ?? L10n.text("未计算", "Not computed")
+        let levelText = cell.peakLevel.map(L10n.qualityLevel) ?? "—"
+        self.tooltip = "\(levelText) · \(quality)/2.5\n"
+            + L10n.text("主导可烧压力族 \(family)", "Dominant family: \(family)")
+            + "\n" + L10n.text(
+                "高/中/低云 \(percent(cell.highCloud))/\(percent(cell.midCloud))/\(percent(cell.lowCloud))%",
+                "H/M/L clouds \(percent(cell.highCloud))/\(percent(cell.midCloud))/\(percent(cell.lowCloud))%"
+            )
         super.init()
     }
 
-    /// Web 采样圆点 fillOpacity 0.9；缺测（quality 缺失）用灰点。
+    /// Web 采样圆点 fillOpacity 0.9；缺测或非有限值（quality 缺失）用灰点，不伪造为 0 分晴空。
     var markerColor: NSColor {
-        guard let fill = cell.quality.map(RegionalPalette.fill) else { return NSColor(white: 0.5, alpha: 0.45) }
+        guard let quality = cell.quality, quality.isFinite else { return NSColor(white: 0.5, alpha: 0.45) }
+        let fill = RegionalPalette.fill(quality)
         return NSColor(srgbRed: Double(fill.red) / 255, green: Double(fill.green) / 255,
                        blue: Double(fill.blue) / 255, alpha: 0.9)
     }

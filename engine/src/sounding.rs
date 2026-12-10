@@ -175,8 +175,13 @@ pub(crate) fn origin_json(
             if spatial_weight <= 0.0 {
                 continue;
             }
-            let index = cells.binary_search(&cell).expect("origin cell retained");
-            let value = f64::from(values[index * width + offset]);
+            let Ok(index) = cells.binary_search(&cell) else {
+                return f64::NAN;
+            };
+            let Some(&raw) = values.get(index * width + offset) else {
+                return f64::NAN;
+            };
+            let value = f64::from(raw);
             if !value.is_finite() {
                 return f64::NAN;
             }

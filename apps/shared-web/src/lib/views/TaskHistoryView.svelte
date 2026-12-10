@@ -1,12 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { History, RefreshCw, RotateCcw, Trash2, List, X, ExternalLink, Ellipsis, Eye, CircleCheck, CircleX, CirclePause, Clock, LoaderCircle } from "@lucide/svelte";
+  import { History, RefreshCw, RotateCcw, Trash2, List, X, Ellipsis, Eye, CircleCheck, CircleX, CirclePause, Clock, LoaderCircle } from "@lucide/svelte";
   import FireSkyMark from "./FireSkyMark.svelte";
-  import { openReport, rpcRequest } from "../ipc";
+  import { rpcRequest } from "../ipc";
   import { TaskHistoryController, canRestoreResult, taskMethod, taskStatus, type HistoryState, type HistoryTask, type RetryRequest } from "../task-history";
   import type { PublishedForecast } from "../forecast-session";
   import { resultSummary } from "../result-summary";
-  import { displayTime, reportPaths } from "../web-report-display";
+  import { displayTime } from "../web-report-display";
   import { selectionKeydown } from "../selection-keyboard";
 
   let { online, generation, visible, retryDisabled = false, onRestore, onRestoreResult }: {
@@ -36,7 +36,6 @@
   });
   const selected = $derived(historyState.tasks.find((item) => item.task_id === historyState.selectedId));
   const resultSummaryRows = $derived(resultSummary(historyState.result, selected?.retry_request?.kind === "nowcast", String(selected?.retry_request?.payload.timezone_name ?? "UTC")).models);
-  const reports = $derived(reportPaths(historyState.result, true));
   const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const localTime = (value: string) => displayTime(value, browserZone, true);
   function closeOpenTaskMenus(except?: EventTarget | null) {
@@ -88,10 +87,6 @@
     } finally {
       if (alive && connection === generation) restoring = null;
     }
-  }
-  async function showReport(path: string) {
-    try { await openReport(path); }
-    catch (error) { if (alive) restoreError = error instanceof Error ? error.message : String(error); }
   }
 
   async function restore(item: HistoryTask) {
@@ -236,7 +231,7 @@
           <dl class="detail-facts"><div><dt>状态</dt><dd>{taskStatus(selected.status, selected.cancel_requested)}</dd></div><div><dt>创建时间</dt><dd title={`UTC ${selected.created_at_utc}`}>{localTime(selected.created_at_utc)}</dd></div><div><dt>更新时间</dt><dd title={`UTC ${selected.updated_at_utc}`}>{localTime(selected.updated_at_utc)}</dd></div></dl>
           {#if selected.status === "running" && selected.progress.percent != null}<progress max="100" value={selected.progress.percent} aria-label="历史任务进度"></progress>{/if}
           {#if selected.cancel_requested}<p class="muted">已请求取消，等待任务停止</p>{/if}
-          {#if canRestoreResult(selected)}<div class="result-actions"><button class="primary" disabled={!online || retryDisabled || !!restoring || historyState.resultLoading || !historyState.result} onclick={() => { restoreTarget = selected!.task_id; }}><Eye size={14} />{restoring ? "恢复中…" : "查看该次结果"}</button>{#each reports as report}<button disabled={!online} onclick={() => showReport(report.path)}><ExternalLink size={14} />完整{report.label}</button>{/each}</div>{/if}
+          {#if canRestoreResult(selected)}<div class="result-actions"><button class="primary" disabled={!online || retryDisabled || !!restoring || historyState.resultLoading || !historyState.result} onclick={() => { restoreTarget = selected!.task_id; }}><Eye size={14} />{restoring ? "恢复中…" : "查看该次结果"}</button></div>{/if}
           {#if canRestoreResult(selected)}
             <section class="result-detail" aria-label="历史预测结果">
               <h4>已发布结果</h4>

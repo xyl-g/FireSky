@@ -90,10 +90,12 @@ struct DownloadProbeView: View {
                             ? L10n.text("正在验证真实数据下载 · GEOS-FP HTTPS", "Verifying downloads · GEOS-FP HTTPS")
                             : L10n.text("正在验证真实数据下载 · CAMS 等待上限约 90 秒", "Verifying downloads · CAMS ~90s limit")))
                 } else if let checked = store.downloadProbeDate {
+                    let totalCount = max(store.downloadProbeRows.count, 1)
+                    let passedCount = store.downloadProbeRows.filter(\.passed).count
                     Text(checked, format: .dateTime.hour().minute().second())
                     Text(L10n.text(
-                        "· \(store.downloadProbeRows.filter(\.passed).count)/3 项下载验证通过",
-                        "· \(store.downloadProbeRows.filter(\.passed).count)/3 passed"
+                        "· \(passedCount)/\(totalCount) 项下载验证通过",
+                        "· \(passedCount)/\(totalCount) passed"
                     ))
                 } else {
                     Text(L10n.text("尚无本次网络的下载验证结果", "No download probe results yet"))
@@ -102,8 +104,8 @@ struct DownloadProbeView: View {
                 if store.downloadProbeDate != nil && !store.probingDownloads {
                     Button { store.copyDownloadProbeReport() } label: { Image(systemName: "doc.on.doc") }
                         .buttonStyle(.borderless)
-                        .help("复制探测报告")
-                        .accessibilityLabel("复制探测报告")
+                        .help(L10n.text("复制探测报告", "Copy probe report"))
+                        .accessibilityLabel(L10n.text("复制探测报告", "Copy probe report"))
                 }
             }
             .font(.caption)

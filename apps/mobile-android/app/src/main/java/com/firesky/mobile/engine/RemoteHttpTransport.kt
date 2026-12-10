@@ -231,6 +231,7 @@ class RemoteHttpTransport(
         try {
             connection = (URI.create(eventsUrl).toURL().openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
+                instanceFollowRedirects = false
                 this.connectTimeout = connectTimeoutMs
                 this.readTimeout = sseReadTimeoutMs
                 useCaches = false
@@ -606,17 +607,22 @@ class RemoteHttpTransport(
             if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
                 throw EngineError("服务器地址必须以 http:// 或 https:// 开头。")
             }
-            var normalized = trimmed.trimEnd('/')
-            if (normalized.endsWith(API_PREFIX)) {
-                normalized = normalized.removeSuffix(API_PREFIX).trimEnd('/')
-            }
-            val uri = runCatching { URI.create(normalized) }.getOrNull()
+            val uri = runCatching { URI.create(trimmed) }.getOrNull()
                 ?: throw EngineError("服务器地址格式无效。")
             val scheme = uri.scheme?.lowercase()
-            if ((scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) {
+            val authority = uri.rawAuthority
+            if ((scheme != "http" && scheme != "https") ||
+                uri.host.isNullOrBlank() ||
+                authority.isNullOrBlank() ||
+                uri.rawUserInfo != null
+            ) {
                 throw EngineError("服务器地址格式无效，请检查主机名与端口。")
             }
-            return normalized
+            var cleanPath = (uri.rawPath ?: "").trimEnd('/')
+            if (cleanPath.lowercase().endsWith(API_PREFIX)) {
+                cleanPath = cleanPath.dropLast(API_PREFIX.length).trimEnd('/')
+            }
+            return "$scheme://$authority$cleanPath"
         }
 
         /**
@@ -682,6 +688,7 @@ class RemoteHttpTransport(
             try {
                 connection = (URI.create(url).toURL().openConnection() as HttpURLConnection).apply {
                     requestMethod = method
+                    instanceFollowRedirects = false
                     this.connectTimeout = connectTimeoutMs
                     this.readTimeout = readTimeoutMs
                     useCaches = false

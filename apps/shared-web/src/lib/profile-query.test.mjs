@@ -56,7 +56,8 @@ test("regional point request binds the selected coordinate to the same frozen so
 test("response matching rejects every cross-result/model/location/time identity mismatch", () => {
   const value = request();
   assert.equal(profileResponseMatches(reply(value), value), true);
-  for (const patch of [{ result_id: "c".repeat(64) }, { model_source: "ec" }, { lat: 1 }, { lon: 1 }, { valid_time_utc: "2026-11-11T10:00:00.123457Z" }, { source_identity: { bytes: 1, sha256: "b".repeat(64) } }]) assert.equal(profileResponseMatches(reply(value, patch), value), false);
+  assert.equal(profileResponseMatches(reply(value, { lat: 0.0000004, lon: -0.0000004 }), value), true);
+  for (const patch of [{ result_id: "c".repeat(64) }, { model_source: "ec" }, { lat: 1 }, { lon: 1 }, { lat: 360 }, { lon: 720 }, { valid_time_utc: "2026-11-11T10:00:00.123457Z" }, { source_identity: { bytes: 1, sha256: "b".repeat(64) } }]) assert.equal(profileResponseMatches(reply(value, patch), value), false);
 });
 test("rapid time switches cancel old requests and discard late completions", async () => {
   const { controller, calls } = fixture(), a = request(), b = { ...a, valid_time_utc: "2026-11-11T10:00:01Z" };
@@ -90,4 +91,22 @@ for (const patch of [{ cross_section: null }, { profile_kind: "satellite-step-so
   const running = controller.select(input, "context", source.cycle_utc);
   calls[0].resolve(reply(input, patch)); await running;
   assert.equal(controller.state.phase, "error"); assert.equal(controller.state.crossSection, null);
+});
+test("failed or cancelled same-step queries can be retried and malformed expected cycleUtc never matches missing cycle_utc", async () => {
+  const { controller, calls } = fixture(), input = request();
+  const first = controller.select(input, "retry-ctx", source.cycle_utc);
+  calls[0].reject(new Error("transient transport error"));
+  await first;
+  assert.equal(controller.state.phase, "error");
+
+  const retry = controller.select(input, "retry-ctx", source.cycle_utc);
+  calls[1].resolve(reply(input));
+  await retry;
+  assert.equal(controller.state.phase, "ready");
+  assert.equal(calls.length, 2);
+
+  const badCycle = controller.select(input, "bad-cycle-ctx", "not-a-utc-timestamp");
+  calls[2].resolve(reply(input, { cycle_utc: "also-bad" }));
+  await badCycle;
+  assert.equal(controller.state.phase, "error");
 });

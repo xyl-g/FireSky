@@ -22,6 +22,13 @@ public sealed partial class MainWindow
     private string dataDeleteMessage = "";
     private bool dataDeleteFailed;
 
+    private static long NonNegativeCount(JsonNode? node)
+    {
+        if (DoubleValue(node) is not { } v || v <= 0) return 0;
+        var rounded = Math.Round(v);
+        return rounded >= 9_223_372_036_854_775_808.0 ? long.MaxValue : (long)rounded;
+    }
+
     /// <summary>选择范围并请求引擎预览；范围始终由库存周期键描述。</summary>
     private async Task BeginDataDelete(string source, string? cycle)
     {
@@ -48,6 +55,9 @@ public sealed partial class MainWindow
         {
             dataDeletePreviewing = false;
             RenderDataDeleteMessage();
+        }
+        if (pendingDataDelete != null && dataDeletePreview != null)
+        {
             await ShowDataDeleteConfirm();
         }
     }
@@ -62,34 +72,59 @@ public sealed partial class MainWindow
     private async Task ShowDataDeleteConfirm()
     {
         if (pendingDataDelete == null || dataDeletePreview == null) return;
+        if (Root?.XamlRoot == null)
+        {
+            CancelDataDelete();
+            return;
+        }
         var scope = pendingDataDelete;
         var source = Text(scope, "source");
         var title = source == "ecmwf" ? "EC" : source == "geos-fp" ? "GEOS-FP" : source.ToUpperInvariant();
-        var files = (long?)DoubleValue(dataDeletePreview["file_count"]) ?? 0;
-        var mb = DoubleValue(dataDeletePreview["total_mb"]) ?? 0;
+        var files = NonNegativeCount(dataDeletePreview["file_count"]);
+        var mb = Math.Max(0, DoubleValue(dataDeletePreview["total_mb"]) ?? 0);
         var protectedCount = (dataDeletePreview["protected"] as JsonArray)?.Count ?? 0;
         var cycle = Text(scope, "cycle");
+        var en = L10n.IsEnglish;
         string text;
         if (cycle.Length > 0)
         {
-            text = $"删除 {title} 的周期 {cycle}：共 {files} 个文件，预计释放 {mb:0.0} MB。占用中的文件会跳过；报告与任务记录不受影响。";
+            text = en
+                ? $"Delete cycle {cycle} of {title}: {files} files (~{mb:0.0} MB). Busy files are skipped; reports and task history are unaffected."
+                : $"删除 {title} 的周期 {cycle}：共 {files} 个文件，预计释放 {mb:0.0} MB。占用中的文件会跳过；报告与任务记录不受影响。";
         }
         else
         {
-            text = $"清空 {title} 的全部本地数据：共 {files} 个文件，预计释放 {mb:0.0} MB。占用中的文件会跳过。";
+            text = en
+                ? $"Clear all local data for {title}: {files} files (~{mb:0.0} MB). Busy files are skipped."
+                : $"清空 {title} 的全部本地数据：共 {files} 个文件，预计释放 {mb:0.0} MB。占用中的文件会跳过。";
             if (protectedCount > 0)
-                text += $"当前有 {protectedCount} 个文件被下载任务占用，将跳过。";
+            {
+                text += en
+                    ? $" {protectedCount} files currently in use by active downloads will be skipped."
+                    : $"当前有 {protectedCount} 个文件被下载任务占用，将跳过。";
+            }
         }
-        var dialog = new ContentDialog
+        ContentDialogResult choice;
+        try
         {
-            Title = L10n.T("删除本地数据？"),
-            Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap },
-            PrimaryButtonText = L10n.T("删除"),
-            CloseButtonText = L10n.T("取消"),
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = Root.XamlRoot,
-        };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            var dialog = new ContentDialog
+            {
+                Title = L10n.T("删除本地数据？"),
+                Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap },
+                PrimaryButtonText = L10n.T("删除"),
+                CloseButtonText = L10n.T("取消"),
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = Root.XamlRoot,
+            };
+            choice = await dialog.ShowAsync();
+        }
+        catch (Exception error)
+        {
+            CancelDataDelete();
+            Fail(error, "data");
+            return;
+        }
+        if (choice == ContentDialogResult.Primary)
         {
             await ExecuteDataDelete(scope);
         }
@@ -132,10 +167,17 @@ public sealed partial class MainWindow
 
     private static string DataDeleteResultSummary(JsonObject result)
     {
-        var deleted = (long?)DoubleValue(result["deleted"]) ?? 0;
+        var deleted = NonNegativeCount(result["deleted"]);
         var skipped = (result["skipped"] as JsonArray)?.Count ?? 0;
         var failed = (result["failed"] as JsonArray)?.Count ?? 0;
-        var mb = DoubleValue(result["freed_mb"]) ?? 0;
+        var mb = Math.Max(0, DoubleValue(result["freed_mb"]) ?? 0);
+        if (L10n.IsEnglish)
+        {
+            var enParts = new List<string> { $"Deleted {deleted} files, freed {mb:0.0} MB" };
+            if (skipped > 0) enParts.Add($"skipped {skipped} busy");
+            if (failed > 0) enParts.Add($"{failed} failed");
+            return string.Join("; ", enParts);
+        }
         var parts = new List<string> { $"已删除 {deleted} 个文件，释放 {mb:0.0} MB" };
         if (skipped > 0) parts.Add($"占用中跳过 {skipped} 个");
         if (failed > 0) parts.Add($"失败 {failed} 个");
@@ -162,13 +204,14 @@ public sealed partial class MainWindow
         {
             var response = await engine.Call("inventory");
             InventoryRows.Children.Clear();
+            var en = L10n.IsEnglish;
             foreach (var item in response["datasets"] as JsonArray ?? [])
             {
                 if (item is not JsonObject dataset) continue;
                 var source = Text(dataset, "source");
                 var title = source == "ecmwf" ? "EC" : source == "geos-fp" ? "GEOS-FP" : source.ToUpperInvariant();
-                var files = (long?)DoubleValue(dataset["total_file_count"]) ?? 0;
-                var storageMb = DoubleValue(dataset["total_storage_mb"]) ?? 0;
+                var files = NonNegativeCount(dataset["total_file_count"]);
+                var storageMb = Math.Max(0, DoubleValue(dataset["total_storage_mb"]) ?? 0);
                 var stack = new StackPanel { Spacing = 12 };
                 var header = new Grid { ColumnSpacing = 12 };
                 header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -192,7 +235,8 @@ public sealed partial class MainWindow
                 // 库存状态使用中性表述（不冒充"已就绪"）。
                 header.Children.Add(new TextBlock
                 {
-                    Text = $"{files:0} 个文件", VerticalAlignment = VerticalAlignment.Center, FontSize = 12,
+                    Text = en ? $"{files:0} files" : $"{files:0} 个文件",
+                    VerticalAlignment = VerticalAlignment.Center, FontSize = 12,
                 });
                 header.Children.Add(new TextBlock
                 {
@@ -201,15 +245,12 @@ public sealed partial class MainWindow
                 });
                 var path = Text(dataset, "path");
                 var open = new IconButton("\uE838", L10n.T("在资源管理器中打开"));
-                open.Click += (_, _) =>
-                {
-                    if (path.Length > 0) System.Diagnostics.Process.Start(
-                        new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
-                };
+                open.IsEnabled = TryResolveSafeWorkspaceDirectory(path, allowWorkspaceRoot: false, out _);
+                open.Click += (_, _) => OpenDirectoryInExplorerSafely(path, allowWorkspaceRoot: false, errorTargetPage: "data");
                 header.Children.Add(open);
                 // v1.3.0：整源删除入口（UI 只描述范围，不传磁盘路径）。
                 var sourceDelete = new IconButton("\uE74D", L10n.T("清空该数据源"));
-                sourceDelete.IsEnabled = !dataDeleteRunning;
+                sourceDelete.IsEnabled = !dataDeleteRunning && !dataDeletePreviewing;
                 var capturedSource = source;
                 sourceDelete.Click += (_, _) => _ = BeginDataDelete(capturedSource, null);
                 header.Children.Add(sourceDelete);
@@ -228,14 +269,16 @@ public sealed partial class MainWindow
                     {
                         Text = cycle.Key, FontSize = 12, Opacity = .85,
                     });
+                    var cycleFiles = NonNegativeCount(cycle.Value?["files"]);
                     var countText = new TextBlock
                     {
-                        Text = $"{Number(cycle.Value, "files"):0} 个文件", FontSize = 12, Opacity = .65,
+                        Text = en ? $"{cycleFiles:0} files" : $"{cycleFiles:0} 个文件",
+                        FontSize = 12, Opacity = .65,
                     };
                     Grid.SetColumn(countText, 1);
                     cycleRow.Children.Add(countText);
                     var cycleDelete = new IconButton("\uE74D", L10n.T("删除该周期"));
-                    cycleDelete.IsEnabled = !dataDeleteRunning;
+                    cycleDelete.IsEnabled = !dataDeleteRunning && !dataDeletePreviewing;
                     var capturedCycle = cycle.Key;
                     cycleDelete.Click += (_, _) => _ = BeginDataDelete(capturedSource, capturedCycle);
                     Grid.SetColumn(cycleDelete, 2);
@@ -246,7 +289,7 @@ public sealed partial class MainWindow
                     details.Children.Add(new TextBlock { Text = L10n.T("无数据"), FontSize = 12, Opacity = .6 });
                 stack.Children.Add(new Expander
                 {
-                    Header = $"{cycles.Count} 个周期",
+                    Header = en ? $"{cycles.Count} cycles" : $"{cycles.Count} 个周期",
                     Content = details,
                     HorizontalAlignment = HorizontalAlignment.Stretch,
                 });
@@ -316,8 +359,8 @@ public sealed partial class MainWindow
         {
             var item = items[i];
             var key = Text(item, "category");
-            var files = (long?)DoubleValue(item["file_count"]) ?? 0;
-            var bytes = (long?)DoubleValue(item["bytes"]) ?? 0;
+            var files = NonNegativeCount(item["file_count"]);
+            var bytes = NonNegativeCount(item["bytes"]);
             var path = Text(item, "path");
 
             var row = new Grid { ColumnSpacing = 12, Padding = new Thickness(0, 4, 0, 4) };
@@ -380,14 +423,8 @@ public sealed partial class MainWindow
             if (path.Length > 0)
             {
                 var open = new IconButton("\uE838", L10n.T("在资源管理器中打开"));
-                open.Click += (_, _) =>
-                {
-                    if (Directory.Exists(path))
-                    {
-                        System.Diagnostics.Process.Start(
-                            new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
-                    }
-                };
+                open.IsEnabled = TryResolveSafeWorkspaceDirectory(path, allowWorkspaceRoot: false, out _);
+                open.Click += (_, _) => OpenDirectoryInExplorerSafely(path, allowWorkspaceRoot: false, errorTargetPage: "data");
                 Grid.SetColumn(open, 4);
                 row.Children.Add(open);
             }
@@ -469,19 +506,8 @@ public sealed partial class MainWindow
 
     private async void OnRefreshInventory(object sender, RoutedEventArgs args) => await LoadInventory();
 
-    private void OnOpenDataFolder(object sender, RoutedEventArgs args)
-    {
-        var path = WorkspacePath.Text;
-        if (path.Length == 0 || !Directory.Exists(path))
-        {
-            Fail(new InvalidOperationException(L10n.T("数据目录尚未设置或不存在。")), "data");
-            return;
-        }
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path)
-        {
-            UseShellExecute = true,
-        });
-    }
+    private void OnOpenDataFolder(object sender, RoutedEventArgs args) =>
+        OpenDirectoryInExplorerSafely(WorkspacePath.Text, allowWorkspaceRoot: true, errorTargetPage: "data");
 
     // ---------- SRTM 地形下载（方案 7 / v1.3-v1.4） ----------
 
@@ -526,6 +552,17 @@ public sealed partial class MainWindow
         };
     }
 
+    private bool TryValidObserverCoordinates(out double lat, out double lon)
+    {
+        lat = Latitude.Value;
+        lon = Longitude.Value;
+        return double.IsFinite(lat) && double.IsFinite(lon)
+            && Math.Abs(lat) <= 90 && Math.Abs(lon) <= 180;
+    }
+
+    private (string Label, int South, int North, int West, int East) CurrentTerrainRegion() =>
+        TerrainRegions[Math.Clamp(terrainRegionIndex, 0, TerrainRegions.Length - 1)];
+
     private async Task LoadTerrain()
     {
         if (!online || terrainLoading || terrainDownloading) return;
@@ -533,8 +570,13 @@ public sealed partial class MainWindow
         RenderTerrainControls();
         try
         {
-            terrain = await engine.Call("terrain_inventory",
-                new() { ["lat"] = Latitude.Value, ["lon"] = Longitude.Value });
+            var parameters = new JsonObject();
+            if (TryValidObserverCoordinates(out var lat, out var lon))
+            {
+                parameters["lat"] = lat;
+                parameters["lon"] = lon;
+            }
+            terrain = await engine.Call("terrain_inventory", parameters);
             terrainMessage = "";
             terrainMessageFailed = false;
         }
@@ -556,15 +598,16 @@ public sealed partial class MainWindow
     /// <summary>请求区域/全球下载估算（HEAD 抽样，几秒）；完成后弹确认框。</summary>
     private async void OnTerrainRegionEstimate(object sender, RoutedEventArgs args)
     {
-        if (!online || terrainDownloading || terrainEstimateLoading) return;
+        if (!online || terrainDownloading || terrainEstimateLoading || Root?.XamlRoot == null) return;
         terrainEstimateLoading = true;
         RenderTerrainControls();
-        var region = TerrainRegions[terrainRegionIndex];
-        var parameters = new JsonObject
+        var region = CurrentTerrainRegion();
+        var parameters = new JsonObject { ["estimate_global"] = true };
+        if (TryValidObserverCoordinates(out var lat, out var lon))
         {
-            ["estimate_global"] = true,
-            ["lat"] = Latitude.Value, ["lon"] = Longitude.Value,
-        };
+            parameters["lat"] = lat;
+            parameters["lon"] = lon;
+        }
         if (region.Label != "全球")
         {
             parameters["bounds"] = new JsonObject
@@ -596,25 +639,51 @@ public sealed partial class MainWindow
             return;
         }
         var global = estimate["global"] as JsonObject ?? [];
-        var candidates = (long?)DoubleValue(global["candidates"]) ?? 0;
-        var existing = (long?)DoubleValue(global["existing"]) ?? 0;
-        var confirmTitle = region.Label == "全球" ? L10n.T("下载全球地形数据？") : $"下载{region.Label}地形数据？";
-        var confirmText = $"将下载{region.Label}的 SRTM 瓦片：候选 {candidates} 块，本地已有 {existing} 块会自动跳过"
-            + L10n.T("（海洋上的瓦片是很小的空值瓦片，同样会下载）。下载耗时较长且占用磁盘，可随时取消，重新开始会跳过已下载瓦片。");
-        if (DoubleValue(global["estimated_gb"]) is { } gb)
-            confirmText += $"按抽样估算体积约 {gb:0} GB（抽样混合了海洋小瓦片与陆地大瓦片，实际体积以运行时用量为准）。";
-        else
-            confirmText += L10n.T("暂时无法估算体积（网络或服务不可用），开始后会显示实际用量。");
-        var dialog = new ContentDialog
+        var candidates = NonNegativeCount(global["candidates"]);
+        var existing = NonNegativeCount(global["existing"]);
+        var en = L10n.IsEnglish;
+        var regionTitle = L10n.T(region.Label);
+        var confirmTitle = region.Label == "全球"
+            ? (en ? "Download global terrain data?" : L10n.T("下载全球地形数据？"))
+            : (en ? $"Download {regionTitle} terrain data?" : $"下载{region.Label}地形数据？");
+        string confirmText;
+        if (en)
         {
-            Title = confirmTitle,
-            Content = new TextBlock { Text = confirmText, TextWrapping = TextWrapping.Wrap },
-            PrimaryButtonText = L10n.T("开始下载"),
-            CloseButtonText = L10n.T("取消"),
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = Root.XamlRoot,
-        };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            confirmText = $"This will download SRTM tiles for {regionTitle}: {candidates} candidate tiles ({existing} local tiles skipped automatically; small empty ocean tiles are also fetched). Large downloads can be cancelled anytime and resumed later.";
+            if (DoubleValue(global["estimated_gb"]) is { } gb && gb >= 0)
+                confirmText += $" Estimated size ~{gb:0} GB based on HEAD sampling (actual disk usage depends on land/ocean mix).";
+            else
+                confirmText += " Estimated size is unavailable right now; actual usage will be shown while downloading.";
+        }
+        else
+        {
+            confirmText = $"将下载{region.Label}的 SRTM 瓦片：候选 {candidates} 块，本地已有 {existing} 块会自动跳过"
+                + L10n.T("（海洋上的瓦片是很小的空值瓦片，同样会下载）。下载耗时较长且占用磁盘，可随时取消，重新开始会跳过已下载瓦片。");
+            if (DoubleValue(global["estimated_gb"]) is { } gb && gb >= 0)
+                confirmText += $"按抽样估算体积约 {gb:0} GB（抽样混合了海洋小瓦片与陆地大瓦片，实际体积以运行时用量为准）。";
+            else
+                confirmText += L10n.T("暂时无法估算体积（网络或服务不可用），开始后会显示实际用量。");
+        }
+        ContentDialogResult choice;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                Title = confirmTitle,
+                Content = new TextBlock { Text = confirmText, TextWrapping = TextWrapping.Wrap },
+                PrimaryButtonText = L10n.T("开始下载"),
+                CloseButtonText = L10n.T("取消"),
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = Root.XamlRoot,
+            };
+            choice = await dialog.ShowAsync();
+        }
+        catch (Exception error)
+        {
+            Fail(error, "data");
+            return;
+        }
+        if (choice == ContentDialogResult.Primary)
         {
             DownloadTerrainRegion(region);
         }
@@ -622,7 +691,7 @@ public sealed partial class MainWindow
 
     private void OnTerrainRetryFailed(object sender, RoutedEventArgs args)
     {
-        var region = terrainLastFailedRegion ?? TerrainRegions[terrainRegionIndex];
+        var region = terrainLastFailedRegion ?? CurrentTerrainRegion();
         var tiles = terrainLastFailedTiles.Count > 0 ? terrainLastFailedTiles : null;
         DownloadTerrainRegion(region, tiles);
     }
@@ -638,8 +707,9 @@ public sealed partial class MainWindow
         terrainProgress = [];
         terrainOperation?.Cancel();
         terrainOperation?.Dispose();
-        terrainOperation = new CancellationTokenSource();
-        var token = terrainOperation.Token;
+        var cts = new CancellationTokenSource();
+        terrainOperation = cts;
+        var token = cts.Token;
         RenderTerrainControls();
         var parameters = new JsonObject { ["mode"] = "global", ["timeout_seconds"] = 300.0 };
         if (tiles is { Count: > 0 })
@@ -659,6 +729,7 @@ public sealed partial class MainWindow
             var result = await engine.Call("terrain_download", parameters,
                 progress: e => DispatcherQueue.TryEnqueue(() =>
                 {
+                    if (!ReferenceEquals(terrainOperation, cts)) return;
                     if (e["terrain"] is JsonObject progress)
                     {
                         terrainProgress = progress;
@@ -666,7 +737,8 @@ public sealed partial class MainWindow
                     }
                 }), cancellation: token);
             token.ThrowIfCancellationRequested();
-            var failed = (int)(DoubleValue(result["failed"]) ?? 0);
+            var failedRaw = DoubleValue(result["failed"]) ?? 0;
+            var failed = failedRaw > 0 ? (int)Math.Min(Math.Round(failedRaw), int.MaxValue) : 0;
             var failedTiles = (result["failed_tiles"] as JsonArray ?? [])
                 .Select(node => StringOrNull(node))
                 .Where(name => !string.IsNullOrEmpty(name))
@@ -680,7 +752,9 @@ public sealed partial class MainWindow
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            terrainMessage = L10n.T("已停止下载；已完成的瓦片保留，重新开始会跳过它们。");
+            terrainMessage = L10n.IsEnglish
+                ? "Download stopped; completed tiles were kept and will be skipped next time."
+                : L10n.T("已停止下载；已完成的瓦片保留，重新开始会跳过它们。");
             terrainMessageFailed = false;
         }
         catch (Exception error)
@@ -690,6 +764,8 @@ public sealed partial class MainWindow
         }
         finally
         {
+            if (ReferenceEquals(terrainOperation, cts)) terrainOperation = null;
+            cts.Dispose();
             terrainDownloading = false;
             terrainCancelling = false;
             RenderTerrain();
@@ -701,22 +777,33 @@ public sealed partial class MainWindow
     private async void OnTerrainPointDownload(object sender, RoutedEventArgs args)
     {
         if (!online || busy || terrainDownloading) return;
+        if (!TryValidObserverCoordinates(out var lat, out var lon))
+        {
+            terrainMessage = L10n.IsEnglish
+                ? "Current observer coordinates are invalid; enter valid latitude and longitude first."
+                : "当前观测点经纬度无效，请先填写有效坐标。";
+            terrainMessageFailed = true;
+            RenderTerrain();
+            return;
+        }
         terrainDownloading = true;
         terrainCancelling = false;
         terrainMessage = "";
         terrainProgress = [];
         terrainOperation?.Cancel();
         terrainOperation?.Dispose();
-        terrainOperation = new CancellationTokenSource();
-        var token = terrainOperation.Token;
+        var cts = new CancellationTokenSource();
+        terrainOperation = cts;
+        var token = cts.Token;
         RenderTerrainControls();
         try
         {
             var result = await engine.Call("terrain_download", new()
             {
-                ["lat"] = Latitude.Value, ["lon"] = Longitude.Value, ["timeout_seconds"] = 600.0,
+                ["lat"] = lat, ["lon"] = lon, ["timeout_seconds"] = 600.0,
             }, progress: e => DispatcherQueue.TryEnqueue(() =>
             {
+                if (!ReferenceEquals(terrainOperation, cts)) return;
                 if (e["terrain"] is JsonObject progress)
                 {
                     terrainProgress = progress;
@@ -729,7 +816,9 @@ public sealed partial class MainWindow
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            terrainMessage = L10n.T("已停止下载；未写入半成品瓦片。");
+            terrainMessage = L10n.IsEnglish
+                ? "Download stopped; no partial tile was written."
+                : L10n.T("已停止下载；未写入半成品瓦片。");
             terrainMessageFailed = false;
         }
         catch (Exception error)
@@ -739,6 +828,8 @@ public sealed partial class MainWindow
         }
         finally
         {
+            if (ReferenceEquals(terrainOperation, cts)) terrainOperation = null;
+            cts.Dispose();
             terrainDownloading = false;
             terrainCancelling = false;
             RenderTerrain();
@@ -757,12 +848,27 @@ public sealed partial class MainWindow
     private static string TerrainResultMessage(JsonObject result, string? regionLabel)
     {
         var status = Text(result, "status");
+        var en = L10n.IsEnglish;
         if (regionLabel != null)
         {
-            var downloaded = (long?)DoubleValue(result["downloaded"]) ?? 0;
-            var absent = (long?)DoubleValue(result["absent"]) ?? 0;
-            var failed = (long?)DoubleValue(result["failed"]) ?? 0;
-            var gb = DoubleValue(result["received_gb"]) ?? 0;
+            var downloaded = NonNegativeCount(result["downloaded"]);
+            var absent = NonNegativeCount(result["absent"]);
+            var failed = NonNegativeCount(result["failed"]);
+            var gb = Math.Max(0, DoubleValue(result["received_gb"]) ?? 0);
+            var regionName = L10n.T(regionLabel);
+            if (en)
+            {
+                var enSummary = $"added {downloaded}, absent {absent}, failed {failed}, {gb:0.0} GB used.";
+                if (status == "cancelled")
+                {
+                    return Text(result, "stopped_reason") == "disk_space"
+                        ? $"{regionName} download stopped due to low disk space: {enSummary} Resuming will skip existing tiles."
+                        : $"{regionName} download stopped: {enSummary} Resuming will skip existing tiles.";
+                }
+                return failed > 0
+                    ? $"{regionName} download finished with failures: {enSummary} Run again to retry failed tiles."
+                    : $"{regionName} download finished: {enSummary}";
+            }
             var summary = $"新增 {downloaded} 块、缺失 {absent} 块、失败 {failed} 块，占用 {gb:0.0} GB。";
             if (status == "cancelled")
             {
@@ -776,11 +882,12 @@ public sealed partial class MainWindow
         }
         return status switch
         {
-            "exists" => L10n.T("地形瓦片已存在，直接复用本地数据。"),
-            "downloaded" => $"已下载地形瓦片 {Text(result, "tile")}。",
+            "exists" => en ? "Terrain tile already exists locally." : L10n.T("地形瓦片已存在，直接复用本地数据。"),
+            "downloaded" => en ? $"Downloaded terrain tile {Text(result, "tile")}." : $"已下载地形瓦片 {Text(result, "tile")}。",
             "out_of_coverage" => Text(result, "message") is { Length: > 0 } message
-                ? message : L10n.T("该位置不在 SRTM 覆盖范围内。"),
-            _ => L10n.T("下载未完成。"),
+                ? FriendlyMessages.Map(message)
+                : (en ? "Location is outside SRTM coverage." : L10n.T("该位置不在 SRTM 覆盖范围内。")),
+            _ => en ? "Download incomplete." : L10n.T("下载未完成。"),
         };
     }
 
@@ -788,7 +895,7 @@ public sealed partial class MainWindow
     {
         var status = Text(result, "status");
         if (status is "cancelled" or "done")
-            return ((long?)DoubleValue(result["failed"]) ?? 0) > 0
+            return NonNegativeCount(result["failed"]) > 0
                 || Text(result, "stopped_reason") == "disk_space";
         return status is "out_of_coverage" or "failed";
     }
@@ -797,29 +904,38 @@ public sealed partial class MainWindow
     private void RenderTerrain()
     {
         if (TerrainSubtitle == null) return;
+        var en = L10n.IsEnglish;
+        var hasValidCoords = TryValidObserverCoordinates(out var lat, out var lon);
         string subtitle;
         if (terrain == null)
         {
-            subtitle = online ? L10n.T("全球瓦片下载后会覆盖任意地点，无需再按点下载。") : L10n.T("引擎未连接。");
+            subtitle = online
+                ? (en ? "Once global tiles are downloaded, any location is covered without per-spot downloads."
+                    : L10n.T("全球瓦片下载后会覆盖任意地点，无需再按点下载。"))
+                : L10n.T("引擎未连接。");
         }
         else if (BoolValue(terrain, "coverage_ok") == false)
         {
-            subtitle = L10n.T("当前纬度不在 SRTM 覆盖范围（-56 ≤ 纬度 < 60）。");
+            subtitle = en
+                ? "Current latitude is outside SRTM coverage (-56 <= lat < 60)."
+                : L10n.T("当前纬度不在 SRTM 覆盖范围（-56 ≤ 纬度 < 60）。");
         }
-        else if (terrain["tile"] is not JsonObject tile)
+        else if (terrain["tile"] is not JsonObject tile || !hasValidCoords)
         {
-            subtitle = L10n.T("显示本地已有地形瓦片。");
+            subtitle = en ? "Showing locally cached terrain tiles." : L10n.T("显示本地已有地形瓦片。");
         }
         else
         {
             var name = Text(tile, "name");
             var exists = BoolValue(tile, "exists") == true;
-            subtitle = $"目标 {LocationName.Text}（{LatLonLabel(Latitude.Value, Longitude.Value)}）"
-                + $" · 瓦片 {name} · {(exists ? L10n.T("已有本地瓦片") : L10n.T("未下载"))}";
+            var statusLabel = exists ? L10n.T("已有本地瓦片") : L10n.T("未下载");
+            subtitle = en
+                ? $"Target {LocationName.Text} ({LatLonLabel(lat, lon)}) · Tile {name} · {statusLabel}"
+                : $"目标 {LocationName.Text}（{LatLonLabel(lat, lon)}） · 瓦片 {name} · {statusLabel}";
         }
         TerrainSubtitle.Text = subtitle;
         var coverageMissing = BoolValue(terrain, "coverage_ok") == false;
-        TerrainPointButton.IsEnabled = online && !busy && !terrainDownloading && !coverageMissing;
+        TerrainPointButton.IsEnabled = online && !busy && !terrainDownloading && !coverageMissing && hasValidCoords;
         TerrainRefreshButton.IsEnabled = online && !terrainDownloading;
         TerrainRegionButton.IsEnabled = online && !busy && !terrainDownloading;
         TerrainRegionPicker.IsEnabled = online && !terrainDownloading;
@@ -828,16 +944,19 @@ public sealed partial class MainWindow
             ? new SolidColorBrush(Colors.Red)
             : (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
         TerrainMessage.Visibility = terrainMessage.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-        var count = (long?)DoubleValue(terrain?["tile_count"]) ?? 0;
+        var count = NonNegativeCount(terrain?["tile_count"]);
         if (count > 8)
         {
-            TerrainLocalTiles.Text = $"本地已有 {count} 块瓦片。";
+            TerrainLocalTiles.Text = en ? $"{count} local tiles cached." : $"本地已有 {count} 块瓦片。";
             TerrainLocalTiles.Visibility = Visibility.Visible;
         }
         else if (terrain?["tiles"] is JsonArray tiles && tiles.Count > 0)
         {
-            var names = string.Join("、", tiles.Select(node => node is JsonObject tile ? Text(tile, "name") : ""));
-            TerrainLocalTiles.Text = $"本地瓦片：{names}";
+            var sep = en ? ", " : "、";
+            var names = string.Join(sep, tiles
+                .Select(node => node is JsonObject tile ? Text(tile, "name") : "")
+                .Where(n => n.Length > 0));
+            TerrainLocalTiles.Text = en ? $"Local tiles: {names}" : $"本地瓦片：{names}";
             TerrainLocalTiles.Visibility = Visibility.Visible;
         }
         else
@@ -852,6 +971,7 @@ public sealed partial class MainWindow
     private void RenderTerrainProgress()
     {
         if (TerrainBulkBar == null) return;
+        var en = L10n.IsEnglish;
         var bulkRun = terrainProgress.ContainsKey("candidates");
         TerrainBulkProgress.Visibility = terrainDownloading && bulkRun
             ? Visibility.Visible : Visibility.Collapsed;
@@ -859,18 +979,20 @@ public sealed partial class MainWindow
             ? Visibility.Visible : Visibility.Collapsed;
         if (terrainDownloading && bulkRun)
         {
-            var percent = DoubleValue(terrainProgress["percent"]) ?? 0;
-            var downloaded = (long?)DoubleValue(terrainProgress["downloaded"]) ?? 0;
-            var candidates = (long?)DoubleValue(terrainProgress["candidates"]) ?? 0;
-            var absent = (long?)DoubleValue(terrainProgress["absent"]) ?? 0;
-            var failed = (long?)DoubleValue(terrainProgress["failed"]) ?? 0;
-            var existing = (long?)DoubleValue(terrainProgress["existing"]) ?? 0;
-            var bytes = (long?)DoubleValue(terrainProgress["received_bytes"]) ?? 0;
+            var percent = Math.Clamp(DoubleValue(terrainProgress["percent"]) ?? 0, 0, 100);
+            var downloaded = NonNegativeCount(terrainProgress["downloaded"]);
+            var candidates = NonNegativeCount(terrainProgress["candidates"]);
+            var absent = NonNegativeCount(terrainProgress["absent"]);
+            var failed = NonNegativeCount(terrainProgress["failed"]);
+            var existing = NonNegativeCount(terrainProgress["existing"]);
+            var bytes = NonNegativeCount(terrainProgress["received_bytes"]);
             var current = Text(terrainProgress, "current_tile");
             TerrainBulkBar.Value = percent;
-            TerrainBulkCounts.Text =
-                $"{percent:0}% · 已下载 {downloaded}/{candidates} · 已有 {existing} · 缺失 {absent} · 失败 {failed}"
-                + (current.Length > 0 ? $" · 当前 {current}" : "");
+            TerrainBulkCounts.Text = en
+                ? $"{percent:0}% · Downloaded {downloaded}/{candidates} · Existing {existing} · Absent {absent} · Failed {failed}"
+                    + (current.Length > 0 ? $" · Current {current}" : "")
+                : $"{percent:0}% · 已下载 {downloaded}/{candidates} · 已有 {existing} · 缺失 {absent} · 失败 {failed}"
+                    + (current.Length > 0 ? $" · 当前 {current}" : "");
             TerrainBulkBytes.Text = bytes >= 1_073_741_824
                 ? $"{bytes / 1073741824.0:0.00} GB" : $"{bytes / 1048576.0:0.0} MB";
         }
@@ -879,21 +1001,23 @@ public sealed partial class MainWindow
             var percent = DoubleValue(terrainProgress["percent"]);
             if (percent is { } value)
             {
+                var clamped = Math.Clamp(value, 0, 100);
                 TerrainPointBar.IsIndeterminate = false;
-                TerrainPointBar.Value = value;
-                TerrainPointText.Text = $"{value:0}%";
+                TerrainPointBar.Value = clamped;
+                TerrainPointText.Text = $"{clamped:0}%";
             }
             else
             {
                 TerrainPointBar.IsIndeterminate = true;
                 TerrainPointText.Text = Text(terrainProgress, "stage") == "verifying"
-                    ? L10n.T("校验瓦片数据…") : L10n.T("下载中…");
+                    ? (en ? "Verifying tile…" : L10n.T("校验瓦片数据…"))
+                    : (en ? "Downloading…" : L10n.T("下载中…"));
             }
-            if (DoubleValue(terrainProgress["received_bytes"]) is { } received)
+            if (DoubleValue(terrainProgress["received_bytes"]) is { } received && received >= 0)
             {
                 var size = received >= 1_048_576
                     ? $"{received / 1048576.0:0.0} MB" : $"{received / 1024.0:0} KB";
-                TerrainPointText.Text = DoubleValue(terrainProgress["total_bytes"]) is { } total
+                TerrainPointText.Text = DoubleValue(terrainProgress["total_bytes"]) is { } total && total > 0
                     ? $"{size} / {total / 1048576.0:0.0} MB" : size;
             }
         }

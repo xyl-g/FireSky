@@ -26,6 +26,7 @@ impl Point {
             || !self.elevation_m.is_finite()
             || !(-90.0..=90.0).contains(&self.lat)
             || !(-180.0..=180.0).contains(&self.lon)
+            || !(-10_000.0..=100_000.0).contains(&self.elevation_m)
         {
             return Err("solar point requires finite valid coordinates and elevation".into());
         }
@@ -65,10 +66,11 @@ pub(crate) fn local_iso(time: DateTime<Utc>, tz: Tz) -> Result<String, String> {
     let offset = time.offset().fix().local_minus_utc();
     let magnitude = offset.abs();
     let seconds = magnitude % 60;
-    let fraction = if time.timestamp_subsec_micros() == 0 {
+    let micros = time.timestamp_subsec_micros().min(999_999);
+    let fraction = if micros == 0 {
         String::new()
     } else {
-        format!(".{:06}", time.timestamp_subsec_micros())
+        format!(".{micros:06}")
     };
     Ok(format!(
         "{}{}{}{:02}:{:02}{}",
@@ -128,14 +130,18 @@ fn transit(
         zenith,
         rising,
     )?;
+    if !minutes.is_finite() || minutes.abs() > 1_000_000.0 {
+        return Err("solar transit minutes out of range".into());
+    }
     // Astral truncates each component, rather than rounding the total duration.
     let days = (minutes / 1440.0).trunc();
     let seconds = (minutes - days * 1440.0) * 60.0;
     let integer = seconds.trunc();
     let micros = ((seconds - integer) * 1e6).trunc();
-    let delta = Duration::days(days as i64)
-        + Duration::seconds(integer as i64)
-        + Duration::microseconds(micros as i64);
+    let delta = Duration::try_days(days as i64)
+        .and_then(|d| d.checked_add(&Duration::try_seconds(integer as i64)?))
+        .and_then(|d| d.checked_add(&Duration::microseconds(micros as i64)))
+        .ok_or("solar transit duration overflow")?;
     add(
         Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).ok_or("invalid solar date")?),
         delta,
@@ -214,13 +220,18 @@ pub fn events(params: EventsParams) -> Result<Value, String> {
     };
     let minutes = SolarTerms::at(julian_day(date.year(), date.month(), date.day(), 0))
         .noon_minutes(point.lon);
+    if !minutes.is_finite() || minutes.abs() > 1_000_000.0 {
+        return Err("solar noon minutes out of range".into());
+    }
     let hours = minutes / 60.0;
     let hour = hours.trunc();
     let minute = ((hours - hour) * 60.0).trunc();
     let second = ((((hours - hour) * 60.0) - minute) * 60.0).trunc();
+    let noon_delta = Duration::try_seconds((hour * 3600.0 + minute * 60.0 + second) as i64)
+        .ok_or("solar noon duration overflow")?;
     let mut noon = add(
         Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).ok_or("invalid solar date")?),
-        Duration::seconds((hour * 3600.0 + minute * 60.0 + second) as i64),
+        noon_delta,
     )?;
     let date_shift = date.signed_duration_since(noon.with_timezone(&tz).date_naive());
     noon = add(noon, date_shift)?;
@@ -557,5 +568,28 @@ mod tests {
                 res["events"][field]
             );
         }
+    }
+
+    #[test]
+    fn rejects_extreme_elevation_without_duration_panic_and_bounds_leap_micros() {
+        assert!(events(EventsParams {
+            point: Point {
+                lat: 30.0,
+                lon: 120.0,
+                elevation_m: 1e300,
+            },
+            date: "2026-06-21".into(),
+            timezone_name: "UTC".into(),
+            phenomenon: Phenomenon::Dusk,
+        })
+        .is_err());
+
+        let leap = Utc
+            .with_ymd_and_hms(2016, 12, 31, 23, 59, 59)
+            .unwrap()
+            .with_nanosecond(1_500_000_000)
+            .unwrap();
+        let formatted = local_iso(leap, zone("UTC").unwrap()).unwrap();
+        assert!(formatted.contains(".999999+"));
     }
 }

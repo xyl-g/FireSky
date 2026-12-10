@@ -482,7 +482,16 @@ fn download_cams(
                 })
                 .flatten()
                 .collect::<Vec<_>>();
-            row["paths"] = Value::Array(paths.into_iter().skip(1).collect());
+            let mut unique_paths = Vec::with_capacity(paths.len());
+            for candidate in paths {
+                if !unique_paths.contains(&candidate) {
+                    unique_paths.push(candidate);
+                }
+            }
+            if let Some(first) = unique_paths.first().cloned() {
+                row["path"] = first;
+            }
+            row["paths"] = Value::Array(unique_paths.into_iter().skip(1).collect());
             Ok(row)
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -938,7 +947,16 @@ pub(crate) fn resolve_cached_cancellable(
                             .unwrap_or_else(|| vec![value["path"].clone()])
                     })
                     .collect::<Vec<_>>();
-                row["paths"] = Value::Array(paths.into_iter().skip(1).collect());
+                let mut unique_paths = Vec::with_capacity(paths.len());
+                for candidate in paths {
+                    if !unique_paths.contains(&candidate) {
+                        unique_paths.push(candidate);
+                    }
+                }
+                if let Some(first) = unique_paths.first().cloned() {
+                    row["path"] = first;
+                }
+                row["paths"] = Value::Array(unique_paths.into_iter().skip(1).collect());
                 Ok(row)
             })
             .collect::<Result<Vec<_>, String>>()?;

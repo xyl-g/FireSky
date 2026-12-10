@@ -757,11 +757,11 @@ private func cloudGenusBrief(_ proxy: JSONObject?) -> String? {
     guard let proxy else { return nil }
     let label = proxy["label"] as? String ?? "unknown"
     let pct: String = {
-        guard let conf = proxy["confidence"] as? NSNumber, conf.doubleValue.isFinite else { return "" }
-        return " \(Int((conf.doubleValue * 100).rounded()))%"
+        guard let conf = number(proxy["confidence"]), (0.0...1.0).contains(conf) else { return "" }
+        return " \(Int((conf * 100).rounded()))%"
     }()
     if label != "unknown", !label.isEmpty {
-        return "\(genusLabel(label))（代理\(pct)）"
+        return L10n.text("\(genusLabel(label))（代理\(pct)）", "\(genusLabel(label)) (proxy\(pct))")
     }
     if let compatible = proxy["compatible_genera"] as? [String], !compatible.isEmpty {
         return L10n.text("云属未定", "Cloud genus unresolved")
@@ -1259,7 +1259,7 @@ private struct WorkQualityBreakdownView: View {
                 primaryColor: deltaColor(delta)
             )
         case 1:
-            let angle = (c["forward_sector_half_angle_deg"] as? NSNumber)?.doubleValue
+            let angle = number(c["forward_sector_half_angle_deg"])
             let scope = angle.map { value -> (String, String) in
                 if value >= 179.5 { return ("全天", "All-sky") }
                 if value >= 89.5 { return ("太阳前向半天", "Solar-facing hemisphere") }
@@ -1369,9 +1369,9 @@ private struct WorkQualityBreakdownView: View {
     }
 
     private func signedDelta(_ value: Any?) -> String? {
-        guard let number = value as? NSNumber, number.doubleValue.isFinite else { return nil }
-        if abs(number.doubleValue) < 0.0005 { return "0.000" }
-        return String(format: "%+.3f", number.doubleValue)
+        guard let raw = number(value) else { return nil }
+        if abs(raw) < 0.0005 { return "0.000" }
+        return String(format: "%+.3f", raw)
     }
 
     /// 加分为绿、扣分为红、零修正保持中性（对齐 Web 的 delta 着色）。
@@ -1381,8 +1381,10 @@ private struct WorkQualityBreakdownView: View {
     }
 
     private func valueSuffix(_ value: Any?, _ suffix: String, digits: Int, sign: String = "") -> String {
-        guard let number = value as? NSNumber, number.doubleValue.isFinite else { return "—" }
-        return "\(sign)\(String(format: "%.\(digits)f", number.doubleValue))\(suffix)"
+        guard let raw = number(value) else { return "—" }
+        let safeDigits = Swift.min(Swift.max(digits, 0), 12)
+        let clean = abs(raw) < 0.5 * pow(10.0, -Double(safeDigits)) ? 0.0 : raw
+        return "\(sign)\(String(format: "%.*f", safeDigits, clean))\(suffix)"
     }
 }
 /// 图表悬停读数的瞬态容器。本机工具链仅含 CommandLineTools（无 Xcode），
@@ -2052,7 +2054,7 @@ struct WorkLedgerView: View {
 
     private func row(_ item: JSONObject) -> some View {
         let valid = ForecastComparison.isStepValid(item)
-        let burnable = item["physically_burnable"] as? Bool
+        let burnable = strictBool(item["physically_burnable"])
         let base = item["dominant_burnable_cloud_base_agl_mean_m"]
         let top = item["dominant_burnable_cloud_top_agl_mean_m"]
         let baseASL = item["dominant_burnable_cloud_base_asl_mean_m"]
@@ -2120,14 +2122,15 @@ struct WorkLedgerView: View {
 
     /// ASL datum column, matching the Web「加权云底–云顶」column (km ASL).
     private func aslRangeLabel(base: Any?, top: Any?) -> String {
-        guard let base = base as? NSNumber, base.doubleValue.isFinite,
-              let top = top as? NSNumber, top.doubleValue.isFinite else { return "—" }
-        return String(format: "%.1f–%.1f km", base.doubleValue / 1000, top.doubleValue / 1000)
+        guard let baseVal = number(base), let topVal = number(top),
+              topVal >= baseVal else { return "—" }
+        return String(format: "%.1f–%.1f km", baseVal / 1000, topVal / 1000)
     }
 
     private func cloudLayerLabel(base: Any?, top: Any?) -> String {
-        guard let base = base as? NSNumber, let top = top as? NSNumber else { return "—" }
-        return "\(Int(base.doubleValue.rounded()))–\(Int(top.doubleValue.rounded())) m"
+        guard let baseVal = number(base), let topVal = number(top),
+              baseVal >= -10_000, topVal <= 100_000, topVal >= baseVal else { return "—" }
+        return String(format: "%.0f–%.0f m", baseVal.rounded(), topVal.rounded())
     }
 }
 
@@ -2140,7 +2143,7 @@ private struct WorkProfileTabView: View {
             if let report {
                 let section = report["cross_section"] as? JSONObject
                 let source = report["profile_source"] as? JSONObject
-                let sourceAvailable = source?["available"] as? Bool == true
+                let sourceAvailable = strictBool(source?["available"]) == true
                 let model = source?["model_source"] as? String ?? store.selectedModel
                 HStack(alignment: .center, spacing: 8) {
                     Text(L10n.t("太阳方向大气剖面"))
@@ -2180,11 +2183,12 @@ private struct WorkProfileTabView: View {
 struct WorkDiagnosticView: View {
     let report: JSONObject?
     let profile: Bool
-    var waiting = "等待预测"
+    var waiting = L10n.t("等待预测")
     @EnvironmentObject private var store: Store
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(profile ? "太阳方向大气剖面" : "诊断与时间窗").font(.system(size: 13, weight: .semibold))
+            Text(profile ? L10n.text("太阳方向大气剖面", "Solar-Path Atmospheric Profile") : L10n.t("诊断与时间窗"))
+                .font(.system(size: 13, weight: .semibold))
             if let report {
                 if !profile {
                     Text(summaryText(report))
@@ -2197,51 +2201,52 @@ struct WorkDiagnosticView: View {
                         genusProxy: report["cloud_genus_proxy"] as? JSONObject
                     )
                     if let source = report["profile_source"] as? JSONObject,
-                       source["available"] as? Bool == true {
+                       strictBool(source["available"]) == true {
                         let model = source["model_source"] as? String ?? "gfs"
-                        Button("读取冻结剖面", systemImage: "waveform.path.ecg") {
+                        Button(L10n.text("读取冻结剖面", "Load Frozen Profile"), systemImage: "waveform.path.ecg") {
                             store.queryPointProfile()
                         }
                         .disabled(store.busy)
-                        .help("从已发布结果的冻结源读取太阳方向剖面")
+                        .help(L10n.text("从已发布结果的冻结源读取太阳方向剖面", "Read solar-path cross section from the frozen source"))
                         FrozenProfileView(model: model) { store.queryPointProfile() }
                     }
                 }
-                WorkDiagnosticGroup(title: "运行与时间") {
-                    diagnosticRow("预测周期", report["cycle_time_utc"])
-                    diagnosticRow("本地锚点", report["anchor_local"])
+                WorkDiagnosticGroup(title: L10n.text("运行与时间", "Run & Timing")) {
+                    diagnosticRow(L10n.text("预测周期", "Forecast cycle"), report["cycle_time_utc"])
+                    diagnosticRow(L10n.text("本地锚点", "Local anchor"), report["anchor_local"])
                     if let golden = lightWindowRange(report, "golden_hour") {
                         diagnosticRow(L10n.text("金色时刻", "Golden Hour"), golden)
                     }
                     if let blue = lightWindowRange(report, "blue_hour") {
                         diagnosticRow(L10n.text("蓝调时刻", "Blue Hour"), blue)
                     }
-                    diagnosticRow("时区", report["timezone_name"])
-                    diagnosticRow("模式", report["forecast_mode"])
-                    diagnosticRow("计算后端", report["compute_backend"])
-                    diagnosticRow("分析半径", report["analysis_radius_km"], suffix: " km")
-                    diagnosticRow("选中场景", sceneLabel(report["selected_regime"]))
-                    diagnosticRow("持续时长", report["duration_minutes"], digits: 0, suffix: " 分钟")
-                    diagnosticRow("跨模式分歧", "当前后端未计算，GFS/EC 请并列比较")
+                    diagnosticRow(L10n.t("时区"), report["timezone_name"])
+                    diagnosticRow(L10n.text("模式", "Mode"), report["forecast_mode"])
+                    diagnosticRow(L10n.text("计算后端", "Compute backend"), report["compute_backend"])
+                    diagnosticRow(L10n.text("分析半径", "Analysis radius"), report["analysis_radius_km"], suffix: " km")
+                    diagnosticRow(L10n.text("选中场景", "Selected regime"), sceneLabel(report["selected_regime"]))
+                    diagnosticRow(L10n.t("持续时长"), report["duration_minutes"], digits: 0, suffix: L10n.text(" 分钟", " min"))
+                    diagnosticRow(L10n.text("跨模式分歧", "Cross-model divergence"),
+                                  L10n.text("当前后端未计算，GFS/EC 请并列比较", "Not computed by backend; compare GFS/EC side by side"))
                 }
                 if let cache = report["cache"] as? JSONObject {
-                    WorkDiagnosticGroup(title: "缓存状态") {
-                        diagnosticRow("状态", cache["status"])
-                        diagnosticRow("生成时间（UTC）", cache["generated_at_utc"])
+                    WorkDiagnosticGroup(title: L10n.text("缓存状态", "Cache Status")) {
+                        diagnosticRow(L10n.text("状态", "Status"), cache["status"])
+                        diagnosticRow(L10n.text("生成时间（UTC）", "Generated (UTC)"), cache["generated_at_utc"])
                     }
                 }
-                WorkDiagnosticGroup(title: "云体几何与可解释性") {
-                    diagnosticRow("几何代理", report["cloud_geometry_proxy_source"])
-                    diagnosticRow("几何支持样本", report["cloud_geometry_support_count"])
-                    diagnosticRow("几何不确定度", report["cloud_geometry_uncertainty_m"], digits: 0, suffix: " m")
-                    diagnosticRow("几何支持度", report["cloud_geometry_confidence"], percentValue: true)
-                    diagnosticRow("置信度语义", report["confidence_kind"] ?? report["confidence_score_semantics"])
-                    diagnosticRow("质量指数语义", report["quality_index_semantics"])
-                    diagnosticRow("主压力族", familyLabel(report["dominant_burnable_pressure_family"]))
+                WorkDiagnosticGroup(title: L10n.text("云体几何与可解释性", "Cloud Geometry & Explainability")) {
+                    diagnosticRow(L10n.text("几何代理", "Geometry proxy"), report["cloud_geometry_proxy_source"])
+                    diagnosticRow(L10n.text("几何支持样本", "Support count"), report["cloud_geometry_support_count"])
+                    diagnosticRow(L10n.text("几何不确定度", "Geometry uncertainty"), report["cloud_geometry_uncertainty_m"], digits: 0, suffix: " m")
+                    diagnosticRow(L10n.text("几何支持度", "Geometry confidence"), report["cloud_geometry_confidence"], percentValue: true)
+                    diagnosticRow(L10n.text("置信度语义", "Confidence semantics"), report["confidence_kind"] ?? report["confidence_score_semantics"])
+                    diagnosticRow(L10n.text("质量指数语义", "Quality index semantics"), report["quality_index_semantics"])
+                    diagnosticRow(L10n.t("主压力族"), familyLabel(report["dominant_burnable_pressure_family"]))
                 }
                 WorkGenusPhaseDiagnosis(report: report)
                 if let scores = report["scene_scores"] as? JSONObject, !scores.isEmpty {
-                    WorkDiagnosticGroup(title: "场景分数") {
+                    WorkDiagnosticGroup(title: L10n.text("场景分数", "Regime Scores")) {
                         ForEach(scores.keys.sorted(), id: \.self) { key in
                             diagnosticRow(key, scores[key], percentValue: true)
                         }
@@ -2251,24 +2256,25 @@ struct WorkDiagnosticView: View {
                     WorkSharedDiagnosis(report: report)
                 }
                 if let aerosol = report["aerosol"] as? JSONObject {
-                    WorkDiagnosticGroup(title: "气溶胶来源") {
+                    WorkDiagnosticGroup(title: L10n.text("气溶胶来源", "Aerosol Source")) {
                         diagnosticRow("AOD 550", aerosol["aod550"], digits: 3)
-                        diagnosticRow("来源", aerosol["source"])
-                        diagnosticRow("数据质量", aerosol["quality"])
+                        diagnosticRow(L10n.text("来源", "Source"), aerosol["source"])
+                        diagnosticRow(L10n.text("数据质量", "Quality"), aerosol["quality"])
                     }
                 }
                 if let source = report["profile_source"] as? JSONObject {
-                    WorkDiagnosticGroup(title: "剖面能力") {
-                        let available = source["available"] as? Bool == true
-                        diagnosticRow("冻结剖面", available ? "可查询" : "不可用")
-                        if !available { diagnosticRow("原因", source["reason"]) }
+                    WorkDiagnosticGroup(title: L10n.text("剖面能力", "Profile Capability")) {
+                        let available = strictBool(source["available"]) == true
+                        diagnosticRow(L10n.text("冻结剖面", "Frozen profile"),
+                                      available ? L10n.text("可查询", "Available") : L10n.text("不可用", "Unavailable"))
+                        if !available { diagnosticRow(L10n.text("原因", "Reason"), source["reason"]) }
                         if let expires = source["expires_at_utc"] as? String {
-                            diagnosticRow("冻结源有效期", expires)
+                            diagnosticRow(L10n.text("冻结源有效期", "Frozen source expires"), expires)
                         }
                     }
                 }
                 if let provenance = report["data_provenance"] as? JSONObject {
-                    WorkDiagnosticGroup(title: "数据来源") {
+                    WorkDiagnosticGroup(title: L10n.text("数据来源", "Data Provenance")) {
                         ForEach(provenance.keys.sorted(), id: \.self) { key in
                             diagnosticRow(key, provenance[key])
                         }
@@ -2285,23 +2291,15 @@ struct WorkDiagnosticView: View {
                         }
                     }
                 }
-                HStack(spacing: 10) {
-                    if let path = report["html_report_path"] as? String, !path.isEmpty {
-                        Button("完整报告", systemImage: "doc.text") {
-                            let url = URL(fileURLWithPath: path, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                    if let map = report["map_capability"] as? JSONObject,
-                       map["available"] as? Bool == false,
-                       let reason = map["reason"] as? String {
-                        Label(friendlyEngineMessage(reason), systemImage: "map")
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
-                            .lineLimit(2).help(friendlyEngineMessage(reason))
-                    }
+                if let map = report["map_capability"] as? JSONObject,
+                   strictBool(map["available"]) == false,
+                   let reason = map["reason"] as? String {
+                    Label(friendlyEngineMessage(reason), systemImage: "map")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .lineLimit(2).help(friendlyEngineMessage(reason))
                 }
             } else {
-                Text(waiting).foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 160)
+                Text(L10n.t(waiting)).foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 160)
             }
         }.padding(18).frame(maxWidth: .infinity, alignment: .leading).workSurface()
     }
@@ -2311,12 +2309,12 @@ private struct WorkGenusPhaseDiagnosis: View {
     let report: JSONObject
 
     var body: some View {
-        WorkDiagnosticGroup(title: "云属与相态（模型代理 · 不参与评分）") {
+        WorkDiagnosticGroup(title: L10n.text("云属与相态（模型代理 · 不参与评分）", "Cloud Genus & Phase (Model Proxy · Non-Scoring)")) {
             if let genus = report["cloud_genus_proxy"] as? JSONObject {
                 let label = genus["label"] as? String ?? "unknown"
                 if label != "unknown" {
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text("云属代理").foregroundStyle(.secondary)
+                        Text(L10n.text("云属代理", "Genus proxy")).foregroundStyle(.secondary)
                         Spacer(minLength: 10)
                         Text(genusLabel(label))
                             .multilineTextAlignment(.trailing)
@@ -2324,22 +2322,24 @@ private struct WorkGenusPhaseDiagnosis: View {
                     }.font(.system(size: 10))
                     if let candidates = topCandidates(genus["candidate_scores"], limit: 3) {
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text("候选 Top3").foregroundStyle(.secondary)
+                            Text(L10n.text("候选 Top3", "Top 3 candidates")).foregroundStyle(.secondary)
                             Spacer(minLength: 10)
                             Text(candidates).multilineTextAlignment(.trailing).lineLimit(2)
                         }.font(.system(size: 10))
                     }
                 } else if let compatible = compatibleGenera(report) {
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text("云属未定").foregroundStyle(.secondary)
+                        Text(L10n.text("云属未定", "Genus unresolved")).foregroundStyle(.secondary)
                         Spacer(minLength: 10)
-                        Text("压力族仅兼容 \(compatible)").multilineTextAlignment(.trailing).lineLimit(2)
+                        Text(L10n.text("压力族仅兼容 \(compatible)", "Compatible with \(compatible)"))
+                            .multilineTextAlignment(.trailing).lineLimit(2)
                     }.font(.system(size: 10))
                 }
-                diagnosticRow("推断依据", genus["source"])
-                diagnosticRow("评分影响", (genus["scoring_effect"] as? Bool) == false ? "不参与评分" : "—")
+                diagnosticRow(L10n.text("推断依据", "Inference basis"), genus["source"])
+                diagnosticRow(L10n.text("评分影响", "Scoring effect"),
+                              strictBool(genus["scoring_effect"]) == false ? L10n.text("不参与评分", "Non-scoring") : "—")
             } else {
-                diagnosticRow("云属代理", "—")
+                diagnosticRow(L10n.text("云属代理", "Genus proxy"), "—")
             }
             phaseRows(report["cloud_phase_proxy"])
         }
@@ -2350,27 +2350,33 @@ private struct WorkGenusPhaseDiagnosis: View {
         if let phase = phase as? JSONObject {
             let label = phase["label"] as? String ?? "unknown"
             if label == "unknown", phase["source"] as? String == "not-resolved-for-native-burnable-target" {
-                diagnosticRow("相态", "未解析（GFS 桌面点预测不解析目标云相态）")
+                diagnosticRow(L10n.text("相态", "Phase"),
+                              L10n.text("未解析（GFS 桌面点预测不解析目标云相态）", "Unresolved (GFS point forecast does not resolve target cloud phase)"))
             } else {
-                let ice = phase["ice_fraction"] as? NSNumber
-                let iceText = (ice != nil && ice!.doubleValue.isFinite)
-                    ? " · 冰含量占比 \(Int((ice!.doubleValue * 100).rounded()))%" : ""
-                diagnosticRow("相态", "\(phaseLabel(label))\(iceText)")
-                diagnosticRow("相态置信度", phase["confidence"], percentValue: true)
+                let iceVal = number(phase["ice_fraction"]).flatMap { (0.0...1.0).contains($0) ? $0 : nil }
+                let iceText = iceVal.map {
+                    L10n.text(" · 冰含量占比 \(Int(($0 * 100).rounded()))%",
+                              " · Ice fraction \(Int(($0 * 100).rounded()))%")
+                } ?? ""
+                diagnosticRow(L10n.text("相态", "Phase"), "\(phaseLabel(label))\(iceText)")
+                diagnosticRow(L10n.text("相态置信度", "Phase confidence"), phase["confidence"], percentValue: true)
             }
         } else if phase == nil {
-            diagnosticRow("相态", "—")
+            diagnosticRow(L10n.text("相态", "Phase"), "—")
         } else {
-            diagnosticRow("相态", phase)
+            diagnosticRow(L10n.text("相态", "Phase"), phase)
         }
     }
 
     private func topCandidates(_ scores: Any?, limit: Int) -> String? {
         guard let scores = scores as? JSONObject, !scores.isEmpty else { return nil }
-        let ranked = scores.sorted { ($0.value as? NSNumber)?.doubleValue ?? -1 > ($1.value as? NSNumber)?.doubleValue ?? -1 }
-        let top = ranked.prefix(limit).compactMap { key, value -> String? in
-            guard let number = value as? NSNumber, number.doubleValue.isFinite else { return nil }
-            return "\(genusLabel(key)) \(Int((number.doubleValue * 100).rounded()))%"
+        let validEntries: [(String, Double)] = scores.compactMap { key, value in
+            guard let score = number(value), (0.0...1.0).contains(score) else { return nil }
+            return (key, score)
+        }
+        let ranked = validEntries.sorted { $0.1 > $1.1 }
+        let top = ranked.prefix(limit).map { key, score in
+            "\(genusLabel(key)) \(Int((score * 100).rounded()))%"
         }
         return top.isEmpty ? nil : top.joined(separator: " · ")
     }
@@ -2430,10 +2436,15 @@ struct SkyTimeline: View {
     }
 
     private func countdown(_ interval: TimeInterval) -> String {
-        let total = max(Int(interval) / 60, 0)
-        let hours = total / 60
-        let minutesValue = total % 60
-        return hours > 0 ? "\(hours) 小时 \(minutesValue) 分" : "\(minutesValue) 分钟"
+        guard interval.isFinite, interval > 0 else {
+            return L10n.text("0 分钟", "0 min")
+        }
+        let clampedMinutes = Int(Swift.min(interval / 60.0, Double(24 * 60 * 365)))
+        let hours = clampedMinutes / 60
+        let minutesValue = clampedMinutes % 60
+        return hours > 0
+            ? L10n.text("\(hours) 小时 \(minutesValue) 分", "\(hours)h \(minutesValue)m")
+            : L10n.text("\(minutesValue) 分钟", "\(minutesValue) min")
     }
 
     @ViewBuilder
@@ -2509,8 +2520,9 @@ struct SkyTimeline: View {
                     Spacer()
                     if let bestLabel, let bestDate {
                         Text(inWindow && bestDate > now
-                             ? "最佳时刻 \(bestLabel) · \(countdown(bestDate.timeIntervalSinceNow))后"
-                             : "最佳时刻 \(bestLabel)")
+                             ? L10n.text("最佳时刻 \(bestLabel) · \(countdown(bestDate.timeIntervalSinceNow))后",
+                                         "Best \(bestLabel) · in \(countdown(bestDate.timeIntervalSinceNow))")
+                             : L10n.text("最佳时刻 \(bestLabel)", "Best \(bestLabel)"))
                             .foregroundStyle(FSDesign.chipForeground("done", dark: scheme == .dark))
                     }
                     Spacer()
@@ -2566,15 +2578,15 @@ private func summaryText(_ report: JSONObject) -> String {
         }
         if !lines.isEmpty { return lines.joined(separator: "\n") }
     }
-    return "暂无文字摘要"
+    return L10n.text("暂无文字摘要", "No text summary available")
 }
 
 private func phaseLabel(_ value: String) -> String {
     switch value {
-    case "ice": return "冰相成分"
-    case "water": return "液态水成分"
-    case "mixed": return "冰水混合成分"
-    default: return "相态未知"
+    case "ice": return L10n.text("冰相成分", "Ice phase")
+    case "water": return L10n.text("液态水成分", "Liquid water phase")
+    case "mixed": return L10n.text("冰水混合成分", "Mixed ice/liquid phase")
+    default: return L10n.text("相态未知", "Phase unknown")
     }
 }
 

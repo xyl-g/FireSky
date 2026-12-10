@@ -750,17 +750,28 @@ public sealed class EngineClient : IDisposable
                 {
                     if (JsonNode.Parse(line) is not JsonObject obj) continue;
                     var id = obj["id"]?.GetValue<string>() ?? "";
-                    if (obj["type"]?.GetValue<string>() == "progress")
+                    var frameType = obj["type"]?.GetValue<string>();
+                    if (frameType == "progress")
                     {
                         if (progress.TryGetValue(id, out var callback) && obj["event"] is JsonObject item)
                             callback(item);
                     }
-                    else if (pending.TryRemove(id, out var completion))
+                    else if (frameType == "error")
                     {
-                        if (obj["type"]?.GetValue<string>() == "error")
+                        if (pending.TryRemove(id, out var completion))
+                        {
+                            progress.TryRemove(id, out _);
                             completion.TrySetException(new InvalidOperationException(
                                 obj["error"]?["message"]?.GetValue<string>() ?? "操作失败"));
-                        else completion.TrySetResult(obj["result"] as JsonObject ?? new JsonObject());
+                        }
+                    }
+                    else if (frameType == "result")
+                    {
+                        if (pending.TryRemove(id, out var completion))
+                        {
+                            progress.TryRemove(id, out _);
+                            completion.TrySetResult(obj["result"] as JsonObject ?? new JsonObject());
+                        }
                     }
                 }
             }

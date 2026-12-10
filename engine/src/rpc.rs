@@ -235,7 +235,7 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
                 "validate_point_core", "materialize_point_core", "forecast_stored_point_to_files",
                 "gfs_data", "plan_gfs_inputs", "forecast_cached_gfs_point_to_files", "cams_data", "calculate_earth_engine_aod", "ecmwf_data",
                 "materialize_ecmwf_point", "plan_ecmwf_inputs", "forecast_cached_ecmwf_point_to_files",
-                "build_stored_cross_section", "compute_fire_cloud_probe", "render_html_report", "forecast_ecmwf_service_to_files",
+                "build_stored_cross_section", "compute_fire_cloud_probe", "forecast_ecmwf_service_to_files",
                 "read_ecmwf_service_cross_section", "forecast_ecmwf_service_cached",
                 "read_cached_ecmwf_service_cross_section", "location", "check_desktop_data",
                 "desktop_inventory", "desktop_location", "desktop_publications", "desktop_prepare", "desktop_session",
@@ -364,9 +364,6 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
             serde_json::from_value(params).map_err(|e| e.to_string())?,
         ),
         "compute_fire_cloud_probe" => crate::probe::execute_rpc(params),
-        "render_html_report" => {
-            crate::html_report::execute(serde_json::from_value(params).map_err(|e| e.to_string())?)
-        }
         "forecast_ecmwf_service_cached" => crate::response_cache::execute(
             serde_json::from_value(params).map_err(|e| e.to_string())?,
         ),
@@ -526,7 +523,12 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
             let factor = empirical::duration_factor(duration);
             let pre = mean * factor;
             let score = empirical::calibrated_quality_response(pre);
-            if !pre.is_finite() {
+            if !duration.is_finite()
+                || !mean.is_finite()
+                || !factor.is_finite()
+                || !pre.is_finite()
+                || !score.is_finite()
+            {
                 return Err("score overflow".into());
             }
             Ok(json!({
@@ -564,10 +566,12 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
             )?;
             assessment::clamp_gfs_humidity(&mut grid);
             let raw = derivation::RawGrid::from_gfs(&grid)?;
-            if raw.latitudes.len()
-                * (derivation::COLUMN_FIELDS + raw.levels.len() * derivation::PROFILE_FIELDS)
-                > 10_000_000
-            {
+            let per_cell = derivation::COLUMN_FIELDS.saturating_add(
+                raw.levels
+                    .len()
+                    .saturating_mul(derivation::PROFILE_FIELDS),
+            );
+            if raw.latitudes.len().saturating_mul(per_cell) > 10_000_000 {
                 return Err("GFS derived array output limit exceeded (10000000 values)".into());
             }
             let derived = derivation::derive(&raw)?;
@@ -844,17 +848,20 @@ pub fn dispatch(method: &str, params: Value) -> Result<Value, String> {
     }
 }
 
+fn valid_rpc_token(text: &str, max_len: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= max_len
+        && !text.trim().is_empty()
+        && !text.chars().any(char::is_control)
+}
+
 fn response(bytes: &[u8]) -> Value {
     let parsed = serde_json::from_slice::<Value>(bytes);
     let id = parsed
         .as_ref()
         .ok()
         .and_then(|value| value.get("id"))
-        .filter(|value| {
-            value
-                .as_str()
-                .is_some_and(|id| !id.is_empty() && id.len() <= 128)
-        })
+        .filter(|value| value.as_str().is_some_and(|id| valid_rpc_token(id, 128)))
         .cloned()
         .unwrap_or(Value::Null);
     let request = parsed
@@ -862,7 +869,9 @@ fn response(bytes: &[u8]) -> Value {
         .and_then(|value| serde_json::from_value::<Request>(value).map_err(|e| e.to_string()));
     let request = match request {
         Ok(request)
-            if !request.id.is_empty() && request.id.len() <= 128 && request.params.is_object() =>
+            if valid_rpc_token(&request.id, 128)
+                && valid_rpc_token(&request.method, 64)
+                && request.params.is_object() =>
         {
             request
         }
@@ -996,7 +1005,6 @@ mod tests {
                 "forecast_cached_ecmwf_point_to_files",
                 "build_stored_cross_section",
                 "compute_fire_cloud_probe",
-                "render_html_report",
                 "forecast_ecmwf_service_to_files",
                 "read_ecmwf_service_cross_section",
                 "forecast_ecmwf_service_cached",
@@ -1035,6 +1043,10 @@ mod tests {
     fn malformed_params_and_shapes_return_errors() {
         for request in [
             r#"{"id":"","method":"hello"}"#,
+            r#"{"id":"   ","method":"hello"}"#,
+            r#"{"id":"bad\nid","method":"hello"}"#,
+            r#"{"id":"x","method":"","params":{}}"#,
+            r#"{"id":"x","method":"   ","params":{}}"#,
             r#"{"id":"x","method":"hello","params":[]}"#,
             r#"{"id":"x","method":"score_window","params":{"values":[1],"active":[],"widths":[5]}}"#,
             r#"{"id":"x","method":"score_window","params":{"values":[null],"active":[true],"widths":[5]}}"#,

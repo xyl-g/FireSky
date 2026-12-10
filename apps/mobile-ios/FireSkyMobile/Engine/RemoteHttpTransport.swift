@@ -115,6 +115,8 @@ final class RemoteHttpTransport: EngineTransport {
               var components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"),
+              components.user == nil,
+              components.password == nil,
               let host = components.host,
               !host.isEmpty else {
             throw EngineError(message: L10n.text(
@@ -486,6 +488,7 @@ final class RemoteHttpTransport: EngineTransport {
         enum ResponseResult: Sendable {
             case stream
             case fallback
+            case blockedRedirect
             case httpError(statusCode: Int, data: Data)
             case failed
         }
@@ -496,6 +499,7 @@ final class RemoteHttpTransport: EngineTransport {
         private var chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation?
         private var collectingErrorStatus: Int?
         private var errorBody = Data()
+        private var redirectBlocked = false
 
         private func registerResponseContinuation(_ continuation: CheckedContinuation<ResponseResult, Never>) {
             lock.lock()
@@ -536,6 +540,19 @@ final class RemoteHttpTransport: EngineTransport {
             didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
+            lock.lock()
+            let blocked = redirectBlocked
+            if blocked {
+                resolveResponseLocked(.blockedRedirect)
+                let chunks = chunkContinuation
+                chunkContinuation = nil
+                lock.unlock()
+                chunks?.finish()
+                completionHandler(.cancel)
+                return
+            }
+            lock.unlock()
+
             guard let http = response as? HTTPURLResponse else {
                 lock.lock()
                 resolveResponseLocked(.fallback)
@@ -585,9 +602,30 @@ final class RemoteHttpTransport: EngineTransport {
             chunks?.yield(data)
         }
 
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard RemoteHttpTransport.isSameOrigin(task.originalRequest?.url, request.url),
+                  request.url?.user == nil,
+                  request.url?.password == nil else {
+                lock.lock()
+                redirectBlocked = true
+                lock.unlock()
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             lock.lock()
-            if let statusCode = collectingErrorStatus {
+            if redirectBlocked {
+                resolveResponseLocked(.blockedRedirect)
+            } else if let statusCode = collectingErrorStatus {
                 let body = errorBody
                 collectingErrorStatus = nil
                 resolveResponseLocked(.httpError(statusCode: statusCode, data: body))
@@ -628,6 +666,11 @@ final class RemoteHttpTransport: EngineTransport {
             switch await delegate.waitForResponse() {
             case .fallback, .failed:
                 return .fallback(lastSeq: 0)
+            case .blockedRedirect:
+                throw EngineError(message: L10n.text(
+                    "远程服务器发生跨源重定向，已拦截以保护访问令牌。",
+                    "Blocked cross-origin redirect from remote server."
+                ))
             case .httpError(let statusCode, let data):
                 return .httpError(statusCode: statusCode, data: data)
             case .stream:
@@ -979,16 +1022,82 @@ final class RemoteHttpTransport: EngineTransport {
         return request
     }
 
+    private nonisolated static func effectivePort(for url: URL) -> Int? {
+        if let port = url.port { return port }
+        switch url.scheme?.lowercased() {
+        case "http": return 80
+        case "https": return 443
+        default: return nil
+        }
+    }
+
+    private nonisolated static func isSameOrigin(_ lhs: URL?, _ rhs: URL?) -> Bool {
+        guard let lhs, let rhs,
+              let lScheme = lhs.scheme?.lowercased(),
+              let rScheme = rhs.scheme?.lowercased(),
+              lScheme == rScheme,
+              let lHost = lhs.host?.lowercased(),
+              let rHost = rhs.host?.lowercased(),
+              lHost == rHost else {
+            return false
+        }
+        return effectivePort(for: lhs) == effectivePort(for: rhs)
+    }
+
+    private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _blockedRedirect = false
+
+        var blockedRedirect: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return _blockedRedirect
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard RemoteHttpTransport.isSameOrigin(task.originalRequest?.url, request.url),
+                  request.url?.user == nil,
+                  request.url?.password == nil else {
+                lock.lock()
+                _blockedRedirect = true
+                lock.unlock()
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+    }
+
     private nonisolated static func performData(
         _ request: URLRequest,
         session: URLSession
     ) async throws -> (Data, HTTPURLResponse) {
         do {
-            let (data, response) = try await session.data(for: request)
+            let redirectDelegate = SameOriginRedirectDelegate()
+            let (data, response) = try await session.data(for: request, delegate: redirectDelegate)
+            if redirectDelegate.blockedRedirect {
+                throw EngineError(message: L10n.text(
+                    "远程服务器发生跨源重定向，已拦截以保护访问令牌。",
+                    "Blocked cross-origin redirect from remote server."
+                ))
+            }
             guard let http = response as? HTTPURLResponse else {
                 throw EngineError(message: L10n.text(
                     "远程服务器响应格式异常。",
                     "Unexpected response from remote server."
+                ))
+            }
+            if let finalURL = http.url,
+               !isSameOrigin(request.url, finalURL) || finalURL.user != nil || finalURL.password != nil {
+                throw EngineError(message: L10n.text(
+                    "远程服务器发生跨源重定向，已拦截以保护访问令牌。",
+                    "Blocked cross-origin redirect from remote server."
                 ))
             }
             return (data, http)

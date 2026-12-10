@@ -27,7 +27,7 @@ server:
   aerosol_source: cams       # auto | cams | fallback
                              #   cams = CAMS cache only (clear error when missing)
                              #   fallback = Open-Meteo air-quality AOD when CAMS cache is missing (degraded, flagged in responses)
-  report_dir: reports/web    # HTML diagnostic reports
+  report_dir: reports/web    # cached JSON forecast report directory
   gfs_cache_dir: .cache/firesky/gfs                # GRIB2 + mmap decode cache
   ecmwf_cache_dir: .cache/firesky/ecmwf            # EC open-data cache
   map_cache_dir: .cache/firesky/map-frames         # v25 map frames

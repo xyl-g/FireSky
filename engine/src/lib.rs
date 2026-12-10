@@ -114,7 +114,6 @@ pub mod cancel_scope {
 pub mod grib;
 pub mod hsd_provider;
 pub mod hsd_raw;
-pub mod html_report;
 pub mod http;
 pub mod input_plan;
 pub mod location;
@@ -129,7 +128,6 @@ pub mod probe;
 pub mod profile_diagnostics;
 pub mod quality;
 pub mod radar;
-pub mod report_publication;
 mod request_file;
 mod response_cache;
 pub mod result_snapshot;

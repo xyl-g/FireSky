@@ -57,11 +57,11 @@ pub fn execute(params: Params) -> Result<Value, String> {
         || cells > 4096
         || levels == 0
         || levels > 256
-        || pressure_levels.iter().any(|v| !v.is_finite())
-        || frames * cells * levels * 24 > 65536
+        || pressure_levels.iter().any(|v| !v.is_finite() || *v <= 0.0)
+        || frames.saturating_mul(cells).saturating_mul(levels).saturating_mul(24) > 65536
         || params.points.is_empty()
         || params.points.len() > 4096
-        || params.points.len() * levels * 24 > 65536
+        || params.points.len().saturating_mul(levels).saturating_mul(24) > 65536
         || params.samples.len() != params.points.len()
         || params.samples.iter().flatten().any(|v| !v.is_finite())
         || params.aggregates.len() != frames
@@ -172,8 +172,11 @@ pub fn execute(params: Params) -> Result<Value, String> {
 }
 
 pub(crate) fn frame_index(value: f32, frames: usize) -> usize {
+    if frames <= 1 || !value.is_finite() {
+        return 0;
+    }
     // Python casts to int64 (truncation) before clamping.
-    (value as i64).clamp(0, frames as i64 - 1) as usize
+    (value as i64).clamp(0, (frames - 1) as i64) as usize
 }
 
 pub(crate) struct Stored<'a> {
@@ -204,8 +207,11 @@ pub(crate) fn append_with_data(
         || frames > 64
         || points == 0
         || points > 500_000
-        || input.columns.len() != frames * cells
-        || input.samples.len() != points * 20 * 9
+        || input.levels.is_empty()
+        || input.levels.len() > 256
+        || input.levels.iter().any(|&v| v <= 0)
+        || frames.checked_mul(cells) != Some(input.columns.len())
+        || points.checked_mul(20 * 9) != Some(input.samples.len())
         || input.samples.iter().any(|v| !v.is_finite())
     {
         return Err("invalid stored profile sampling shape".into());
@@ -403,5 +409,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(output[0][0], 6.0);
+    }
+
+    #[test]
+    fn frame_index_handles_zero_single_or_nonfinite_inputs_without_panicking() {
+        assert_eq!(frame_index(0.0, 0), 0);
+        assert_eq!(frame_index(5.0, 1), 0);
+        assert_eq!(frame_index(f32::NAN, 4), 0);
+        assert_eq!(frame_index(f32::INFINITY, 4), 0);
+        assert_eq!(frame_index(-3.7, 4), 0);
+        assert_eq!(frame_index(2.9, 4), 2);
+        assert_eq!(frame_index(99.0, 4), 3);
     }
 }

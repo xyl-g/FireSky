@@ -7,7 +7,7 @@ fn collect(path: &Path, files: &mut Vec<std::path::PathBuf>) {
         for entry in fs::read_dir(path).expect("read source directory") {
             collect(&entry.expect("source entry").path(), files);
         }
-    } else if path.extension().is_some_and(|v| v == "rs" || v == "css")
+    } else if path.extension().is_some_and(|v| v == "rs")
         || path
             .file_name()
             .is_some_and(|v| v == "Cargo.toml" || v == "Cargo.lock")

@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
-        Html, IntoResponse, Response,
+        IntoResponse, Response,
     },
     routing::{get, post},
     Json, Router,
@@ -59,13 +59,17 @@ struct Job {
     finalizing: bool,
     result: Option<Value>,
     error: Option<String>,
-    created: Instant,
+    completed_instant: Option<Instant>,
     created_at: String,
     completed_at: Option<String>,
     cancel: Arc<AtomicBool>,
 }
 
 impl Job {
+    fn is_live(&self) -> bool {
+        self.completed_instant
+            .is_none_or(|done| done.elapsed() <= JOB_TTL)
+    }
     fn snapshot(&self, id: &str) -> Value {
         json!({
             "id": id, "job_id": id, "status": self.status,
@@ -102,6 +106,7 @@ impl Job {
                 }
             }
         }
+        self.completed_instant = Some(Instant::now());
         self.completed_at = Some(now());
     }
     fn terminal(&self) -> Option<Value> {
@@ -311,26 +316,6 @@ async fn map_frame(
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
-async fn report_html(
-    State(app): State<App>,
-    Path(id): Path<String>,
-) -> Result<Html<String>, ApiError> {
-    let directory = artifact_directory(&app, "FIRESKY_REPORT_DIR", "reports/web", "reports");
-    let permit = app.slots.clone().try_acquire_owned().map_err(|_| {
-        ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "native workers are busy".into(),
-        )
-    })?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        crate::report_publication::read(&directory, &id)
-            .map(Html)
-            .map_err(artifact_failure)
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-}
 async fn search(
     State(app): State<App>,
     Query(params): Query<BTreeMap<String, String>>,
@@ -346,17 +331,19 @@ async fn metadata(
     State(app): State<App>,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> ApiResult {
-    let coordinate = |key: &str| -> Result<f64, ApiError> {
+    let coordinate = |key: &str, low: f64, high: f64| -> Result<f64, ApiError> {
         params
             .get(key)
             .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, format!("missing {key}")))?
-            .parse()
-            .map_err(|_| failure(format!("invalid {key}")))
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (low..=high).contains(v))
+            .ok_or_else(|| failure(format!("invalid {key}")))
     };
     dispatch(
         &app,
         "metadata",
-        json!({"lat":coordinate("lat")?,"lon":coordinate("lon")?}),
+        json!({"lat":coordinate("lat", -90.0, 90.0)?,"lon":coordinate("lon", -180.0, 180.0)?}),
     )
     .await
 }
@@ -397,12 +384,43 @@ async fn data_requirements(State(app): State<App>, Json(payload): Json<Value>) -
 async fn data_prune(State(app): State<App>, Json(payload): Json<Value>) -> ApiResult {
     data_operation(app, payload, "prune").await
 }
+fn redact_sensitive_fields(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut clean = serde_json::Map::new();
+            for (key, item) in map {
+                let lower = key.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "api_key"
+                        | "key"
+                        | "token"
+                        | "secret"
+                        | "password"
+                        | "authorization"
+                        | "webhook_url"
+                        | "session"
+                ) || lower.ends_with("_key")
+                    || lower.ends_with("_token")
+                    || lower.ends_with("_secret")
+                {
+                    continue;
+                }
+                clean.insert(key.clone(), redact_sensitive_fields(item));
+            }
+            Value::Object(clean)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_sensitive_fields).collect()),
+        other => other.clone(),
+    }
+}
 async fn data_fetch_status(
     State(app): State<App>,
     Query(params): Query<BTreeMap<String, String>>,
 ) -> ApiResult {
     let id = params.get("job_id").ok_or_else(missing_job)?;
-    let jobs = app.lock_jobs();
+    let mut jobs = app.lock_jobs();
+    jobs.retain(|_, j| j.is_live());
     let job = jobs.get(id).ok_or_else(missing_job)?;
     let mut value = job.result.clone().unwrap_or_else(|| job.snapshot(id));
     value["job_id"] = json!(id);
@@ -420,7 +438,7 @@ async fn data_fetch(State(app): State<App>, Json(payload): Json<Value>) -> ApiRe
         )
     })?;
     let mut jobs = app.lock_jobs();
-    jobs.retain(|_, j| j.completed_at.is_none() || j.created.elapsed() <= JOB_TTL);
+    jobs.retain(|_, j| j.is_live());
     if jobs.len() >= MAX_JOBS {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
@@ -436,18 +454,19 @@ async fn data_fetch(State(app): State<App>, Json(payload): Json<Value>) -> ApiRe
         JOB_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
     let cancel = Arc::new(AtomicBool::new(false));
+    let sanitized_payload = redact_sensitive_fields(&payload);
     jobs.insert(
         id.clone(),
         Job {
             id: id.clone(),
             request_id: id.clone(),
             defer_result: false,
-            payload: payload.clone(),
+            payload: sanitized_payload,
             status: "running",
             finalizing: false,
             result: None,
             error: None,
-            created: Instant::now(),
+            completed_instant: None,
             created_at: now(),
             completed_at: None,
             cancel: cancel.clone(),
@@ -516,12 +535,12 @@ fn validate_payload(payload: &Value) -> Result<(), ApiError> {
 }
 
 // The HTTP API already represents confirmation. Desktop retains explicit sessions.
-fn compute(
+fn compute_with_snapshot(
     runtime: &Runtime,
     mut payload: Value,
     regional: bool,
     cancel: Arc<AtomicBool>,
-) -> Result<Value, String> {
+) -> Result<(Value, Value), String> {
     if payload.get("model_source").is_none() {
         payload["model_source"] = json!("gfs");
     }
@@ -530,8 +549,26 @@ fn compute(
         .and_then(Value::as_str)
         .unwrap_or("gfs")
         .to_owned();
-    let result = runtime.compute_with_cancel(payload, regional, cancel)?;
-    select_model(result, &selected)
+    let full_result = runtime.compute_with_cancel(payload, regional, cancel)?;
+    let http_result = select_model(full_result.clone(), &selected)?;
+    if http_result["status"] == "failed" {
+        let message = http_result["error"]
+            .as_str()
+            .or_else(|| http_result["message"].as_str())
+            .unwrap_or("native model forecast failed")
+            .to_owned();
+        return Err(message);
+    }
+    Ok((full_result, http_result))
+}
+
+fn compute(
+    runtime: &Runtime,
+    payload: Value,
+    regional: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<Value, String> {
+    compute_with_snapshot(runtime, payload, regional, cancel).map(|(_, http_result)| http_result)
 }
 
 fn select_model(result: Value, selected: &str) -> Result<Value, String> {
@@ -577,12 +614,17 @@ fn regional_query(params: &BTreeMap<String, String>) -> Result<Value, ApiError> 
         }
     }
     if let Some(value) = params.get("regions") {
-        payload.insert(
-            "regions".into(),
-            json!(value.split(',').collect::<Vec<_>>()),
-        );
+        let items: Vec<&str> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        payload.insert("regions".into(), json!(items));
     }
-    if params.contains_key("custom_west") {
+    if ["custom_west", "custom_east", "custom_north", "custom_south"]
+        .iter()
+        .any(|key| params.contains_key(*key))
+    {
         let mut bounds = serde_json::Map::new();
         for key in ["west", "east", "north", "south"] {
             let number = params
@@ -721,7 +763,7 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
     })?;
     {
         let mut jobs = app.lock_jobs();
-        jobs.retain(|_, j| j.completed_at.is_none() || j.created.elapsed() <= JOB_TTL);
+        jobs.retain(|_, j| j.is_live());
         if jobs.len() >= MAX_JOBS {
             return Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -765,7 +807,7 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
     let cancel = Arc::new(AtomicBool::new(false));
     let inserted = {
         let mut jobs = app.lock_jobs();
-        jobs.retain(|_, j| j.completed_at.is_none() || j.created.elapsed() <= JOB_TTL);
+        jobs.retain(|_, j| j.is_live());
         if jobs.len() >= MAX_JOBS {
             Err(task)
         } else {
@@ -780,7 +822,7 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
                     finalizing: false,
                     result: None,
                     error: None,
-                    created: Instant::now(),
+                    completed_instant: None,
                     created_at: now(),
                     completed_at: None,
                     cancel: cancel.clone(),
@@ -805,10 +847,14 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
     let task_id = id.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            compute(&app.runtime, payload, regional, cancel)
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            compute_with_snapshot(&app.runtime, payload, regional, cancel)
         }))
         .unwrap_or_else(|_| Err("native forecast worker panicked".into()));
+        let (history_outcome, mut job_outcome) = match outcome {
+            Ok((full_result, http_result)) => (Ok(full_result), Ok(http_result)),
+            Err(error) => (Err(error.clone()), Err(error)),
+        };
         // Snapshot cancellation under a brief lock and mark finalizing so
         // task.finish() (snapshot JSON + SHA-256 + fsync) runs outside the
         // global jobs mutex without racing cancel_job.
@@ -823,13 +869,13 @@ async fn start(app: App, payload: Value, regional: bool) -> ApiResult {
             }
         };
         if let Some(cancelled) = cancelled {
-            if let Err(error) = task.finish(&outcome, cancelled) {
-                outcome = Err(format!("task history commit failed: {error}"));
+            if let Err(error) = task.finish(&history_outcome, cancelled) {
+                job_outcome = Err(format!("task history commit failed: {error}"));
             }
             let mut jobs = app.lock_jobs();
             if let Some(job) = jobs.get_mut(&task_id) {
                 job.finalizing = false;
-                job.finish(outcome);
+                job.finish(job_outcome);
             }
         }
     });
@@ -875,7 +921,8 @@ async fn list_jobs(
         }
     }
     {
-        let jobs = app.lock_jobs();
+        let mut jobs = app.lock_jobs();
+        jobs.retain(|_, j| j.is_live());
         for (id, job) in jobs.iter() {
             let snapshot = job.snapshot(id);
             if before
@@ -933,7 +980,8 @@ fn missing_job() -> ApiError {
 }
 async fn job_detail(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
     if let Some(snapshot) = {
-        let jobs = app.lock_jobs();
+        let mut jobs = app.lock_jobs();
+        jobs.retain(|_, j| j.is_live());
         jobs.get(&id).map(|job| job.snapshot(&id))
     } {
         return Ok(Json(snapshot));
@@ -949,18 +997,21 @@ async fn job_detail(State(app): State<App>, Path(id): Path<String>) -> ApiResult
         .ok_or_else(missing_job)
 }
 async fn job_result(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
-    if let Some(result) = {
-        let jobs = app.lock_jobs();
+    {
+        let mut jobs = app.lock_jobs();
+        jobs.retain(|_, j| j.is_live());
         if let Some(job) = jobs.get(&id) {
             if let Some(error) = &job.error {
                 return Err(failure(error.clone()));
             }
-            job.result.clone()
-        } else {
-            None
+            if let Some(result) = &job.result {
+                return Ok(Json(result.clone()));
+            }
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                format!("forecast is {}", job.status),
+            ));
         }
-    } {
-        return Ok(Json(result));
     }
     let runtime = app.runtime.clone();
     let lookup_id = id.clone();
@@ -971,29 +1022,40 @@ async fn job_result(State(app): State<App>, Path(id): Path<String>) -> ApiResult
     let snapshot = history_job_snapshot(&record).ok_or_else(missing_job)?;
     match snapshot["status"].as_str().unwrap_or("unknown") {
         "done" => {
+            let selected = record["retry_request"]["payload"]["model_source"]
+                .as_str()
+                .unwrap_or("gfs")
+                .to_owned();
             let key = record["result_ref"]["cache"]["key"]
                 .as_str()
                 .filter(|value| valid_cache_key(value))
                 .map(str::to_owned);
             let regional = record["result_ref"]["cache"]["regional"].as_bool();
-            if let (Some(key), Some(regional)) = (key, regional) {
-                let selected = record["retry_request"]["payload"]["model_source"]
-                    .as_str()
-                    .unwrap_or("gfs")
-                    .to_owned();
-                if let Ok(permit) = app.slots.clone().try_acquire_owned() {
-                    let runtime = app.runtime.clone();
-                    if let Ok(Ok(result)) = tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        runtime
-                            .read_cache(json!({"key":key,"regional":regional}))
-                            .and_then(|value| select_model(value, &selected))
-                    })
-                    .await
+            let permit = app.slots.clone().try_acquire_owned().map_err(|_| {
+                ApiError(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "native workers are busy".into(),
+                )
+            })?;
+            let runtime = app.runtime.clone();
+            let restore_id = id.clone();
+            if let Ok(Ok(result)) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if let (Some(key), Some(regional)) = (key, regional) {
+                    if let Ok(cached) = runtime
+                        .read_cache(json!({"key":key,"regional":regional}))
+                        .and_then(|value| select_model(value, &selected))
                     {
-                        return Ok(Json(result));
+                        return Ok(cached);
                     }
                 }
+                runtime
+                    .dispatch("result_restore", json!({"task_id": restore_id}))
+                    .and_then(|value| select_model(value, &selected))
+            })
+            .await
+            {
+                return Ok(Json(result));
             }
             Err(ApiError(
                 StatusCode::CONFLICT,
@@ -1013,6 +1075,7 @@ async fn job_result(State(app): State<App>, Path(id): Path<String>) -> ApiResult
 async fn cancel_job(State(app): State<App>, Path(id): Path<String>) -> ApiResult {
     let (request_id, status) = {
         let mut jobs = app.lock_jobs();
+        jobs.retain(|_, j| j.is_live());
         let job = jobs.get_mut(&id).ok_or_else(missing_job)?;
         if job.completed_at.is_some() || job.finalizing {
             return Err(ApiError(
@@ -1231,11 +1294,50 @@ async fn unknown_api() -> ApiError {
 }
 
 fn web_root(workspace: &FsPath, configured: Option<PathBuf>) -> PathBuf {
-    let path = configured.unwrap_or_else(|| PathBuf::from("apps/shared-web/dist"));
-    if path.is_absolute() {
-        path
+    let default = || workspace.join("apps/shared-web/dist");
+    let Some(raw) = configured
+        .filter(|p| !p.as_os_str().is_empty() && !p.to_string_lossy().trim().is_empty())
+    else {
+        return default();
+    };
+    let candidate = if raw.is_absolute() {
+        raw
     } else {
-        workspace.join(path)
+        let mut depth = 0usize;
+        let mut normalized = PathBuf::new();
+        for part in raw.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => {
+                    depth += 1;
+                    normalized.push(seg);
+                }
+                std::path::Component::ParentDir => {
+                    if depth == 0 {
+                        return default();
+                    }
+                    depth -= 1;
+                    normalized.pop();
+                }
+                _ => return default(),
+            }
+        }
+        if depth == 0 {
+            return default();
+        }
+        workspace.join(normalized)
+    };
+    let exposes_workspace = candidate == workspace
+        || workspace.starts_with(&candidate)
+        || workspace
+            .canonicalize()
+            .ok()
+            .zip(candidate.canonicalize().ok())
+            .is_some_and(|(w, c)| w == c || w.starts_with(&c));
+    if exposes_workspace {
+        default()
+    } else {
+        candidate
     }
 }
 
@@ -1253,7 +1355,7 @@ fn secured_router(workspace: &FsPath, runtime: Arc<Runtime>, policy: security::P
     };
     let build = web_root(
         workspace,
-        std::env::var_os("FIRESKY_WEB_ROOT").map(PathBuf::from),
+        crate::paths::non_empty_env("FIRESKY_WEB_ROOT").map(PathBuf::from),
     );
     let index = if build.join("200.html").is_file() {
         build.join("200.html")
@@ -1268,7 +1370,6 @@ fn secured_router(workspace: &FsPath, runtime: Arc<Runtime>, policy: security::P
         .route("/locations/search", get(search))
         .route("/points/metadata", get(metadata))
         .route("/map-frames", get(map_frame))
-        .route("/reports/{id}", get(report_html))
         .route("/data/status", get(inventory))
         .route("/data/requirements", post(data_requirements))
         .route("/data/fetch", post(data_fetch))
@@ -1320,6 +1421,9 @@ fn secured_router(workspace: &FsPath, runtime: Arc<Runtime>, policy: security::P
 
 pub async fn serve(workspace: &FsPath, address: &str) -> Result<(), String> {
     let policy = security::Policy::from_env()?;
+    if let Ok(parsed) = address.parse::<std::net::SocketAddr>() {
+        policy.validate_bind(parsed)?;
+    }
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|e| e.to_string())?;
@@ -1373,31 +1477,81 @@ mod tests {
         (dir, app)
     }
     #[test]
-    fn regional_query_preserves_aerosol_and_ecmwf_sources() {
+    fn regional_query_preserves_sources_and_rejects_partial_custom_bounds() {
         let params = BTreeMap::from([
             ("target_date".into(), "2026-11-26".into()),
             ("model_source".into(), "ec".into()),
             ("aerosol_source".into(), "geos-fp".into()),
             ("ecmwf_source".into(), "aws".into()),
+            ("regions".into(), " east-asia , , china ".into()),
         ]);
         let payload = regional_query(&params).unwrap();
         assert_eq!(payload["aerosol_source"], "geos-fp");
         assert_eq!(payload["ecmwf_source"], "aws");
+        assert_eq!(payload["regions"], json!(["east-asia", "china"]));
+        let partial = BTreeMap::from([
+            ("custom_east".into(), "125.0".into()),
+            ("custom_north".into(), "35.0".into()),
+            ("custom_south".into(), "25.0".into()),
+        ]);
+        assert!(regional_query(&partial).is_err());
+        let redacted = redact_sensitive_fields(&json!({
+            "sources": ["cams"],
+            "api_key": "secret-key",
+            "nested": {"cams_token": "secret-tok", "keep": 1}
+        }));
+        assert!(!redacted.to_string().contains("secret"));
+        assert_eq!(redacted["nested"]["keep"], 1);
     }
     #[test]
     fn static_root_resolves_default_relative_and_absolute_paths() {
-        let directory = tempfile::tempdir().unwrap();
-        let workspace = directory.path();
+        let outer = tempfile::tempdir().unwrap();
+        let workspace = outer.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let default_dist = workspace.join("apps/shared-web/dist");
+        assert_eq!(web_root(&workspace, None), default_dist);
         assert_eq!(
-            web_root(workspace, None),
-            workspace.join("apps/shared-web/dist")
-        );
-        assert_eq!(
-            web_root(workspace, Some(PathBuf::from("shared-web"))),
+            web_root(&workspace, Some(PathBuf::from("shared-web"))),
             workspace.join("shared-web")
         );
         let absolute = workspace.join("absolute-web");
-        assert_eq!(web_root(workspace, Some(absolute.clone())), absolute);
+        assert_eq!(web_root(&workspace, Some(absolute.clone())), absolute);
+        // Empty, dot, parent-escaping, workspace-root, or ancestor paths must fall back
+        // safely instead of exposing the workspace directory.
+        for unsafe_root in [
+            PathBuf::from(""),
+            PathBuf::from("   "),
+            PathBuf::from("."),
+            PathBuf::from("./"),
+            PathBuf::from("sub/.."),
+            PathBuf::from("../outside"),
+            workspace.clone(),
+            outer.path().to_path_buf(),
+        ] {
+            assert_eq!(web_root(&workspace, Some(unsafe_root)), default_dist);
+        }
+    }
+    #[test]
+    fn job_ttl_counts_from_completion_instead_of_creation() {
+        let mut job = Job {
+            id: "j1".into(),
+            request_id: "r1".into(),
+            defer_result: false,
+            payload: json!({}),
+            status: "running",
+            finalizing: false,
+            result: None,
+            error: None,
+            completed_instant: None,
+            created_at: now(),
+            completed_at: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(job.is_live());
+        job.finish(Ok(json!({"status":"ok"})));
+        assert!(job.is_live());
+        job.completed_instant = Some(Instant::now() - JOB_TTL - Duration::from_secs(1));
+        assert!(!job.is_live());
     }
     #[tokio::test]
     async fn native_health_and_unknown_api() {
@@ -1489,60 +1643,21 @@ mod tests {
     }
     #[tokio::test]
     async fn native_content_addressed_artifact_routes() {
-        use sha2::{Digest, Sha256};
-        let (dir, app) = test_app();
-        let html = "<html><body>native report</body></html>";
-        let id = Sha256::digest(html.as_bytes())
-            .iter()
-            .map(|v| format!("{v:02x}"))
-            .collect::<String>()
-            + ".html";
-        // Fresh workspace uses Visible layout (reports/native-html).
-        let folder = dir.path().join("reports/native-html");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(&id), html).unwrap();
-        let response = app
+        let (_dir, app) = test_app();
+        let removed_report = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("{PREFIX}/reports/{id}"))
+                    .uri(format!("{PREFIX}/reports/{}.html", "a".repeat(64)))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(response.headers()["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with("text/html"));
-        assert_eq!(to_bytes(response.into_body(), 4096).await.unwrap(), html);
-        // Legacy workspace (.cache present) resolves to reports/web/native-html.
-        let legacy_dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(legacy_dir.path().join(".cache")).unwrap();
-        let legacy_folder = legacy_dir.path().join("reports/web/native-html");
-        std::fs::create_dir_all(&legacy_folder).unwrap();
-        std::fs::write(legacy_folder.join(&id), html).unwrap();
-        let legacy_runtime = Arc::new(Runtime::new(legacy_dir.path()).unwrap());
-        let legacy_app = router(legacy_dir.path(), legacy_runtime);
-        let legacy_response = legacy_app
-            .oneshot(
-                Request::builder()
-                    .uri(format!("{PREFIX}/reports/{id}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(legacy_response.status(), StatusCode::OK);
-        assert_eq!(
-            to_bytes(legacy_response.into_body(), 4096).await.unwrap(),
-            html
-        );
+        assert_eq!(removed_report.status(), StatusCode::NOT_IMPLEMENTED);
         for uri in [
             format!("{PREFIX}/map-frames"),
             format!("{PREFIX}/map-frames?token=../../bad&time=2026-11-11T09:00:00Z"),
-            format!("{PREFIX}/reports/not-an-id.html"),
         ] {
             let response = app
                 .clone()
@@ -1647,7 +1762,7 @@ mod tests {
                 finalizing: false,
                 result: None,
                 error: None,
-                created: Instant::now(),
+                completed_instant: None,
                 created_at: now(),
                 completed_at: None,
                 cancel: cancel.clone(),
@@ -1874,5 +1989,43 @@ mod tests {
         assert!(!job_is_before_cursor(&later_z, "2026-12-08T10:00:00+00:00|t9"));
         assert!(job_is_before_cursor(&same_instant_z, "2026-12-08T10:00:00+00:00|t2"));
         assert!(!job_is_before_cursor(&same_instant_z, "2026-12-08T10:00:00+00:00|t1"));
+    }
+
+    #[tokio::test]
+    async fn job_result_recovers_selected_model_from_durable_snapshot_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let task_id = {
+            let runtime = Runtime::new(dir.path()).unwrap();
+            let task = runtime
+                .begin_task(
+                    "http-snapshot-fixture",
+                    "forecast",
+                    &json!({"kind":"point","payload":{"lat":30.0,"lon":120.0,"model_source":"ec"}}),
+                )
+                .unwrap()
+                .unwrap();
+            let id = task.id().to_owned();
+            task.finish(
+                &Ok(json!({
+                    "model_results": {
+                        "ec": {"scope": "point", "model_source": "ec", "quality_index": 2.15}
+                    },
+                    "model_errors": {}
+                })),
+                false,
+            )
+            .unwrap();
+            id
+        };
+        let restarted = App {
+            runtime: Arc::new(Runtime::new(dir.path()).unwrap()),
+            workspace: Arc::new(dir.path().to_owned()),
+            slots: Arc::new(Semaphore::new(1)),
+            jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            desktop_jobs: Arc::new(desktop::Registry::new()),
+        };
+        let recovered = job_result(State(restarted), Path(task_id)).await.unwrap().0;
+        assert_eq!(recovered["model_source"], "ec");
+        assert_eq!(recovered["quality_index"], 2.15);
     }
 }

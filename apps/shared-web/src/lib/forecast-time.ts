@@ -5,9 +5,11 @@ export function utcTime(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/i.exec(value);
   if (!match) return null;
-  const wall = Date.parse(`${match[1]}Z`);
-  if (!Number.isFinite(wall) || new Date(wall).toISOString().slice(0, 19) !== match[1]) return null;
-  const time = Date.parse(`${match[1]}${match[3]}`);
+  const dateTime = match[1].toUpperCase();
+  const zone = match[3].toUpperCase();
+  const wall = Date.parse(`${dateTime}Z`);
+  if (!Number.isFinite(wall) || new Date(wall).toISOString().slice(0, 19) !== dateTime) return null;
+  const time = Date.parse(`${dateTime}${zone}`);
   if (!Number.isFinite(time)) return null;
   const fraction = (match[2] ?? "").replace(/0+$/, "");
   return new Date(time).toISOString().replace(".000Z", `${fraction ? `.${fraction}` : ""}Z`);

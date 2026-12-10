@@ -143,7 +143,7 @@ fn root_for_scope(workspace: &Path, scope: &Scope) -> Result<PathBuf, String> {
         Scope::Category { category, .. } => {
             let (env_key, legacy, visible) = match category.as_str() {
                 "satellite" => {
-                    let key = if std::env::var_os("FIRESKY_HSD_CACHE_DIR").is_some() {
+                    let key = if crate::paths::non_empty_env("FIRESKY_HSD_CACHE_DIR").is_some() {
                         "FIRESKY_HSD_CACHE_DIR"
                     } else {
                         "FIRESKY_SATELLITE_CACHE_DIR"
@@ -238,17 +238,31 @@ fn candidates(
     let Scope::Category { category, item } = scope else {
         return model_candidates(workspace, scope, &root, cancel).map(|rows| (rows, Vec::new()));
     };
-    // map-frames 引用保护（方案 §5.1）：仍被存活快照引用的帧不进候选，
-    // 单独列入 protected 供 UI 说明。
+    // map-frames 引用保护（方案 §5.1）：仍被存活快照或活动结果缓存引用的帧不进候选，
+    // 单独列入 protected 供 UI 说明（口径与 cache_retention::apply 一致）。
     let referenced = if category == "map-frames" {
-        // 口径与 cache_retention::apply 一致：快照直接存放在任务根目录下。
         let tasks_root = crate::paths::resolve(
             workspace,
             "FIRESKY_TASK_HISTORY_DIR",
             ".firesky/state/tasks",
             "state/tasks",
         );
-        crate::cache_retention::snapshot_map_refs(&tasks_root, &root).unwrap_or_default()
+        let report_roots = [
+            crate::cache_retention::roots(workspace, "FIRESKY_REPORT_DIR", "reports/web"),
+            crate::cache_retention::roots(
+                workspace,
+                "FIRESKY_POINT_CACHE_DIR",
+                ".cache/point-forecasts",
+            ),
+            crate::cache_retention::roots(
+                workspace,
+                "FIRESKY_REGIONAL_CACHE_DIR",
+                ".cache/regional-forecasts",
+            ),
+        ];
+        let mut refs = crate::cache_retention::snapshot_map_refs(&tasks_root, &root)?;
+        refs.extend(crate::cache_retention::referenced_maps(&report_roots, &root)?);
+        refs
     } else {
         Default::default()
     };
@@ -280,7 +294,15 @@ fn candidates(
         }
         let matched = match (category.as_str(), item) {
             ("satellite", Some(day)) => name.contains(day.as_str()),
-            ("srtm", Some(tile)) => name == format!("{tile}.hgt"),
+            ("srtm", Some(tile)) => {
+                let tile_lower = tile.trim().to_ascii_lowercase();
+                let stem = tile_lower
+                    .strip_suffix(".hgt.gz")
+                    .or_else(|| tile_lower.strip_suffix(".hgt"))
+                    .unwrap_or(&tile_lower);
+                !stem.is_empty()
+                    && (lower == format!("{stem}.hgt") || lower == format!("{stem}.hgt.gz"))
+            }
             (_, Some(_)) | (_, None) => true,
         };
         if !matched {
@@ -837,17 +859,6 @@ mod tests {
             .exists());
 
         // 地图帧整类：被快照引用的 token 进 protected（引用保护），孤立的删除。
-        let refs_debug =
-            crate::cache_retention::snapshot_map_refs(&workspace.join("state/tasks"), &map_root)
-                .unwrap();
-        eprintln!(
-            "refs={:?} snapshot_exists={}",
-            refs_debug,
-            workspace
-                .join("state/tasks")
-                .join(format!("{snapshot_id}.json"))
-                .exists()
-        );
         let preview_value = preview(
             workspace,
             &json!({"scope": {"category": "map-frames"}}),
@@ -967,5 +978,65 @@ mod tests {
         assert!(!frame.exists());
         assert!(lock.exists());
         assert!(part.exists());
+    }
+
+    #[test]
+    fn category_scope_protects_live_report_maps_and_matches_compressed_srtm_tiles() {
+        let workspace = tempfile::tempdir().unwrap();
+        let map_root = workspace.path().join("map-frames/native-map-v1");
+        let point_cache = workspace.path().join("point-forecasts");
+        let srtm_root = workspace.path().join("srtm");
+        fs::create_dir_all(&map_root).unwrap();
+        fs::create_dir_all(&point_cache).unwrap();
+        fs::create_dir_all(&srtm_root).unwrap();
+
+        let live_token = "111111111111111111111111";
+        let orphan_token = "222222222222222222222222";
+        let live_frame = map_root.join(format!("map-frame-v25-{live_token}.json.gz"));
+        let orphan_frame = map_root.join(format!("map-frame-v25-{orphan_token}.json.gz"));
+        fs::write(&live_frame, b"live").unwrap();
+        fs::write(&orphan_frame, b"orphan").unwrap();
+        fs::write(
+            point_cache.join("cached.json"),
+            json!({"map_token": live_token}).to_string(),
+        )
+        .unwrap();
+
+        let map_preview = preview(
+            workspace.path(),
+            &json!({"scope": {"category": "map-frames"}}),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(map_preview["data_file_count"], 1);
+        assert_eq!(map_preview["protected"].as_array().unwrap().len(), 1);
+        execute(
+            workspace.path(),
+            &json!({"scope": {"category": "map-frames"}, "preview_id": map_preview["preview_id"], "confirm": true}),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(live_frame.exists());
+        assert!(!orphan_frame.exists());
+
+        let gz_tile = srtm_root.join("N30E120.hgt.gz");
+        let other_tile = srtm_root.join("N31E120.hgt");
+        fs::write(&gz_tile, b"gz").unwrap();
+        fs::write(&other_tile, b"raw").unwrap();
+        let srtm_preview = preview(
+            workspace.path(),
+            &json!({"scope": {"category": "srtm", "item": "n30e120.hgt"}}),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(srtm_preview["data_file_count"], 1);
+        execute(
+            workspace.path(),
+            &json!({"scope": {"category": "srtm", "item": "n30e120.hgt"}, "preview_id": srtm_preview["preview_id"], "confirm": true}),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!gz_tile.exists());
+        assert!(other_tile.exists());
     }
 }

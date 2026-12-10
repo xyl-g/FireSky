@@ -38,8 +38,7 @@ struct NativeTaskHistoryItem: Identifiable {
               taskTimestamp(updatedAtUTC) != nil else {
             return nil
         }
-        let eventSequence = (value["event_seq"] as? NSNumber)?.intValue ?? 0
-        guard eventSequence >= 1 else { return nil }
+        guard let eventSequence = safeInt(value["event_seq"], min: 1) else { return nil }
         let retryObject = value["retry_request"] as? JSONObject
         let retryKind = retryObject?["kind"] as? String
         let retryPayload = retryObject?["payload"] as? JSONObject
@@ -56,7 +55,7 @@ struct NativeTaskHistoryItem: Identifiable {
         self.status = status
         self.createdAtUTC = createdAtUTC
         self.updatedAtUTC = updatedAtUTC
-        self.cancelRequested = value["cancel_requested"] as? Bool ?? false
+        self.cancelRequested = strictBool(value["cancel_requested"]) ?? false
         self.eventSequence = eventSequence
         self.retryRequest = retry
         self.resultReference = value["result_ref"] as? JSONObject
@@ -167,8 +166,9 @@ struct NativeTaskEvent: Identifiable {
                 values.append(String(value.prefix(128)))
             }
         }
-        if let percent = (data["percent"] as? NSNumber)?.doubleValue, percent.isFinite {
-            values.append(String(format: "%.0f%%", percent))
+        if let rawPercent = number(data["percent"]) {
+            let clamped = Swift.min(100, Swift.max(0, rawPercent))
+            values.append(String(format: "%.0f%%", clamped))
         }
         return values.joined(separator: " · ")
     }
@@ -261,7 +261,7 @@ struct NativeTaskHistoryView: View {
                  : L10n.text("记录数据检查、准备、预测和下载探测任务", "Records of checks, preparations, forecasts and probes"))
                 .font(.caption).foregroundStyle(.secondary)
             if store.taskHistoryIssues > 0 {
-                Text("\(store.taskHistoryIssues) 项无法核验")
+                Text(L10n.text("\(store.taskHistoryIssues) 项无法核验", "\(store.taskHistoryIssues) unverified"))
                     .font(.caption).foregroundStyle(.orange)
             }
             Spacer()
@@ -272,7 +272,7 @@ struct NativeTaskHistoryView: View {
                 Text(L10n.text("后台同步", "Sync")).tag("sync")
             }.pickerStyle(.segmented).frame(width: 220)
                 .controlSize(.small)
-                .accessibilityLabel("任务类型筛选")
+                .accessibilityLabel(L10n.text("任务类型筛选", "Filter task type"))
             Button { store.loadTaskHistory() } label: {
                 Image(systemName: "arrow.clockwise")
             }.help(L10n.text("刷新任务历史", "Refresh task history"))
@@ -353,7 +353,7 @@ struct NativeTaskHistoryView: View {
                             VStack(alignment: .leading, spacing: 5) {
                                 HStack(spacing: 8) {
                                     Text(selected.rowTitle).font(.headline)
-                                    StatusChip(status: selected.status, title: L10n.status(selected.statusTitle))
+                                    StatusChip(status: selected.status, title: selected.statusTitle)
                                 }
                                 if !selected.contextTitle.isEmpty {
                                     Text(selected.contextTitle).font(.callout).foregroundStyle(.secondary)
@@ -369,33 +369,19 @@ struct NativeTaskHistoryView: View {
 
                         summaryCard(selected)
 
-                        if selected.canRestoreResult || fullReportPath(for: selected) != nil {
+                        if selected.canRestoreResult {
                             VStack(alignment: .leading, spacing: 7) {
-                                HStack(spacing: 8) {
-                                    if selected.canRestoreResult {
-                                        Button {
-                                            restoreConfirmation.taskID = selected.taskID
-                                        } label: {
-                                            Label(L10n.text("查看该次结果", "View this result"),
-                                                  systemImage: "arrow.right.circle.fill")
-                                                .frame(maxWidth: .infinity)
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
-                                        .disabled(store.busy || store.restoringTaskHistoryID != nil)
-                                        .help(L10n.text("恢复该次冻结结果并回填其原始参数，不会重新检查数据。", "Restore this frozen result and its original parameters without re-checking data."))
-                                    }
-                                    if let path = fullReportPath(for: selected) {
-                                        Button {
-                                            openFullReport(path)
-                                        } label: {
-                                            Label(L10n.text("完整报告", "Full report"), systemImage: "doc.text")
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .controlSize(.small)
-                                        .help(L10n.text("打开该次预测的 HTML 报告。", "Open this forecast's HTML report."))
-                                    }
+                                Button {
+                                    restoreConfirmation.taskID = selected.taskID
+                                } label: {
+                                    Label(L10n.text("查看该次结果", "View this result"),
+                                          systemImage: "arrow.right.circle.fill")
+                                        .frame(maxWidth: .infinity)
                                 }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(store.busy || store.restoringTaskHistoryID != nil)
+                                .help(L10n.text("恢复该次冻结结果并回填其原始参数，不会重新检查数据。", "Restore this frozen result and its original parameters without re-checking data."))
                                 Text(L10n.text("恢复结果会同时回填当时参数但不重新检查数据；如需「恢复参数并重新检查数据」，请使用任务动作菜单。", "Restoring loads the frozen snapshot and its original parameters without re-checking data; restore-and-re-check stays in task actions."))
                                     .font(.caption2).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -420,31 +406,17 @@ struct NativeTaskHistoryView: View {
         .frame(maxHeight: .infinity, alignment: .top)
     }
 
-    /// 已选任务的 HTML 报告路径只从已加载快照读取，不在 SwiftUI 重新计算。
-    private func fullReportPath(for item: NativeTaskHistoryItem) -> String? {
-        guard store.taskResultTaskID == item.taskID,
-              let models = store.taskResult?["model_results"] as? JSONObject else { return nil }
-        return ["gfs", "ec"].compactMap { model in
-            (models[model] as? JSONObject)?["html_report_path"] as? String
-        }.first { !$0.isEmpty }
-    }
-
-    private func openFullReport(_ path: String) {
-        let url = URL(fileURLWithPath: path, relativeTo: URL(
-            fileURLWithPath: FileManager.default.currentDirectoryPath))
-        NSWorkspace.shared.open(url)
-    }
-
     /// 摘要卡：状态、原始 UTC、进度、恢复说明；动作按钮集中在列表行。
     private func summaryCard(_ item: NativeTaskHistoryItem) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            summaryRow(L10n.text("状态", "Status"), L10n.status(item.statusTitle) + (item.status == "interrupted" ? L10n.text("（不会自动重跑）", " (will not re-run)") : ""))
+            summaryRow(L10n.text("状态", "Status"), item.statusTitle + (item.status == "interrupted" ? L10n.text("（不会自动重跑）", " (will not re-run)") : ""))
             summaryRow(L10n.text("创建时间", "Created"), historyTimeText(item.createdAtUTC),
                        help: "UTC：\(item.createdAtUTC)")
             summaryRow(L10n.text("更新时间", "Updated"), historyTimeText(item.updatedAtUTC),
                        help: "UTC：\(item.updatedAtUTC)")
             if item.status == "running",
-               let percent = (item.progress["percent"] as? NSNumber)?.doubleValue {
+               let rawPercent = number(item.progress["percent"]) {
+                let percent = Swift.min(100, Swift.max(0, rawPercent))
                 ProgressView(value: percent, total: 100)
                 summaryRow(L10n.text("进度", "Progress"), String(format: "%.0f%%", percent))
             }
@@ -504,9 +476,24 @@ struct NativeTaskHistoryView: View {
 
     @ViewBuilder
     private func forecastResultContent(_ result: JSONObject) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(["gfs", "ec"], id: \.self) { model in
-                forecastModelRow(result, model)
+        let models = result["model_results"] as? JSONObject
+        let errors = result["model_errors"] as? JSONObject
+        if models == nil,
+           (result["forecast_mode"] as? String == "nowcast" || result["model_source"] as? String == "satellite") {
+            forecastReportRow(
+                title: L10n.text("卫星实况", "Satellite"),
+                accent: .orange,
+                report: result,
+                error: nil
+            )
+        } else {
+            let isRegional = ["gfs", "ec"].contains { (models?[$0] as? JSONObject)?["scope"] as? String == "regional" }
+            let presentModels = ["gfs", "ec"].filter { models?[$0] != nil || errors?[$0] != nil }
+            let displayModels = (isRegional && !presentModels.isEmpty) ? presentModels : ["gfs", "ec"]
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(displayModels, id: \.self) { model in
+                    forecastModelRow(result, model)
+                }
             }
         }
     }
@@ -516,25 +503,50 @@ struct NativeTaskHistoryView: View {
         let errors = result["model_errors"] as? JSONObject
         let error = errors?[model] as? String
         let report = (result["model_results"] as? JSONObject)?[model] as? JSONObject
+        forecastReportRow(
+            title: model.uppercased(),
+            accent: model == "ec" ? Color.teal : Color.orange,
+            report: report,
+            error: error
+        )
+    }
+
+    @ViewBuilder
+    private func forecastReportRow(title: String, accent: Color, report: JSONObject?, error: String?) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Text(model.uppercased()).font(.caption.weight(.semibold))
-                    .foregroundStyle(model == "ec" ? Color.teal : Color.orange)
+                Text(title).font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
                 if let error, !error.isEmpty {
                     Text(L10n.text("未完成", "Incomplete") + "：\(error)").font(.caption2).foregroundStyle(.red)
                         .textSelection(.enabled).lineLimit(2)
-                } else if report == nil {
-                    Text(L10n.status("暂无结果")).font(.caption2).foregroundStyle(.secondary)
+                } else if let report {
+                    if report["scope"] as? String == "regional" {
+                        let count = safeInt(report["point_count"], min: 0) ?? 0
+                        Text(L10n.text("\(count) 网格点", "\(count) grid cells"))
+                            .font(.caption.weight(.medium)).monospacedDigit()
+                        if let ranking = report["city_ranking"] as? JSONObject,
+                           ranking["status"] as? String == "ready",
+                           let top = (ranking["items"] as? [JSONObject])?.first,
+                           let city = top["name"] as? String, !city.isEmpty {
+                            Spacer(minLength: 0)
+                            Text("\(city) \(historyFormat(top["peak_quality_index"] ?? top["quality_index"])) / 2.5")
+                                .font(.caption2).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    } else {
+                        Text("\(historyFormat(report["peak_quality_index"] ?? report["quality_index"])) / 2.5")
+                            .font(.caption.weight(.medium)).monospacedDigit()
+                        let rawLevel = (report["peak_quality_level"] as? String) ?? (report["quality_level"] as? String) ?? ""
+                        Text(L10n.qualityLevel(rawLevel))
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text(L10n.text("最佳", "Best") + " \(historyTime(report["best_time_local"] as? String))")
+                            .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                        Text(L10n.text("窗口", "Window") + " \(historyWindow(report))")
+                            .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                    }
                 } else {
-                    Text("\(historyFormat(report?["peak_quality_index"] ?? report?["quality_index"])) / 2.5")
-                        .font(.caption.weight(.medium)).monospacedDigit()
-                    Text(report?["quality_level"] as? String ?? "")
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Text(L10n.text("最佳", "Best") + " \(historyTime(report?["best_time_local"] as? String))")
-                        .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
-                    Text(L10n.text("窗口", "Window") + " \(historyWindow(report))")
-                        .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                    Text(L10n.status("暂无结果")).font(.caption2).foregroundStyle(.secondary)
                 }
             }
             if let lightText = historyLightWindows(report) {
@@ -544,31 +556,17 @@ struct NativeTaskHistoryView: View {
                 Text(summary).font(.caption2).foregroundStyle(.secondary)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
-            // v1.9.7：从任务详情直达该次预测的完整 HTML 报告（与工作台
-            // 诊断区同一 html_report_path 契约）。
-            if let path = report?["html_report_path"] as? String, !path.isEmpty {
-                Button {
-                    let url = URL(fileURLWithPath: path, relativeTo: URL(
-                        fileURLWithPath: FileManager.default.currentDirectoryPath))
-                    NSWorkspace.shared.open(url)
-                } label: {
-                    Label(L10n.text("完整报告", "Full report"), systemImage: "doc.text")
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-            }
+
         }
     }
 
-    // 快照格式化助手（Workbench.swift 的 format/timeLabel 为文件私有，此处同义复制）。
+    // 快照格式化助手（过滤布尔桥接与非有限浮点数，并收敛 -0.0 与小数位数）。
     private func historyFormat(_ value: Any?, digits: Int = 2) -> String {
-        guard let number = value as? NSNumber, number.doubleValue.isFinite else { return "—" }
-        return String(format: "%.\(digits)f", number.doubleValue)
+        format(value, digits: digits)
     }
 
     private func historyTime(_ value: String?) -> String {
-        guard let value, value.count >= 16 else { return "—" }
-        return String(value.dropFirst(11).prefix(5))
+        timeLabel(value)
     }
 
     private func historyWindow(_ report: JSONObject?) -> String {
@@ -661,7 +659,7 @@ struct NativeTaskHistoryView: View {
                     HStack(spacing: 7) {
                         Text(item.rowTitle)
                             .font(.callout.weight(.medium))
-                        StatusChip(status: item.status, title: L10n.status(item.statusTitle))
+                        StatusChip(status: item.status, title: item.statusTitle)
                         if let model = modelSummary(for: item) {
                             Text(model)
                                 .font(.system(size: 10, weight: .medium))
@@ -679,7 +677,8 @@ struct NativeTaskHistoryView: View {
                         Text(historyTimeText(item.createdAtUTC)).monospacedDigit()
                             .help("UTC：\(item.createdAtUTC)")
                         if item.status == "running",
-                           let percent = (item.progress["percent"] as? NSNumber)?.doubleValue {
+                           let rawPercent = number(item.progress["percent"]) {
+                            let percent = Swift.min(100, Swift.max(0, rawPercent))
                             Text(String(format: "%.0f%%", percent)).monospacedDigit()
                         }
                         if item.status == "interrupted" { Text(L10n.text("不会自动重跑", "Will not re-run")) }

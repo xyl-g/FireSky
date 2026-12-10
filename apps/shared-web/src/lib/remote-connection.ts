@@ -5,6 +5,31 @@ export interface RemoteServerConfig {
 
 export const STORAGE_URL_KEY = "firesky.remoteServerUrl";
 export const STORAGE_TOKEN_KEY = "firesky.remoteServerToken";
+const MAX_TOKEN_LENGTH = 4096;
+
+export function sanitizeToken(raw: string, strict = true): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (/[^\x21-\x7E]/.test(trimmed) || trimmed.length > MAX_TOKEN_LENGTH) {
+    if (strict) {
+      throw new Error("访问令牌仅支持可见 ASCII 字符且长度不得超过 4096。");
+    }
+    return "";
+  }
+  return trimmed;
+}
+
+function isLoopbackHost(host: string): boolean {
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  const ipv4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4) return false;
+  return ipv4.slice(1).every(part => {
+    const octet = +part;
+    return octet >= 0 && octet <= 255;
+  });
+}
 
 export function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -21,7 +46,10 @@ export function normalizeServerUrl(raw: string): string {
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new Error("服务器地址不能包含账号密码、查询参数或锚点。");
   }
-  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  let cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (cleanPath.toLowerCase().endsWith("/api/v1/firesky")) {
+    cleanPath = cleanPath.slice(0, -"/api/v1/firesky".length).replace(/\/+$/, "");
+  }
   return `${parsed.origin}${cleanPath}`;
 }
 
@@ -48,7 +76,7 @@ export function parsePairingUri(raw: string): RemoteServerConfig {
   if (!url) {
     throw new Error("配对链接缺少有效的服务器地址（url 参数）。");
   }
-  const token = (parsed.searchParams.get("token") ?? "").trim();
+  const token = sanitizeToken(parsed.searchParams.get("token") ?? "", true);
   return { url, token };
 }
 
@@ -58,14 +86,16 @@ export function isMixedContentBlocked(pageProtocol: string, targetUrl: string): 
     const parsed = new URL(targetUrl);
     if (parsed.protocol !== "http:") return false;
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    return host !== "localhost" && host !== "127.0.0.1" && host !== "::1";
+    return !isLoopbackHost(host);
   } catch {
     return false;
   }
 }
 
 export function buildApiUrl(baseUrl: string, path: string): string {
-  return baseUrl ? `${baseUrl}${path}` : path;
+  const normalizedPath = `/${path.trim().replace(/^\/+/, "")}`;
+  const normalizedBase = baseUrl.trim().replace(/\/+$/, "");
+  return normalizedBase ? `${normalizedBase}${normalizedPath}` : normalizedPath;
 }
 
 export function loadRemoteConfig(
@@ -91,7 +121,8 @@ export function loadRemoteConfig(
     url = "";
   }
   // A saved server owns its credentials; never send the public default token to another host.
-  return { url, token: url ? (storedUrl !== null ? storedToken : defaultToken).trim() : "" };
+  const rawToken = url ? (storedUrl !== null ? storedToken : defaultToken) : "";
+  return { url, token: sanitizeToken(rawToken, false) };
 }
 
 export function saveRemoteConfig(
@@ -99,8 +130,8 @@ export function saveRemoteConfig(
   config: RemoteServerConfig,
 ): RemoteServerConfig {
   const url = normalizeServerUrl(config.url);
-  const token = config.token.trim();
-  const normalized: RemoteServerConfig = { url, token: url ? token : "" };
+  const token = url ? sanitizeToken(config.token, true) : "";
+  const normalized: RemoteServerConfig = { url, token };
   if (storage) {
     try {
       if (normalized.url) {

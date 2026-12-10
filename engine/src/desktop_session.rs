@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::io::Read;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex, OnceLock,
@@ -16,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SESSION_SECONDS: u64 = 1800;
 const MAX_SESSIONS_PER_OWNER: usize = 32;
+const MAX_TOTAL_SESSIONS: usize = 256;
 const MAX_OWNER_BYTES: usize = 128;
 const MAX_TOKEN_BYTES: usize = 128;
 
@@ -39,8 +42,6 @@ struct Session {
     payload: Value,
     report: Value,
     created: Instant,
-    dismissed: bool,
-    consumed: bool,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<(String, String), Session>>> = OnceLock::new();
@@ -51,14 +52,20 @@ fn store() -> &'static Mutex<HashMap<(String, String), Session>> {
 }
 
 fn validate_owner(owner: &str) -> Result<(), String> {
-    if owner.is_empty() || owner.len() > MAX_OWNER_BYTES {
+    if owner.trim().is_empty()
+        || owner.len() > MAX_OWNER_BYTES
+        || owner.chars().any(char::is_control)
+    {
         return Err("desktop session owner is invalid".into());
     }
     Ok(())
 }
 
 fn validate_token(token: &str) -> Result<(), String> {
-    if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
+    if token.trim().is_empty()
+        || token.len() > MAX_TOKEN_BYTES
+        || token.chars().any(char::is_control)
+    {
         return Err("desktop session token is invalid".into());
     }
     Ok(())
@@ -80,22 +87,75 @@ fn kind(value: Option<String>) -> Result<String, String> {
     }
 }
 
-fn token(owner: &str) -> String {
+#[cfg(windows)]
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(
+        h_algorithm: *mut std::ffi::c_void,
+        pb_buffer: *mut u8,
+        cb_buffer: u32,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+fn fill_os_entropy(buf: &mut [u8]) -> bool {
+    #[cfg(unix)]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        if let Ok(mut urandom) = options.open("/dev/urandom") {
+            return urandom.read_exact(buf).is_ok();
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let Ok(len) = u32::try_from(buf.len()) else {
+            return false;
+        };
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        status == 0
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = buf;
+        false
+    }
+}
+
+fn token(owner: &str) -> Result<String, String> {
+    let mut entropy = [0u8; 32];
+    if !fill_os_entropy(&mut entropy) {
+        return Err("OS cryptographic randomness is unavailable".into());
+    }
     let sequence = TOKEN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let mut digest = Sha256::new();
+    digest.update(entropy);
     digest.update(owner.as_bytes());
     digest.update(nanos.to_le_bytes());
     digest.update(sequence.to_le_bytes());
     digest.update(std::process::id().to_le_bytes());
-    digest
+    Ok(digest
         .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect()
+        .collect())
 }
 
 fn expired(session: &Session) -> bool {
@@ -103,7 +163,7 @@ fn expired(session: &Session) -> bool {
 }
 
 fn purge(sessions: &mut HashMap<(String, String), Session>) {
-    sessions.retain(|_, session| !session.dismissed && !session.consumed && !expired(session));
+    sessions.retain(|_, session| !expired(session));
 }
 
 fn active_session<'a>(
@@ -113,13 +173,17 @@ fn active_session<'a>(
 ) -> Result<&'a mut Session, String> {
     validate_token(token)?;
     let key = (owner.to_owned(), token.to_owned());
-    let Some(session) = sessions.get_mut(&key) else {
-        return Err("desktop session is expired or unknown".into());
+    let is_expired = match sessions.get(&key) {
+        Some(session) => expired(session),
+        None => return Err("desktop session is expired or unknown".into()),
     };
-    if session.dismissed || session.consumed || expired(session) {
+    if is_expired {
+        sessions.remove(&key);
         return Err("desktop session is expired or closed".into());
     }
-    Ok(session)
+    sessions
+        .get_mut(&key)
+        .ok_or_else(|| "desktop session is expired or unknown".into())
 }
 
 fn snapshot(token: &str, session: &Session) -> Value {
@@ -147,13 +211,16 @@ pub fn execute(params: Params) -> Result<Value, String> {
     validate_owner(&params.owner)?;
     let mut sessions = store()
         .lock()
-        .map_err(|_| "desktop session store is unavailable".to_owned())?;
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     purge(&mut sessions);
     match params.action.as_str() {
         "create" => {
             let kind = kind(params.kind)?;
             let payload = object(params.payload, "payload")?;
             let report = object(params.report, "report")?;
+            if sessions.len() >= MAX_TOTAL_SESSIONS {
+                return Err("desktop session store capacity exceeded".into());
+            }
             let count = sessions
                 .keys()
                 .filter(|(owner, _)| owner == &params.owner)
@@ -161,7 +228,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
             if count >= MAX_SESSIONS_PER_OWNER {
                 return Err("desktop session limit exceeded".into());
             }
-            let token = token(&params.owner);
+            let token = token(&params.owner)?;
             sessions.insert(
                 (params.owner, token.clone()),
                 Session {
@@ -169,8 +236,6 @@ pub fn execute(params: Params) -> Result<Value, String> {
                     payload,
                     report,
                     created: Instant::now(),
-                    dismissed: false,
-                    consumed: false,
                 },
             );
             Ok(base_response(json!({"session": token})))
@@ -215,9 +280,7 @@ pub fn execute(params: Params) -> Result<Value, String> {
             let token = params.session.as_deref().unwrap_or_default();
             if !token.is_empty() {
                 validate_token(token)?;
-                if let Some(session) = sessions.get_mut(&(params.owner, token.to_owned())) {
-                    session.dismissed = true;
-                }
+                sessions.remove(&(params.owner, token.to_owned()));
             }
             Ok(base_response(json!({"dismissed": true})))
         }
@@ -226,9 +289,15 @@ pub fn execute(params: Params) -> Result<Value, String> {
                 .session
                 .as_deref()
                 .ok_or("desktop session token is missing")?;
-            let session = active_session(&mut sessions, &params.owner, token)?;
-            session.consumed = true;
-            Ok(snapshot(token, session))
+            validate_token(token)?;
+            let key = (params.owner, token.to_owned());
+            let Some(removed) = sessions.remove(&key) else {
+                return Err("desktop session is expired or unknown".into());
+            };
+            if expired(&removed) {
+                return Err("desktop session is expired or closed".into());
+            }
+            Ok(snapshot(token, &removed))
         }
         _ => Err("desktop session action is unknown".into()),
     }
@@ -253,8 +322,11 @@ mod tests {
             .to_owned()
     }
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn creates_reads_updates_and_consumes_single_use_tokens() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let owner = format!(
             "test-owner-{}",
             TOKEN_SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -300,6 +372,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(consumed["session"], token);
+        assert!(!store()
+            .lock()
+            .unwrap()
+            .contains_key(&(owner.clone(), token.clone())));
         assert!(execute(Params {
             action: "get".into(),
             owner,
@@ -313,6 +389,7 @@ mod tests {
 
     #[test]
     fn owners_are_isolated_and_dismiss_is_idempotent() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let owner = format!("owner-a-{}", TOKEN_SEQUENCE.fetch_add(1, Ordering::Relaxed));
         let other = format!("owner-b-{}", TOKEN_SEQUENCE.fetch_add(1, Ordering::Relaxed));
         let token = create(&owner);
@@ -334,6 +411,10 @@ mod tests {
             report: None,
         })
         .unwrap();
+        assert!(!store()
+            .lock()
+            .unwrap()
+            .contains_key(&(owner.clone(), token.clone())));
         execute(Params {
             action: "dismiss".into(),
             owner,
@@ -343,5 +424,76 @@ mod tests {
             report: None,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn rejects_control_characters_whitespace_owners_and_enforces_global_cap() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct CleanupGuard(Vec<(String, String)>);
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                for (owner, tok) in self.0.drain(..) {
+                    let _ = execute(Params {
+                        action: "dismiss".into(),
+                        owner,
+                        session: Some(tok),
+                        kind: None,
+                        payload: None,
+                        report: None,
+                    });
+                }
+            }
+        }
+        for bad_owner in ["", "   ", "owner\n1", "owner\0bad"] {
+            assert!(execute(Params {
+                action: "create".into(),
+                owner: bad_owner.into(),
+                session: None,
+                kind: Some("point".into()),
+                payload: Some(json!({})),
+                report: Some(json!({})),
+            })
+            .is_err());
+        }
+        let prefix = format!("cap-{}", TOKEN_SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        let mut created = CleanupGuard(Vec::new());
+        for idx in 0..MAX_TOTAL_SESSIONS {
+            let owner = format!("{prefix}-{idx}");
+            match execute(Params {
+                action: "create".into(),
+                owner: owner.clone(),
+                session: None,
+                kind: Some("point".into()),
+                payload: Some(json!({})),
+                report: Some(json!({})),
+            }) {
+                Ok(val) => created
+                    .0
+                    .push((owner, val["session"].as_str().unwrap().to_owned())),
+                Err(err) => {
+                    assert!(err.contains("capacity exceeded"));
+                    break;
+                }
+            }
+        }
+        let overflow = execute(Params {
+            action: "create".into(),
+            owner: format!("{prefix}-overflow"),
+            session: None,
+            kind: Some("point".into()),
+            payload: Some(json!({})),
+            report: Some(json!({})),
+        });
+        assert!(overflow.is_err());
+    }
+
+    #[test]
+    fn os_entropy_produces_distinct_non_zero_material() {
+        let mut first = [0u8; 32];
+        let mut second = [0u8; 32];
+        assert!(fill_os_entropy(&mut first));
+        assert!(fill_os_entropy(&mut second));
+        assert_ne!(first, [0u8; 32]);
+        assert_ne!(first, second);
     }
 }

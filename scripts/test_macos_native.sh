@@ -29,7 +29,9 @@ rg -F -q 'if page == .nowcast' "$STORE"
 rg -F -q 'value["forecast_mode"] = "nowcast"' "$STORE"
 rg -F -q 'value["model_source"] = "satellite"' "$STORE"
 rg -F -q 'value["satellite_source"] = "auto"' "$STORE"
-rg -F -q 'let backend = environment["FIRESKY_NATIVE_BACKEND"] ?? "ffi"' \
+rg -F -q 'environment["FIRESKY_NATIVE_BACKEND"]' \
+  "$ROOT/apps/macos/Sources/FireSkyNative/EngineClient.swift"
+rg -F -q 'let backend = rawBackend.isEmpty ? "ffi" : rawBackend' \
   "$ROOT/apps/macos/Sources/FireSkyNative/EngineClient.swift"
 rg -F -q 'if isBundledApp && backend == "jsonl"' \
   "$ROOT/apps/macos/Sources/FireSkyNative/EngineClient.swift"

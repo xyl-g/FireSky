@@ -7,17 +7,24 @@ enum ReportDiagnosticValue {
         guard let value, !(value is NSNull) else { return "—" }
         if let number = value as? NSNumber {
             if CFGetTypeID(number) == CFBooleanGetTypeID() {
-                return number.boolValue ? "是" : "否"
+                return number.boolValue ? L10n.text("是", "Yes") : L10n.text("否", "No")
             }
-            guard number.doubleValue.isFinite else { return "—" }
-            return percent ? String(format: "%.0f%%", number.doubleValue * 100)
-                : String(format: "%.*f%@", digits, number.doubleValue, suffix)
+            let raw = number.doubleValue
+            guard raw.isFinite else { return "—" }
+            if percent {
+                let pct = raw * 100.0
+                let cleanPct = abs(pct) < 0.5 ? 0.0 : pct
+                return String(format: "%.0f%%", cleanPct)
+            }
+            let safeDigits = min(max(digits, 0), 12)
+            let clean = abs(raw) < 0.5 * pow(10.0, -Double(safeDigits)) ? 0.0 : raw
+            return String(format: "%.*f%@", safeDigits, clean, suffix)
         }
         if let string = value as? String {
             return suffix.isEmpty ? label(string) : "\(string)\(suffix)"
         }
         if let list = value as? [Any] {
-            return list.map { text($0, label: label) }.joined(separator: "、")
+            return list.map { text($0, label: label) }.joined(separator: L10n.text("、", ", "))
         }
         if let object = value as? [String: Any] {
             return object.keys.sorted().map { "\($0)=\(text(object[$0], label: label))" }.joined(separator: " · ")
@@ -32,10 +39,12 @@ struct AODSummary {
     let detail: String
     var available: Bool { !values.isEmpty }
     var source: String {
-        if sources.isEmpty { return "暂无来源" }
+        if sources.isEmpty { return L10n.text("暂无来源", "No source") }
         if sources.allSatisfy({ $0 == "CAMS" }) { return "CAMS" }
         if sources.allSatisfy({ $0 == "GEOS-FP" }) { return "GEOS-FP" }
-        return sources.allSatisfy({ $0 != "CAMS" && $0 != "GEOS-FP" }) ? "其他来源" : "混合来源"
+        return sources.allSatisfy({ $0 != "CAMS" && $0 != "GEOS-FP" })
+            ? L10n.text("其他来源", "Other source")
+            : L10n.text("混合来源", "Mixed sources")
     }
     var value: String {
         guard let low = values.min(), let high = values.max() else { return "—" }
@@ -43,8 +52,10 @@ struct AODSummary {
         return first == last ? first : "\(first) – \(last)"
     }
     var caption: String {
-        if values.isEmpty { return "暂无可用 AOD 观测" }
-        return Set(values).count > 1 ? "事件时刻取值范围 · 未取平均" : "事件时刻 · 气溶胶光学厚度"
+        if values.isEmpty { return L10n.text("暂无可用 AOD 观测", "No AOD observations available") }
+        return Set(values).count > 1
+            ? L10n.text("事件时刻取值范围 · 未取平均", "Event-time range · not averaged")
+            : L10n.text("事件时刻 · 气溶胶光学厚度", "Event-time aerosol optical depth")
     }
 
     static func reading(reports: [[String: Any]]) -> AODSummary {
@@ -54,6 +65,7 @@ struct AODSummary {
         for report in reports {
             guard let aerosol = report["aerosol"] as? [String: Any],
                   let number = aerosol["aod550"] as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
                   number.doubleValue.isFinite, number.doubleValue >= 0 else { continue }
             // Environmental reading, not a model's peak-quality component.
             let rawSource = aerosol["source"] as? String ?? ""
@@ -65,15 +77,16 @@ struct AODSummary {
             } else if lowerSource.hasPrefix("cams") || quality == "cams" {
                 label = "CAMS"
             } else {
-                label = "其他来源"
+                label = "OTHER"
             }
             values.append(number.doubleValue)
             sources.append(label)
-            let time = report["anchor_local"] as? String ?? "时刻未提供"
+            let time = report["anchor_local"] as? String ?? L10n.text("时刻未提供", "Time unavailable")
             details.append("\(time) · \(String(format: "%.4f", number.doubleValue)) · \(rawSource)")
         }
+        let fallbackDetail = L10n.text("等待气溶胶环境读取", "Waiting for aerosol reading")
         return AODSummary(values: values, sources: sources,
-                          detail: details.isEmpty ? "等待气溶胶环境读取" : Array(Set(details)).sorted().joined(separator: "\n"))
+                          detail: details.isEmpty ? fallbackDetail : Array(Set(details)).sorted().joined(separator: "\n"))
     }
 }
 
@@ -122,6 +135,7 @@ struct ForecastComparison {
     func peak(_ model: String) -> Double? {
         let report = report(model)
         guard let number = (report?["peak_quality_index"] ?? report?["quality_index"]) as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
               number.doubleValue.isFinite else { return nil }
         return number.doubleValue
     }
@@ -145,24 +159,62 @@ struct ForecastComparison {
             .sorted { $0.time < $1.time }
     }
 
-    static func isStepValid(_ step: JSONObject) -> Bool {
-        if step["valid"] as? Bool == false { return false }
+    static func isStepValid(_ step: [String: Any]) -> Bool {
+        if let rawValid = step["valid"] {
+            guard let number = rawValid as? NSNumber,
+                  CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                return false
+            }
+            if !number.boolValue { return false }
+        }
         if (step["selected_regime"] as? String) == "invalid" { return false }
         return true
     }
 
+    private static let formatterLock = NSLock()
+    private static let sharedISO: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private static let sharedISOFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static var localFormatters: [String: DateFormatter] = [:]
+
+    private static func parseStepDate(_ step: [String: Any], timezone: String) -> Date? {
+        let utc = step["valid_time_utc"] as? String
+        let label = utc ?? step["valid_time_local"] as? String ?? ""
+        guard !label.isEmpty else { return nil }
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        if let date = sharedISO.date(from: label) ?? sharedISOFractional.date(from: label) {
+            return date
+        }
+        guard utc == nil else { return nil }
+        let local: DateFormatter
+        if let cached = localFormatters[timezone] {
+            local = cached
+        } else {
+            let created = stepLocalFormatter(timezone)
+            if localFormatters.count > 16 { localFormatters.removeAll() }
+            localFormatters[timezone] = created
+            local = created
+        }
+        return local.date(from: label)
+    }
+
     static func curve(report: [String: Any]?, model: String, timezone: String) -> [ForecastCurvePoint] {
-        let iso = ISO8601DateFormatter()
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let local = stepLocalFormatter(timezone)
         var points: [ForecastCurvePoint] = []
         var segment = 0
         var seen: Set<Date> = []
         for step in report?["steps"] as? [[String: Any]] ?? [] {
-            let time = stepDate(step, iso: iso, fractional: fractional, local: local)
+            let time = Self.parseStepDate(step, timezone: timezone)
             guard let time, Self.isStepValid(step),
                   let quality = step["instant_quality_index"] as? NSNumber,
+                  CFGetTypeID(quality) != CFBooleanGetTypeID(),
                   quality.doubleValue.isFinite else {
                 // Keep invalid samples as breaks rather than joining across them.
                 segment += 1
@@ -181,18 +233,17 @@ struct ForecastComparison {
             ("ratio", "forward_burnable_cloud_ratio"),
             ("transmission", "observer_return_transmission"),
         ]
-        let iso = ISO8601DateFormatter()
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let local = stepLocalFormatter(timezone)
+        let steps = report?["steps"] as? [[String: Any]] ?? []
+        let parsedDates = steps.map { Self.parseStepDate($0, timezone: timezone) }
         var points: [ForecastRatioPoint] = []
         for (kind, key) in kinds {
             var segment = 0
             var seen: Set<Date> = []
-            for step in report?["steps"] as? [[String: Any]] ?? [] {
-                let time = stepDate(step, iso: iso, fractional: fractional, local: local)
+            for (step, time) in zip(steps, parsedDates) {
                 guard let time, Self.isStepValid(step),
-                      let value = step[key] as? NSNumber, value.doubleValue.isFinite else {
+                      let value = step[key] as? NSNumber,
+                      CFGetTypeID(value) != CFBooleanGetTypeID(),
+                      value.doubleValue.isFinite else {
                     segment += 1
                     continue
                 }
@@ -207,17 +258,14 @@ struct ForecastComparison {
     }
 
     static func aodCurve(report: [String: Any]?, model: String, timezone: String) -> [ForecastCurvePoint] {
-        let iso = ISO8601DateFormatter()
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let local = stepLocalFormatter(timezone)
         var points: [ForecastCurvePoint] = []
         var segment = 0
         var seen: Set<Date> = []
         for step in report?["steps"] as? [[String: Any]] ?? [] {
-            let time = stepDate(step, iso: iso, fractional: fractional, local: local)
+            let time = Self.parseStepDate(step, timezone: timezone)
             guard let time, Self.isStepValid(step),
                   let aod = step["quality_aod550"] as? NSNumber,
+                  CFGetTypeID(aod) != CFBooleanGetTypeID(),
                   aod.doubleValue.isFinite, aod.doubleValue >= 0 else {
                 segment += 1
                 continue

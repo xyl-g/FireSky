@@ -51,10 +51,47 @@ fn request_error(error: reqwest::Error) -> Failure {
         fail("error", "探测未完成，请检查本地配置或稍后重试。")
     }
 }
+fn is_disallowed_probe_v4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    octets[0] == 0
+        || v4.is_loopback()
+        || v4.is_unspecified()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_cgnat
+}
+
+fn is_disallowed_probe_host(raw_host: &str) -> bool {
+    let host = raw_host.trim_matches(['[', ']']).trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_disallowed_probe_v4(v4),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6
+                        .to_ipv4_mapped()
+                        .or_else(|| v6.to_ipv4())
+                        .is_some_and(is_disallowed_probe_v4)
+            }
+        };
+    }
+    false
+}
+
 fn safe_https(raw: &str) -> ProbeResult<Url> {
     let url = Url::parse(raw).map_err(|_| invalid("下载地址无效。"))?;
     if url.scheme() != "https"
-        || url.host_str().is_none()
+        || url.host_str().is_none_or(is_disallowed_probe_host)
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
@@ -535,12 +572,15 @@ fn cams<F: Fn(Value) -> Result<(), String>>(
     })();
     if !completed {
         // Best effort only, without redirects or further polling after cancellation.
-        let _ = transfer
-            .client
-            .delete(&monitor)
-            .header("PRIVATE-TOKEN", token)
-            .timeout(Duration::from_secs(2))
-            .send();
+        if let Ok(mut header) = reqwest::header::HeaderValue::from_str(&token) {
+            header.set_sensitive(true);
+            let _ = transfer
+                .client
+                .delete(&monitor)
+                .header("PRIVATE-TOKEN", header)
+                .timeout(Duration::from_secs(2))
+                .send();
+        }
     }
     result
 }
@@ -705,5 +745,23 @@ mod tests {
     fn invalid_source_is_rejected_before_network() {
         assert!(execute(json!({"ecmwf_source":"not-a-source"})).is_err());
         assert!(execute(json!({"aerosol_source":"not-a-source"})).is_err());
+    }
+    #[test]
+    fn safe_https_rejects_loopback_and_private_hosts() {
+        for host in [
+            "localhost",
+            "localhost.",
+            "sub.LOCALHOST.",
+            "127.0.0.1",
+            "0.1.2.3",
+            "10.0.0.1",
+            "192.168.1.1",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:169.254.169.254]",
+        ] {
+            let candidate = format!("https://{host}/probe");
+            assert!(safe_https(&candidate).is_err(), "expected rejection for {candidate}");
+        }
     }
 }

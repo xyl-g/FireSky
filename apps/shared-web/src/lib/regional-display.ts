@@ -9,20 +9,26 @@ function number(value: unknown): number | null {
 }
 function fixed(value: unknown, digits: number, suffix = "", scale = 1): string {
   const result = number(value);
-  return result === null ? "--" : `${(result * scale).toFixed(digits)}${suffix}`;
+  if (result === null) return "--";
+  const formatted = (result * scale).toFixed(digits).replace(/^-0(?:\.0+)?$/, (match) => match.slice(1));
+  return `${formatted}${suffix}`;
 }
 function signed(value: unknown): string {
   const result = number(value);
-  return result === null ? "--" : `${result >= 0 ? "+" : ""}${result.toFixed(3)}`;
+  if (result === null) return "--";
+  const formatted = result.toFixed(3);
+  if (/^-?0\.000$/.test(formatted)) return "+0.000";
+  return result > 0 ? `+${formatted}` : formatted;
 }
 function pressure(value: unknown): string {
   if (value === null) return "无可烧目标云";
-  const labels: Row = { high: "高云压力族", middle: "中云压力族", low: "低云压力族" };
-  return typeof value === "string" && typeof labels[value] === "string" ? String(labels[value]) : "--";
+  const labels: Record<string, string> = { high: "高云压力族", middle: "中云压力族", low: "低云压力族" };
+  return typeof value === "string" && Object.hasOwn(labels, value) ? labels[value] : "--";
 }
 
 export function regionalPointDetails(value: unknown, valid: boolean): RegionalDetail[] {
-  const row = valid ? record(value) : {};
+  const rawRow = valid ? record(value) : {};
+  const row = valid && rawRow.valid !== false && rawRow.selected_regime !== "invalid" ? rawRow : {};
   return [
     { label: "事件窗口质量", value: fixed(row.quality_index, 3) },
     { label: "主导可烧压力族", value: pressure(row.dominant_burnable_pressure_family) },

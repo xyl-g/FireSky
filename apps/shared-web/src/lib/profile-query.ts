@@ -54,10 +54,18 @@ export function profileRequest(published: PublishedForecast | null, report: Row 
 
 export const profileRequestKey = (request: ProfileRequest): string => JSON.stringify(request);
 export function profileResponseMatches(value: Row, request: ProfileRequest): boolean {
+  const sameLat = (actual: unknown, expected: number): boolean =>
+    typeof actual === "number" && Number.isFinite(actual) && Math.abs(actual) <= 90 && Math.abs(actual - expected) <= 1e-6;
+  const sameLon = (actual: unknown, expected: number): boolean => {
+    if (typeof actual !== "number" || !Number.isFinite(actual) || actual < -180 || actual > 360) return false;
+    const diff = Math.abs(actual - expected);
+    return diff <= 1e-6 || Math.abs(360 - diff) <= 1e-6;
+  };
   return value.contract === "rust-desktop-profile-query-v1" && value.result_id === request.result_id
     && object(value.source_identity) && value.source_identity.bytes === request.source_identity.bytes
     && value.source_identity.sha256 === request.source_identity.sha256 && value.model_source === request.model_source
-    && value.lat === request.lat && value.lon === request.lon && utcTime(value.valid_time_utc) === request.valid_time_utc;
+    && sameLat(value.lat, request.lat) && sameLon(value.lon, request.lon)
+    && utcTime(value.valid_time_utc) === request.valid_time_utc;
 }
 
 /** Query cancellation never mutates a published result or starts data preparation. */
@@ -71,7 +79,10 @@ export class ProfileQueryController {
     private readonly notify: (state: ProfileQueryState) => void,
   ) {}
   private update(state: ProfileQueryState) {
-    if (!this.disposed) { this.state = state; this.notify(state); }
+    if (!this.disposed) {
+      this.state = state;
+      try { this.notify(state); } catch { /* Isolate subscriber exceptions. */ }
+    }
   }
   invalidate() {
     ++this.revision;
@@ -84,7 +95,7 @@ export class ProfileQueryController {
   }
   async select(request: ProfileRequest, context: string, cycleUtc?: string): Promise<void> {
     const key = `${context}:${profileRequestKey(request)}`;
-    if (this.disposed || key === this.state.key) return;
+    if (this.disposed || (key === this.state.key && (this.state.phase === "loading" || this.state.phase === "ready"))) return;
     this.invalidate();
     const revision = this.revision;
     this.update({ ...idleProfile(), phase: "loading", key, message: "正在读取所选时次剖面…" });
@@ -96,7 +107,12 @@ export class ProfileQueryController {
       if (!object(result) || !profileResponseMatches(result, request)) throw new Error("剖面响应与当前结果、模式或时次不匹配。");
       const kind = typeof result.profile_kind === "string" ? result.profile_kind : null;
       if (result.status === "ready") {
-        if (cycleUtc && utcTime(result.cycle_utc) !== utcTime(cycleUtc)) throw new Error("剖面响应的模式周期与已发布结果不匹配。");
+        if (cycleUtc !== undefined) {
+          const expectedCycle = utcTime(cycleUtc);
+          if (!expectedCycle || utcTime(result.cycle_utc) !== expectedCycle) {
+            throw new Error("剖面响应的模式周期与已发布结果不匹配。");
+          }
+        }
         const expected = request.model_source === "satellite" ? "satellite-step-solar-path-diagnostic" : "model-pressure-cross-section";
         if (!object(result.cross_section) || kind !== expected) throw new Error("剖面数据类型与当前模式不匹配。");
         this.update({ phase: "ready", key, crossSection: result.cross_section, profileKind: kind, message: "" });

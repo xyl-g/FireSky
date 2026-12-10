@@ -110,6 +110,7 @@
   let alive = false;
   let storageHydrated = $state(false);
   let connectionAttempt = 0;
+  let reconnectSeq = 0;
   let generation = -1;
 
   function cycleAppearance() {
@@ -176,22 +177,24 @@
     }
   }
 
-  async function reconnect() {
-    if (reconnecting) return;
+  async function reconnect(force = false) {
+    if (reconnecting && !force) return;
+    const seq = ++reconnectSeq;
+    ++connectionAttempt;
     remoteEndpoint = getRemoteServerConfig().url;
     reconnecting = true;
     engineOk = null;
     engineDetail = "正在重连引擎…";
     try {
       const status = await rpcRestart();
-      if (alive) await verifyEngine(status);
+      if (alive && seq === reconnectSeq) await verifyEngine(status);
     } catch (error) {
-      if (alive) {
+      if (alive && seq === reconnectSeq) {
         engineOk = false;
         engineDetail = describeError(error);
       }
     } finally {
-      if (alive) reconnecting = false;
+      if (alive && seq === reconnectSeq) reconnecting = false;
     }
   }
 
@@ -452,7 +455,7 @@
         <div class="engine-alert">
           <small title={subscriptionError || engineDetail}>{subscriptionError || engineDetail}</small>
           <div class="badge-actions">
-            <button class="reconnect" disabled={reconnecting || forecastBusy} onclick={reconnect}><RefreshCw size={11} />{reconnecting ? "重连中…" : "重连"}</button>
+            <button class="reconnect" disabled={reconnecting || forecastBusy} onclick={() => reconnect(true)}><RefreshCw size={11} />{reconnecting ? "重连中…" : "重连"}</button>
             <button class="reconnect" disabled={forecastBusy} onclick={() => { current = "settings"; }}><Settings size={11} />配置</button>
           </div>
         </div>
@@ -507,7 +510,7 @@
       <div class="mobile-engine-alert" role="alert">
         <span>{subscriptionError || engineDetail}</span>
         <div class="mobile-alert-actions">
-          <button type="button" disabled={reconnecting || forecastBusy} onclick={reconnect}><RefreshCw size={12} />{reconnecting ? "重连中…" : "重连"}</button>
+          <button type="button" disabled={reconnecting || forecastBusy} onclick={() => reconnect(true)}><RefreshCw size={12} />{reconnecting ? "重连中…" : "重连"}</button>
           <button type="button" disabled={forecastBusy} onclick={() => { current = "settings"; }}><Settings size={12} />配置</button>
         </div>
       </div>
@@ -540,7 +543,7 @@
     {/if}
     {#if settingsVisited}
       <div hidden={current !== "settings"}>
-        <SettingsView bind:this={settingsView} bind:category={settingsCategory} visible={current === "settings"} {forecastBusy} onBusy={(value) => { settingsBusy = value; }} bind:provider={mapProvider} bind:tdtKey bind:base={mapBase} bind:appearance bind:ecSource bind:aerosolSource bind:elevationSource {serverAerosolSource} {serverEcSource} {ecManualOverride} {aerosolManualOverride} onManualEcSource={handleManualEcSource} onManualAerosolSource={handleManualAerosolSource} onAdoptServerSources={adoptServerSources} online={engineOk === true} generation={engineGeneration} {engineWorkspace} {engineBinary} onReconnect={reconnect} {reconnecting} />
+        <SettingsView bind:this={settingsView} bind:category={settingsCategory} visible={current === "settings"} {forecastBusy} onBusy={(value) => { settingsBusy = value; }} bind:provider={mapProvider} bind:tdtKey bind:base={mapBase} bind:appearance bind:ecSource bind:aerosolSource bind:elevationSource {serverAerosolSource} {serverEcSource} {ecManualOverride} {aerosolManualOverride} onManualEcSource={handleManualEcSource} onManualAerosolSource={handleManualAerosolSource} onAdoptServerSources={adoptServerSources} online={engineOk === true} generation={engineGeneration} {engineWorkspace} {engineBinary} onReconnect={() => reconnect(true)} {reconnecting} />
       </div>
     {/if}
     </div>

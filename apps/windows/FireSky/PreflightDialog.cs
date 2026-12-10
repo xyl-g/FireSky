@@ -90,7 +90,7 @@ public sealed class PreflightDialog : ContentDialog
         quickSwitchAerosol.Click += async (_, _) =>
         {
             if (working) return;
-            var current = payload["aerosol_source"]?.GetValue<string>() ?? "cams";
+            var current = MainWindow.StringOrNull(payload["aerosol_source"]) ?? "cams";
             var next = current == "geos-fp" ? "cams" : "geos-fp";
             payload["aerosol_source"] = next;
             onSwitchAerosolSource?.Invoke(next);
@@ -101,7 +101,7 @@ public sealed class PreflightDialog : ContentDialog
         var header = new StackPanel { Spacing = 6 };
         header.Children.Add(new TextBlock
         {
-            Text = payload["name"]?.GetValue<string>() ?? L10n.T("本次区域"),
+            Text = MainWindow.StringOrNull(payload["name"]) is { Length: > 0 } titleName ? titleName : L10n.T("本次区域"),
             FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
         });
         headerSubtitle.Text = FormatContextSubtitle();
@@ -207,7 +207,11 @@ public sealed class PreflightDialog : ContentDialog
         };
         Closed += (_, _) =>
         {
-            closed = true; revision++; operation?.Cancel();
+            closed = true; revision++;
+            var activeOp = operation;
+            operation = null;
+            activeOp?.Cancel();
+            activeOp?.Dispose();
             if (ConfirmedSession == null && session != null)
                 _ = engine.Call("dismiss", new() { ["session"] = session });
         };
@@ -381,13 +385,24 @@ public sealed class PreflightDialog : ContentDialog
         bar.IsIndeterminate = value;
     }
 
+    private CancellationTokenSource ResetOperation()
+    {
+        var previous = operation;
+        var next = new CancellationTokenSource();
+        operation = next;
+        previous?.Cancel();
+        previous?.Dispose();
+        return next;
+    }
+
     private async Task Check()
     {
         if (working || mode != "preflight") return;
         var current = ++revision;
         var old = session; session = null; ready = false;
         if (old != null) _ = engine.Call("dismiss", new() { ["session"] = old });
-        operation = new(); Busy(true); state.Text = L10n.T("正在检查本地数据");
+        var cts = ResetOperation();
+        Busy(true); state.Text = L10n.T("正在检查本地数据");
         headerSubtitle.Text = FormatContextSubtitle();
         beforeDownloadHint.Visibility = Visibility.Collapsed;
         publicationsPending.Visibility = Visibility.Collapsed;
@@ -395,14 +410,14 @@ public sealed class PreflightDialog : ContentDialog
         {
             var response = await engine.Call("check",
                 new() { ["kind"] = kind, ["payload"] = payload.DeepClone() },
-                cancellation: operation.Token);
+                cancellation: cts.Token);
             if (closed || current != revision)
             {
-                if (response["session"] is { } stale)
-                    _ = engine.Call("dismiss", new() { ["session"] = stale.GetValue<string>() });
+                if (MainWindow.StringOrNull(response["session"]) is { Length: > 0 } stale)
+                    _ = engine.Call("dismiss", new() { ["session"] = stale });
                 return;
             }
-            session = response["session"]?.GetValue<string>();
+            session = MainWindow.StringOrNull(response["session"]);
             Render(response);
         }
         catch (Exception error)
@@ -410,15 +425,16 @@ public sealed class PreflightDialog : ContentDialog
             if (!closed) state.Text = FriendlyMessages.Map(error.Message);
         }
         finally { Busy(false); }
-        if (!closed && session != null) _ = Publications(current, session);
+        if (!closed && current == revision && session != null) _ = Publications(current, session, cts.Token);
     }
 
-    private async Task Publications(int current, string token)
+    private async Task Publications(int current, string token, CancellationToken cancellationToken)
     {
         publicationsPending.Visibility = Visibility.Visible;
         try
         {
-            var response = await engine.Call("publications", new() { ["session"] = token });
+            var response = await engine.Call("publications", new() { ["session"] = token },
+                cancellation: cancellationToken);
             if (!closed && current == revision && !working) { Render(response); Busy(false); }
         }
         catch (Exception) { /* Local readiness does not depend on provider availability. */ }
@@ -433,21 +449,23 @@ public sealed class PreflightDialog : ContentDialog
         if (session == null || working || mode != "preflight") return;
         revision++; ready = false; quickSwitchAerosol.Visibility = Visibility.Collapsed;
         publicationsPending.Visibility = Visibility.Collapsed;
-        operation = new(); Busy(true); state.Text = L10n.T("正在准备数据");
+        var cts = ResetOperation();
+        Busy(true); state.Text = L10n.T("正在准备数据");
         var shouldAutoStart = autoStartCheck.IsChecked == true;
         try
         {
             var response = await engine.Call("prepare", new() { ["session"] = session },
                 progress: e => DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (closed || mode != "preflight") return;
+                    if (closed || mode != "preflight" || !ReferenceEquals(operation, cts)) return;
                     bar.IsIndeterminate = false;
-                    bar.Value = e["percent"]?.GetValue<double>() ?? 0;
-                    var message = e["message"]?.GetValue<string>();
+                    bar.Value = Math.Clamp(MainWindow.DoubleValue(e["percent"]) ?? 0, 0, 100);
+                    var message = MainWindow.StringOrNull(e["message"]);
+                    var src = MainWindow.Text(e, "source");
                     state.Text = string.IsNullOrEmpty(message)
-                        ? $"正在准备 {e["source"]?.GetValue<string>()} · {bar.Value:0}%"
+                        ? (L10n.IsEnglish ? $"Preparing {src} · {bar.Value:0}%" : $"正在准备 {src} · {bar.Value:0}%")
                         : message;
-                }), cancellation: operation.Token);
+                }), cancellation: cts.Token);
             if (!closed && mode == "preflight")
             {
                 Render(response);
@@ -472,7 +490,7 @@ public sealed class PreflightDialog : ContentDialog
     private void Render(JsonObject response)
     {
         var report = response["report"];
-        ready = report?["ready"]?.GetValue<bool>() ?? false;
+        ready = MainWindow.BoolValue(report, "ready") == true;
         checkRows = [];
         rows.Children.Clear();
         var missing = new List<string>();
@@ -482,21 +500,22 @@ public sealed class PreflightDialog : ContentDialog
         for (var index = 0; index < datasetRows.Count; index++)
         {
             var item = datasetRows[index];
-            var source = item["source"]?.GetValue<string>() ?? "";
-            var aerosolSrc = item["aerosol_source"]?.GetValue<string>() ?? "";
+            var source = MainWindow.Text(item, "source");
+            var aerosolSrc = MainWindow.Text(item, "aerosol_source");
             var title = source == "ecmwf" ? "EC"
                 : source == "cams" && aerosolSrc == "geos-fp" ? "GEOS-FP"
                 : source == "geos-fp" ? "GEOS-FP"
                 : source == "hsd" ? L10n.T("卫星帧")
                 : source.ToUpperInvariant();
-            var available = item["ready"]?.GetValue<bool>() ?? false;
-            var verified = item["verified"]?.GetValue<bool>() ?? false;
-            var latest = item["is_latest"]?.GetValue<bool>() ?? false;
+            var available = MainWindow.BoolValue(item, "ready") == true;
+            var verified = MainWindow.BoolValue(item, "verified") == true;
+            var latest = MainWindow.BoolValue(item, "is_latest") == true;
             var old = verified && !latest;
-            var count = item["missing_count"]?.GetValue<int>() ?? 0;
-            var policy = item["policy"]?.GetValue<string>() ?? "";
+            var countRaw = MainWindow.DoubleValue(item["missing_count"]) ?? 0;
+            var count = countRaw > 0 ? (int)Math.Min(Math.Round(countRaw), int.MaxValue) : 0;
+            var policy = MainWindow.Text(item, "policy");
             var historicalLocalOnly = policy is "past-local-cache-only" or "past_local_only"
-                || (item["historical_local_only"]?.GetValue<bool>() == true);
+                || MainWindow.BoolValue(item, "historical_local_only") == true;
             var baseDetail = historicalLocalOnly
                 ? !available ? L10n.T("本地历史缓存不完整，无法联网补齐")
                     : !verified ? L10n.T("已找到历史缓存，发布周期未核验")
@@ -504,12 +523,12 @@ public sealed class PreflightDialog : ContentDialog
                     : L10n.T("已找到历史缓存，发布周期已核验")
                 : !available ? (count > 0 ? L10n.T("本次预测数据不完整") : L10n.T("尚未下载本次预测数据"))
                     : old ? L10n.T("有新发布的数据可更新") : verified ? L10n.T("发布周期已核验") : L10n.T("更新待核验");
-            var selectedCycle = item["request_cycle"]?.GetValue<string>();
+            var selectedCycle = MainWindow.StringOrNull(item["request_cycle"]);
             if (string.IsNullOrWhiteSpace(selectedCycle))
-                selectedCycle = item["latest_local_cycle"]?.GetValue<string>() ?? "";
+                selectedCycle = MainWindow.Text(item, "latest_local_cycle");
             var cycleHint = FormatCycleHint(
                 selectedCycle,
-                item["latest_available_cycle_utc"]?.GetValue<string>() ?? "");
+                MainWindow.Text(item, "latest_available_cycle_utc"));
             var coreDetail = cycleHint.Length > 0 ? $"{baseDetail} · {cycleHint}" : baseDetail;
             var detail = historicalLocalOnly ? L10n.T("旧日期仅本地缓存 · ") + coreDetail : coreDetail;
             var badgeText = !available
@@ -556,11 +575,12 @@ public sealed class PreflightDialog : ContentDialog
         }
         beforeDownloadHint.Visibility = !ready && checkRows.Count > 0 && !HistoricalCacheMissing
             ? Visibility.Visible : Visibility.Collapsed;
+        var sep = L10n.IsEnglish ? ", " : "、";
         state.Text = !ready && HistoricalCacheMissing ? L10n.T("历史缓存不完整，无法预测")
             : !ready && missing.Count > 0 && updates.Count > 0
-                ? $"{L10n.T("需下载")} {string.Join("、", missing)} · {L10n.T("可更新")} {string.Join("、", updates)}"
-            : !ready ? L10n.T("需下载") + " " + string.Join("、", missing)
-            : updates.Count > 0 ? L10n.T("数据已齐，可更新 ") + string.Join("、", updates)
+                ? $"{L10n.T("需下载")} {string.Join(sep, missing)} · {L10n.T("可更新")} {string.Join(sep, updates)}"
+            : !ready ? L10n.T("需下载") + " " + string.Join(sep, missing)
+            : updates.Count > 0 ? (L10n.IsEnglish ? $"Data ready; update available for {string.Join(sep, updates)}" : $"数据已齐，可更新 {string.Join(sep, updates)}")
             : isNowcast ? L10n.T("数据已齐，可开始分析") : L10n.T("数据已齐，可开始预测");
         headerSubtitle.Text = FormatContextSubtitle();
         Busy(false);
@@ -568,15 +588,16 @@ public sealed class PreflightDialog : ContentDialog
 
     private string FormatContextSubtitle()
     {
-        var location = payload["name"]?.GetValue<string>()?.Trim();
+        var sep = L10n.IsEnglish ? ", " : "、";
+        var location = MainWindow.StringOrNull(payload["name"])?.Trim();
         if (string.IsNullOrEmpty(location) && payload["regions"] is JsonArray regions)
         {
-            var names = regions.Select(n => n?.GetValue<string>() ?? "")
+            var names = regions.Select(MainWindow.StringOf)
                 .Where(s => s.Length > 0).ToList();
-            if (names.Count > 0) location = string.Join("、", names);
+            if (names.Count > 0) location = string.Join(sep, names);
         }
-        var date = payload["target_date"]?.GetValue<string>() ?? "";
-        var phenom = (payload["phenomenon"]?.GetValue<string>() ?? "") switch
+        var date = MainWindow.Text(payload, "target_date");
+        var phenom = MainWindow.Text(payload, "phenomenon") switch
         {
             "dawn" => L10n.T("朝霞"),
             "dusk" => L10n.T("晚霞"),
@@ -592,7 +613,7 @@ public sealed class PreflightDialog : ContentDialog
             quickSwitchAerosol.Visibility = Visibility.Collapsed;
             return;
         }
-        var current = payload["aerosol_source"]?.GetValue<string>() ?? "cams";
+        var current = MainWindow.StringOrNull(payload["aerosol_source"]) ?? "cams";
         var isGeosErr = rawError.Contains("GEOS-FP", StringComparison.OrdinalIgnoreCase);
         var isCamsErr = rawError.Contains("CAMS", StringComparison.OrdinalIgnoreCase)
             || rawError.Contains("ADS", StringComparison.OrdinalIgnoreCase)
@@ -618,7 +639,9 @@ public sealed class PreflightDialog : ContentDialog
         return string.Join(" / ", raw.Split(" / ").Select(part =>
         {
             var s = part.Trim();
-            return s.Length < 13 ? s : $"{s.Substring(5, 5)} {s.Substring(11, 2)}Z";
+            return s.Length >= 13 && s[4] == '-' && (s[10] == 'T' || s[10] == ' ')
+                ? $"{s.Substring(5, 5)} {s.Substring(11, 2)}Z"
+                : s;
         }));
     }
 

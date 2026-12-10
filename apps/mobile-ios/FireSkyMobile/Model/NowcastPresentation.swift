@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 struct NowcastProfileCell: Identifiable {
@@ -72,17 +73,28 @@ struct NowcastPresentation {
         if key == "aod" { return aod.value }
         if key == "satellite_motion_quality" {
             guard let value = observation[key] as? String else { return "—" }
-            return ["observation": "原始观测", "strong": "可靠", "decayed": "已衰减",
-                    "unknown": "未知", "diagnostic-only": "仅供诊断"][value] ?? value
+            switch value {
+            case "observation": return L10n.text("原始观测", "Observed")
+            case "strong": return L10n.text("可靠", "Strong")
+            case "decayed": return L10n.text("已衰减", "Decayed")
+            case "unknown": return L10n.text("未知", "Unknown")
+            case "diagnostic-only": return L10n.text("仅供诊断", "Diagnostic only")
+            default: return value
+            }
         }
         if key == "satellite_low_cloud_state" {
             guard let value = observation[key] as? String else { return "—" }
-            return ["detected": "检测到低云", "clear": "无低云", "unknown": "未知"][value] ?? value
+            switch value {
+            case "detected": return L10n.text("检测到低云", "Low cloud detected")
+            case "clear": return L10n.text("无低云", "No low cloud")
+            case "unknown": return L10n.text("未知", "Unknown")
+            default: return value
+            }
         }
         if key == "cloud_type_label" {
             guard !observation.isEmpty else { return "—" }
             let label = observation[key] as? String ?? ""
-            return label.isEmpty ? "未计算" : label
+            return label.isEmpty ? L10n.text("未计算", "Not computed") : label
         }
         guard let value = Self.number(observation[key]) else { return "—" }
         switch key {
@@ -92,35 +104,58 @@ struct NowcastPresentation {
              "cloud_blanket_score", "cloud_texture_score", "horizon_clearance_score",
              "effective_convective_risk", "effective_path_blocking_risk",
              "horizon_gap_score", "overcast_shadow_factor":
-            return String(format: "%.0f%%", value * 100)
+            let pct = value * 100.0
+            let cleanPct = abs(pct) < 0.5 ? 0.0 : pct
+            return String(format: "%.0f%%", cleanPct)
         default:
-            return String(format: "%.2f", value)
+            let clean = abs(value) < 0.005 ? 0.0 : value
+            return String(format: "%.2f", clean)
         }
+    }
+
+    static func isUncomputedDisplayValue(_ value: String) -> Bool {
+        value == "—" || value == "未计算" || value == "Not computed"
     }
 
     var profileStats: NowcastProfileStats {
         guard let profile = observation["satellite_vertical_profile"] as? [String: Any] else {
-            return NowcastProfileStats(present: false, validTimeText: nil, statusLabel: "不可用",
+            return NowcastProfileStats(present: false, validTimeText: nil,
+                                       statusLabel: L10n.text("不可用", "Unavailable"),
                                        sampleText: "—", unknownCount: nil, coverageText: "—",
                                        pressureCount: 0, bands: [], pressureRows: [])
         }
         let samples = profile["samples"] as? [[String: Any]] ?? []
-        let levels = samples.flatMap { $0["levels"] as? [[String: Any]] ?? [] }
-        let maxHeight = max(10_000.0, levels.compactMap { Self.number($0["height_m"]) }.max() ?? 10_000)
-        let pressures = (profile["pressure_levels_hpa"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue } ?? []
-        let rows: [NowcastPressureRow] = pressures.enumerated().map { index, pressure in
-            let matched = levels.first {
-                (Self.number($0["pressure_hpa"]) ?? -1) == Double(pressure) && Self.number($0["height_m"]) != nil
+        var maxHeight = 10_000.0
+        var firstHeightByPressure: [Int: Double] = [:]
+        for sample in samples {
+            guard let sampleLevels = sample["levels"] as? [[String: Any]] else { continue }
+            for level in sampleLevels {
+                guard let height = Self.number(level["height_m"]), height >= 0 else { continue }
+                if height > maxHeight { maxHeight = height }
+                if let p = Self.number(level["pressure_hpa"]), (1.0...2000.0).contains(p) {
+                    let key = Int(p.rounded())
+                    if firstHeightByPressure[key] == nil {
+                        firstHeightByPressure[key] = height
+                    }
+                }
             }
-            let height = matched.flatMap { Self.number($0["height_m"]) }
+        }
+        var seenPressures: Set<Int> = []
+        let pressures: [Int] = ((profile["pressure_levels_hpa"] as? [Any]) ?? []).compactMap { raw in
+            guard let p = Self.integer(raw, min: 1, max: 2000),
+                  seenPressures.insert(p).inserted else { return nil }
+            return p
+        }
+        let rows: [NowcastPressureRow] = pressures.enumerated().map { index, pressure in
+            let height = firstHeightByPressure[pressure]
                 ?? maxHeight * (0.08 + Double(index) / Double(max(1, pressures.count - 1)) * 0.84)
             return NowcastPressureRow(pressure: pressure, heightKM: height / 1000)
         }
         let status = profile["status"] as? String ?? "unavailable"
-        let sampleCount = (profile["sample_count"] as? NSNumber)?.intValue ?? samples.count
-        let usable = (profile["usable_sample_count"] as? NSNumber)?.intValue ?? sampleCount
-        let unknown = (profile["unknown_sample_count"] as? NSNumber)?.intValue
-        let coverage = Self.number(profile["coverage"])
+        let sampleCount = Self.integer(profile["sample_count"], min: 0, max: 1_000_000) ?? samples.count
+        let usable = Self.integer(profile["usable_sample_count"], min: 0, max: 1_000_000) ?? sampleCount
+        let unknown = Self.integer(profile["unknown_sample_count"], min: 0, max: 1_000_000)
+        let coverage = Self.number(profile["coverage"]).flatMap { (0.0...1.0).contains($0) ? $0 : nil }
         let validTime = (profile["valid_time_utc"] as? String)
             .map { String($0.prefix(16)).replacingOccurrences(of: "T", with: " ") }
         return NowcastProfileStats(
@@ -138,9 +173,9 @@ struct NowcastPresentation {
 
     static func profileStatusLabel(_ status: String) -> String {
         switch status {
-        case "available": return "完整覆盖"
-        case "partial_unknown": return "部分未知"
-        default: return "不可用"
+        case "available": return L10n.text("完整覆盖", "Full coverage")
+        case "partial_unknown": return L10n.text("部分未知", "Partial unknown")
+        default: return L10n.text("不可用", "Unavailable")
         }
     }
 
@@ -153,7 +188,7 @@ struct NowcastPresentation {
         let bestTime = report?["best_time_local"] as? String
         let best = bestTime.flatMap { time in steps.first { $0["valid_time_local"] as? String == time } }
         let diagnostic = steps.first {
-            $0["valid"] as? Bool != false && Self.number($0["solar_azimuth_deg"]) != nil
+            ForecastComparison.isStepValid($0) && Self.number($0["solar_azimuth_deg"]) != nil
         }
         let target = Self.number(section?["solar_azimuth_deg"]) ?? Self.number(best?["solar_azimuth_deg"])
             ?? Self.number(diagnostic?["solar_azimuth_deg"])
@@ -164,18 +199,26 @@ struct NowcastPresentation {
     }
 
     var profileBearingCaption: String {
-        guard let bearing = profileBearing else { return "卫星云层证据 · GFS 高度先验" }
-        let basis = report?["best_time_local"] as? String == nil ? "诊断采样方位" : "峰值附近采样方位"
-        return String(format: "%@ %.1f° · 卫星证据 / GFS 高度先验", basis, bearing)
+        guard let bearing = profileBearing else {
+            return L10n.text("卫星云层证据 · GFS 高度先验", "Satellite cloud evidence · GFS height prior")
+        }
+        let basis = report?["best_time_local"] as? String == nil
+            ? L10n.text("诊断采样方位", "Diagnostic bearing")
+            : L10n.text("峰值附近采样方位", "Peak-window bearing")
+        return String(format: L10n.text("%@ %.1f° · 卫星证据 / GFS 高度先验",
+                                        "%@ %.1f° · Satellite evidence / GFS height prior"),
+                      basis, bearing)
     }
 
     var profileUnavailableReason: String {
         let profile = observation["satellite_vertical_profile"] as? [String: Any]
         let samples = profile?["samples"] as? [[String: Any]] ?? []
         if !samples.isEmpty && profileBearing == nil {
-            return "已有多方位卫星样本，但缺少太阳方位，无法选定剖面"
+            return L10n.text("已有多方位卫星样本，但缺少太阳方位，无法选定剖面",
+                             "Multi-bearing satellite samples exist, but solar azimuth is missing to select a section")
         }
-        return profile?["reason"] as? String ?? "暂无可绘制的冻结卫星剖面"
+        return profile?["reason"] as? String
+            ?? L10n.text("暂无可绘制的冻结卫星剖面", "No frozen satellite profile available to plot")
     }
 
     var profileCells: [NowcastProfileCell] {
@@ -186,7 +229,7 @@ struct NowcastPresentation {
         let bearings = Set(rawSamples.compactMap { Self.number($0["bearing_deg"]) })
         guard bearing != nil || bearings.count <= 1 else { return [] }
         let samples = rawSamples
-            .filter { Self.number($0["distance_km"]) != nil }
+            .filter { (Self.number($0["distance_km"]) ?? -1) >= 0 }
             .filter { sample in
                 guard let bearing else { return true }
                 guard let value = Self.number(sample["bearing_deg"]) else { return false }
@@ -198,6 +241,8 @@ struct NowcastPresentation {
             let distance = Self.number(sample["distance_km"])!
             let before = index > 0 ? Self.number(samples[index - 1]["distance_km"])! : distance - 10
             let after = index + 1 < samples.count ? Self.number(samples[index + 1]["distance_km"])! : distance + 10
+            let startKM = max(0, (before + distance) / 2)
+            let endKM = max(startKM, (distance + after) / 2)
             let levels = (sample["levels"] as? [[String: Any]] ?? [])
                 .filter { (Self.number($0["height_m"]) ?? -1) >= 0 }
                 .sorted { Self.number($0["height_m"])! < Self.number($1["height_m"])! }
@@ -205,11 +250,13 @@ struct NowcastPresentation {
                 let height = Self.number(level["height_m"])!
                 let lower = layer > 0 ? Self.number(levels[layer - 1]["height_m"])! : 0
                 let upper = layer + 1 < levels.count ? Self.number(levels[layer + 1]["height_m"])! : height + 1000
+                let bottomKM = max(0, (lower + height) / 2000)
+                let topKM = max(bottomKM, (height + upper) / 2000)
                 let retrieved = sample["status"] as? String == "retrieved" && level["status"] as? String != "unknown"
                 let probability = retrieved ? Self.number(level["hsd_posterior_percent"] ?? level["cloud_probability_percent"]) : nil
                 cells.append(NowcastProfileCell(
-                    id: "\(index)-\(layer)", startKM: max(0, (before + distance) / 2), endKM: (distance + after) / 2,
-                    bottomKM: max(0, (lower + height) / 2000), topKM: (height + upper) / 2000,
+                    id: "\(index)-\(layer)", startKM: startKM, endKM: endKM,
+                    bottomKM: bottomKM, topKM: topKM,
                     probability: probability.map { min(100, max(0, $0)) }
                 ))
             }
@@ -231,8 +278,19 @@ struct NowcastPresentation {
     }
 
     private static func number(_ value: Any?) -> Double? {
-        guard let value = value as? NSNumber, value.doubleValue.isFinite else { return nil }
+        guard let value = value as? NSNumber,
+              CFGetTypeID(value) != CFBooleanGetTypeID(),
+              value.doubleValue.isFinite else { return nil }
         return value.doubleValue
+    }
+
+    private static func integer(_ value: Any?, min minVal: Int, max maxVal: Int) -> Int? {
+        guard let raw = number(value) else { return nil }
+        let rounded = raw.rounded()
+        guard abs(raw - rounded) < 1e-6,
+              rounded >= Double(minVal),
+              rounded <= Double(maxVal) else { return nil }
+        return Int(rounded)
     }
 
     private static func angularDistance(_ left: Double, _ right: Double) -> Double {

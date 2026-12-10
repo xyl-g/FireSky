@@ -320,10 +320,13 @@ impl CamsCatalog {
             if selected.contains_key(&candidate.valid_time) {
                 continue;
             }
-            let Ok(before) = fs::metadata(&candidate.path) else {
+            let Ok(before) = fs::symlink_metadata(&candidate.path) else {
                 continue;
             };
-            if !before.is_file() || before.len() == 0 || before.len() > 512 * 1024 * 1024 {
+            if !before.file_type().is_file()
+                || before.len() == 0
+                || before.len() > 512 * 1024 * 1024
+            {
                 continue;
             }
             if !exact {
@@ -380,10 +383,10 @@ impl CamsCatalog {
                     continue;
                 }
             }
-            let Ok(after) = fs::metadata(&candidate.path) else {
+            let Ok(after) = fs::symlink_metadata(&candidate.path) else {
                 continue;
             };
-            if !after.is_file()
+            if !after.file_type().is_file()
                 || after.len() != before.len()
                 || after.modified().ok() != before.modified().ok()
             {

@@ -550,7 +550,6 @@ fn remember_index(index: Arc<Index>, signature: (u64, i128)) {
 fn metadata_number(value: &Value) -> Option<f64> {
     let number = match value {
         Value::Number(v) => v.as_f64()?,
-        Value::Bool(v) => f64::from(u8::from(*v)),
         Value::String(v) => v.trim().parse().ok()?,
         _ => return None,
     };

@@ -36,6 +36,7 @@ export class BrowserTransport {
   private statusRevision = 0;
   private pendingStatus: Promise<EngineStatus> | null = null;
   private active = new Map<string, Active>();
+  private inFlightIds = new Map<string, symbol>();
   private statusHandlers = new Set<(status: EngineStatus) => void>();
   private progressHandlers = new Set<(requestId: string, event: ProgressEvent) => void>();
 
@@ -46,8 +47,20 @@ export class BrowserTransport {
     private readonly useSSE: boolean = typeof TextDecoder === "function" && typeof AbortController === "function",
   ) { this.config = { ...configProvider() }; }
 
+  private resolveEndpoint(path: string): { baseUrl: string; target: string; cleanToken: string } {
+    const baseUrl = (this.config.url ?? "").trim().replace(/\/+$/, "");
+    const rawToken = (this.config.token ?? "").trim();
+    if (rawToken && (/[^\x21-\x7E]/.test(rawToken) || rawToken.length > 4096)) {
+      throw fail("invalid_request", "访问令牌仅支持可见 ASCII 字符且长度不得超过 4096，请在设置页重新配置。");
+    }
+    const cleanToken = baseUrl ? rawToken : "";
+    return { baseUrl, target: baseUrl ? `${baseUrl}${PREFIX}${path}` : `${PREFIX}${path}`, cleanToken };
+  }
+
   private emitStatus() {
-    for (const handler of this.statusHandlers) handler({ ...this.current });
+    for (const handler of this.statusHandlers) {
+      try { handler({ ...this.current }); } catch { /* Isolate subscriber exceptions. */ }
+    }
   }
 
   private invalidate() {
@@ -57,6 +70,7 @@ export class BrowserTransport {
       operation.reject(disconnected());
     }
     this.active.clear();
+    this.inFlightIds.clear();
   }
 
   private offline(message: string) {
@@ -72,23 +86,22 @@ export class BrowserTransport {
     const notifyOffline = (message: string) => {
       if (notifyDisconnect && generation === this.generation && revision === this.statusRevision) this.offline(message);
     };
-    const { url, token } = this.config;
-    const target = url ? `${url}${PREFIX}${path}` : `${PREFIX}${path}`;
+    const { baseUrl, target, cleanToken } = this.resolveEndpoint(path);
     const headers: Record<string, string> = body === undefined
       ? { Accept: "application/json" }
       : { Accept: "application/json", "Content-Type": "application/json" };
-    if (token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
+    if (cleanToken) headers.Authorization = `Bearer ${cleanToken}`;
     let response: Response;
     try {
       response = await this.fetcher(target, {
         method: body === undefined ? "GET" : "POST",
-        credentials: url ? "omit" : "same-origin",
+        credentials: baseUrl ? "omit" : "same-origin",
         cache: "no-store",
         headers,
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
     } catch {
-      const message = url
+      const message = baseUrl
         ? "无法连接远端 Rust 服务，请检查服务器地址、Cloudflare Tunnel 与跨域白名单配置。"
         : "无法连接 Rust 服务；已提交的任务可能仍在执行，请重新连接后检查。";
       notifyOffline(message);
@@ -124,16 +137,15 @@ export class BrowserTransport {
     release: () => void,
     signal: AbortSignal,
   ): Promise<{ fallback: true } | { fallback: false; value: T }> {
-    const { url, token } = this.config;
     const path = `/jobs/${encodeURIComponent(requestId)}/events?instance_id=${encodeURIComponent(connection.instance)}`;
-    const target = url ? `${url}${PREFIX}${path}` : `${PREFIX}${path}`;
+    const { baseUrl, target, cleanToken } = this.resolveEndpoint(path);
     const headers: Record<string, string> = { Accept: "text/event-stream" };
-    if (token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
+    if (cleanToken) headers.Authorization = `Bearer ${cleanToken}`;
     let response: Response;
     try {
       response = await this.fetcher(target, {
         method: "GET",
-        credentials: url ? "omit" : "same-origin",
+        credentials: baseUrl ? "omit" : "same-origin",
         cache: "no-store",
         headers,
         signal,
@@ -256,7 +268,9 @@ export class BrowserTransport {
     }
     const seq = row.progress_seq as number;
     if (seq > state.lastProgress && object(row.progress)) {
-      for (const handler of this.progressHandlers) handler(requestId, row.progress as ProgressEvent);
+      for (const handler of this.progressHandlers) {
+        try { handler(requestId, row.progress as ProgressEvent); } catch { /* Isolate subscriber exceptions. */ }
+      }
     }
     state.lastProgress = seq;
     if (row.status === "done") {
@@ -320,6 +334,11 @@ export class BrowserTransport {
 
   start<T>(requestId: string, method: string, params: Row): RpcRequestHandle<T> {
     if (!METHODS.has(method)) throw fail("invalid_request", "此操作不通过浏览器远程接口提供。");
+    if (typeof requestId !== "string" || !requestId.trim() || this.inFlightIds.has(requestId) || this.active.has(requestId)) {
+      throw fail("invalid_request", "请求标识无效或正在执行中。");
+    }
+    const flight = Symbol();
+    this.inFlightIds.set(requestId, flight);
     let connection: Connection;
     const started = (async () => {
       if (this.current.running && this.instance !== null) {
@@ -368,6 +387,8 @@ export class BrowserTransport {
         controller?.abort();
         if (this.active.get(requestId) === operation) this.active.delete(requestId);
       }
+    }).finally(() => {
+      if (this.inFlightIds.get(requestId) === flight) this.inFlightIds.delete(requestId);
     });
     void result.catch(() => undefined);
     return {

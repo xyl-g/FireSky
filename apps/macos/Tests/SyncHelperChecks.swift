@@ -80,6 +80,10 @@ enum SyncHelperChecks {
         precondition(!cleanupRan)
         precondition(generationGate.performIfCurrent(currentGeneration) { cleanupRan = true })
         precondition(cleanupRan)
+        precondition(SyncHelperInstaller.installedIntervalMinutes(from: ["StartInterval": NSNumber(value: true)]) == 30)
+        precondition(SyncHelperInstaller.installedIntervalMinutes(from: ["StartInterval": Double.infinity]) == 30)
+        let siblingSpacePS = "60905 /Applications/FireSky.app/Contents/Resources/firesky-engine http --workspace \(ws) backup --host 127.0.0.1 --port 8765"
+        precondition(LocalServerController.staleHTTPServerPIDs(psOutput: siblingSpacePS, workspace: ws, port: 8765).isEmpty)
         print("sync-helper checks: ok")
     }
 }

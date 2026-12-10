@@ -23,6 +23,10 @@ impl Phase {
 pub struct Step {
     #[serde(default)]
     valid_time_local: String,
+    #[serde(default)]
+    valid: Option<bool>,
+    #[serde(default)]
+    selected_regime: Option<String>,
     instant_quality_index: Option<f64>,
     burn_score: Option<f64>,
     physically_burnable: Option<bool>,
@@ -32,6 +36,9 @@ pub struct Step {
     scene_scores: Option<BTreeMap<String, Option<f64>>>,
 }
 impl Step {
+    fn is_valid(&self) -> bool {
+        self.valid != Some(false) && self.selected_regime.as_deref() != Some("invalid")
+    }
     fn hole(&self) -> f64 {
         self.scene_scores
             .as_ref()
@@ -486,23 +493,49 @@ pub(crate) fn evolution(steps: &[Step], best: Option<i64>) -> Result<Value, Stri
     }
     let mut order: Vec<_> = (0..steps.len()).collect();
     order.sort_by_key(|&i| times[i].time);
-    let index = if let Some(i) = best {
-        let original = i.clamp(0, steps.len() as i64 - 1) as usize;
-        order.iter().position(|&orig| orig == original).unwrap_or(0)
-    } else {
-        let mut best_pos = 0;
-        for pos in 1..order.len() {
-            let candidate = steps[order[pos]].quality();
-            let current = steps[order[best_pos]].quality();
-            if candidate.is_finite() && (!current.is_finite() || candidate > current) {
-                best_pos = pos;
+    let pick_best_valid = || -> Option<usize> {
+        let mut best_pos: Option<usize> = None;
+        for (pos, &orig) in order.iter().enumerate() {
+            if !steps[orig].is_valid() {
+                continue;
+            }
+            if let Some(prev) = best_pos {
+                let candidate = steps[orig].quality();
+                let current = steps[order[prev]].quality();
+                if candidate.is_finite() && (!current.is_finite() || candidate > current) {
+                    best_pos = Some(pos);
+                }
+            } else {
+                best_pos = Some(pos);
             }
         }
         best_pos
     };
-    let left_idx = order[index.saturating_sub(2)];
+    let index = if let Some(i) = best {
+        let original = i.clamp(0, steps.len() as i64 - 1) as usize;
+        if steps[original].is_valid() {
+            order.iter().position(|&orig| orig == original)
+        } else {
+            pick_best_valid()
+        }
+    } else {
+        pick_best_valid()
+    };
+    let Some(index) = index else {
+        return Ok(json!({"trend":"unknown","target_score_change":0.0,
+        "cloud_hole_closure_risk":0.0,"source":"model-time-interpolation"}));
+    };
+    let mut min_valid = index;
+    while min_valid > 0 && steps[order[min_valid - 1]].is_valid() {
+        min_valid -= 1;
+    }
+    let mut max_valid = index;
+    while max_valid + 1 < order.len() && steps[order[max_valid + 1]].is_valid() {
+        max_valid += 1;
+    }
+    let left_idx = order[index.saturating_sub(2).max(min_valid)];
     let best_idx = order[index];
-    let right_idx = order[(index + 2).min(order.len() - 1)];
+    let right_idx = order[(index + 2).min(max_valid)];
     let left = &steps[left_idx];
     let right = &steps[right_idx];
     let change = right.target() - left.target();
@@ -554,12 +587,13 @@ pub(crate) fn window(steps: &[Step], threshold: f64, regime: &str) -> Result<Val
         }
     };
     let active = |i: usize| {
-        if uses_quality {
-            steps[i].physically_burnable.unwrap_or(false)
-                && steps[i].burnable_cloud_coverage.unwrap_or(0.0) >= 0.003
-        } else {
-            score(i) >= threshold
-        }
+        steps[i].is_valid()
+            && if uses_quality {
+                steps[i].physically_burnable.unwrap_or(false)
+                    && steps[i].burnable_cloud_coverage.unwrap_or(0.0) >= 0.003
+            } else {
+                score(i) >= threshold
+            }
     };
     let mut best: Option<usize> = None;
     for i in 0..order.len() {
@@ -604,6 +638,9 @@ pub(crate) fn window(steps: &[Step], threshold: f64, regime: &str) -> Result<Val
     let mut start = times[order[best]].clone();
     let mut end = start.clone();
     for i in (1..=best).rev() {
+        if !steps[order[i - 1]].is_valid() {
+            break;
+        }
         if !active(order[i - 1]) {
             start = crossing(order[i - 1], order[i])?;
             break;
@@ -611,6 +648,9 @@ pub(crate) fn window(steps: &[Step], threshold: f64, regime: &str) -> Result<Val
         start = times[order[i - 1]].clone();
     }
     for i in best..order.len() - 1 {
+        if !steps[order[i + 1]].is_valid() {
+            break;
+        }
         if !active(order[i + 1]) {
             end = crossing(order[i], order[i + 1])?;
             break;
@@ -722,6 +762,8 @@ mod tests {
     fn test_step(time: &str, target: f64, burn: f64, coverage: f64, burnable: bool) -> Step {
         Step {
             valid_time_local: time.into(),
+            valid: None,
+            selected_regime: None,
             burn_score: Some(burn),
             instant_quality_index: Some(burn * 2.5),
             physically_burnable: Some(burnable),
@@ -752,5 +794,29 @@ mod tests {
         // after 17:00:00, not halfway at 17:05:00.
         assert_eq!(win["start_time_local"], "2026-12-07T17:00:03.529412+08:00");
         assert_eq!(win["end_time_local"], "2026-12-07T17:10:00+08:00");
+    }
+
+    #[test]
+    fn evolution_and_window_do_not_fabricate_dissipation_or_crossings_across_invalid_steps() {
+        let mut missing_before = test_step("2026-12-07T17:00:00+08:00", 0.0, 0.0, 0.0, false);
+        missing_before.valid = Some(false);
+        missing_before.selected_regime = Some("invalid".into());
+        let s1 = test_step("2026-12-07T17:05:00+08:00", 0.62, 0.5, 0.45, true);
+        let s2 = test_step("2026-12-07T17:10:00+08:00", 0.64, 0.6, 0.48, true);
+        let mut missing_after = test_step("2026-12-07T17:15:00+08:00", 0.0, 0.0, 0.0, false);
+        missing_after.valid = Some(false);
+        missing_after.selected_regime = Some("invalid".into());
+
+        let evo = evolution(&[missing_before.clone(), s1.clone(), s2.clone(), missing_after.clone()], Some(2)).unwrap();
+        assert_eq!(evo["trend"], "steady");
+        assert_eq!(evo["comparison_start_local"], "2026-12-07T17:05:00+08:00");
+        assert_eq!(evo["comparison_end_local"], "2026-12-07T17:10:00+08:00");
+
+        let win = window(&[missing_before.clone(), s1, s2, missing_after], 0.25, "dusk").unwrap();
+        assert_eq!(win["start_time_local"], "2026-12-07T17:05:00+08:00");
+        assert_eq!(win["end_time_local"], "2026-12-07T17:10:00+08:00");
+
+        let all_missing = evolution(&[missing_before], None).unwrap();
+        assert_eq!(all_missing["trend"], "unknown");
     }
 }

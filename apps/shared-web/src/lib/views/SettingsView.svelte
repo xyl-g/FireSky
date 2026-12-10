@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { KeyRound, Map, Check, Palette, Database, RefreshCw, CircleCheck, Cpu, HardDrive, Save, Link2, Plug, Wrench, ArrowRightCircle, Server, Eye, EyeOff } from "@lucide/svelte";
   import type { BaseId, SourceId } from "../map-grid";
   import {
@@ -75,12 +75,14 @@
   let retentionFailed = $state(false);
   let camsRevision = 0;
   let retentionRevision = 0;
+  let remoteActionSeq = 0;
   let alive = true;
   const appearanceSubtitle = $derived(appearance === "light" ? "浅色" : appearance === "dark" ? "深色" : "跟随系统");
   const ecSourceLabel = $derived(ecSource === "aws" ? "AWS 镜像" : ecSource === "google" ? "Google 镜像" : "ECMWF 官方");
 
   function submitPairing() {
-    if (!pairingDraft.trim() || remoteTesting) return;
+    if (!pairingDraft.trim() || remoteTesting || reconnecting) return;
+    const seq = ++remoteActionSeq;
     try {
       const parsed = parsePairingUri(pairingDraft);
       remoteUrlDraft = parsed.url;
@@ -91,24 +93,31 @@
       remoteTesting = true;
       void testRemoteServerConnection(parsed)
         .then(async (res) => {
-          if (!alive) return;
+          if (!alive || seq !== remoteActionSeq) return;
           const saved = setRemoteServerConfig(parsed);
           activeRemoteUrl = saved.url;
           remoteUrlDraft = saved.url;
           remoteTokenDraft = saved.token;
           remoteFailed = false;
           remoteMessage = res.workspace
-            ? `已自动保存并连接：${res.workspace}`
-            : "连接测试通过，已自动保存并连接。";
+            ? `连接测试通过（${res.workspace}），正在连接…`
+            : "连接测试通过，正在连接…";
+          remoteTesting = false;
           await onReconnect();
+          await tick();
+          if (!alive || seq !== remoteActionSeq) return;
+          remoteFailed = !online;
+          remoteMessage = online
+            ? (res.workspace ? `已自动保存并连接：${res.workspace}` : "连接测试通过，已自动保存并连接。")
+            : "配对测试已通过，但连接未就绪，请检查服务状态或令牌。";
         })
         .catch((err) => {
-          if (!alive) return;
+          if (!alive || seq !== remoteActionSeq) return;
           remoteFailed = true;
           remoteMessage = err instanceof Error ? err.message : String(err);
         })
         .finally(() => {
-          if (alive) remoteTesting = false;
+          if (alive && seq === remoteActionSeq) remoteTesting = false;
         });
     } catch (err) {
       remoteFailed = true;
@@ -117,6 +126,7 @@
   }
 
   async function saveAndConnect() {
+    const seq = ++remoteActionSeq;
     try {
       const saved = setRemoteServerConfig({ url: remoteUrlDraft, token: remoteTokenDraft });
       activeRemoteUrl = saved.url;
@@ -125,7 +135,8 @@
       remoteFailed = false;
       remoteMessage = saved.url ? `已保存远端地址 ${saved.url}，正在连接…` : "已切换为同源服务，正在连接…";
       await onReconnect();
-      if (!alive) return;
+      await tick();
+      if (!alive || seq !== remoteActionSeq) return;
       if (online) {
         remoteFailed = false;
         remoteMessage = saved.url ? `已连接到远端服务 ${saved.url}` : "已连接到同源服务。";
@@ -134,7 +145,7 @@
         remoteMessage = "已保存配置，但连接服务失败，请检查地址或令牌。";
       }
     } catch (err) {
-      if (!alive) return;
+      if (!alive || seq !== remoteActionSeq) return;
       remoteFailed = true;
       remoteMessage = err instanceof Error ? err.message : String(err);
     }
@@ -275,7 +286,7 @@
               />
               <button
                 type="submit"
-                disabled={!pairingDraft.trim() || remoteTesting}
+                disabled={!pairingDraft.trim() || remoteTesting || reconnecting}
               ><Link2 size={14} />解析并连接</button>
             </form>
           </div>
@@ -320,6 +331,7 @@
               type="button"
               disabled={remoteTesting || reconnecting}
               onclick={async () => {
+                const seq = ++remoteActionSeq;
                 const restored = clearRemoteServerConfig();
                 remoteUrlDraft = restored.url;
                 remoteTokenDraft = restored.token;
@@ -328,7 +340,8 @@
                 remoteFailed = false;
                 remoteMessage = "已恢复默认服务，正在重新连接…";
                 await onReconnect();
-                if (alive) {
+                await tick();
+                if (alive && seq === remoteActionSeq) {
                   remoteFailed = !online;
                   remoteMessage = online ? "已恢复并连接默认服务。" : "已恢复默认服务，但连接未就绪。";
                 }
@@ -339,22 +352,23 @@
                 type="button"
                 disabled={remoteTesting}
                 onclick={() => {
+                  const seq = ++remoteActionSeq;
                   remoteTesting = true;
                   remoteFailed = false;
                   remoteMessage = "正在测试连接…";
                   void testRemoteServerConnection({ url: remoteUrlDraft, token: remoteTokenDraft })
                     .then((res) => {
-                      if (!alive) return;
+                      if (!alive || seq !== remoteActionSeq) return;
                       remoteFailed = false;
                       remoteMessage = res.workspace ? `连接成功：${res.workspace}` : "连接成功（FireSky 服务在线）。";
                     })
                     .catch((err) => {
-                      if (!alive) return;
+                      if (!alive || seq !== remoteActionSeq) return;
                       remoteFailed = true;
                       remoteMessage = err instanceof Error ? err.message : String(err);
                     })
                     .finally(() => {
-                      if (alive) remoteTesting = false;
+                      if (alive && seq === remoteActionSeq) remoteTesting = false;
                     });
                 }}
               ><Plug size={14} />{remoteTesting ? "测试中…" : "测试连接"}</button>

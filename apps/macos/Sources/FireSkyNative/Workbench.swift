@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundation
 import SwiftUI
 
 // Shared brand accent; used by the workbench and the settings category rail.
@@ -85,18 +86,19 @@ struct WorkbenchRootView: View {
         .sheet(isPresented: $store.showMapPicker) {
             VStack(spacing: 0) {
                 HStack {
-                    Text("地图选点").font(.headline)
+                    Text(L10n.t("地图选点")).font(.headline)
                     Spacer()
-                    Button("完成") { store.showMapPicker = false }.keyboardShortcut(.defaultAction)
+                    Button(L10n.text("完成", "Done")) { store.showMapPicker = false }.keyboardShortcut(.defaultAction)
                 }.padding(16)
                 ForecastMap(store: store)
             }.frame(width: 900, height: 620)
         }
-        .alert("需要配置 CAMS Key", isPresented: $store.showCAMSReminder) {
-            Button("查看教程并配置") { store.openCAMSSetup() }
-            Button("稍后", role: .cancel) {}
+        .alert(L10n.text("需要配置 CAMS Key", "CAMS Key Required"), isPresented: $store.showCAMSReminder) {
+            Button(L10n.text("查看教程并配置", "Setup Guide")) { store.openCAMSSetup() }
+            Button(L10n.text("稍后", "Later"), role: .cancel) {}
         } message: {
-            Text("\(store.camsConfigurationDescription)\n已有本地数据仍可使用。")
+            Text(L10n.text("\(store.camsConfigurationDescription)\n已有本地数据仍可使用。",
+                           "\(store.camsConfigurationDescription)\nExisting local cache remains usable."))
         }
         .task { await store.connect() }
         .onAppear {
@@ -109,7 +111,7 @@ struct WorkbenchRootView: View {
                 for alert in alerts {
                     guard let id = alert["id"] as? String, !id.isEmpty else { continue }
                     if id == lastSeen { break }
-                    let title = alert["title"] as? String ?? "FireSky 火烧云预警"
+                    let title = alert["title"] as? String ?? L10n.text("FireSky 火烧云预警", "FireSky Glow Alert")
                     let body = alert["body"] as? String ?? ""
                     remindersRef.deliverImmediate(id: id, title: title, body: body)
                 }
@@ -203,7 +205,7 @@ struct WorkbenchRootView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.bottom, 2)
-                .accessibilityLabel(selected ? "\(page.title)，当前页面" : page.title)
+                .accessibilityLabel(selected ? L10n.text("\(page.title)，当前页面", "\(page.title), current page") : page.title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
             Spacer(minLength: 12)
@@ -221,7 +223,7 @@ struct WorkbenchRootView: View {
                     Spacer(minLength: 0)
                     if updater.phase == .available {
                         Circle().fill(Color.green).frame(width: 7, height: 7)
-                            .accessibilityLabel("发现新版本 \(updater.info?.version ?? "")")
+                            .accessibilityLabel(L10n.text("发现新版本 \(updater.info?.version ?? "")", "Update available \(updater.info?.version ?? "")"))
                     }
                 }
                 .padding(.horizontal, 9).frame(minHeight: 34)
@@ -453,7 +455,7 @@ struct WorkbenchRootView: View {
                   : L10n.t("先预检本地数据，确认后开始预测。"))
             .accessibilityHint(startAccessibilityHint)
             if store.busy {
-                ProgressView(value: store.percent, total: 100)
+                ProgressView(value: Swift.min(Swift.max(store.percent.isFinite ? store.percent : 0, 0), 100), total: 100)
                 HStack {
                     Text(store.status).fireSkyFont(size: 11, relativeTo: .caption)
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -551,10 +553,10 @@ struct WorkLocationView: View {
             }
             if store.page == .regional {
                 VStack(spacing: 6) {
-                    coordinate("西界", $store.west)
-                    coordinate("东界", $store.east)
-                    coordinate("南界", $store.south)
-                    coordinate("北界", $store.north)
+                    coordinate(L10n.text("西界", "West"), $store.west)
+                    coordinate(L10n.text("东界", "East"), $store.east)
+                    coordinate(L10n.text("南界", "South"), $store.south)
+                    coordinate(L10n.text("北界", "North"), $store.north)
                     Text("0.25° × 0.25°").foregroundStyle(.secondary).frame(maxWidth: .infinity)
                 }
             } else if store.locationTab == "地图" {
@@ -575,7 +577,7 @@ struct WorkLocationView: View {
                     } else {
                         VStack(spacing: 6) {
                             ForEach(Array(store.favorites.enumerated()), id: \.offset) { _, item in
-                                let favName = item["name"] as? String ?? "收藏位置"
+                                let favName = item["name"] as? String ?? L10n.text("收藏位置", "Saved spot")
                                 let favNote = (item["note"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                                 Button {
                                     store.applyLocation(item)
@@ -614,8 +616,9 @@ struct WorkLocationView: View {
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.regular)
                 .font(.system(size: 11))
+            let safeElevation = Int((store.elevation.isFinite ? Swift.min(Swift.max(store.elevation, -100_000), 100_000) : 0).rounded())
             Text(store.metadataReady
-                 ? L10n.tf("位置已确认 · 海拔 %d m · %@", Int(store.elevation), store.timezone)
+                 ? L10n.tf("位置已确认 · 海拔 %d m · %@", safeElevation, store.timezone)
                  : L10n.t("位置待确认 · 展开「编辑坐标」获取海拔与时区"))
                 .fireSkyFont(size: 10.5, relativeTo: .caption)
                 .foregroundStyle(store.metadataReady ? Color.secondary : Color.orange)
@@ -625,7 +628,7 @@ struct WorkLocationView: View {
                       ? L10n.tf("海拔来源设置：%@；实际来源：%@", store.elevationSourceLabel, store.elevationSourceActualLabel)
                       : L10n.t("确认海拔与时区后才能收藏该点并开始预测。"))
                 .accessibilityLabel(store.metadataReady
-                                    ? L10n.tf("位置已确认，海拔 %d 米，时区 %@", Int(store.elevation), store.timezone)
+                                    ? L10n.tf("位置已确认，海拔 %d 米，时区 %@", safeElevation, store.timezone)
                                     : L10n.t("位置待确认，请展开编辑坐标获取海拔与时区"))
             HStack {
                 Button(L10n.t("收藏当前点"), systemImage: "star") { store.starLocation() }
@@ -697,7 +700,7 @@ struct WorkParametersView: View {
                     TextField(L10n.t("名称"), text: $store.name)
                     number(L10n.t("纬度"), $store.lat)
                     number(L10n.t("经度"), $store.lon)
-                    number("海拔 (m)", $store.elevation)
+                    number(L10n.text("海拔 (m)", "Elevation (m)"), $store.elevation)
                     HStack {
                         Text(L10n.t("时区")).foregroundStyle(.secondary)
                         Spacer()
@@ -839,7 +842,7 @@ struct WorkStaleResultBanner: View {
                 Button(L10n.t("按新参数重算")) { store.beginCheck() }
                     .buttonStyle(.borderless).font(.system(size: 10))
                     .disabled(store.busy || !store.online)
-                    .help(store.busy ? "当前有任务正在进行，完成或取消后可重算。" : store.resultParamsSummary)
+                    .help(store.busy ? L10n.text("当前有任务正在进行，完成或取消后可重算。", "A task is running; finish or cancel it before recomputing.") : store.resultParamsSummary)
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
@@ -932,28 +935,28 @@ struct WorkSharedDiagnosis: View {
 
     var body: some View {
         if let evolution = report["cloud_evolution"] as? JSONObject {
-            WorkDiagnosticGroup(title: "云体演化") {
-                diagnosticRow("趋势", evolution["trend"])
-                diagnosticRow("目标分数变化", evolution["target_score_change"], digits: 3)
-                diagnosticRow("云隙闭合风险", evolution["cloud_hole_closure_risk"], percentValue: true)
-                diagnosticRow("比较起点", evolution["comparison_start_local"])
-                diagnosticRow("比较终点", evolution["comparison_end_local"])
+            WorkDiagnosticGroup(title: L10n.text("云体演化", "Cloud Evolution")) {
+                diagnosticRow(L10n.text("趋势", "Trend"), evolution["trend"])
+                diagnosticRow(L10n.text("目标分数变化", "Target score delta"), evolution["target_score_change"], digits: 3)
+                diagnosticRow(L10n.text("云隙闭合风险", "Gap closure risk"), evolution["cloud_hole_closure_risk"], percentValue: true)
+                diagnosticRow(L10n.text("比较起点", "Comparison start"), evolution["comparison_start_local"])
+                diagnosticRow(L10n.text("比较终点", "Comparison end"), evolution["comparison_end_local"])
             }
         }
         if let color = report["color_diagnosis"] as? JSONObject, !color.isEmpty {
-            WorkDiagnosticGroup(title: "色彩诊断") {
-                diagnosticRow("色彩类型", color["type"])
-                diagnosticRow("诊断支持度", color["confidence"], percentValue: true)
-                diagnosticRow("云相", color["cloud_phase"])
-                diagnosticRow("诊断来源", color["source"])
+            WorkDiagnosticGroup(title: L10n.text("色彩诊断", "Color Diagnosis")) {
+                diagnosticRow(L10n.text("色彩类型", "Color type"), color["type"])
+                diagnosticRow(L10n.text("诊断支持度", "Confidence"), color["confidence"], percentValue: true)
+                diagnosticRow(L10n.text("云相", "Cloud phase"), color["cloud_phase"])
+                diagnosticRow(L10n.text("诊断来源", "Diagnosis source"), color["source"])
             }
         }
         if let roles = report["source_roles"] as? JSONObject {
-            WorkDiagnosticGroup(title: "数据角色") {
-                diagnosticRow("主要来源", roles["primary"])
-                diagnosticRow("辅助来源", roles["auxiliary"])
+            WorkDiagnosticGroup(title: L10n.text("数据角色", "Data Roles")) {
+                diagnosticRow(L10n.text("主要来源", "Primary source"), roles["primary"])
+                diagnosticRow(L10n.text("辅助来源", "Auxiliary source"), roles["auxiliary"])
                 if let provenance = report["data_provenance"] as? JSONObject {
-                    diagnosticRow("本次使用观测", provenance["observation_used"])
+                    diagnosticRow(L10n.text("本次使用观测", "Observation used"), provenance["observation_used"])
                 }
             }
         }
@@ -1071,13 +1074,52 @@ extension View {
 }
 
 func format(_ value: Any?, digits: Int = 2) -> String {
-    guard let number = value as? NSNumber else { return "—" }
-    return String(format: "%.*f", digits, number.doubleValue)
+    guard let raw = number(value) else { return "—" }
+    let safeDigits = Swift.min(Swift.max(digits, 0), 12)
+    let clean = abs(raw) < 0.5 * pow(10.0, -Double(safeDigits)) ? 0.0 : raw
+    return String(format: "%.*f", safeDigits, clean)
 }
 
 func number(_ value: Any?) -> Double? {
-    guard let number = value as? NSNumber, number.doubleValue.isFinite else { return nil }
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          number.doubleValue.isFinite else { return nil }
     return number.doubleValue
+}
+
+func strictBool(_ value: Any?) -> Bool? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+    return number.boolValue
+}
+
+func safeInt(_ value: Any?, min minVal: Int = Int.min / 2, max maxVal: Int = Int.max / 2) -> Int? {
+    guard let raw = number(value) else { return nil }
+    let rounded = raw.rounded()
+    guard abs(raw - rounded) < 1e-6,
+          rounded >= Double(minVal),
+          rounded <= Double(maxVal) else { return nil }
+    return Int(rounded)
+}
+
+func safeInt64(_ value: Any?, min minVal: Int64 = 0, max maxVal: Int64 = Int64.max / 2) -> Int64? {
+    guard let raw = number(value) else { return nil }
+    let rounded = raw.rounded()
+    guard abs(raw - rounded) < 1e-3,
+          rounded >= Double(minVal),
+          rounded <= Double(maxVal) else { return nil }
+    return Int64(rounded)
+}
+
+/// Safely opens an existing non-symlink directory in Finder (never launching executable files or `.app` bundles).
+func openVerifiedDirectory(path: String) {
+    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    let url = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
+    guard url.pathExtension.lowercased() != "app" else { return }
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+          (attrs[.type] as? FileAttributeType) == .typeDirectory else { return }
+    NSWorkspace.shared.open(url)
 }
 
 func diagnosticValue(_ value: Any?, digits: Int = 2, suffix: String = "",
@@ -1088,40 +1130,52 @@ func diagnosticValue(_ value: Any?, digits: Int = 2, suffix: String = "",
 func sceneLabel(_ value: Any?) -> String {
     guard let value = value as? String, !value.isEmpty else { return "—" }
     switch value {
-    case "clear": return "晴空"
-    case "forward_cloud_field": return "前向云场"
-    case "burnable_cloud_field": return "可烧云场"
-    case "solar_incoming_blocked_field": return "入射受阻"
-    case "local_deck": return "近场云层"
-    case "distant_target": return "远场目标"
-    case "remote_boundary": return "远端边界"
-    case "cloud_hole": return "云隙"
-    case "convective_risk": return "对流风险"
-    case "invalid": return "缺测"
-    case "unknown": return "未知"
-    case "forming": return "形成中"
-    case "strengthening": return "增强"
-    case "dissipating": return "消散中"
-    case "weakening": return "减弱"
-    case "steady": return "稳定"
-    case "golden": return "金黄"
-    case "orange_red": return "橙红"
-    case "deep_red": return "深红"
-    case "muted_glow": return "暗淡霞光"
-    case "water": return "水云"
-    case "ice": return "冰云"
-    case "mixed": return "混合相"
-    case "numerical_model": return "数值模式"
-    case "satellite_observation": return "卫星观测"
+    case "clear": return L10n.text("晴空", "Clear sky")
+    case "forward_cloud_field": return L10n.text("前向云场", "Forward cloud field")
+    case "burnable_cloud_field": return L10n.text("可烧云场", "Burnable cloud field")
+    case "solar_incoming_blocked_field": return L10n.text("入射受阻", "Solar path blocked")
+    case "local_deck": return L10n.text("近场云层", "Local cloud deck")
+    case "distant_target": return L10n.text("远场目标", "Distant target")
+    case "remote_boundary": return L10n.text("远端边界", "Remote boundary")
+    case "cloud_hole": return L10n.text("云隙", "Cloud gap")
+    case "convective_risk": return L10n.text("对流风险", "Convective risk")
+    case "invalid": return L10n.text("缺测", "Missing")
+    case "unknown": return L10n.text("未知", "Unknown")
+    case "forming": return L10n.text("形成中", "Forming")
+    case "strengthening": return L10n.text("增强", "Strengthening")
+    case "dissipating": return L10n.text("消散中", "Dissipating")
+    case "weakening": return L10n.text("减弱", "Weakening")
+    case "steady": return L10n.text("稳定", "Steady")
+    case "golden": return L10n.text("金黄", "Golden")
+    case "orange_red": return L10n.text("橙红", "Orange-red")
+    case "deep_red": return L10n.text("深红", "Deep red")
+    case "muted_glow": return L10n.text("暗淡霞光", "Muted glow")
+    case "water": return L10n.text("水云", "Liquid cloud")
+    case "ice": return L10n.text("冰云", "Ice cloud")
+    case "mixed": return L10n.text("混合相", "Mixed phase")
+    case "numerical_model": return L10n.text("数值模式", "Numerical model")
+    case "satellite_observation": return L10n.text("卫星观测", "Satellite observation")
     default: return value.replacingOccurrences(of: "_", with: " ")
     }
 }
 
 func modelColor(_ model: String) -> Color { model == "ec" ? coolAccent : warm }
 
+func extractClockHHMM(_ value: String?) -> String? {
+    guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+          raw.count >= 16 else { return nil }
+    let bytes = Array(raw.utf8)
+    guard bytes.count >= 16,
+          bytes[4] == 0x2D, bytes[7] == 0x2D,
+          (bytes[10] == 0x54 || bytes[10] == 0x20),
+          bytes[13] == 0x3A else { return nil }
+    let digitIdx = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
+    guard digitIdx.allSatisfy({ bytes[$0] >= 0x30 && bytes[$0] <= 0x39 }) else { return nil }
+    return String(raw.dropFirst(11).prefix(5))
+}
+
 func timeLabel(_ value: String?) -> String {
-    guard let value, value.count >= 16 else { return "—" }
-    return String(value.dropFirst(11).prefix(5))
+    extractClockHHMM(value) ?? "—"
 }
 
 func windowLabel(_ report: JSONObject?) -> String {
@@ -1130,39 +1184,41 @@ func windowLabel(_ report: JSONObject?) -> String {
 }
 
 func percent(_ value: Any?) -> String {
-    guard let number = value as? NSNumber else { return "—" }
-    return String(format: "%.0f%%", number.doubleValue * 100)
+    guard let raw = number(value) else { return "—" }
+    let clean = abs(raw * 100) < 0.5 ? 0.0 : raw * 100
+    return String(format: "%.0f%%", clean)
 }
 
 func familyLabel(_ value: Any?) -> String {
     switch value as? String {
-    case "high": return "高云压力族"
-    case "middle": return "中云压力族"
-    case "low": return "低云压力族"
-    default: return "无可烧目标云"
+    case "high": return L10n.t("高云压力族")
+    case "middle": return L10n.t("中云压力族")
+    case "low": return L10n.t("低云压力族")
+    default: return L10n.t("无可烧目标云")
     }
 }
 
 func genusLabel(_ value: String) -> String {
     switch value {
-    case "cirrus": return "卷云"
-    case "cirrocumulus": return "卷积云"
-    case "cirrostratus": return "卷层云"
-    case "altocumulus": return "高积云"
-    case "altostratus": return "高层云"
-    case "nimbostratus": return "雨层云"
-    case "stratocumulus": return "层积云"
-    case "stratus": return "层云"
-    case "cumulus": return "积云"
-    case "cumulonimbus": return "积雨云"
+    case "cirrus": return L10n.text("卷云", "Cirrus")
+    case "cirrocumulus": return L10n.text("卷积云", "Cirrocumulus")
+    case "cirrostratus": return L10n.text("卷层云", "Cirrostratus")
+    case "altocumulus": return L10n.text("高积云", "Altocumulus")
+    case "altostratus": return L10n.text("高层云", "Altostratus")
+    case "nimbostratus": return L10n.text("雨层云", "Nimbostratus")
+    case "stratocumulus": return L10n.text("层积云", "Stratocumulus")
+    case "stratus": return L10n.text("层云", "Stratus")
+    case "cumulus": return L10n.text("积云", "Cumulus")
+    case "cumulonimbus": return L10n.text("积雨云", "Cumulonimbus")
     default: return value.replacingOccurrences(of: "_", with: " ")
     }
 }
 
 /// Percent text for 0–1 ratio fields; missing values show the missing mark, never 0%.
 func ratioText(_ value: Any?) -> String {
-    guard let number = value as? NSNumber, number.doubleValue.isFinite else { return "—" }
-    return String(format: "%.0f%%", number.doubleValue * 100)
+    guard let raw = number(value) else { return "—" }
+    let clean = abs(raw * 100) < 0.5 ? 0.0 : raw * 100
+    return String(format: "%.0f%%", clean)
 }
 
 func ratioSeriesColor(_ kind: String) -> Color {
@@ -1175,8 +1231,8 @@ func ratioSeriesColor(_ kind: String) -> Color {
 
 func ratioSeriesLabel(_ kind: String) -> String {
     switch kind {
-    case "coverage": return "可烧云占比"
-    case "ratio": return "可烧比例"
-    default: return "气溶胶回程 T"
+    case "coverage": return L10n.text("可烧云占比", "Burnable coverage")
+    case "ratio": return L10n.text("可烧比例", "Burnable ratio")
+    default: return L10n.text("气溶胶回程 T", "Aerosol return T")
     }
 }

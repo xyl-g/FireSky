@@ -27,7 +27,7 @@ server:
   aerosol_source: cams       # auto | cams | fallback
                              #   cams=只用 CAMS 缓存（缺则报错）
                              #   fallback=缺 CAMS 时用 Open-Meteo 空气质量 AOD（精度降级，会在响应里标注）
-  report_dir: reports/web    # HTML 诊断报告输出
+  report_dir: reports/web    # 已缓存的 JSON 预测报告目录
   gfs_cache_dir: .cache/firesky/gfs                # GRIB2 + mmap 解码缓存
   ecmwf_cache_dir: .cache/firesky/ecmwf            # EC 开放数据缓存
   map_cache_dir: .cache/firesky/map-frames         # v25 地图帧

@@ -234,20 +234,18 @@ fn label(cycle: &str) -> String {
 fn integer(value: &Value) -> Option<i64> {
     value
         .as_i64()
-        .or_else(|| value.as_bool().map(i64::from))
         .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
         .or_else(|| {
             value
                 .as_f64()
-                .filter(|v| v.is_finite() && *v >= i64::MIN as f64 && *v < i64::MAX as f64)
+                .filter(|v| v.is_finite() && *v >= i64::MIN as f64 && *v < -(i64::MIN as f64))
                 .map(|v| v as i64)
         })
 }
 fn number(value: &Value) -> Option<f64> {
     value
         .as_f64()
-        .or_else(|| value.as_bool().map(|b| if b { 1.0 } else { 0.0 }))
-        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
         .filter(|v| v.is_finite())
 }
 fn truth(value: &Value) -> bool {
@@ -272,14 +270,14 @@ fn gfs_metadata(path: &Path) -> Option<(String, i64, Option<Vec<f64>>)> {
         None => -1,
     };
     let bbox = match meta.get("bbox") {
-        Some(value) => Some(
-            value
-                .as_array()?
-                .iter()
-                .map(number)
-                .collect::<Option<Vec<_>>>()?,
-        ),
-        None => None,
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let array = value.as_array()?;
+            if array.len() != 4 {
+                return None;
+            }
+            Some(array.iter().map(number).collect::<Option<Vec<_>>>()?)
+        }
     };
     Some((key, hour, if truth(&meta["global"]) { None } else { bbox }))
 }
@@ -303,8 +301,8 @@ impl Drop for AreaReader {
 }
 impl AreaReader {
     pub(crate) fn read(&mut self, path: &Path, cancel: &AtomicBool) -> Option<[f64; 4]> {
-        let metadata = fs::metadata(path).ok()?;
-        if !metadata.is_file() {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
             return None;
         }
         let entry = Entry {
@@ -392,8 +390,10 @@ fn area(
         }
     })?;
     check(cancel).ok()?;
-    let after = fs::metadata(&entry.path).ok()?;
-    if after.len() != key.bytes
+    let after = fs::symlink_metadata(&entry.path).ok()?;
+    if after.file_type().is_symlink()
+        || !after.is_file()
+        || after.len() != key.bytes
         || after
             .modified()
             .ok()?
@@ -468,8 +468,15 @@ fn flush_area_sidecar(sidecars: &mut AreaSidecarState) {
         return;
     }
     *dirty = false;
+    if !fs::symlink_metadata(&*parent)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        return;
+    }
     let index_path = parent.join(".cams-area-index-v1.json");
-    if fs::symlink_metadata(&index_path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if fs::symlink_metadata(&index_path)
+        .is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
+    {
         return;
     }
     if let Ok(bytes) = serde_json::to_vec(updated) {
@@ -481,6 +488,7 @@ fn flush_area_sidecar(sidecars: &mut AreaSidecarState) {
                 use std::io::Write;
                 let _ = temp
                     .write_all(&bytes)
+                    .and_then(|()| temp.as_file().sync_all())
                     .and_then(|()| temp.persist(&index_path).map(|_| ()).map_err(|e| e.error));
             }
         }
@@ -876,5 +884,42 @@ mod tests {
         let (snapshot, paths) = local_snapshot("gfs", &gfs, &AtomicBool::new(false)).unwrap();
         assert!(paths.is_empty());
         assert_eq!(snapshot["file_count"], 0);
+    }
+
+    #[test]
+    fn gfs_metadata_rejects_booleans_and_accepts_null_bbox() {
+        assert_eq!(integer(&json!(true)), None);
+        assert_eq!(integer(&json!(false)), None);
+        assert_eq!(number(&json!(true)), None);
+        assert_eq!(number(&json!(false)), None);
+        let dir = tempfile::tempdir().unwrap();
+        let grib = dir.path().join("sample.grib2");
+        fs::write(&grib, b"GRIB12347777").unwrap();
+        fs::write(
+            grib.with_extension("grib2.json"),
+            json!({"cycle":"2026-11-26T00:00:00Z","forecast_hour":true,"bbox":[100,120,40,20]})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(gfs_metadata(&grib).is_none());
+
+        fs::write(
+            grib.with_extension("grib2.json"),
+            json!({"cycle":"2026-11-26T00:00:00Z","forecast_hour":6,"bbox":[100,120,40]})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(gfs_metadata(&grib).is_none());
+
+        fs::write(
+            grib.with_extension("grib2.json"),
+            json!({"cycle":"2026-11-26T00:00:00Z","forecast_hour":6,"bbox":null,"global":true})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            gfs_metadata(&grib),
+            Some(("2026-11-26T00:00:00Z".to_owned(), 6, None))
+        );
     }
 }

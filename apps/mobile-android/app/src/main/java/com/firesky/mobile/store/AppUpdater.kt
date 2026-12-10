@@ -5,13 +5,16 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import java.nio.file.Files
 import java.security.MessageDigest
 import javax.net.ssl.SSLException
 
@@ -55,6 +58,8 @@ object AppUpdater {
     const val DEFAULT_API_BASE_URL = "https://api.github.com"
     const val DEFAULT_WEB_BASE_URL = "https://github.com"
     private const val MAX_REDIRECTS = 5
+    private const val MAX_METADATA_BYTES = 4 * 1024 * 1024
+    private const val MAX_APK_BYTES = 512L * 1024L * 1024L
     private val VERSION_PATTERN = Regex("^[A-Za-z0-9.]+$")
 
     /** `"v2.0.3"` / `"V2.0.3"` → `"2.0.3"`；其余原样返回。 */
@@ -67,25 +72,57 @@ object AppUpdater {
     fun assetName(version: String): String = "FireSky-$version-android-arm64.apk"
 
     /**
-     * 语义化版本比较（逐段整数，缺失段按 0 补齐，支持 `v` 前缀与 `-prerelease` 后缀）。
+     * 语义化版本比较（逐段整数，缺失段按 0 补齐，支持 `v` 前缀、`-prerelease` 与 `+build`）：
+     * 同主次修订号下，正式版严格高于预发布版（如 `2.0.3 > 2.0.3-rc1`）。
      * 返回值：< 0 表示 `left < right`；0 表示相等；> 0 表示 `left > right`。
      */
     fun compareVersions(left: String, right: String): Int {
-        val leftParts = versionSegments(left)
-        val rightParts = versionSegments(right)
-        val count = maxOf(leftParts.size, rightParts.size)
+        val (leftCore, leftPre) = splitSemVer(left)
+        val (rightCore, rightPre) = splitSemVer(right)
+        val count = maxOf(leftCore.size, rightCore.size)
         for (index in 0 until count) {
-            val l = leftParts.getOrElse(index) { 0 }
-            val r = rightParts.getOrElse(index) { 0 }
+            val l = leftCore.getOrElse(index) { 0 }
+            val r = rightCore.getOrElse(index) { 0 }
             if (l != r) return l.compareTo(r)
         }
-        return 0
+        if (leftPre == null && rightPre == null) return 0
+        if (leftPre == null) return 1
+        if (rightPre == null) return -1
+        val leftIds = leftPre.split('.')
+        val rightIds = rightPre.split('.')
+        val minIds = minOf(leftIds.size, rightIds.size)
+        for (i in 0 until minIds) {
+            val a = leftIds[i]
+            val b = rightIds[i]
+            if (a == b) continue
+            val aNum = a.toLongOrNull()
+            val bNum = b.toLongOrNull()
+            return when {
+                aNum != null && bNum != null -> aNum.compareTo(bNum)
+                aNum != null -> -1
+                bNum != null -> 1
+                else -> a.compareTo(b)
+            }
+        }
+        return leftIds.size.compareTo(rightIds.size)
     }
 
-    private fun versionSegments(raw: String): List<Int> {
-        val clean = normalizeTag(raw).substringBefore('-')
-        if (clean.isEmpty()) return emptyList()
-        return clean.split('.').map { it.toIntOrNull() ?: 0 }
+    private fun splitSemVer(raw: String): Pair<List<Int>, String?> {
+        val withoutBuild = normalizeTag(raw).substringBefore('+').trim()
+        if (withoutBuild.isEmpty()) return emptyList<Int>() to null
+        val dashIdx = withoutBuild.indexOf('-')
+        val coreText = if (dashIdx >= 0) withoutBuild.substring(0, dashIdx) else withoutBuild
+        val prerelease = if (dashIdx >= 0) {
+            withoutBuild.substring(dashIdx + 1).takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val segments = if (coreText.isEmpty()) {
+            emptyList()
+        } else {
+            coreText.split('.').map { it.toIntOrNull() ?: 0 }
+        }
+        return segments to prerelease
     }
 
     /** 从 Release JSON 解析 Android APK 更新信息。 */
@@ -113,7 +150,10 @@ object AppUpdater {
         val fallbackApk = assetList.firstOrNull { item ->
             val name = item.optString("name", "")
             val url = item.optString("browser_download_url", "")
-            name.endsWith(".apk", ignoreCase = true) && url.contains("/releases/download/")
+            name.endsWith(".apk", ignoreCase = true) &&
+                !name.contains("x86", ignoreCase = true) &&
+                !name.contains("armeabi-v7a", ignoreCase = true) &&
+                url.contains("/releases/download/")
         }
         val selected = exactAsset ?: fallbackApk ?: return null
         val selectedName = selected.optString("name", wantedName)
@@ -162,6 +202,9 @@ object AppUpdater {
     }
 
     fun sha256Hex(file: File): String {
+        if (Files.isSymbolicLink(file.toPath()) || !file.isFile) {
+            throw UpdateNetworkException("校验目标不是普通文件")
+        }
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(64 * 1024)
         file.inputStream().use { input ->
@@ -263,11 +306,36 @@ object AppUpdater {
         onProgress: (received: Long, total: Long) -> Unit,
         onVerifying: () -> Unit,
     ): File = withContext(Dispatchers.IO) {
-        if (!targetDir.exists()) targetDir.mkdirs()
-        targetDir.listFiles()?.forEach { old -> old.delete() }
+        val cleanVersion = normalizeTag(info.version)
+        if (cleanVersion.isEmpty() || cleanVersion.length > 32 || !VERSION_PATTERN.matches(cleanVersion)) {
+            throw UpdateNetworkException("安装包版本号格式无效")
+        }
+        if (!targetDir.exists() && !targetDir.mkdirs() && !targetDir.isDirectory) {
+            throw UpdateNetworkException("无法创建更新缓存目录")
+        }
+        if (Files.isSymbolicLink(targetDir.toPath()) || !targetDir.isDirectory) {
+            throw UpdateNetworkException("更新缓存目录不能为符号链接")
+        }
+        val canonicalDir = targetDir.canonicalFile
+        targetDir.listFiles()?.forEach { old ->
+            val oldName = old.name
+            if (oldName.startsWith("FireSky-") &&
+                (oldName.endsWith(".apk") || oldName.endsWith(".apk.part")) &&
+                (old.isFile || Files.isSymbolicLink(old.toPath()))
+            ) {
+                old.delete()
+            }
+        }
 
-        val partFile = File(targetDir, "FireSky-${info.version}.apk.part")
-        val finalFile = File(targetDir, "FireSky-${info.version}.apk")
+        val partFile = File(targetDir, "FireSky-$cleanVersion.apk.part")
+        val finalFile = File(targetDir, "FireSky-$cleanVersion.apk")
+        if (partFile.canonicalFile.parentFile != canonicalDir ||
+            finalFile.canonicalFile.parentFile != canonicalDir ||
+            Files.isSymbolicLink(partFile.toPath()) ||
+            Files.isSymbolicLink(finalFile.toPath())
+        ) {
+            throw UpdateNetworkException("安装包目标路径校验未通过")
+        }
         val ua = userAgent(currentVersion)
         val trustedHosts = info.trustedHosts.ifEmpty {
             configuredHosts(DEFAULT_API_BASE_URL, DEFAULT_WEB_BASE_URL)
@@ -288,6 +356,9 @@ object AppUpdater {
                     throw UpdateNetworkException("安装包下载失败（HTTP $status）")
                 }
                 val expectedTotal = conn.contentLengthLong.takeIf { it > 0 } ?: info.assetBytes
+                if (expectedTotal > MAX_APK_BYTES) {
+                    throw UpdateNetworkException("安装包体积超出安全上限（$expectedTotal 字节）")
+                }
                 var received = 0L
                 var lastReportNs = 0L
                 val buffer = ByteArray(64 * 1024)
@@ -297,15 +368,23 @@ object AppUpdater {
                             ensureActive()
                             val count = input.read(buffer)
                             if (count < 0) break
-                            output.write(buffer, 0, count)
                             received += count
+                            if (received > MAX_APK_BYTES) {
+                                throw UpdateNetworkException("安装包体积超出安全上限")
+                            }
+                            output.write(buffer, 0, count)
                             val now = System.nanoTime()
                             if (now - lastReportNs >= 150_000_000L) {
                                 lastReportNs = now
                                 onProgress(received, maxOf(expectedTotal, received))
                             }
                         }
+                        output.flush()
+                        runCatching { output.fd.sync() }
                     }
+                }
+                if (received <= 0L) {
+                    throw UpdateNetworkException("下载的 APK 安装包为空")
                 }
                 onProgress(received, maxOf(expectedTotal, received))
                 if (expectedTotal > 0L && received != expectedTotal) {
@@ -338,7 +417,12 @@ object AppUpdater {
                 throw UpdateNetworkException("安装包 SHA-256 校验未通过，已放弃安装")
             }
 
-            if (finalFile.exists()) finalFile.delete()
+            if (Files.isSymbolicLink(finalFile.toPath())) {
+                throw UpdateNetworkException("目标 APK 路径为符号链接，已放弃安装")
+            }
+            if (finalFile.exists() && !finalFile.delete()) {
+                throw UpdateNetworkException("无法清理旧的 APK 缓存文件")
+            }
             if (!partFile.renameTo(finalFile)) {
                 throw UpdateNetworkException("无法保存下载的 APK 文件")
             }
@@ -360,6 +444,22 @@ object AppUpdater {
     private fun userAgent(currentVersion: String): String =
         "FireSky/${currentVersion.ifBlank { "dev" }} (Android)"
 
+    private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                throw UpdateNetworkException("更新元数据响应超出大小上限（>$maxBytes 字节）")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
     private fun executeGet(
         urlString: String,
         userAgent: String,
@@ -367,6 +467,7 @@ object AppUpdater {
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
         trustedHosts: Set<String> = emptySet(),
+        maxBytes: Int = MAX_METADATA_BYTES,
     ): Triple<Int, String, ByteArray> {
         val (conn, finalUrl) = openFollowingRedirects(
             urlString = urlString,
@@ -378,8 +479,11 @@ object AppUpdater {
         )
         try {
             val status = conn.responseCode
+            if (conn.contentLengthLong > maxBytes.toLong()) {
+                throw UpdateNetworkException("更新元数据响应超出大小上限（>${maxBytes} 字节）")
+            }
             val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-            val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
+            val bytes = stream?.use { readBoundedBytes(it, maxBytes) } ?: ByteArray(0)
             return Triple(status, finalUrl, bytes)
         } finally {
             conn.disconnect()
@@ -407,11 +511,16 @@ object AppUpdater {
         val url = URL(raw)
         val host = url.host.orEmpty().lowercase()
         val loopback = isLoopbackHost(host) && url.protocol.lowercase() in setOf("http", "https")
-        (url.protocol.equals("https", ignoreCase = true) || loopback) &&
+        url.userInfo.isNullOrEmpty() &&
+            url.ref.isNullOrEmpty() &&
+            (url.protocol.equals("https", ignoreCase = true) || loopback) &&
             (loopback || isTrustedGitHubHost(host) || host in trustedHosts)
     }.getOrDefault(false)
 
     private fun validateUpdateUrl(url: URL, loopbackSession: Boolean, trustedHosts: Set<String>) {
+        if (!url.userInfo.isNullOrEmpty() || !url.ref.isNullOrEmpty()) {
+            throw UpdateNetworkException("拒绝包含凭据或锚点的更新地址")
+        }
         val protocol = url.protocol.lowercase()
         val host = url.host.orEmpty()
         if (loopbackSession) {

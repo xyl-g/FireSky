@@ -35,11 +35,10 @@ pub struct RetentionSettings {
 }
 
 fn path(workspace: &Path) -> PathBuf {
-    let configured = std::env::var_os("FIRESKY_RETENTION_SETTINGS_PATH")
-        .map(PathBuf::from)
+    let configured = crate::paths::non_empty_env("FIRESKY_RETENTION_SETTINGS_PATH")
         .or_else(|| {
-            std::env::var_os("FIRESKY_SETTINGS_DIR")
-                .map(|dir| PathBuf::from(dir).join("retention.json"))
+            crate::paths::non_empty_env("FIRESKY_SETTINGS_DIR")
+                .map(|dir| dir.join("retention.json"))
         })
         .unwrap_or_else(|| {
             crate::paths::resolve(
@@ -84,28 +83,48 @@ fn validate(settings: &RetentionSettings) -> Result<(), String> {
     Ok(())
 }
 
-fn regular_file(path: &Path) -> Result<bool, String> {
+fn read_settings(path: &Path) -> Result<RetentionSettings, String> {
+    use std::io::Read;
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err("retention settings path cannot be a symlink".into());
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err("retention settings path must be a regular file".into());
             }
-            Ok(metadata.is_file())
+            if metadata.len() > MAX_BYTES {
+                return Err("retention settings file exceeds limit".into());
+            }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RetentionSettings::default());
+        }
+        Err(error) => return Err(error.to_string()),
     }
-}
-
-fn read_settings(path: &Path) -> Result<RetentionSettings, String> {
-    if !regular_file(path)? {
-        return Ok(RetentionSettings::default());
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
-    if metadata.len() > MAX_BYTES {
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RetentionSettings::default());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return Err("retention settings path must be a regular file within size limit".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_BYTES {
         return Err("retention settings file exceeds limit".into());
     }
-    let value: Value = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+    let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "retention settings file is invalid".to_string())?;
     if value["contract"] != CONTRACT {
         return Err("retention settings contract is invalid".into());
@@ -150,13 +169,22 @@ pub fn save(workspace: &Path, payload: Value) -> Result<Value, String> {
         return Err("retention settings exceed limit".into());
     }
     let destination = path(workspace);
-    if fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return Err("retention settings path cannot be a symlink".into());
+    if let Ok(metadata) = fs::symlink_metadata(&destination) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("retention settings path must be a regular file".into());
+        }
     }
     let parent = destination
         .parent()
         .ok_or("retention settings path has no parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    if !fs::symlink_metadata(parent)
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_dir()
+    {
+        return Err("retention settings directory cannot be a symlink".into());
+    }
     let mut temporary = tempfile::Builder::new()
         .prefix(".retention-settings-")
         .tempfile_in(parent)
@@ -242,5 +270,28 @@ mod tests {
         let result = apply_configured(workspace.path()).unwrap().unwrap();
         assert_eq!(result["policy"]["gfs_cycles"], 1);
         assert_eq!(result["runtime_python_used"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_or_directory_settings_path_is_rejected() {
+        let workspace = tempfile::tempdir().unwrap();
+        let settings_dir = workspace.path().join("settings");
+        fs::create_dir_all(&settings_dir).unwrap();
+        let target = workspace.path().join("outside.json");
+        fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, settings_dir.join("retention.json")).unwrap();
+        assert!(load(workspace.path()).is_err());
+        assert!(save(workspace.path(), json!({"settings":{"gfs_cycles":2}})).is_err());
+
+        fs::remove_file(settings_dir.join("retention.json")).unwrap();
+        fs::create_dir(settings_dir.join("retention.json")).unwrap();
+        assert!(load(workspace.path()).is_err());
+        assert!(save(workspace.path(), json!({"settings":{"gfs_cycles":2}})).is_err());
+
+        let linked_ws = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside_dir.path(), linked_ws.path().join("settings")).unwrap();
+        assert!(save(linked_ws.path(), json!({"settings":{"gfs_cycles":2}})).is_err());
     }
 }

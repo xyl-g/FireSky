@@ -1,3 +1,4 @@
+import CoreFoundation
 import SwiftUI
 
 private func parseSpectralHexColor(_ raw: String) -> Color? {
@@ -217,7 +218,11 @@ private struct SpectralColorBannerView: View {
     }
 
     private func spectralTimelineSection(steps: [JSONObject], peakColor: Color) -> some View {
-        let peakIdx = steps.firstIndex(where: { ($0["is_peak"] as? NSNumber)?.boolValue == true }) ?? (steps.count / 2)
+        let peakIdx = steps.firstIndex(where: {
+            guard let flag = $0["is_peak"] as? NSNumber,
+                  CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+            return flag.boolValue
+        }) ?? (steps.count / 2)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 1) {
                 ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
@@ -270,7 +275,9 @@ private struct SpectralColorBannerView: View {
         if let hhmm = spectralHHMM(step["valid_time_local"] as? String) {
             return hhmm
         }
-        if let offset = (step["offset_minutes"] as? NSNumber)?.intValue {
+        if let rawOffset = finiteSpectralDouble(step["offset_minutes"]),
+           (-100_000.0...100_000.0).contains(rawOffset) {
+            let offset = Int(rawOffset.rounded())
             return offset == 0 ? fallbackPrefix : (offset > 0 ? "+\(offset)m" : "\(offset)m")
         }
         return fallbackPrefix
@@ -278,16 +285,16 @@ private struct SpectralColorBannerView: View {
 
     private func spectralTelemetryFooter(spectral: JSONObject) -> some View {
         var parts: [String] = []
-        if let solarElev = (spectral["solar_elevation_deg"] as? NSNumber)?.doubleValue {
+        if let solarElev = finiteSpectralDouble(spectral["solar_elevation_deg"]) {
             parts.append(String(format: L10n.text("太阳仰角 %.1f°", "Elev %.1f°"), solarElev))
         }
-        if let solarAz = (spectral["solar_azimuth_deg"] as? NSNumber)?.doubleValue {
+        if let solarAz = finiteSpectralDouble(spectral["solar_azimuth_deg"]) {
             parts.append(String(format: L10n.text("太阳方位 %.0f°", "Az %.0f°"), solarAz))
         }
-        if let cloudBase = (spectral["cloud_base_km"] as? NSNumber)?.doubleValue {
+        if let cloudBase = finiteSpectralDouble(spectral["cloud_base_km"]) {
             parts.append(String(format: L10n.text("云底 %.1f km", "Base %.1f km"), cloudBase))
         }
-        if let aod = (spectral["aod550"] as? NSNumber)?.doubleValue {
+        if let aod = finiteSpectralDouble(spectral["aod550"]) {
             parts.append(String(format: "AOD %.2f", aod))
         }
         return Text(parts.joined(separator: " · "))
@@ -297,6 +304,21 @@ private struct SpectralColorBannerView: View {
             .lineLimit(2)
             .fixedSize(horizontal: false, vertical: true)
     }
+}
+
+private func finiteSpectralDouble(_ value: Any?) -> Double? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          number.doubleValue.isFinite else {
+        return nil
+    }
+    return number.doubleValue
+}
+
+private func normalizedAzimuth(_ value: Double) -> Double {
+    guard value.isFinite else { return 270.0 }
+    let rem = value.truncatingRemainder(dividingBy: 360.0)
+    return rem < 0 ? rem + 360.0 : rem
 }
 
 private extension Array {
@@ -310,8 +332,7 @@ private struct AzimuthRadarView: View {
     let comparison: ForecastComparison
     @Binding var selectedModel: String
 
-    private struct BearingItem: Identifiable {
-        let id: Double
+    private struct BearingItem {
         let deg: Double
         let label: String
         let score: Double
@@ -334,10 +355,10 @@ private struct AzimuthRadarView: View {
     var body: some View {
         if let radar {
             let bearings = parseBearings(radar["bearings"] as? [JSONObject] ?? [])
-            let solarAz = (radar["solar_azimuth_deg"] as? NSNumber)?.doubleValue ?? 270
-            let bestAz = (radar["best_azimuth_deg"] as? NSNumber)?.doubleValue ?? 270
+            let solarAz = normalizedAzimuth(finiteSpectralDouble(radar["solar_azimuth_deg"]) ?? 270)
+            let bestAz = normalizedAzimuth(finiteSpectralDouble(radar["best_azimuth_deg"]) ?? 270)
             let bestDir = L10n.text(radar["best_direction_zh"] as? String ?? "", radar["best_direction_en"] as? String ?? "")
-            let bestScore = min(1.0, max(0.0, (radar["best_score"] as? NSNumber)?.doubleValue ?? 0))
+            let bestScore = min(1.0, max(0.0, finiteSpectralDouble(radar["best_score"]) ?? 0))
             let recommendation = L10n.text(radar["recommendation_zh"] as? String ?? "", radar["recommendation_en"] as? String ?? "")
             let topThree = Array(bearings.sorted { $0.score > $1.score }.prefix(3))
 
@@ -403,20 +424,21 @@ private struct AzimuthRadarView: View {
 
     private func parseBearings(_ raw: [JSONObject]) -> [BearingItem] {
         raw.compactMap { entry in
-            guard let deg = (entry["deg"] as? NSNumber)?.doubleValue,
-                  let score = (entry["score"] as? NSNumber)?.doubleValue else { return nil }
+            guard let rawDeg = finiteSpectralDouble(entry["deg"]),
+                  let rawScore = finiteSpectralDouble(entry["score"]) else { return nil }
+            let deg = normalizedAzimuth(rawDeg)
             let label = L10n.text(entry["label_zh"] as? String ?? "", entry["label_en"] as? String ?? "")
-            let canvas = min(1.0, max(0.0, (entry["canvas"] as? NSNumber)?.doubleValue ?? 0))
-            let lowBlock = min(1.0, max(0.0, (entry["low_block"] as? NSNumber)?.doubleValue ?? 0))
+            let canvas = min(1.0, max(0.0, finiteSpectralDouble(entry["canvas"]) ?? 0))
+            let lowBlock = min(1.0, max(0.0, finiteSpectralDouble(entry["low_block"]) ?? 0))
             return BearingItem(
-                id: deg,
                 deg: deg,
                 label: label.isEmpty ? String(format: "%.0f°", deg) : label,
-                score: min(1.0, max(0.0, score)),
+                score: min(1.0, max(0.0, rawScore)),
                 canvas: canvas,
                 lowBlock: lowBlock
             )
         }
+        .sorted { $0.deg < $1.deg }
     }
 
     private func radarCompass(bearings: [BearingItem], solarAz: Double, bestAz: Double, bestScore: Double) -> some View {
@@ -498,7 +520,7 @@ private struct AzimuthRadarView: View {
 
     private func topBearingsList(_ items: [BearingItem]) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            ForEach(items) { item in
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(item.label)
@@ -506,10 +528,11 @@ private struct AzimuthRadarView: View {
                             .lineLimit(1)
                             .frame(width: 50, alignment: .leading)
                         GeometryReader { geo in
+                            let safeWidth = geo.size.width.isFinite && geo.size.width > 0 ? geo.size.width : 0
                             ZStack(alignment: .leading) {
                                 Capsule().fill(Color.primary.opacity(0.08))
                                 Capsule().fill(Color.orange.opacity(0.85))
-                                    .frame(width: max(4, geo.size.width * item.score))
+                                    .frame(width: max(4, safeWidth * item.score))
                             }
                         }
                         .frame(minWidth: 72, maxWidth: 136, minHeight: 5, maxHeight: 5)

@@ -140,20 +140,14 @@ fn forecast_rejects_unconfirmed_or_not_ready_before_filesystem_work() {
 }
 
 #[test]
-fn result_restore_recovers_snapshot_without_raw_cache_and_fails_closed_on_missing_report() {
+fn result_restore_recovers_snapshot_without_raw_cache_or_legacy_html_artifact() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(dir.path()).unwrap();
-    let html = b"<html>historical</html>";
-    let sha: String = Sha256::digest(html)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let html_dir = runtime.report_dir.join("native-html");
-    fs::create_dir_all(&html_dir).unwrap();
-    fs::write(html_dir.join(format!("{sha}.html")), html).unwrap();
-    let url = format!("/api/v1/firesky/reports/{sha}.html");
+    // Legacy snapshots on disk that still carry html_report_url must restore
+    // cleanly without requiring any external native-html/*.html file.
+    let legacy_url = format!("/api/v1/firesky/reports/{}.html", "a".repeat(64));
     let result = json!({
-        "model_results":{"gfs":{"html_report_url":url,"score":0.7}},"model_errors":{},
+        "model_results":{"gfs":{"html_report_url":legacy_url,"score":0.7}},"model_errors":{},
     });
     let task = runtime
         .begin_task(
@@ -165,7 +159,6 @@ fn result_restore_recovers_snapshot_without_raw_cache_and_fails_closed_on_missin
         .unwrap();
     let id = task.id().to_owned();
     task.finish(&Ok(result.clone()), false).unwrap();
-    // No runtime cache record was ever published, yet the snapshot restores.
     assert_eq!(
         runtime
             .dispatch("result_restore", json!({"task_id":id}))
@@ -175,11 +168,6 @@ fn result_restore_recovers_snapshot_without_raw_cache_and_fails_closed_on_missin
     assert!(runtime.dispatch("result_restore", json!({})).is_err());
     assert!(runtime
         .dispatch("result_restore", json!({"task_id":"a".repeat(64)}))
-        .is_err());
-    // Removing the external report artifact makes restore fail closed.
-    fs::remove_file(html_dir.join(format!("{sha}.html"))).unwrap();
-    assert!(runtime
-        .dispatch("result_restore", json!({"task_id":id}))
         .is_err());
 }
 
@@ -290,16 +278,6 @@ fn native_registry_verifies_report_checksum_and_scope() {
     let source = dir.path().join("input.grib");
     fs::write(&source, b"native-fixture").unwrap();
     let identity = tensor_bundle::regular_identity(&source).unwrap();
-    let html = b"<html>native-cache-fixture</html>";
-    let html_id = format!(
-        "{}.html",
-        Sha256::digest(html)
-            .iter()
-            .map(|v| format!("{v:02x}"))
-            .collect::<String>()
-    );
-    fs::create_dir_all(runtime.report_dir.join("native-html")).unwrap();
-    fs::write(runtime.report_dir.join("native-html").join(&html_id), html).unwrap();
     let key = cache_key(&payload, false).unwrap();
     let catalog = runtime
         .aerosol_catalog_identity(&payload, &AtomicBool::new(false))
@@ -310,7 +288,6 @@ fn native_registry_verifies_report_checksum_and_scope() {
             false,
             &key,
             json!({"model_results":{"gfs":{"forecast_mode":"model","cycle_time_utc":cycle,
-                "html_report_url":format!("/api/v1/firesky/reports/{html_id}"),
                 "input_manifest":{"sources":[{"path":source,"identity":identity}]}}},"model_errors":{}}),
             Some(&catalog),
             &AtomicBool::new(false),
@@ -353,16 +330,6 @@ fn native_cache_persists_beyond_300s_while_rejecting_future_timestamps() {
     let source = dir.path().join("input.grib");
     fs::write(&source, b"native-fixture").unwrap();
     let identity = tensor_bundle::regular_identity(&source).unwrap();
-    let html = b"<html>native-cache-ttl-fixture</html>";
-    let html_id = format!(
-        "{}.html",
-        Sha256::digest(html)
-            .iter()
-            .map(|v| format!("{v:02x}"))
-            .collect::<String>()
-    );
-    fs::create_dir_all(runtime.report_dir.join("native-html")).unwrap();
-    fs::write(runtime.report_dir.join("native-html").join(&html_id), html).unwrap();
     let key = cache_key(&payload, false).unwrap();
     let catalog = runtime
         .aerosol_catalog_identity(&payload, &AtomicBool::new(false))
@@ -373,7 +340,6 @@ fn native_cache_persists_beyond_300s_while_rejecting_future_timestamps() {
             false,
             &key,
             json!({"model_results":{"gfs":{"forecast_mode":"model","cycle_time_utc":cycle,
-                "html_report_url":format!("/api/v1/firesky/reports/{html_id}"),
                 "input_manifest":{"sources":[{"path":source,"identity":identity}]}}},"model_errors":{}}),
             Some(&catalog),
             &AtomicBool::new(false),
@@ -419,23 +385,12 @@ fn native_cache_requires_live_profile_sources_for_point_and_regional_results() {
             "gfs_cycle_override":profile["cycle_utc"]});
         let input = dir.path().join("input.grib");
         fs::write(&input, b"native-profile-cache-fixture").unwrap();
-        let html = b"<html>native-profile-cache-fixture</html>";
-        let html_id = format!(
-            "{}.html",
-            Sha256::digest(html)
-                .iter()
-                .map(|v| format!("{v:02x}"))
-                .collect::<String>()
-        );
-        fs::create_dir_all(runtime.report_dir.join("native-html")).unwrap();
-        fs::write(runtime.report_dir.join("native-html").join(&html_id), html).unwrap();
         let key = cache_key(&payload, regional).unwrap();
         let catalog = runtime
             .aerosol_catalog_identity(&payload, &AtomicBool::new(false))
             .unwrap();
         let mut result = json!({"model_results":{"gfs":{
             "cycle_time_utc":profile["cycle_utc"],"profile_source":profile,
-            "html_report_url":format!("/api/v1/firesky/reports/{html_id}"),
             "input_manifest":{"sources":[{"path":input,
                 "identity":tensor_bundle::regular_identity(&input).unwrap()}]}}},"model_errors":{}});
         let publish = |result| {

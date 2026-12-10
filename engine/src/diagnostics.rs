@@ -80,6 +80,9 @@ pub fn render(score: &core::Quality, extra: &[f64; 20], radius: f64) -> Value {
     result
 }
 pub fn execute(params: Params) -> Result<Value, String> {
+    if !params.radius_km.is_finite() || params.radius_km <= 0.0 {
+        return Err("debug diagnostics require a positive finite radius_km".into());
+    }
     if params.events.len() > 4096
         || params.events.iter().map(|e| e.values.len()).sum::<usize>() > 32768
     {
@@ -107,7 +110,12 @@ pub fn execute(params: Params) -> Result<Value, String> {
                 .any(|v| v.len() != crate::native::NATIONAL_OUTPUT_FIELDS)
             || event.samples.len() != n
             || event.offsets.len() != n
+            || event.offsets.iter().any(|v| !v.is_finite())
             || event.samples.iter().flatten().any(|v| !v.is_finite())
+            || event
+                .burnable_gate
+                .as_ref()
+                .is_some_and(|g| g.len() != n)
             || event
                 .score_ceiling
                 .as_ref()
@@ -170,7 +178,7 @@ pub(crate) fn append_with_data(
     ec: bool,
 ) -> Result<(Value, Vec<[f64; 20]>), String> {
     let stride = 20 * crate::native::NATIONAL_OUTPUT_FIELDS;
-    if values.len() != points * stride {
+    if points.checked_mul(stride) != Some(values.len()) {
         return Err("invalid diagnostic tensor shape".into());
     }
     let offsets: Vec<_> = (0..20)
