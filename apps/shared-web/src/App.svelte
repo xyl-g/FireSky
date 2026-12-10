@@ -201,9 +201,11 @@
   /** 浏览器无推送通道：定期探测状态，引擎退出/服务失联时降级徽章，恢复后走完整重连。 */
   async function heartbeat() {
     if (!alive || exiting || exitRequested || reconnecting) return;
+    const seq = reconnectSeq;
+    const attempt = connectionAttempt;
     try {
       const status = await rpcStatus();
-      if (!alive || reconnecting) return;
+      if (!alive || reconnecting || seq !== reconnectSeq || attempt !== connectionAttempt) return;
       if (!status.running) {
         if (engineOk === true) { ++connectionAttempt; engineOk = false; }
         if (engineOk === false) engineDetail = status.spawnError || "引擎已退出，请重新连接。";
@@ -212,7 +214,7 @@
       if (status.generation > generation) { generation = status.generation; engineGeneration = status.generation; }
       if (engineOk === false) void reconnect();
     } catch {
-      if (!alive || engineOk !== true || reconnecting) return;
+      if (!alive || engineOk !== true || reconnecting || seq !== reconnectSeq || attempt !== connectionAttempt) return;
       ++connectionAttempt;
       engineOk = false;
       engineDetail = "引擎心跳失败，请检查服务。";
@@ -387,11 +389,15 @@
           }
         })),
       ]);
+      const mountSeq = reconnectSeq;
+      const mountAttempt = connectionAttempt;
       try {
         const status = await rpcStatus();
-        if (alive) await verifyEngine(status);
+        if (alive && !reconnecting && mountSeq === reconnectSeq && mountAttempt === connectionAttempt) {
+          await verifyEngine(status);
+        }
       } catch (error) {
-        if (alive) {
+        if (alive && !reconnecting && mountSeq === reconnectSeq && mountAttempt === connectionAttempt) {
           engineOk = false;
           engineDetail = describeError(error);
         }

@@ -34,7 +34,7 @@ public sealed class Updater
     private const int MaxMetadataBytes = 4 * 1024 * 1024;
     private const long MaxArchiveBytes = 512L * 1024 * 1024;
     private const long MaxExtractedBytes = 1024L * 1024 * 1024;
-    private const int MaxZipEntries = 4096;
+    private const int MaxZipEntries = 65536;
 
     private Phase phase = Phase.Idle;
     private Info? info;

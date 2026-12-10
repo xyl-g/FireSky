@@ -7,9 +7,9 @@ A burning-sunset prediction stack: **native Rust prediction engine and HTTP serv
 
 > English documentation: [README.en.md](README.en.md)
 
-> v2.7.1 下线遗留 HTML 诊断报告端点并保留旧快照兼容恢复，完成全栈 HTTP/SSRF/缓存/FFI/JNI 安全与并发加固，以及全端更新器、macOS 非阻塞 JSONL 管道、iOS 夏令时与重定向拦截、Android 跨日界线地图与 Windows 路径/方位修复（版本对齐 `2.7.1`）；v2.7.0 移植 `windy-plugin-fire-cloud-probe` v0.4.57（`engine/src/probe/` 八模块、301 点太阳光谱、`10×20` 调色盘、气块与风切变/风羽、定性冰晶习性及 `hybrid`/`sunsetbot_compat` 双口径探针接口）、新增可选探空旁路数组（`FIRESKY_INCLUDE_SOUNDING_LEVELS`）、自定义剖面方位 `bearing_deg` 与实验性 `er_markov` 开关（主评分默认保持 `legacy`）、完成全栈安全/发布/并发/HSD 临边帧/客户端 P0+P1 加固，以及热路径缓存与构建精简（移除 `arbitrary_precision` 与未用 `staticlib`、`ecmwf.rs` 切片预解析、`cache_identity` 与内容键 `MOTION_CACHE`、`SkyBuffers` 懒分配、引擎编译 0 警告）；v2.6.10 完成 Phase 5 全量物理模型升级（US76 球面 Snell 掠地折射、精确球面方位与 ECEF 目标局部太阳角、云微物理光学厚度与 EC/GFS 湿度基准统一、主光路 Ångström 550→630 nm 缩放、高海拔负仰角视界与远距去相关云合成、光谱臭氧 Chappuis 带与对数曝光自适应、方位雷达地影/地形裁剪及 Himawari HSD VZA/Planck 插值与热红外掩膜运动升级），落地五轮全国原生光追零近似优化（12-07 GFS 全国基准 `1061.88 s → 378.06 s`，提速 **2.81×**）、`FIRESKY_NATIVE_MEMORY_LIMIT` 统一分级内存预算（含默认关闭的实验性太阳光缓存 `FIRESKY_NATIVE_EXPERIMENTAL_SOLAR_LIGHT_CACHE`），并移除桌面缓存固定 `300 s` TTL（改为随剖面源失效），详见 [CHANGELOG.md](CHANGELOG.md)。
+> v2.7.2 修复 Windows `Updater.cs` 的 `MaxZipEntries` 上限（`4096 → 65536`，适配随包 ecCodes 定义库压缩包），消除 macOS 启动后 `setenv` 竞态，为 macOS/iOS 补齐 `JSONSerialization.isValidJSONObject` 与 `.isFinite`/MapKit 坐标防御，并修复 Shared Web 卫星剖面方位扇区吸附、心跳/重连竞态与历史弹窗 `.open` 守卫（版本对齐 `2.7.2`）；v2.7.1 下线遗留 HTML 诊断报告端点并保留旧快照兼容恢复，完成全栈 HTTP/SSRF/缓存/FFI/JNI 安全与并发加固，以及全端更新器、macOS 非阻塞 JSONL 管道、iOS 夏令时与重定向拦截、Android 跨日界线地图与 Windows 路径/方位修复（版本对齐 `2.7.1`）；v2.7.0 移植 `windy-plugin-fire-cloud-probe` v0.4.57（`engine/src/probe/` 八模块、301 点太阳光谱、`10×20` 调色盘、气块与风切变/风羽、定性冰晶习性及 `hybrid`/`sunsetbot_compat` 双口径探针接口）、新增可选探空旁路数组（`FIRESKY_INCLUDE_SOUNDING_LEVELS`）、自定义剖面方位 `bearing_deg` 与实验性 `er_markov` 开关（主评分默认保持 `legacy`）、完成全栈安全/发布/并发/HSD 临边帧/客户端 P0+P1 加固，以及热路径缓存与构建精简（移除 `arbitrary_precision` 与未用 `staticlib`、`ecmwf.rs` 切片预解析、`cache_identity` 与内容键 `MOTION_CACHE`、`SkyBuffers` 懒分配、引擎编译 0 警告）；v2.6.10 完成 Phase 5 全量物理模型升级（US76 球面 Snell 掠地折射、精确球面方位与 ECEF 目标局部太阳角、云微物理光学厚度与 EC/GFS 湿度基准统一、主光路 Ångström 550→630 nm 缩放、高海拔负仰角视界与远距去相关云合成、光谱臭氧 Chappuis 带与对数曝光自适应、方位雷达地影/地形裁剪及 Himawari HSD VZA/Planck 插值与热红外掩膜运动升级），落地五轮全国原生光追零近似优化（12-07 GFS 全国基准 `1061.88 s → 378.06 s`，提速 **2.81×**）、`FIRESKY_NATIVE_MEMORY_LIMIT` 统一分级内存预算（含默认关闭的实验性太阳光缓存 `FIRESKY_NATIVE_EXPERIMENTAL_SOLAR_LIGHT_CACHE`），并移除桌面缓存固定 `300 s` TTL（改为随剖面源失效），详见 [CHANGELOG.md](CHANGELOG.md)。
 >
-> 当前版本 **v2.7.1**（见[下载安装](#下载安装releases)）：macOS DMG（双架构）、
+> 当前版本 **v2.7.2**（见[下载安装](#下载安装releases)）：macOS DMG（双架构）、
 > Windows zip + 安装器（x64/ARM64）、Android 通用 APK 与 iOS 未签名 IPA
 > 全部随 CI `v*` tag 自动直发 Release（移动端亦支持 `mobile-v*` 独立热修）。v2.3.0 完成全栈稳定性与边界缺陷专项修复（引擎取消/锁安全/Windows 原子写/GEOS-FP 与 EC 镜像缓存复用/同步源实时生效，及桌面/移动端历史与交互修复）；v2.2.0 以 macOS/iOS 为桌面与移动基准，完成 Windows/Android 原生 UI 对齐，并扩展大气剖面诊断展示；v2.1.1 修复区域预测
 > （GEOS-FP）预检与准备时间窗对齐、准备阶段周期升级与核验保留，并启用 GitHub Actions Android
@@ -88,7 +88,7 @@ A burning-sunset prediction stack: **native Rust prediction engine and HTTP serv
 ## 下载安装（Releases）
 
 正式版统一从 [GitHub Releases](https://github.com/xyl-g/FireSky/releases) 下载
-（当前 **v2.7.1**）。下载后先校验完整性（`SHA256SUMS.txt` 为裸文件名格式，
+（当前 **v2.7.2**）。下载后先校验完整性（`SHA256SUMS.txt` 为裸文件名格式，
 与各资产放在同一目录执行）：
 
 ```bash

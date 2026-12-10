@@ -130,3 +130,14 @@ test("all supplied vertical cells are retained without a display top-N limit", (
     Array.from({ length: 80 }, (_, row) => level(row * 200, row % 101))));
   assert.equal(exports.profileData(satellite(samples), true).cells.length, 12000);
 });
+
+test("satellite sections snap solar bearing to nearest available radial fan", () => {
+  const data = exports.profileData(satellite([
+    sample(10, 250, [level(3000, 90)]),
+    sample(10, 270, [level(3000, 42)]),
+    sample(30, 270, [level(4000, 68)]),
+    sample(10, 285, [level(3000, 15)]),
+  ], {}, 272.5), true);
+  assert.equal(data.bearing, 270);
+  assert.deepEqual(plain(data.cells.map((cell) => [cell.distance, cell.probability])), [[10, 42], [30, 68]]);
+});

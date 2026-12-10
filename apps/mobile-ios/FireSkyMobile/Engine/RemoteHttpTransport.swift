@@ -401,6 +401,9 @@ final class RemoteHttpTransport: EngineTransport {
             "method": method,
             "params": params,
         ]
+        guard JSONSerialization.isValidJSONObject(body) else {
+            throw EngineError(message: L10n.text("请求参数包含无效数值，无法发送。", "Request parameters contain invalid numeric values and cannot be sent."))
+        }
         let bodyData = try JSONSerialization.data(withJSONObject: body)
         let request = Self.makeRequest(
             baseURL: baseURL,

@@ -701,6 +701,12 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
         let a = lat, b = lon
         let source = elevationSource
         metadataReady = false
+        guard a.isFinite, b.isFinite, (-90.0...90.0).contains(a), (-180.0...180.0).contains(b) else {
+            metadataTask = nil
+            setError(L10n.text("坐标无效：纬度须在 -90 到 90 之间，经度须在 -180 到 180 之间。", "Invalid coordinates: latitude must be within -90..90 and longitude within -180..180."), page: .point)
+            if !busy { status = "位置坐标无效" }
+            return Task { false }
+        }
         if !busy { status = "正在获取海拔与时区" }
         let task = Task { [weak self] () -> Bool in
             guard let self else { return false }
@@ -828,6 +834,11 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
 
     func beginCheck() {
         guard !busy, online else { return }
+        if page != .regional && (!lat.isFinite || !lon.isFinite || !elevation.isFinite
+            || !(-90.0...90.0).contains(lat) || !(-180.0...180.0).contains(lon)) {
+            setError(L10n.text("坐标或海拔无效；请先输入有效坐标与海拔。", "Invalid coordinates or elevation; enter valid values before running."), page: .point)
+            return
+        }
         if page != .regional && !metadataReady {
             let targetPage = page
             busy = true

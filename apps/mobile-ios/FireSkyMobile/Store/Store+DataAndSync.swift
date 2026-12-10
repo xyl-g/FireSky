@@ -682,7 +682,9 @@ extension Store {
 
     private func retentionNumber(_ value: String) -> Any {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? NSNull() : (Double(trimmed) ?? -1)
+        guard !trimmed.isEmpty else { return NSNull() }
+        guard let parsed = Double(trimmed), parsed.isFinite else { return -1 }
+        return parsed
     }
 
     func loadDataSyncSettings() async {

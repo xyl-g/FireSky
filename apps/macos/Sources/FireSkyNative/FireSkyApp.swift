@@ -7,6 +7,10 @@ struct FireSkyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @Environment(\.openWindow) private var openWindow
     @StateObject private var store = Store()
+
+    init() {
+        try? EngineClient.configureBundleEnvironmentIfNeeded()
+    }
     @StateObject private var updater = Updater()
     @StateObject private var reminders = ReminderCenter()
     @StateObject private var localServer = LocalServerController()

@@ -700,11 +700,20 @@ final class Store: NSObject, ObservableObject, @preconcurrency CLLocationManager
     // MARK: - 定位与位置应用
 
     func applyLocation(_ point: JSONObject) {
-        lat = (point["lat"] as? NSNumber)?.doubleValue ?? lat
-        lon = (point["lon"] as? NSNumber)?.doubleValue ?? lon
+        if let newLat = (point["lat"] as? NSNumber)?.doubleValue,
+           newLat.isFinite, (-90.0...90.0).contains(newLat) {
+            lat = newLat
+        }
+        if let newLon = (point["lon"] as? NSNumber)?.doubleValue,
+           newLon.isFinite, (-180.0...180.0).contains(newLon) {
+            lon = newLon
+        }
         name = point["name"] as? String ?? "当前位置"
         timezone = point["timezone_name"] as? String ?? timezone
-        elevation = (point["elevation_m"] as? NSNumber)?.doubleValue ?? elevation
+        if let newElev = (point["elevation_m"] as? NSNumber)?.doubleValue,
+           newElev.isFinite {
+            elevation = newElev
+        }
         elevationSourceActual = point["source"] as? String ?? elevationSourceActual
         metadataReady = true
         if !busy { status = "位置已就绪" }

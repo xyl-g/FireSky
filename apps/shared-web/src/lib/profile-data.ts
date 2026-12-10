@@ -199,6 +199,10 @@ function validStepSolarAzimuth(report: RecordValue): number | null {
   return null;
 }
 
+function angularDistance(a: number, b: number): number {
+  return Math.abs((((a - b) % 360) + 540) % 360 - 180);
+}
+
 export function profileData(report: RecordValue | null, satellite = false): ProfileData {
   const section = record(report?.cross_section);
   const profile = record(record(report?.nowcast).satellite_vertical_profile);
@@ -211,9 +215,25 @@ export function profileData(report: RecordValue | null, satellite = false): Prof
   const uniqueSampleBearings = satellite
     ? new Set(list(profile.samples).map((entry) => number(record(entry).bearing_deg)).filter((value): value is number => value !== null))
     : new Set<number>();
-  const bearing = solarBearing ?? (satellite && uniqueSampleBearings.size === 1 ? [...uniqueSampleBearings][0] : null);
+  let bearing: number | null = solarBearing;
+  if (satellite) {
+    if (solarBearing !== null && uniqueSampleBearings.size > 0) {
+      let best: number | null = null;
+      let bestDistance = Infinity;
+      for (const candidate of uniqueSampleBearings) {
+        const distance = angularDistance(candidate, solarBearing);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = candidate;
+        }
+      }
+      bearing = best;
+    } else if (bearing === null && uniqueSampleBearings.size === 1) {
+      bearing = [...uniqueSampleBearings][0];
+    }
+  }
   const available = !satellite || profile.status !== "unavailable";
-  const samples = (!report || !available ? [] : satellite ? satelliteSamples(profile, solarBearing) : modelSamples(section))
+  const samples = (!report || !available ? [] : satellite ? satelliteSamples(profile, bearing) : modelSamples(section))
     .sort((a, b) => a.distance - b.distance);
   const cells = cellsFor(samples);
   const terrain = profileLineSegments(section.distances_km, section.terrain_elevation_asl_m);

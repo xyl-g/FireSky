@@ -53,6 +53,9 @@ final class EngineClient: ObservableObject {
         }
         let id = UUID().uuidString
         let request: JSONObject = ["id": id, "method": method, "params": params]
+        guard JSONSerialization.isValidJSONObject(request) else {
+            throw EngineError(message: L10n.text("请求参数包含无效数值，无法发送。", "Request parameters contain invalid numeric values and cannot be sent."))
+        }
         var data = try JSONSerialization.data(withJSONObject: request)
         data.append(10)
         guard data.count <= 1024 * 1024 else {

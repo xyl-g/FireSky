@@ -88,8 +88,10 @@ private struct InnerForecastMap: UIViewRepresentable {
         let configuration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
         configuration.pointOfInterestFilter = .excludingAll
         map.preferredConfiguration = configuration
+        let safeLat = store.lat.isFinite ? min(max(store.lat, -90), 90) : 0
+        let safeLon = store.lon.isFinite ? min(max(store.lon, -180), 180) : 0
         map.setRegion(MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: store.lat, longitude: store.lon),
+            center: CLLocationCoordinate2D(latitude: safeLat, longitude: safeLon),
             span: MKCoordinateSpan(latitudeDelta: mini ? 0.025 : 3, longitudeDelta: mini ? 0.035 : 4)
         ), animated: false)
         let tap = UITapGestureRecognizer(target: context.coordinator,
@@ -100,11 +102,15 @@ private struct InnerForecastMap: UIViewRepresentable {
     }
 
     func updateUIView(_ map: EmbeddedMKMapView, context: Context) {
+        guard store.lat.isFinite, store.lon.isFinite,
+              (-90.0...90.0).contains(store.lat),
+              (-180.0...180.0).contains(store.lon) else { return }
+        let point = CLLocationCoordinate2D(latitude: store.lat, longitude: store.lon)
+        guard CLLocationCoordinate2DIsValid(point) else { return }
         let coordinator = context.coordinator
         let signature = "\(store.lat)-\(store.lon)-\(store.name)"
         guard signature != coordinator.signature else { return }
         coordinator.signature = signature
-        let point = CLLocationCoordinate2D(latitude: store.lat, longitude: store.lon)
         map.removeAnnotations(map.annotations)
         let pin = MKPointAnnotation()
         pin.coordinate = point
