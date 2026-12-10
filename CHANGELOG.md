@@ -8,6 +8,13 @@ English: product releases follow SemVer. Since v1.0.0 the product version
 matches the Rust engine crate version (`engine/Cargo.toml`); the legacy
 Python stack (`src/firesky/version.py`) was retired on 2026-11-13.
 
+## v2.7.2 (2026-12-10)
+
+- **Windows 自更新条目上限修复（P0）**：将 `Updater.cs` 的 `MaxZipEntries` 从 `4096` 提升至 `65536`，适配包含完整 ecCodes 定义库的官方发行压缩包（约 6,600+ 条目），避免自更新误拒合法发行包。
+  **Fix Windows self-updater ZIP entry limit (P0)**: raises `MaxZipEntries` in `Updater.cs` from `4096` to `65536` so official release archives shipping bundled ecCodes definitions (~6,600+ entries) are accepted during in-app updates.
+- **Apple / Web 稳定性与交互缺陷修复（P1）**：macOS 启动时在 `FireSkyApp.init()` 一次性写入捆绑环境路径并移除运行时重复 `setenv` 竞态（`EngineClient.swift`）；macOS/iOS 全部 `JSONSerialization` 发送路径前增加 `isValidJSONObject` 与坐标/海拔/数值 `.isFinite` 范围校验（防 `NaN`/`Infinity` 触发 ObjC `NSInvalidArgumentException`），并对 iOS `MapViews` 与 `applyLocation` 补齐无效经纬度防御；Shared Web 为卫星垂直剖面增加 `angularDistance` 最近方位扇区吸附与单测（`profile-data.ts`、`profile-data.test.mjs`），修复 `heartbeat`/`onMount` 重连序列号竞态（`App.svelte`），并加 `open` 状态守卫防止重复调用 `showModal()`/`close()` 抛 `InvalidStateError`（`TaskHistoryView.svelte`）。版本全端对齐升级至 `2.7.2`（Android `versionCode 54 → 55`，iOS `CURRENT_PROJECT_VERSION 52 → 53`）。
+  **Apple & Shared Web stability fixes (P1)**: configures bundle resource env vars once in `FireSkyApp.init()` without runtime `setenv` races (`EngineClient.swift`); adds `JSONSerialization.isValidJSONObject` preflight and `.isFinite`/range guards across macOS/iOS RPC/metadata/retention/MapKit coordinate paths (`FFIEngineClient.swift`, `Store.swift`, `RemoteHttpTransport.swift`, `Store+DataAndSync.swift`, `Store+Forecast.swift`, `MapViews.swift`); snaps Shared Web satellite cross-section `solarBearing` to the nearest sampled radial fan with unit coverage (`profile-data.ts`, `profile-data.test.mjs`), guards stale `heartbeat`/`onMount` probes against concurrent reconnects (`App.svelte`), and guards dialog `.open` state before `showModal()`/`close()` (`TaskHistoryView.svelte`). Versions aligned to `2.7.2` (Android `versionCode 54 → 55`, iOS `CURRENT_PROJECT_VERSION 52 → 53`).
+
 ## v2.7.1 (2026-12-10)
 
 - **下线旧版 HTML 诊断报告与路由**：移除 `html_report.rs`、`report_publication.rs`、`report.css` 及 HTTP `/api/v1/firesky/reports/*` HTML 报告端点与前端入口，保留历史任务结果快照（含遗留 `html_report_url` 字段）向后兼容读取，并同步更新 API/配置文档与 Shared Web Playwright 用例。
