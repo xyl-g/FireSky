@@ -152,6 +152,9 @@ final class FFIEngine: @unchecked Sendable {
 
     func call(_ method: String, _ params: JSONObject = [:],
               progress onProgress: ((JSONObject) -> Void)? = nil) async throws -> JSONObject {
+        guard JSONSerialization.isValidJSONObject(params) else {
+            throw EngineError(message: L10n.text("请求参数包含无效数值，无法发送。", "Request parameters contain invalid numeric values and cannot be sent."))
+        }
         let paramsData = try JSONSerialization.data(withJSONObject: params)
         guard let paramsText = String(data: paramsData, encoding: .utf8) else {
             throw EngineError(message: L10n.text("请求参数无法编码为 UTF-8。", "Cannot encode request parameters as UTF-8."))

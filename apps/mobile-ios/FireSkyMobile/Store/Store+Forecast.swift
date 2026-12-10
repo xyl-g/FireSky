@@ -87,6 +87,12 @@ extension Store {
         if workbenchMode != targetMode.rawValue {
             workbenchMode = targetMode.rawValue
         }
+        if targetMode != .regional && (!lat.isFinite || !lon.isFinite || !elevation.isFinite
+            || !(-90.0...90.0).contains(lat) || !(-180.0...180.0).contains(lon)) {
+            error = "坐标或海拔无效；请先输入有效坐标与海拔。"
+            errorPage = .point
+            return
+        }
         if targetMode != .regional && !metadataReady {
             error = "请先获取海拔与时区，或手动确认位置数据。"
             errorPage = .point
@@ -365,6 +371,12 @@ extension Store {
         let a = lat, b = lon
         let source = elevationSource
         metadataReady = false
+        guard a.isFinite, b.isFinite, (-90.0...90.0).contains(a), (-180.0...180.0).contains(b) else {
+            error = "坐标无效：纬度须在 -90 到 90 之间，经度须在 -180 到 180 之间。"
+            errorPage = .point
+            if !busy { status = "位置坐标无效" }
+            return
+        }
         if !busy { status = "正在获取海拔与时区" }
         Task {
             do {

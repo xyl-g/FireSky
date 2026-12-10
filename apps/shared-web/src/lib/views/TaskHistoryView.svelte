@@ -129,12 +129,21 @@
     return () => clearInterval(timer);
   });
   $effect(() => {
-    if (forgetTarget && visible) confirmDialog?.showModal();
-    else confirmDialog?.close();
+    if (!confirmDialog) return;
+    if (forgetTarget && visible) {
+      if (!confirmDialog.open) confirmDialog.showModal();
+    } else if (confirmDialog.open) {
+      confirmDialog.close();
+    }
   });
   $effect(() => {
-    if (restoreTarget && visible && online && restoreTarget === historyState.selectedId) restoreDialog?.showModal();
-    else { restoreDialog?.close(); restoreTarget = null; }
+    if (!restoreDialog) return;
+    if (restoreTarget && visible && online && restoreTarget === historyState.selectedId) {
+      if (!restoreDialog.open) restoreDialog.showModal();
+    } else {
+      if (restoreDialog.open) restoreDialog.close();
+      restoreTarget = null;
+    }
   });
   onMount(() => {
     alive = true;

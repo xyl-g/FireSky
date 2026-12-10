@@ -2,6 +2,8 @@ import Foundation
 import Combine
 import Darwin
 
+private let engineBundleEnvironmentLock = NSLock()
+private nonisolated(unsafe) var engineBundleEnvironmentConfigured = false
 
 struct EngineError: LocalizedError {
     let message: String
@@ -95,7 +97,7 @@ final class EngineClient: ObservableObject {
         if backend == "ffi",
            let ffiPath = ffiCandidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
             do {
-                try configureFFIEnvironment(workspace: trimmedWorkspace)
+                try Self.configureBundleEnvironmentIfNeeded()
                 ffi = try FFIEngine(libraryPath: ffiPath, workspace: trimmedWorkspace)
                 try spawnNativeLocation(workspace: trimmedWorkspace,
                                         environment: ProcessInfo.processInfo.environment)
@@ -166,12 +168,18 @@ final class EngineClient: ObservableObject {
         nativeLocation = location
     }
 
-    private func configureFFIEnvironment(workspace: String) throws {
-        setenv("FIRESKY_WORKSPACE", workspace, 1)
+    /// Sets bundle-relative resource paths once at startup before background
+    /// worker threads are active; calling `setenv` repeatedly at runtime races
+    /// with concurrent `getenv` reads in native libraries.
+    nonisolated static func configureBundleEnvironmentIfNeeded() throws {
+        engineBundleEnvironmentLock.lock()
+        defer { engineBundleEnvironmentLock.unlock() }
+        if engineBundleEnvironmentConfigured { return }
         guard let resources = Bundle.main.resourceURL else {
             if Bundle.main.bundleURL.pathExtension == "app" {
                 throw EngineError(message: L10n.text("FireSky 应用资源目录不可用，请重新安装。", "FireSky app resources directory is unavailable; please reinstall."))
             }
+            engineBundleEnvironmentConfigured = true
             return
         }
         let appData = resources.appendingPathComponent("app-data").path
@@ -187,6 +195,7 @@ final class EngineClient: ObservableObject {
             setenv("ECCODES_DEFINITION_PATH", resources.appendingPathComponent("eccodes/definitions").path, 1)
             setenv("ECCODES_SAMPLES_PATH", resources.appendingPathComponent("eccodes/samples").path, 1)
         }
+        engineBundleEnvironmentConfigured = true
     }
 
     private func launch(workspace: String, executable: String, arguments: [String],
@@ -355,6 +364,9 @@ final class EngineClient: ObservableObject {
         }
         let id = UUID().uuidString
         let request: JSONObject = ["id": id, "method": method, "params": params]
+        guard JSONSerialization.isValidJSONObject(request) else {
+            throw EngineError(message: L10n.text("请求参数包含无效数值，无法发送。", "Request parameters contain invalid numeric values and cannot be sent."))
+        }
         var data = try JSONSerialization.data(withJSONObject: request)
         data.append(10)
         guard data.count <= 1024 * 1024 else {
