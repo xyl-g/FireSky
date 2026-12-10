@@ -122,16 +122,17 @@ mod tests {
         assert!(Lock::acquire(&lock_path, 0.0).is_err());
 
         // Simulate unlink while `first` still holds the old inode: a new locker
-        // opening and locking `lock_path` must lock the live path inode, and if
-        // `lock_path` is unlinked before lock acquisition, `same_live_inode`
-        // forces reopening so two callers never share stale inodes.
+        // opening and locking `lock_path` must lock the live path inode, and keeping
+        // `first` open ensures the filesystem cannot recycle `old_ino` to `second`.
         let old_ino = std::fs::symlink_metadata(&lock_path).unwrap().ino();
         std::fs::remove_file(&lock_path).unwrap();
-        drop(first);
         let second = Lock::acquire(&lock_path, 1.0).unwrap();
         let new_ino = std::fs::symlink_metadata(&lock_path).unwrap().ino();
         assert_ne!(old_ino, new_ino);
+        assert!(!same_live_inode(&first.0, &lock_path));
+        assert!(same_live_inode(&second.0, &lock_path));
         assert!(Lock::acquire(&lock_path, 0.0).is_err());
+        drop(first);
         drop(second);
 
         let real = dir.path().join("real.lock");

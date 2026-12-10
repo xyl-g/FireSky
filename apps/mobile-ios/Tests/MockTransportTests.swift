@@ -195,6 +195,9 @@ final class MockTransportTests: XCTestCase {
     }
 
     func testCycleAgeConfirmationFlag() {
+        let saved = L10n.language
+        defer { L10n.language = saved }
+
         let store = Store()
         store.ready = true
         store.rows = [
@@ -204,8 +207,12 @@ final class MockTransportTests: XCTestCase {
         ]
         XCTAssertTrue(store.needsCycleAgeConfirmation)
         XCTAssertFalse(store.rows[2].updateAvailable)
+        L10n.language = .chinese
         XCTAssertEqual(store.rows[2].status, "待核验")
         XCTAssertEqual(store.rows[2].detail, "更新待核验")
+        L10n.language = .english
+        XCTAssertEqual(store.rows[2].status, "Unverified")
+        XCTAssertEqual(store.rows[2].detail, "Update pending verification")
 
         store.rows = [
             DataRow(source: "gfs", ready: true, old: false, verified: true, latest: true, missing: 0),
